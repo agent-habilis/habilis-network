@@ -56,6 +56,8 @@ pub(crate) mod timers;
 mod claim_gate;
 /// Beacon policy: the co-host decision, split out of `event_loop`.
 mod cohost_arm;
+/// What the doors make the loop hold.
+mod door_links;
 pub(crate) mod event_loop;
 /// Mesh healing and resubscribe, split out of `event_loop`.
 mod heal;
@@ -75,6 +77,7 @@ pub use shutdown::{OwnerPidError, validate_owner_pid};
 #[cfg(test)]
 pub(crate) use cohost_arm::rival_recheck_applies;
 pub(crate) use config::{CoHostPolicy, DriverMode, EventLoopConfig};
+pub(crate) use door_links::DoorLinks;
 pub(crate) use event_loop::run;
 #[cfg(test)]
 pub(crate) use heal::apply_rung_change;

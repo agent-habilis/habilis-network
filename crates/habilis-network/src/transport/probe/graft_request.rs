@@ -79,6 +79,10 @@ pub(crate) fn graft_request(
         tracing::debug!(target: transport::LOG_TARGET, %peer, "graft: the Join that waited for a path");
         return GraftRequest::Join;
     }
+    if state.door_links.take_join(peer) {
+        tracing::debug!(target: transport::LOG_TARGET, %peer, "graft: the Join of a knock");
+        return GraftRequest::Join;
+    }
     state.note_link_count(max_connections, now);
     if paced && state.starved_join_due(now) {
         // A `Join` is not refused, so it ignores the backoff of the peer.

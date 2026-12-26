@@ -9,8 +9,8 @@ use std::fs;
 
 use super::{
     Keying, Password, Seed, SymmetricKey, TicketAuth, TicketSecret, derive_secret, derive_topic_id,
-    invite_wrap_key, password_verifier, rendezvous_id, rendezvous_ports, stretch_mesh_password,
-    topic_seed,
+    door_secret, invite_wrap_key, password_verifier, rendezvous_id, rendezvous_ports,
+    stretch_mesh_password, topic_seed,
 };
 use crate::identity;
 use crate::meshes::MeshName;
@@ -52,6 +52,12 @@ fn name() -> MeshName {
 fn ports(ports: [u16; 8]) -> String {
     let texts = ports.map(|port| port.to_string());
     texts.join(",")
+}
+
+/// The id of the door on the relay that `url` names.
+fn door_id(source: Keying<'_>, url: &str) -> String {
+    let relay: iroh_base::RelayUrl = url.parse().expect("the literal is a valid relay URL");
+    door_secret(source, &relay).public().to_string()
 }
 
 fn password() -> Password {
@@ -140,6 +146,16 @@ const ROWS: &[Row] = &[
         file: "crypto-rendezvous-ports-v2-secret-key.txt",
         text: include_str!("../../wire-vectors/crypto-rendezvous-ports-v2-secret-key.txt"),
         value: || ports(rendezvous_ports(Keying::Secret(&root()))),
+    },
+    Row {
+        file: "crypto-door-id-v1-wire-seed.hex",
+        text: include_str!("../../wire-vectors/crypto-door-id-v1-wire-seed.hex"),
+        value: || door_id(Keying::Wire(&seed()), "https://relay.example/?token=t"),
+    },
+    Row {
+        file: "crypto-door-id-v1-secret-key.hex",
+        text: include_str!("../../wire-vectors/crypto-door-id-v1-secret-key.hex"),
+        value: || door_id(Keying::Secret(&root()), "http://relay.example:8080/path"),
     },
     Row {
         file: "crypto-password-v2-stretch.hex",

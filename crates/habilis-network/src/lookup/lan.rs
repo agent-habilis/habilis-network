@@ -2,6 +2,8 @@ use tokio::sync::mpsc;
 
 use anyhow::{Context, Result};
 use iroh::endpoint::presets;
+#[cfg(not(target_arch = "wasm32"))]
+use iroh::endpoint::{NetReportConfig, PortmapperConfig};
 use iroh::{Endpoint, RelayMode, SecretKey};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -189,12 +191,26 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // and is not one. The IP *discovery* legs are skipped further down
         // instead, where mDNS and DHT are wired.
         builder = builder.clear_ip_transports();
-        if role != super::EndpointRole::Dialer {
+        if !matches!(
+            role,
+            super::EndpointRole::Dialer | super::EndpointRole::Door
+        ) {
             tracing::info!(
                 target: "habilis_network::lookup",
                 "IP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
             );
         }
+    }
+
+    // A door has no IP path, so neither has a use for it: there is no port to map, and the portal
+    // check is an HTTP request on each full report. The HTTPS probes stay: they choose the relay.
+    #[cfg(not(target_arch = "wasm32"))]
+    if role == super::EndpointRole::Door {
+        let mut report = NetReportConfig::default();
+        report.captive_portal_check = false;
+        builder = builder
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(report);
     }
 
     // Transport config is left at iroh's defaults, but for the memory windows: iroh tunes
@@ -205,7 +221,11 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // HyParView refilled from passive, and the resulting NeighborDown/Up churn
     // drove a per-connection memory leak. So we set only the memory windows of a connection
     // (decision D11), never the keep-alive, the idle timeout or the multipath settings.
-    builder = builder.transport_config(super::endpoint::quic_limits());
+    builder = builder.transport_config(if role == super::EndpointRole::Door {
+        super::endpoint::door_quic_limits()
+    } else {
+        super::endpoint::quic_limits()
+    });
 
     // Two interfaces in one subnet give a peer two addresses that reach this host over one wire.
     #[cfg(not(target_arch = "wasm32"))]
@@ -229,7 +249,11 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // not reach them — they have to be skipped here as well. Both exist to find
     // IP paths, so an instance with IP off has no use for either.
     // A dialer dials an address that it is given, so it resolves nothing and wires no lookup.
-    let wires_lookups = options.udp && role != super::EndpointRole::Dialer;
+    let dials_only = matches!(
+        role,
+        super::EndpointRole::Dialer | super::EndpointRole::Door
+    );
+    let wires_lookups = options.udp && !dials_only;
     #[cfg(all(feature = "host", feature = "mdns"))]
     let mdns_handle = if lookups.mdns && wires_lookups {
         Some(super::mdns::wire(&endpoint)?)

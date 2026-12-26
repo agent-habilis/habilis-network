@@ -1129,6 +1129,61 @@ pub const RELAY_RETURN_HOLD: Duration = Duration::from_mins(3);
 /// payload the link also waits for a direct path.
 pub const LATER_RUNG_ASK_INTERVAL: Duration = Duration::from_mins(1);
 
+/// The most connections that 1 door serves at once. A further one is closed at once.
+pub const DOOR_MAX_CONNECTIONS: usize = 16;
+
+/// How long 1 knock at a door may take, from the accept to the close.
+pub const DOOR_KNOCK: Duration = Duration::from_secs(3);
+
+/// The most handshakes and open connections of 1 door together. A further attempt is refused
+/// before its handshake.
+pub const DOOR_MAX_PENDING: usize = 32;
+
+/// How long a door waits for the joiner to close after the answer.
+pub const DOOR_LINGER: Duration = Duration::from_secs(1);
+
+/// The receive and send windows of a connection to a door. A knock is 1 byte and its answer 32.
+pub const DOOR_WINDOW: u32 = 1024;
+
+/// The idle timeout of a connection to a door.
+pub const DOOR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long after a knock of a joiner leads to a dial before another one of it does.
+pub const DOOR_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// How many knocks, over all the doors of a node, lead to a dial at once.
+pub const DOOR_BURST: u32 = 8;
+
+/// How long until 1 more knock may lead to a dial, up to [`DOOR_BURST`].
+pub const DOOR_REFILL: Duration = Duration::from_secs(1);
+
+/// The most joiners that a node remembers in their cooldown. Ids are free, so the table has a cap.
+/// The budget lets fewer than this in during 1 cooldown.
+pub const DOOR_COOLDOWN_SLOTS: usize = 32;
+
+/// How long a joiner waits for 1 door to answer.
+pub const DOOR_ANSWER: Duration = Duration::from_secs(4);
+
+/// The least time between 2 rounds of knocks of a joiner.
+pub const DOOR_KNOCK_SPACING: Duration = Duration::from_secs(3);
+
+/// How long an answer of a door that names a holder outside our mesh holds our claim back.
+pub const DOOR_CLAIM_HOLD: Duration = Duration::from_secs(30);
+
+/// At its connection ceiling a holder asks at most 1 `Join` for knocks in this time.
+pub const DOOR_JOIN_INTERVAL: Duration = Duration::from_secs(15);
+/// How long the link to the joiner of a knock may take. After it, the holder takes back what the
+/// knock made.
+pub const DOOR_LINK_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest wait between 2 rounds of knocks of a member that stays alone.
+pub const DOOR_KNOCK_MAX_SPACING: Duration = Duration::from_mins(1);
+
+/// The wait after a door did not open, before the first retry. It doubles each time.
+pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);
+
+/// The longest wait between 2 tries to open a door.
+pub const DOOR_RETRY_MAX: Duration = Duration::from_mins(1);
+
 /// How long a member that moved its relay in place waits for the new relay to become its home
 /// before a read of the new rung counts as a failure. The old relay stays the home until the new
 /// one connects, so a read in that time finds the new rung not connected, and 2 such reads would

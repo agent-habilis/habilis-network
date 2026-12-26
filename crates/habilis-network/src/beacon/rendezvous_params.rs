@@ -56,6 +56,8 @@ pub(crate) struct RendezvousParams {
     /// never runs on the sole event loop. A beacon that moved its own relay in place to a lower rung
     /// is not re-homed: the loop updates the rung and the registration only.
     pub(crate) rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,
+    /// The doors that the holder of the beacon opens, and where their knocks go.
+    pub(crate) doors: super::DoorPlan,
 }
 
 impl RendezvousParams {

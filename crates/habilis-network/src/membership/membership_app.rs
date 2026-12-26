@@ -744,6 +744,18 @@ pub enum Beacons {
         /// Gets `()` when the request is done.
         reply: oneshot::Sender<()>,
     },
+    /// Tests only: keep the doors of the beacon of this node closed, so that it is a holder as
+    /// one of 0.10.2 is.
+    CloseDoors {
+        /// Gets `()` when the request is done.
+        reply: oneshot::Sender<()>,
+    },
+    /// Tests only: answer each knock and dial nobody, as a holder that dies after its answer and
+    /// before the link.
+    DropKnocks {
+        /// Gets `()` when the request is done.
+        reply: oneshot::Sender<()>,
+    },
     /// Tests only: hold this node's rendezvous claims back (`hold`), or let it claim again. A held
     /// node claims on no heal tick and in no reclaim window, and its links are untouched. A test
     /// holds the old members of a room so that a late joiner takes the free rung first.
@@ -1549,6 +1561,16 @@ impl MembershipApp {
             }
             Beacons::ShedBeacon { reply } => {
                 state.test_holds.insert(TestHold::Shed);
+                let _ = reply.send(());
+                false
+            }
+            Beacons::CloseDoors { reply } => {
+                state.test_holds.insert(TestHold::NoDoors);
+                let _ = reply.send(());
+                false
+            }
+            Beacons::DropKnocks { reply } => {
+                state.test_holds.insert(TestHold::DropKnocks);
                 let _ = reply.send(());
                 false
             }

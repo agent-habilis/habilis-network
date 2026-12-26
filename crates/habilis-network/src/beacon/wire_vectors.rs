@@ -5,6 +5,7 @@ use std::str;
 use iroh::{EndpointId, SecretKey};
 
 use super::beacon_who::{BEACON_WHO_ALPN, Cause, WhoAnswer, answer_of, frame_of};
+use super::knock::{DOOR_ALPN, Lane};
 use crate::row::{Row, check_text_rows, hex_of};
 
 /// The id of the member made from a fixed key.
@@ -27,12 +28,64 @@ fn alpn() -> String {
     )
 }
 
+/// The request of a knock is 1 byte, and the answer is the 32 bytes of the id of the holder.
+const KNOCKS: &[Row<Lane>] = &[
+    Row {
+        file: "door-knock-as-it-is.hex",
+        text: include_str!("../../wire-vectors/door-knock-as-it-is.hex"),
+        value: || Lane::AsItIs,
+    },
+    Row {
+        file: "door-knock-webrtc.hex",
+        text: include_str!("../../wire-vectors/door-knock-webrtc.hex"),
+        value: || Lane::WebRtc,
+    },
+];
+
+#[test]
+fn a_knock_is_written_as_its_fixture_and_read_back_from_it() {
+    for row in KNOCKS {
+        let lane = (row.value)();
+
+        assert_eq!(
+            hex_of(&lane.frame()),
+            row.fixture(),
+            "{}: the bytes it is written as",
+            row.file
+        );
+        assert_eq!(Lane::of_frame(&lane.frame()), Some(lane), "{}", row.file);
+    }
+}
+
+/// A request that is not 1 known byte asks for nothing.
+#[test]
+fn another_knock_frame_is_refused() {
+    for frame in [&[][..], &[2], &[0, 0]] {
+        assert_eq!(Lane::of_frame(frame), None, "{frame:?}");
+    }
+}
+
+/// The name that a door is dialed with.
+fn door_alpn() -> String {
+    format!(
+        "door\t{}",
+        str::from_utf8(DOOR_ALPN).expect("the ALPN is text")
+    )
+}
+
 /// The tables of names.
-const TABLES: &[Row<String>] = &[Row {
-    file: "beacon-who-alpn.txt",
-    text: include_str!("../../wire-vectors/beacon-who-alpn.txt"),
-    value: alpn,
-}];
+const TABLES: &[Row<String>] = &[
+    Row {
+        file: "beacon-who-alpn.txt",
+        text: include_str!("../../wire-vectors/beacon-who-alpn.txt"),
+        value: alpn,
+    },
+    Row {
+        file: "door-alpn.txt",
+        text: include_str!("../../wire-vectors/door-alpn.txt"),
+        value: door_alpn,
+    },
+];
 
 #[test]
 fn a_frame_is_written_as_its_fixture_and_read_back_from_it() {

@@ -1,0 +1,966 @@
+//! What the doors make the event loop hold: a joiner holds its claim back after an answer, and a
+//! holder links to the joiner of a knock.
+
+use std::collections::HashMap;
+use std::mem;
+
+use iroh::{EndpointAddr, EndpointId};
+
+use crate::daemon::handler_ctx::HandlerCtx;
+use crate::daemon::state::{DirectState, EventLoopState};
+use crate::transport::{probe, webrtc};
+use crate::util::bounded_fifo_set::BoundedFifoSet;
+use crate::util::clock::Instant;
+use crate::util::tuning::{
+    DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
+    LANE_OFFERS_IN_FLIGHT,
+};
+use crate::{beacon, lookup};
+
+use super::cohost_arm;
+
+/// What a knock waits for.
+#[derive(Debug)]
+struct Waiting {
+    deadline: Instant,
+    /// The link is a `Join` past the ceiling, and the graft has not taken it.
+    join: bool,
+    /// The node knew nothing of the joiner before the knock: all that it holds of it goes.
+    fresh: bool,
+}
+
+/// The state of both sides of the doors.
+#[derive(Debug)]
+pub(crate) struct DoorLinks {
+    hold_until: Option<Instant>,
+    /// The holders that held our claim back once. None of them does again.
+    held_for: BoundedFifoSet<EndpointId>,
+    /// The joiners whose address a knock put in the book. Ids are free, so the oldest one goes.
+    booked: BoundedFifoSet<EndpointId>,
+    /// The joiners that a knock dials and that have no link yet.
+    waiting: HashMap<EndpointId, Waiting>,
+    last_join: Option<Instant>,
+}
+
+impl Default for DoorLinks {
+    fn default() -> Self {
+        Self {
+            hold_until: None,
+            held_for: BoundedFifoSet::new(DOOR_COOLDOWN_SLOTS),
+            booked: BoundedFifoSet::new(DOOR_COOLDOWN_SLOTS),
+            waiting: HashMap::new(),
+            last_join: None,
+        }
+    }
+}
+
+impl DoorLinks {
+    /// Whether an answer of a door holds our claim back at `now`.
+    pub(crate) fn holds_claim(&self, now: Instant) -> bool {
+        self.hold_until.is_some_and(|until| now < until)
+    }
+
+    /// A door named `holder`, which is not in our mesh. Returns whether that starts a hold: once
+    /// for each holder, and never while one runs, so that the claim waits no longer than
+    /// [`DOOR_CLAIM_HOLD`] for any number of holders.
+    fn hold_claim_for(&mut self, holder: EndpointId, now: Instant) -> bool {
+        if !self.held_for.insert(holder) || self.holds_claim(now) {
+            return false;
+        }
+        self.hold_until = Some(now + DOOR_CLAIM_HOLD);
+        true
+    }
+
+    /// A link to a member is up: a hold has done its work, and if the holder leaves now, we take
+    /// over as any member does.
+    pub(crate) fn end_hold(&mut self) {
+        self.hold_until = None;
+    }
+
+    /// Whether a hold ran out at `now` with no link to end it. True once for each hold.
+    fn hold_ran_out(&mut self, now: Instant) -> bool {
+        let ran_out = self.hold_until.is_some_and(|until| now >= until);
+        if ran_out {
+            self.hold_until = None;
+        }
+        ran_out
+    }
+
+    fn join_allowed(&self, now: Instant) -> bool {
+        self.last_join
+            .is_none_or(|at| now.saturating_duration_since(at) >= DOOR_JOIN_INTERVAL)
+    }
+
+    /// A knock dials `peer` from `now`.
+    fn wait_for(&mut self, peer: EndpointId, now: Instant, join: bool, fresh: bool) {
+        let deadline = now + DOOR_LINK_DEADLINE;
+        // What an earlier knock of it made is still the knock's.
+        let fresh = fresh || self.waiting.get(&peer).is_some_and(|waiting| waiting.fresh);
+        let waiting = Waiting {
+            deadline,
+            join,
+            fresh,
+        };
+        self.waiting.insert(peer, waiting);
+    }
+
+    /// The link to `peer` is a `Join` from `now`, and the next one waits.
+    fn start_join(&mut self, peer: EndpointId, now: Instant, fresh: bool) {
+        self.last_join = Some(now);
+        self.wait_for(peer, now, true, fresh);
+    }
+
+    /// Whether the link to `peer` is a `Join` that still waits.
+    pub(crate) fn join_waits(&self, peer: EndpointId) -> bool {
+        self.waiting.get(&peer).is_some_and(|waiting| waiting.join)
+    }
+
+    /// The graft of `peer` takes its `Join`, if it has one.
+    pub(crate) fn take_join(&mut self, peer: EndpointId) -> bool {
+        self.waiting
+            .get_mut(&peer)
+            .is_some_and(|waiting| mem::take(&mut waiting.join))
+    }
+
+    /// The link to `peer` is up: nothing waits for it, and as a holder it may hold our claim
+    /// again after a new loss.
+    pub(crate) fn linked(&mut self, peer: EndpointId) {
+        self.waiting.remove(&peer);
+        self.held_for.remove(&peer);
+        self.known(peer);
+    }
+
+    /// `peer` is a member: its address is no knock's to take out of the book.
+    pub(crate) fn known(&mut self, peer: EndpointId) {
+        self.booked.remove(&peer);
+    }
+
+    /// The joiners whose link did not come in time, out of the record, each with whether the
+    /// node knew nothing of it before its knock.
+    fn take_late(&mut self, now: Instant) -> Vec<(EndpointId, bool)> {
+        let late: Vec<(EndpointId, bool)> = self
+            .waiting
+            .iter()
+            .filter(|(_, waiting)| now >= waiting.deadline)
+            .map(|(peer, waiting)| (*peer, waiting.fresh))
+            .collect();
+        for (peer, _) in &late {
+            self.waiting.remove(peer);
+        }
+        late
+    }
+}
+
+/// Take back what a knock made that got no link in time, and end a hold that ran out.
+pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
+    if state.door_links.hold_ran_out(now) {
+        // The claim that waited goes on now, not at a heal tick.
+        state.arm_reclaim(now);
+    }
+    for (peer, fresh) in state.door_links.take_late(now) {
+        if is_more_than_a_joiner(state, peer) {
+            continue;
+        }
+        if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
+            state.direct.remove(&peer);
+        }
+        state.webrtc_admission.cancel_round(peer);
+        if let Some(handle) = &state.webrtc {
+            // No session is one answer too.
+            let _ = handle.detach(&peer);
+        }
+        if fresh {
+            // Ids are free: nothing of it may stay.
+            state.door_links.booked.remove(&peer);
+            state.forget_endpoint_state(peer);
+        } else {
+            forget_address(state, peer);
+        }
+    }
+}
+
+/// Whether `peer` is held by more than a knock of it, so that nothing of it is a knock's alone to
+/// take back: it is in our mesh, it is a member of the roster (one that knocked after it lost its
+/// links, whose directed messages can ride its session with us), or a later rung waits to join it.
+fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
+    state.holder_is_in_mesh(peer)
+        || state.member_address_of(peer).is_some()
+        || state.later_rungs.join_wanted.contains(&peer)
+}
+
+/// Take the address of `joiner` out of the book, if a knock put it there.
+fn forget_address(state: &mut EventLoopState, joiner: EndpointId) {
+    if state.door_links.booked.remove(&joiner) {
+        state.address_book.remove_endpoint_info(joiner);
+    }
+}
+
+/// Whether a `WebRTC` round for a knock of `joiner` stays within the limits of the member lanes. A
+/// knock never evicts a connection.
+fn lane_has_room(state: &EventLoopState, joiner: EndpointId) -> bool {
+    let admission = &state.webrtc_admission;
+    admission.in_flight() < LANE_OFFERS_IN_FLIGHT && admission.session_fits_without_eviction(joiner)
+}
+
+/// A door named `holder` to us, a joiner. Returns whether our claim is now held back for it.
+pub(super) fn note_door_answer(
+    state: &mut EventLoopState,
+    node: EndpointId,
+    holds_beacon: bool,
+    holder: EndpointId,
+) -> bool {
+    if holds_beacon || holder == node || state.has_member_link() || state.holder_is_in_mesh(holder)
+    {
+        return false;
+    }
+    let held = state.door_links.hold_claim_for(holder, Instant::now());
+    if held {
+        tracing::info!(
+            target: "habilis_network::beacon",
+            node = %node.fmt_short(),
+            holder = %holder.fmt_short(),
+            "a door names a holder outside our mesh: the claim waits"
+        );
+    }
+    held
+}
+
+/// Link to the joiner of `knock`, or drop the knock. Only a knock that starts a dial takes from the
+/// limits.
+pub(super) async fn answer_knock(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    params: &beacon::RendezvousParams,
+    holds_beacon: bool,
+    knock: beacon::Knock,
+) {
+    let joiner = knock.joiner;
+    let now = Instant::now();
+    let at_ceiling = state.linked_endpoints.len() >= context.max_connections;
+    if !holds_beacon
+        || joiner == context.endpoint.id()
+        || state.holder_is_in_mesh(joiner)
+        || (at_ceiling && !state.door_links.join_allowed(now))
+        // Asked again here: an earlier knock of the queue may have taken it.
+        || !params.doors.may_pass(joiner)
+    {
+        return;
+    }
+    // An attached session is ready for its graft, and a relay that carries payload needs no dial.
+    let attached = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&joiner));
+    if state.direct.get(&joiner) == Some(&DirectState::Pending)
+        && !attached
+        && !state.relay_transport.relay_allowed()
+    {
+        // A dial of it runs: the knock adds none, and leaves its deadline as it is.
+        if state.probe_in_flight(joiner) || state.webrtc_admission.holds_round(joiner) {
+            return;
+        }
+        // With neither, the mark waits for nothing: the joiner is as a new one.
+        state.direct.remove(&joiner);
+    }
+    tracing::info!(
+        target: "habilis_network::beacon",
+        node = %context.endpoint.id().fmt_short(),
+        joiner = %joiner.fmt_short(),
+        lane = ?knock.lane,
+        relay = %knock.relay,
+        at_ceiling,
+        "a joiner knocked on a door: linking to it"
+    );
+    let fresh = !state.direct.contains_key(&joiner)
+        && state.address_book.get_endpoint_info(joiner).is_none();
+    // Every relay of the list of the mesh: the home of the joiner can be another than the one of
+    // the door that it knocked on.
+    let relays = lookup::relay_list(&params.lookups.relay_lookup);
+    let relayed = relays.fold(EndpointAddr::new(joiner), EndpointAddr::with_relay_url);
+    if state.address_book.get_endpoint_info(joiner).is_none()
+        && let Some(oldest) = state.door_links.booked.insert_evicting(joiner)
+        && !is_more_than_a_joiner(state, oldest)
+    {
+        state.address_book.remove_endpoint_info(oldest);
+    }
+    lookup::add_peer_addr(&state.address_book, relayed.clone());
+    // An address with relays only reads as a browser, so a joiner that asks for no lane is one of
+    // unknown transports, as a holder on a later rung is.
+    let known = match knock.lane {
+        beacon::Lane::WebRtc => relayed,
+        beacon::Lane::AsItIs => cohost_arm::address_to_try(state, joiner, relayed),
+    };
+    let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
+        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
+    // The limits of the lanes bound a new round, not a link that the relay or a session carries.
+    let lane = state.webrtc.as_ref();
+    let no_session = lane.is_some_and(|handle| !handle.has_session(&joiner));
+    let starts_a_round = needs_lane
+        && no_session
+        && !state.relay_transport.relay_allowed()
+        && !state.webrtc_admission.holds_round(joiner);
+    let was_marked = state.direct.contains_key(&joiner);
+    // A refusal of an earlier link says nothing about a joiner that asks for one.
+    state.graft_backoff.reset(joiner);
+    let ensured = if starts_a_round && !lane_has_room(state, joiner) {
+        probe::Ensured::Nothing
+    } else {
+        probe::ensure_direct(state, context, joiner, &known)
+    };
+    if ensured == probe::Ensured::Nothing {
+        // A knock with no dial costs nothing.
+        if !was_marked {
+            state.direct.remove(&joiner);
+        }
+        forget_address(state, joiner);
+        return;
+    }
+    params.doors.take(joiner);
+    if at_ceiling {
+        state.door_links.start_join(joiner, now, fresh);
+    } else {
+        state.door_links.wait_for(joiner, now, false, fresh);
+    }
+    if ensured == probe::Ensured::Graft {
+        probe::graft_proven(state, context, joiner).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
+    use iroh_gossip::net::Gossip;
+    use iroh_gossip::proto::TopicId;
+    use tokio::sync::mpsc;
+
+    use super::{DoorLinks, answer_knock, expire, note_door_answer};
+    use crate::daemon::handler_ctx::HandlerCtx;
+    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::gossip::event::SilentSink;
+    use crate::protocol::identity::Identity;
+    use crate::protocol::meshes::{LookupOpts, RelayChoice};
+    use crate::protocol::{MeshId, Nickname};
+    use crate::testing::{self, endpoint_id};
+    use crate::transport::{MeshSender, PayloadPath};
+    use crate::util::clock::Instant;
+    use crate::util::tuning::{
+        DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
+        LANE_OFFERS_IN_FLIGHT,
+    };
+    use crate::{beacon, lookup};
+
+    #[test]
+    fn a_holder_holds_the_claim_back_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+
+        assert!(
+            links.hold_claim_for(endpoint_id(2), start),
+            "the first answer"
+        );
+        assert!(links.holds_claim(start), "it holds");
+        let after = start + DOOR_CLAIM_HOLD;
+        assert!(!links.holds_claim(after), "the hold ends");
+        assert!(
+            !links.hold_claim_for(endpoint_id(2), after),
+            "the same holder did not link: it holds nothing again"
+        );
+        assert!(!links.holds_claim(after), "no new hold");
+        assert!(
+            links.hold_claim_for(endpoint_id(3), after),
+            "another one does"
+        );
+    }
+
+    #[test]
+    fn a_holder_at_its_ceiling_starts_1_join_in_each_interval() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+
+        assert!(links.join_allowed(start), "the first");
+        links.start_join(endpoint_id(2), start, true);
+        let early = start + DOOR_JOIN_INTERVAL.saturating_sub(Duration::from_millis(1));
+        assert!(!links.join_allowed(early), "inside the interval");
+        assert!(links.join_allowed(start + DOOR_JOIN_INTERVAL), "after it");
+        assert!(links.join_waits(endpoint_id(2)), "the Join waits");
+        assert!(links.take_join(endpoint_id(2)), "the graft takes it");
+        assert!(!links.take_join(endpoint_id(2)), "once");
+    }
+
+    #[test]
+    fn the_first_link_to_a_member_ends_the_hold() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state.rendezvous_id = Some(endpoint_id(1));
+        let us = endpoint_id(9);
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+
+        state.link(endpoint_id(1));
+        assert!(
+            state.door_links.holds_claim(Instant::now()),
+            "a link to the rendezvous is no link to a member"
+        );
+        state.link(endpoint_id(3));
+
+        assert!(
+            !state.door_links.holds_claim(Instant::now()),
+            "the hold goes on after the first link to a member"
+        );
+        assert!(
+            !note_door_answer(&mut state, us, false, endpoint_id(4)),
+            "an answer that comes after the link holds nothing"
+        );
+    }
+
+    /// Ids are free, so what a knock puts in the address book has a bound.
+    #[test]
+    fn knocks_that_lead_to_no_link_do_not_grow_the_address_book() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let endpoint = lookup::build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                lookup::TransportHandles::default(),
+            )
+            .await
+            .expect("loopback endpoint");
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let topic = TopicId::from_bytes([7u8; 32]);
+            let (sender, _receiver) = gossip
+                .subscribe(topic, Vec::new())
+                .await
+                .expect("subscribe without a bootstrap")
+                .split();
+            let sender = MeshSender::new(sender);
+            let relay: RelayUrl = "https://relay.example/".parse().expect("a literal URL");
+            let secret = SecretKey::generate();
+            let mut params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
+                topic_id: topic,
+                id: secret.public(),
+                secret,
+                bind_ports: Vec::new(),
+                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+                bind_options: lookup::TransportOpts::default(),
+                relay_transport: PayloadPath::RelayAllowed,
+                bootstrap_relay: None,
+                rung_tx: mpsc::unbounded_channel().0,
+            };
+            let mesh = MeshId::from("test");
+            let author = testing::nick("holder");
+            let identity = Identity::generate();
+            let sink = SilentSink;
+            let context = HandlerCtx {
+                sender: &sender,
+                endpoint: &endpoint,
+                mesh: &mesh,
+                author: &author,
+                identity: &identity,
+                our_pubkey: identity.author_key(),
+                max_connections: 1024,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &sink,
+            };
+            let mut state: EventLoopState = testing::fresh_state();
+            let joiners: Vec<_> = (0..3 * DOOR_COOLDOWN_SLOTS)
+                .map(|_| SecretKey::generate().public())
+                .collect();
+
+            for joiner in &joiners {
+                let knock = beacon::Knock {
+                    joiner: *joiner,
+                    lane: beacon::Lane::AsItIs,
+                    relay: relay.clone(),
+                };
+                // A budget of its own for each: the bound of the book is what is under test.
+                params.doors = beacon::DoorPlan::none();
+                answer_knock(&mut state, &context, &params, true, knock).await;
+            }
+
+            let in_book =
+                |joiner: &EndpointId| state.address_book.get_endpoint_info(*joiner).is_some();
+            let held = joiners.iter().filter(|joiner| in_book(joiner)).count();
+            assert!(
+                held <= DOOR_COOLDOWN_SLOTS,
+                "the book holds {held} of {} joiners",
+                joiners.len()
+            );
+            assert!(
+                in_book(&joiners[joiners.len() - 1]),
+                "the joiner that just knocked can be dialled"
+            );
+            endpoint.close().await;
+        });
+    }
+
+    /// A holder with a loopback endpoint, to give knocks to.
+    struct Holder {
+        endpoint: Endpoint,
+        sender: MeshSender,
+        params: beacon::RendezvousParams,
+        mesh: MeshId,
+        author: Nickname,
+        identity: Identity,
+        sink: SilentSink,
+        relay: RelayUrl,
+    }
+
+    impl Holder {
+        async fn new() -> Self {
+            let endpoint = lookup::build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                lookup::TransportHandles::default(),
+            )
+            .await
+            .expect("loopback endpoint");
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let topic = TopicId::from_bytes([7u8; 32]);
+            let (sender, _receiver) = gossip
+                .subscribe(topic, Vec::new())
+                .await
+                .expect("subscribe without a bootstrap")
+                .split();
+            let relay: RelayUrl = "https://relay.example/".parse().expect("a literal URL");
+            let secret = SecretKey::generate();
+            let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
+                topic_id: topic,
+                id: secret.public(),
+                secret,
+                bind_ports: Vec::new(),
+                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+                bind_options: lookup::TransportOpts::default(),
+                relay_transport: PayloadPath::RelayAllowed,
+                bootstrap_relay: None,
+                rung_tx: mpsc::unbounded_channel().0,
+            };
+            Self {
+                endpoint,
+                sender: MeshSender::new(sender),
+                params,
+                mesh: MeshId::from("test"),
+                author: testing::nick("holder"),
+                identity: Identity::generate(),
+                sink: SilentSink,
+                relay,
+            }
+        }
+
+        /// The knock of `joiner`, given as the loop gives it, to a holder with room for
+        /// `max_connections` links.
+        async fn knocked(
+            &self,
+            state: &mut EventLoopState,
+            joiner: EndpointId,
+            lane: beacon::Lane,
+            max_connections: usize,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections,
+                rendezvous_id: self.params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            let knock = beacon::Knock {
+                joiner,
+                lane,
+                relay: self.relay.clone(),
+            };
+            answer_knock(state, &context, &self.params, true, knock).await;
+        }
+    }
+
+    fn run(body: impl Future<Output = ()>) {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), body);
+    }
+
+    #[test]
+    fn a_knock_that_makes_no_dial_takes_no_join() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let busy = busy_rounds(&holder, &mut state);
+            let joiner = SecretKey::generate().public();
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 0)
+                .await;
+
+            assert!(!state.door_links.join_waits(joiner), "a Join waits");
+            assert!(
+                state.door_links.join_allowed(Instant::now()),
+                "the knock took the Join of the interval"
+            );
+            assert!(!state.direct.contains_key(&joiner), "a dial is marked");
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_knock_with_no_link_in_time_is_taken_back() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+            assert!(state.door_links.join_waits(joiner), "the Join waits");
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(!state.door_links.join_waits(joiner), "the Join still waits");
+            assert!(!state.direct.contains_key(&joiner), "the dial is marked");
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_none(),
+                "the address is in the book"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_hold_that_runs_out_opens_the_claim_window() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let us = endpoint_id(9);
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(state.reclaim_until.is_none(), "no window yet");
+
+        expire(&mut state, Instant::now() + DOOR_CLAIM_HOLD);
+
+        assert!(
+            state.reclaim_until.is_some(),
+            "the claim waits for a heal tick"
+        );
+    }
+
+    #[test]
+    fn a_member_that_lost_all_its_links_is_held_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state.rendezvous_id = Some(endpoint_id(1));
+        let us = endpoint_id(9);
+        state.link(endpoint_id(3));
+        state.linked_endpoints.remove(&endpoint_id(3));
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "a member with no link holds nothing"
+        );
+    }
+
+    /// A member that lost its links can knock while directed messages still ride its session.
+    #[test]
+    fn a_knock_of_a_member_of_the_roster_takes_nothing_back() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            state
+                .peer_endpoints
+                .insert(testing::nick("member"), EndpointAddr::new(joiner));
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(!state.door_links.join_waits(joiner), "the Join still waits");
+            assert!(
+                state.direct.contains_key(&joiner),
+                "the dial of a member was taken back"
+            );
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_some(),
+                "the address of a member was taken back"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_holder_that_was_linked_can_hold_the_claim_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state.rendezvous_id = Some(endpoint_id(1));
+        let us = endpoint_id(9);
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the first answer"
+        );
+        state.link(endpoint_id(2));
+        state.linked_endpoints.remove(&endpoint_id(2));
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "after a new loss the same holder holds nothing"
+        );
+    }
+
+    /// A state with `WebRTC` and as many rounds in flight as the member lanes may have.
+    fn busy_rounds(holder: &Holder, state: &mut EventLoopState) -> Vec<impl Sized + use<>> {
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc.clone());
+        (0..LANE_OFFERS_IN_FLIGHT)
+            .map(|_| {
+                state
+                    .webrtc_admission
+                    .try_admit_offer(SecretKey::generate().public(), &webrtc)
+                    .expect("a free round")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_knock_that_needs_no_round_is_not_bounded_by_the_rounds() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::RelayAllowed;
+            let busy = busy_rounds(&holder, &mut state);
+            let joiner = SecretKey::generate().public();
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 0)
+                .await;
+
+            assert!(
+                !state.door_links.join_allowed(Instant::now()),
+                "the knock of a joiner that the relay carries was dropped"
+            );
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free, so the book has a bound, but it never costs a member its address.
+    #[test]
+    fn later_knocks_do_not_take_the_address_of_a_member() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let member = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, member, beacon::Lane::AsItIs, 1024)
+                .await;
+            state
+                .peer_endpoints
+                .insert(testing::nick("member"), EndpointAddr::new(member));
+
+            for _ in 0..DOOR_COOLDOWN_SLOTS {
+                let joiner = SecretKey::generate().public();
+                holder
+                    .knocked(&mut state, joiner, beacon::Lane::AsItIs, 1024)
+                    .await;
+            }
+
+            assert!(
+                state.address_book.get_endpoint_info(member).is_some(),
+                "the address of a member was evicted"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_peer_that_a_later_rung_waits_for_keeps_what_it_has() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+            state.later_rungs.join_wanted.insert(joiner);
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                state.direct.contains_key(&joiner),
+                "its dial was taken back"
+            );
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_some(),
+                "its address was taken back"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free: a joiner that never links leaves no state behind, whatever its dial found.
+    #[test]
+    fn a_joiner_that_never_links_leaves_no_state() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            // The probe answered, and the graft that it asked for got no answer.
+            state.direct.insert(joiner, DirectState::Direct);
+            state.graft_backoff.asked(joiner, Instant::now());
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                !state.direct.contains_key(&joiner),
+                "its direct state stays"
+            );
+            assert_eq!(state.graft_backoff.len(), 0, "its graft backoff stays");
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_none(),
+                "its address stays"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_second_holder_does_not_extend_a_hold_that_runs() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+        assert!(links.hold_claim_for(endpoint_id(2), start), "the first");
+        let later = start + Duration::from_secs(10);
+
+        assert!(!links.hold_claim_for(endpoint_id(3), later), "a new hold");
+
+        let end = start + DOOR_CLAIM_HOLD;
+        assert!(!links.holds_claim(end), "the hold was extended");
+        assert!(
+            !links.hold_claim_for(endpoint_id(3), end),
+            "a holder that was seen holds nothing"
+        );
+        assert!(
+            links.hold_claim_for(endpoint_id(4), end),
+            "a holder not yet seen does, after the hold"
+        );
+    }
+
+    #[test]
+    fn a_dial_takes_the_cooldown_and_a_knock_without_one_does_not() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let dialled = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, dialled, beacon::Lane::AsItIs, 8)
+                .await;
+            assert!(
+                !holder.params.doors.may_pass(dialled),
+                "a dial started with no cooldown"
+            );
+
+            state.relay_transport = PayloadPath::DirectOnly;
+            let busy = busy_rounds(&holder, &mut state);
+            let dropped = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, dropped, beacon::Lane::WebRtc, 8)
+                .await;
+            assert!(
+                holder.params.doors.may_pass(dropped),
+                "a knock with no dial took the cooldown"
+            );
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A probe of the joiner runs already: its knock adds no dial.
+    #[test]
+    fn a_knock_of_a_joiner_that_is_being_dialled_costs_nothing() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+            let running = Arc::new(()); // As a probe task holds it: the state sees that one runs.
+            state.direct_probes.insert(joiner, Arc::downgrade(&running));
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+
+            assert!(
+                state.door_links.join_allowed(Instant::now()),
+                "it took the Join of the interval"
+            );
+            assert!(
+                state.door_links.waiting.is_empty(),
+                "it set a deadline on the running probe"
+            );
+            assert!(holder.params.doors.may_pass(joiner), "it took the cooldown");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A `Pending` with no probe and no round waits for nothing: the knock dials.
+    #[test]
+    fn a_knock_of_a_joiner_with_a_stale_pending_starts_a_dial() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+
+            assert!(state.probe_in_flight(joiner), "no probe started");
+            assert!(
+                state.door_links.waiting.contains_key(&joiner),
+                "the dial has no deadline"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The same for a knock that asks for a lane, with no `WebRTC` to serve it: nothing would ever
+    /// take the mark away.
+    #[test]
+    fn a_knock_takes_a_stale_pending_away() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 8)
+                .await;
+
+            assert!(!state.direct.contains_key(&joiner), "the mark stays");
+            holder.endpoint.close().await;
+        });
+    }
+}

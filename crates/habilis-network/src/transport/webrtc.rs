@@ -1651,7 +1651,8 @@ mod tests {
                 probe::is_lane_offer(&state, &bare),
                 "the retry pass offers the pair"
             );
-            let joins = probe::ensure_direct(&mut state, &context, peer, &bare);
+            let joins =
+                probe::ensure_direct(&mut state, &context, peer, &bare) == probe::Ensured::Graft;
 
             assert!(!joins, "nothing is proven yet");
             assert!(
@@ -2311,7 +2312,8 @@ mod tests {
                     "cold: nothing asks for the session yet"
                 );
 
-                let grafted = probe::ensure_direct(&mut state, &context, peer, &address);
+                let grafted = probe::ensure_direct(&mut state, &context, peer, &address)
+                    == probe::Ensured::Graft;
                 assert!(!grafted, "the graft waits for the session");
                 assert!(
                     !retry::held_back(&state, &address),
