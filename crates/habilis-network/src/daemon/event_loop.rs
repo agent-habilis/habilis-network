@@ -2269,11 +2269,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // through the app's `drain_surfaced` / poll-deadline hooks — the engine
     // never names the ring's element type.
 
-    let anchors = TickAnchors::now();
     // The loop and each per-arm context hold this clone, so they borrow the identity while `state` is mutably borrowed.
     let identity = Arc::clone(&state.identity);
-    // Our own author key, computed once for the per-message self-echo compare.
-    let our_pubkey = identity.author_key();
     // Everything a HandlerCtx needs *except* the sender. The ctx itself
     // is built per-arm (`parts.handler_ctx(&sender)`) rather than once out here:
     // a loop-lifetime ctx would borrow `sender` forever, and the
@@ -2284,7 +2281,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         mesh: &mesh_str,
         author: &author,
         identity: identity.as_ref(),
-        our_pubkey,
+        // Computed once for the per-message self-echo compare.
+        our_pubkey: identity.author_key(),
         max_connections,
         rendezvous_id: rendezvous_params.id,
         external_msg_tx: external_msg_tx.as_ref(),
@@ -2337,7 +2335,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         path_rx,
         send_started_rx,
         relay_refused_rx,
-        anchors,
+        anchors: TickAnchors::now(),
         // Consecutive failed resubscribe attempts (reset on success); at
         // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the daemon shuts down.
         resubscribe_attempts: 0,
