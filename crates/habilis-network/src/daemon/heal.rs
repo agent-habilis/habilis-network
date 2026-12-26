@@ -52,6 +52,7 @@ pub(super) fn is_wall_resume(
 ) -> bool {
     wall_gap.saturating_sub(mono_gap) > stall_threshold
 }
+
 /// The try of a member that never linked, on the reclaim ticker (see `join_retry`). It does what
 /// the heal tick does for the rendezvous, and claims nothing.
 pub(super) async fn retry_join(
@@ -86,6 +87,7 @@ pub(super) async fn run_heal(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     params: &beacon::RendezvousParams,
+    probe: &mut Option<beacon::RivalProbe>,
 ) {
     // A periodic return that fell due is owed from this tick, for a bounded time.
     state.pay_periodic_return(Instant::now(), context.endpoint.id());
@@ -120,12 +122,20 @@ pub(super) async fn run_heal(
         // one return to it.
         state.rendezvous_flags.remove(&RendezvousFlag::Linked);
         state.owe_rendezvous_return(Instant::now());
-        // The links are dead and the network may be seconds away: repair fast, not at the next
-        // tick. It comes before the forgetting below, so that no old reading counts here.
-        state.arm_after_start_or_wake(Instant::now());
+        // The links are dead and the network may be seconds away: re-graft fast, not at the
+        // next tick.
+        state.arm_after_wake(Instant::now());
         // A free reading taken before the freeze is stale for the same
         // reason, across the widest gap any of these deadlines can span.
         state.forget_rendezvous_verdict();
+        // A probe before a claim that was dialing through the freeze ends over a dead
+        // connection and reads "free": nothing may read it.
+        if probe
+            .as_ref()
+            .is_some_and(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim)
+        {
+            *probe = None;
+        }
         // An ask of who serves the rendezvous that came due while the process was frozen would read
         // a mesh that is still re-forming; push it out a period so the re-bootstrap settles first.
         if state.next_holder_probe.is_some() {
@@ -387,6 +397,16 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::beacon;
     #[cfg(feature = "host")]
+    use crate::daemon::cohost_arm::{CohostArm, maybe_reclaim};
+    #[cfg(feature = "host")]
+    use crate::daemon::config::CoHostPolicy;
+    #[cfg(feature = "host")]
+    use crate::daemon::event_loop::tick_gap::TickGap;
+    #[cfg(feature = "host")]
+    use crate::daemon::handler_ctx::HandlerCtx;
+    #[cfg(feature = "host")]
+    use crate::daemon::state::EventLoopState;
+    #[cfg(feature = "host")]
     use crate::gossip::split;
     #[cfg(feature = "host")]
     use crate::lookup::TransportOpts;
@@ -402,6 +422,8 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::transport::PayloadPath;
     #[cfg(feature = "host")]
+    use crate::util::clock::Instant;
+    #[cfg(feature = "host")]
     use iroh_gossip::proto;
     #[cfg(feature = "host")]
     use std::env;
@@ -409,6 +431,8 @@ mod tests {
     use std::process;
     #[cfg(feature = "host")]
     use tokio::sync::mpsc;
+    #[cfg(feature = "host")]
+    use tokio::sync::oneshot;
     #[cfg(feature = "host")]
     /// The test binary runs the test below again, in a process of its own, with this variable set.
     #[cfg(feature = "host")]
@@ -511,78 +535,173 @@ mod tests {
         });
     }
 
+    /// What the wake tests need: a public mesh with no relay, and a member of it that holds nothing.
+    #[cfg(feature = "host")]
+    async fn woken_member(
+        after: impl AsyncFnOnce(&mut EventLoopState, &HandlerCtx<'_>, &beacon::RendezvousParams),
+    ) {
+        use crate::daemon::event_loop::ctx_parts::CtxParts;
+        use crate::testing::LaneNode;
+
+        ::habilis_network_test_tracing::allow_warn(
+            "habilis_network::gossip",
+            "heal: hard re-bootstrap edge",
+        );
+        // The endpoint closes while the re-graft still dials the rendezvous that nobody holds.
+        ::habilis_network_test_tracing::allow_warn("iroh_gossip::net", "dial failed");
+        let node = LaneNode::start().await;
+        let topic_id = proto::TopicId::from_bytes([9u8; 32]);
+        let topic = split::subscribe_mesh(
+            &node.gossip,
+            topic_id,
+            iroh::SecretKey::generate().public(),
+            [],
+        )
+        .await
+        .expect("subscribe on a live actor");
+        let (gossip_sender, _gossip_receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let secret = iroh::SecretKey::generate();
+        let params = beacon::RendezvousParams {
+            topic_id,
+            id: secret.public(),
+            secret,
+            bind_ports: Vec::new(),
+            lookups: meshes::LookupOpts::loopback(),
+            relay_transport: PayloadPath::DirectOnly,
+            bootstrap_relay: None,
+            rung_tx: mpsc::unbounded_channel().0,
+            bind_options: TransportOpts::default(),
+        };
+        let parts = CtxParts {
+            endpoint: &node.endpoint,
+            mesh: &node.mesh,
+            author: &node.author,
+            identity: &node.identity,
+            our_pubkey: node.our_pubkey,
+            max_connections: 16,
+            rendezvous_id: params.id,
+            external_msg_tx: None,
+            sink: &node.sink,
+        };
+        let context = parts.handler_ctx(&sender);
+        let mut state = node.state();
+        after(&mut state, &context, &params).await;
+        node.endpoint.close().await;
+    }
+
+    /// A tick after `asleep` of wall time, on a monotonic clock that saw one heal interval.
+    #[cfg(feature = "host")]
+    fn tick_after(asleep: Duration) -> TickGap {
+        TickGap {
+            mono: Duration::from_secs(15),
+            wall: asleep,
+        }
+    }
+
     /// A process that wakes holds links that are dead, and its network may be seconds away: the
-    /// fast window repairs that, where the next heal tick is 15 s later.
+    /// fast window re-grafts, where the next heal tick is 15 s later.
     #[cfg(feature = "host")]
     #[test]
-    fn only_a_resume_edge_opens_the_reclaim_window() {
+    fn only_a_resume_edge_opens_the_wake_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use crate::daemon::event_loop::ctx_parts::CtxParts;
-            use crate::daemon::event_loop::tick_gap::TickGap;
-            use crate::testing::LaneNode;
+            woken_member(async |state, context, params| {
+                let mut probe = None;
+                let tick = tick_after(Duration::from_secs(15));
+                super::run_heal(tick, state, context, params, &mut probe).await;
+                assert!(
+                    state.wake_until.is_none(),
+                    "a plain heal tick opens no window"
+                );
+                let woke = tick_after(Duration::from_hours(1));
+                super::run_heal(woke, state, context, params, &mut probe).await;
+                assert!(state.wake_until.is_some(), "a wake opens the window");
+                assert!(
+                    state.reclaim_until.is_none(),
+                    "a wake opens no claim window"
+                );
+            })
+            .await;
+        });
+    }
 
-            ::habilis_network_test_tracing::allow_warn(
-                "habilis_network::gossip",
-                "heal: hard re-bootstrap edge",
-            );
-            // The endpoint closes while the re-graft still dials the rendezvous that nobody holds.
-            ::habilis_network_test_tracing::allow_warn("iroh_gossip::net", "dial failed");
-            let node = LaneNode::start().await;
-            let topic_id = proto::TopicId::from_bytes([9u8; 32]);
-            let topic = split::subscribe_mesh(
-                &node.gossip,
-                topic_id,
-                iroh::SecretKey::generate().public(),
-                [],
-            )
-            .await
-            .expect("subscribe on a live actor");
-            let (gossip_sender, _gossip_receiver) = topic.split();
-            let sender = transport::MeshSender::new(gossip_sender);
-            let secret = iroh::SecretKey::generate();
-            let params = beacon::RendezvousParams {
-                topic_id,
-                id: secret.public(),
-                secret,
-                bind_ports: Vec::new(),
-                lookups: meshes::LookupOpts::loopback(),
-                relay_transport: PayloadPath::DirectOnly,
-                bootstrap_relay: None,
-                rung_tx: mpsc::unbounded_channel().0,
-                bind_options: TransportOpts::default(),
-            };
-            let parts = CtxParts {
-                endpoint: &node.endpoint,
-                mesh: &node.mesh,
-                author: &node.author,
-                identity: &node.identity,
-                our_pubkey: node.our_pubkey,
-                max_connections: 16,
-                rendezvous_id: params.id,
-                external_msg_tx: None,
-                sink: &node.sink,
-            };
-            let context = parts.handler_ctx(&sender);
-            let tick = Duration::from_secs(15);
-            let asleep = Duration::from_secs(3_600);
+    /// The network of a member that just woke may still be down, and a probe then reads "free". At
+    /// the pace of the fast window, 2 such readings claim a second beacon after about 10 s. The
+    /// claim walk stays on the heal tick, whose 2 readings are 15 s apart.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_wake_window_walks_no_claim() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            woken_member(async |state, context, params| {
+                let mut probe = None;
+                let woke = tick_after(Duration::from_hours(1));
+                super::run_heal(woke, state, context, params, &mut probe).await;
+                let arm = CohostArm {
+                    policy: CoHostPolicy::Deferred,
+                    params,
+                    started: Instant::now(),
+                };
+                let mut rendezvous = None;
+                let mut pending_bind = None;
+                maybe_reclaim(
+                    state,
+                    context,
+                    &arm,
+                    &mut rendezvous,
+                    &mut probe,
+                    &mut pending_bind,
+                )
+                .await;
+                let walked_after_a_wake = probe.is_some() || pending_bind.is_some();
+                // A lost link opens the claim window, as before.
+                state.arm_reclaim(Instant::now());
+                maybe_reclaim(
+                    state,
+                    context,
+                    &arm,
+                    &mut rendezvous,
+                    &mut probe,
+                    &mut pending_bind,
+                )
+                .await;
+                let walked_after_a_lost_link = probe.is_some() || pending_bind.is_some();
+                if let Some(probe) = probe.take() {
+                    probe.abort_and_close().await;
+                }
+                assert!(
+                    !walked_after_a_wake,
+                    "a wake starts no probe before a claim"
+                );
+                assert!(walked_after_a_lost_link, "a lost link starts one");
+            })
+            .await;
+        });
+    }
 
-            let mut state = node.state();
-            let steady = TickGap {
-                mono: tick,
-                wall: tick,
-            };
-            super::run_heal(steady, &mut state, &context, &params).await;
-            let after_a_tick = state.reclaim_until;
-            let woke = TickGap {
-                mono: tick,
-                wall: asleep,
-            };
-            super::run_heal(woke, &mut state, &context, &params).await;
-            let after_a_wake = state.reclaim_until;
-            node.endpoint.close().await;
-
-            assert!(after_a_tick.is_none(), "a plain heal tick opens no window");
-            assert!(after_a_wake.is_some(), "a wake opens the window");
+    /// A probe that was dialing when the process froze ends after the wake, over a connection that
+    /// is dead, and reads "free". Its answer is from before the freeze.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_wake_drops_the_probe_that_was_in_flight() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            woken_member(async |state, context, params| {
+                let (verdict, rx) = oneshot::channel();
+                let mut probe = Some(beacon::RivalProbe {
+                    rx,
+                    task: tokio::spawn(async {}),
+                    endpoints: Vec::new(),
+                    cancel: None,
+                    purpose: beacon::ProbePurpose::BeforeClaim,
+                });
+                let tick = tick_after(Duration::from_secs(15));
+                super::run_heal(tick, state, context, params, &mut probe).await;
+                assert!(probe.is_some(), "a plain heal tick keeps the probe");
+                let woke = tick_after(Duration::from_hours(1));
+                super::run_heal(woke, state, context, params, &mut probe).await;
+                assert!(probe.is_none(), "the probe from before the freeze is gone");
+                assert!(verdict.is_closed(), "nothing reads its verdict");
+            })
+            .await;
         });
     }
 

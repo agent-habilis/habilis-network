@@ -568,6 +568,9 @@ Each loop iteration ends with a drain of surfaced app events.
 The heal tick runs every 15 s.
 A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`).
 The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
+The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
+Claims after a wake stay on the heal tick, and a probe before a claim that was in flight through the freeze is dropped.
+A link that is lost after the wake opens a claim window, as at any other time.
 A member that never linked has no link to lose, so after that first window of a start or a wake it tries the rendezvous again after about 1, 2, 4 and 8 s, each wait with a random spread of a fifth either way (`daemon/join_retry.rs`).
 A try does what the heal tick does for the rendezvous, and claims nothing.
 The 4 tries end at the first link and do not repeat by themselves, so a member that stays alone does 4 tries more for each start or wake, and no more work after them.

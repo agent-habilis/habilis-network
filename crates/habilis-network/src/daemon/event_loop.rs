@@ -882,7 +882,7 @@ async fn start_rendezvous(
     // heal cadence — long enough that a two-peer mesh looks simply broken.
     // With the window open, `maybe_reclaim` re-grafts within
     // `RECLAIM_INTERVAL` instead, and stops as soon as the link is up.
-    state.arm_after_start_or_wake(Instant::now());
+    state.arm_after_start(Instant::now());
     (rendezvous, rival_probe, rung_reports)
 }
 
@@ -1707,6 +1707,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.state,
                 &context,
                 &self.rendezvous_params,
+                &mut self.rival_probe,
             )
             .await;
             maybe_cohost_with_bind(
