@@ -212,7 +212,11 @@ fn a_send_by_ops_deliver_after_the_ip_cut_ends_with_a_verdict_and_the_next_one_i
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (alice, mut bob, cut_at, _server) = pair_with_ip_cut().await;
 
-        // A send before iroh leaves IP carries the frame on IP, and tests nothing.
+        // The cut of the harness is not instant: iroh keeps the IP path selected until its path
+        // statistics move. A send before that carries the frame on IP, and tests nothing. With no
+        // selection (`None`: the read opened a connection), a send dials a connection whose only
+        // path is still IP: the frame goes on it, then the relay path is added and selected, and
+        // the rung read after the send says relay for a frame that never rode it.
         let before = wait_off_ip(&alice, cut_at).await;
         eprintln!(
             "TIMING rung just before the first send: {before:?} after {:?} from the cut",

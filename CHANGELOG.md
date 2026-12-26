@@ -1,3 +1,19 @@
+## 0.10.3 (2026-12-26)
+
+### Fixes
+
+#### The payload gate refuses a connection that selected its relay path
+
+With the relay lookup only, the gate admitted a connection that had an open direct path when another connection of the same remote read a direct path as selected. That rule is for a connection that selected no path of its own. It also admitted a connection whose own selection was the relay: each connection reads the selection on its own path events, so for a moment after a direct path goes the two disagree, and a send in that moment rode the relay. The gate now refuses a connection that selected its relay path, whatever the other connections read.
+
+## 0.10.2 (2026-12-25)
+
+### Fixes
+
+#### Adopting a file refuses a rewrite of the same size during the read
+
+`DiskOrigin::adopt` compared only the size of what it read with the described size. A rewrite of the same size while it read gave a row that mixed the two versions: its root named neither, so it could never be served, and its coverage still said complete. `adopt` now takes the stat of the file before and after the read, and refuses with `ChunkError::Malformed` when they differ.
+
 ## 0.10.1 (2026-12-25)
 
 ### Fixes
