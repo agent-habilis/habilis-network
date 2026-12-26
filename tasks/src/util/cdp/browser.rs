@@ -131,6 +131,14 @@ impl Browser {
         self.navigate(url);
     }
 
+    /// Freeze the page (`frozen`) or let it run again (`active`), as a browser
+    /// does with a tab in the background. `false` if Chrome refused.
+    #[cfg(feature = "mesh")]
+    pub(crate) fn set_lifecycle(&self, state: &str) -> bool {
+        let params = serde_json::json!({ "state": state });
+        self.call("Page.setWebLifecycleState", &params).is_some()
+    }
+
     /// The console lines recorded so far.
     #[cfg(feature = "mesh")]
     pub(crate) fn console(&self) -> String {
