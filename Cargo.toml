@@ -144,8 +144,8 @@ iroh-relay = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh"
 # of the lookups fork). The repoint has no upstream path — n0 will not point their
 # crates at ours — so delete the fork the moment the iroh pins become unnecessary
 # and the releases hold these changes.
-iroh-mdns-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "3ae334f621df38d5e3d2f1c09f097f311f9af77e" }
-iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "3ae334f621df38d5e3d2f1c09f097f311f9af77e" }
+iroh-mdns-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "b2a463f829b7f3a038630376f333afac99938a84" }
+iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "b2a463f829b7f3a038630376f333afac99938a84" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
