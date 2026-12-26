@@ -2175,7 +2175,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.4.0"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=219ced82f50df2fb8d074f0b0dc14e3a5a522167#219ced82f50df2fb8d074f0b0dc14e3a5a522167"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=3ae334f621df38d5e3d2f1c09f097f311f9af77e#3ae334f621df38d5e3d2f1c09f097f311f9af77e"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2192,7 +2192,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.4.0"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=219ced82f50df2fb8d074f0b0dc14e3a5a522167#219ced82f50df2fb8d074f0b0dc14e3a5a522167"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=3ae334f621df38d5e3d2f1c09f097f311f9af77e#3ae334f621df38d5e3d2f1c09f097f311f9af77e"
 dependencies = [
  "data-encoding",
  "derive_more",
