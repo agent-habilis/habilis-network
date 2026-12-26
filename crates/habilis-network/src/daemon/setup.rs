@@ -1077,6 +1077,8 @@ fn read_run_file(path: &Path) -> io::Result<Vec<u8>> {
 /// Keep `run` in the member key file too, at bytes 40 to 48 (see [`KeyFile`]), as the second
 /// record of the counter. A start that loses the counter file a second time, after the clock went back, reads it
 /// there. A key file that is too short to hold it is left as it is.
+///
+/// It does not read the bytes that the file holds. Each caller is a run whose load of the member key took the file.
 #[cfg(all(unix, feature = "host"))]
 fn record_last_run(state: &Path, run: u64) {
     use std::io::ErrorKind;
@@ -3631,6 +3633,34 @@ mod tests {
         );
     }
 
+    // A counter goes into the key file only after the load took the file.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_on_a_key_file_that_no_run_wrote_writes_no_run_into_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-foreign-key-run");
+        let state = dir.path().join("session.json");
+        let key = state.with_extension("key");
+        let words = "keep me: a file that no run wrote, and longer than a key file\n";
+        fs::write(&key, words).expect("a file that no run wrote");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private file");
+
+        let Err(refused) = super::run_keys(Some(&state), &super::NEVER_CANCELLED) else {
+            panic!("a file that no run wrote is taken as a key");
+        };
+        assert!(
+            refused.to_string().contains("a start replaces only a file"),
+            "{refused:#}"
+        );
+        assert_eq!(
+            fs::read(&key).expect("the file is there"),
+            words.as_bytes(),
+            "the file changed"
+        );
+    }
+
     /// A key file that another user could have planted or read is not loaded: its seed would become the
     /// identity of this member. A file of mode 0600, owned by this user, is the one that this code wrote.
     #[cfg(all(unix, feature = "host"))]
@@ -3644,10 +3674,12 @@ mod tests {
         written[..32].fill(7);
         fs::write(&key, written).expect("a key file");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a loose mode");
-        let loose = super::load_or_create_identity(Some(&state));
+        let Err(loose) = super::load_or_create_identity(Some(&state)) else {
+            panic!("a key file that group and others can read was loaded");
+        };
         assert!(
-            loose.is_err(),
-            "a key file that group and others can read was loaded"
+            loose.to_string().contains("group or others can access it"),
+            "{loose:#}"
         );
 
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private mode");
@@ -3660,13 +3692,15 @@ mod tests {
 
         fs::remove_file(&key).expect("remove the file");
         let target = dir.path().join("elsewhere.key");
-        fs::write(&target, [9u8; 40]).expect("a target file");
+        let mut of_a_run = [0u8; 40];
+        of_a_run[..32].fill(9);
+        fs::write(&target, of_a_run).expect("a target file");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("a private mode");
         symlink(&target, &key).expect("a link in place of the key file");
-        assert!(
-            super::load_or_create_identity(Some(&state)).is_err(),
-            "a link in place of the key file was followed"
-        );
+        let Err(linked) = super::load_or_create_identity(Some(&state)) else {
+            panic!("a link in place of the key file was followed");
+        };
+        assert!(linked.to_string().contains("it is a link"), "{linked:#}");
     }
 
     /// The last run that the key file names is read from the bytes 40 to 48, and a file that is shorter names
@@ -6366,6 +6400,130 @@ mod tests {
                 "keep me\n",
                 "the file that no run wrote changed"
             );
+        });
+    }
+
+    // A key file that is open to others can be the key that a run wrote, so the key load refuses it, after the key
+    // lock. A link or a folder at the key path is no file of a run, so the start refuses it before its first write.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_tells_why_it_refuses_the_file_at_the_key_path() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+            use crate::daemon::key_file::KeyFile;
+            use crate::protocol::{MeshConfig, MeshName};
+            struct Case {
+                label: &'static str,
+                place: fn(&Path),
+                said: fn(&Path) -> String,
+                left: &'static [&'static str],
+            }
+            fn no_file_of_a_run(key: &Path, why: &str) -> String {
+                format!(
+                    "{} {why}, and a start replaces only a file that a run wrote: use another state file, or move \
+                     this one away",
+                    key.display()
+                )
+            }
+            let cases = [
+                Case {
+                    label: "loose-key",
+                    place: |key| {
+                        let of_a_run = KeyFile {
+                            seed: &[7; 32],
+                            last_run: None,
+                        };
+                        fs::write(key, of_a_run.encode()).expect("a key file");
+                        fs::set_permissions(key, fs::Permissions::from_mode(0o644))
+                            .expect("a loose mode");
+                    },
+                    said: |key| {
+                        format!(
+                            "the member key file {} is not trusted: group or others can access it; remove it to make \
+                             a new member key",
+                            key.display()
+                        )
+                    },
+                    left: &["s.key", "s.key.lock"],
+                },
+                Case {
+                    label: "loose-foreign",
+                    place: |key| {
+                        fs::write(key, "keep me: a file that no run wrote\n").expect("a file");
+                        fs::set_permissions(key, fs::Permissions::from_mode(0o644))
+                            .expect("a loose mode");
+                    },
+                    said: |key| no_file_of_a_run(key, "was not written by a run"),
+                    left: &["s.key"],
+                },
+                Case {
+                    label: "linked-key",
+                    place: |key| {
+                        let target = key.with_file_name("elsewhere");
+                        let of_a_run = KeyFile {
+                            seed: &[9; 32],
+                            last_run: None,
+                        };
+                        fs::write(&target, of_a_run.encode()).expect("a target file");
+                        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+                            .expect("a private mode");
+                        symlink(&target, key).expect("a link in place of the key file");
+                    },
+                    said: |key| no_file_of_a_run(key, "is a link"),
+                    left: &["elsewhere", "s.key"],
+                },
+                Case {
+                    label: "folder-key",
+                    place: |key| fs::create_dir(key).expect("a folder in place of the key file"),
+                    said: |key| no_file_of_a_run(key, "is not a regular file"),
+                    left: &["s.key"],
+                },
+            ];
+            for case in cases {
+                let label = case.label;
+                let (base, _mesh, _id, author) = held_lock_start(label);
+                let folder = base.path().join("state");
+                fs::create_dir(&folder).expect("a folder for the state path");
+                let key = folder.join("s.key");
+                (case.place)(&key);
+                let held = || {
+                    let mode = fs::symlink_metadata(&key)
+                        .expect("the file is there")
+                        .mode();
+                    (mode, fs::read(&key).ok())
+                };
+                let before = held();
+                let runtime_base = base.path().to_path_buf();
+                let state_file = folder.join("s.json");
+                let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(runtime_base)
+                    .state_file(state_file);
+                let kind = super::SetupKind::Create {
+                    name: MeshName::try_new("chat").expect("a name"),
+                    config: MeshConfig::resolve(&[], None, &[]).expect("a loopback config"),
+                    advertise: None,
+                    password: None,
+                    invite_only: false,
+                };
+
+                let started =
+                    time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+                let refused = match started {
+                    Ok(Err(error)) => error.to_string(),
+                    other => panic!("{label}: no refusal: {:?}", other.map(Result::err)),
+                };
+                assert_eq!(refused, (case.said)(&key), "{label}");
+                assert_eq!(held(), before, "{label}: the file at the key path changed");
+                let entries = fs::read_dir(&folder).expect("the folder is there");
+                let mut names: Vec<_> = entries
+                    .map(|entry| entry.expect("a readable entry").file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(names, case.left, "{label}");
+            }
         });
     }
 

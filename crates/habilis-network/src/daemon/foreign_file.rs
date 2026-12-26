@@ -55,7 +55,7 @@ pub use checks::{check_own_file, check_state_file, check_state_path};
 mod checks {
     use std::fs::{File, OpenOptions};
     use std::io::{self, BufRead as _, BufReader, Read as _};
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::Path;
 
     use rustix::io::Errno;
@@ -69,13 +69,6 @@ mod checks {
     /// The endings of the names of the files that a run keeps beside a state file.
     const COMPANION_ENDINGS: [&str; 5] = [".key", ".key.lock", ".run", ".run.lock", ".run.tmp"];
 
-    /// Who can have access to a file that a run keeps.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Access {
-        Any,
-        OwnerOnly,
-    }
-
     /// Checks a file that an app keeps beside a state file: it is absent or empty, or it is a regular file of this
     /// user that `made_by_a_run` accepts when it reads it. The check changes nothing.
     ///
@@ -85,7 +78,10 @@ mod checks {
         path: &Path,
         made_by_a_run: impl FnOnce(&mut File) -> io::Result<bool>,
     ) -> Result<(), ForeignFile> {
-        check(path, Access::Any, made_by_a_run)
+        refusal(path, made_by_a_run).map_err(|why| ForeignFile {
+            path: path.to_path_buf(),
+            why,
+        })
     }
 
     /// [`check_own_file`] for the state file. An app that writes it without a run, as the record of a start that
@@ -104,15 +100,15 @@ mod checks {
     }
 
     /// Checks each file that a run at the state path `state` writes or removes. A start calls it before its first
-    /// write, and an app calls it before it removes a file of a run that ended.
+    /// write, and an app calls it before it removes a file of a run that ended. It asks what a run wrote, not who
+    /// can read a file: the load of the member key judges that.
     ///
     /// # Errors
     /// One of the files is not one that a run wrote.
     pub fn check_state_path(state: &Path) -> Result<(), ForeignFile> {
         check_state_file(state)?;
-        check(
+        check_own_file(
             &setup::key_path(state),
-            Access::OwnerOnly,
             at_most(KeyFile::MAX_LEN, |bytes| {
                 all_zeros(bytes) || KeyFile::parse(bytes).is_some()
             }),
@@ -185,21 +181,9 @@ mod checks {
         }
     }
 
-    fn check(
-        path: &Path,
-        access: Access,
-        made_by_a_run: impl FnOnce(&mut File) -> io::Result<bool>,
-    ) -> Result<(), ForeignFile> {
-        refusal(path, access, made_by_a_run).map_err(|why| ForeignFile {
-            path: path.to_path_buf(),
-            why,
-        })
-    }
-
     /// Why the file at `path` is refused.
     fn refusal(
         path: &Path,
-        access: Access,
         made_by_a_run: impl FnOnce(&mut File) -> io::Result<bool>,
     ) -> Result<(), String> {
         let unreadable = |error: io::Error| format!("cannot be read ({error})");
@@ -219,9 +203,6 @@ mod checks {
         }
         if meta.uid() != geteuid().as_raw() {
             return Err("belongs to another user".to_owned());
-        }
-        if access == Access::OwnerOnly && meta.permissions().mode() & 0o077 != 0 {
-            return Err("is open to group or others".to_owned());
         }
         if meta.len() == 0 || made_by_a_run(&mut file).map_err(unreadable)? {
             Ok(())
@@ -393,12 +374,13 @@ mod tests {
         }
     }
 
+    /// The load of the member key refuses such a file. An app that removes the files of an ended run removes it.
     #[test]
-    fn a_key_file_that_others_can_read_is_refused() {
+    fn a_key_file_of_a_run_passes_whatever_its_mode() {
         let dir = TempDir::new("open-key");
         place(&dir.file("s.key"), &key_file(), 0o644);
 
-        refused(&dir, "s.key");
+        check_state_path(&dir.file("s.json")).expect("a run wrote it");
     }
 
     #[test]
