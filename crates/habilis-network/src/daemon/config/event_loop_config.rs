@@ -187,6 +187,9 @@ pub(crate) struct RendezvousConfig {
     /// a change the loop re-registers the rendezvous and re-homes the
     /// beacon, so the list walk never runs on the sole loop.
     pub(crate) rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
+    /// The knocks that joiners made at the doors of this node's beacon
+    /// (`rendezvous_params.doors` holds the sending half).
+    pub(crate) knock_rx: mpsc::Receiver<beacon::Knock>,
     /// The backgrounded startup probe behind `rung_rx`, released on the way
     /// out with the rendezvous. `None` for an empty list.
     pub(crate) rung_probe: Option<lookup::StoppableTask>,

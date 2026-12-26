@@ -310,6 +310,7 @@ pub(crate) async fn bind_outcome(pending: &mut Option<RendezvousBind>) -> BindOu
 
 #[cfg(all(test, feature = "host"))]
 mod tests {
+    use crate::beacon::DoorPlan;
     use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
     use iroh::address_lookup::memory::MemoryLookup;
@@ -354,6 +355,7 @@ mod tests {
             let secret = SecretKey::generate();
             let (reports, _arrivals) = mpsc::unbounded_channel();
             let params = super::RendezvousParams {
+                doors: DoorPlan::none(),
                 topic_id: TopicId::from_bytes([7u8; 32]),
                 id: secret.public(),
                 secret,

@@ -422,6 +422,7 @@ mod tests {
 
                 let secret = iroh::SecretKey::generate();
                 let params = beacon::RendezvousParams {
+                    doors: beacon::DoorPlan::none(),
                     topic_id,
                     id: secret.public(),
                     secret,

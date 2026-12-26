@@ -893,6 +893,11 @@ pub(super) fn apply_bind_outcome(
         prober_closes.push(beacon::spawn_bounded_endpoint_close(endpoint));
         return;
     }
+    let doors = match outcome.kind {
+        beacon::BindKind::Claim => None,
+        // The new beacon takes the doors of the one that it replaces, open as they are.
+        beacon::BindKind::Rebind => rendezvous.as_mut().and_then(|old| old.doors.take()),
+    };
     let built = beacon::claim::finish_public_claim(
         arm.params,
         context.endpoint,
@@ -900,6 +905,7 @@ pub(super) fn apply_bind_outcome(
         &state.rungs,
         endpoint,
         lane,
+        doors,
     );
     match outcome.kind {
         beacon::BindKind::Claim => {
@@ -1189,6 +1195,7 @@ mod tests {
     fn public_params() -> beacon::RendezvousParams {
         let secret = iroh::SecretKey::generate();
         beacon::RendezvousParams {
+            doors: beacon::DoorPlan::none(),
             topic_id: proto::TopicId::from_bytes([7u8; 32]),
             id: secret.public(),
             secret,
@@ -1794,6 +1801,7 @@ mod tests {
                 .port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,
@@ -1892,6 +1900,7 @@ mod tests {
             .port();
         let secret = iroh::SecretKey::generate();
         let params = beacon::RendezvousParams {
+            doors: beacon::DoorPlan::none(),
             topic_id: proto::TopicId::from_bytes([6u8; 32]),
             id: secret.public(),
             secret,
@@ -2082,6 +2091,7 @@ mod tests {
             let params_of = |seed: u8| {
                 let secret = iroh::SecretKey::generate();
                 beacon::RendezvousParams {
+                    doors: beacon::DoorPlan::none(),
                     topic_id: proto::TopicId::from_bytes([seed; 32]),
                     id: secret.public(),
                     secret,
@@ -2208,6 +2218,7 @@ mod tests {
             let (first_port, second_port) = (free_port(), free_port());
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([8u8; 32]),
                 id: secret.public(),
                 secret,
@@ -2222,6 +2233,7 @@ mod tests {
             // binds the second.
             let other_secret = iroh::SecretKey::generate();
             let other = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([9u8; 32]),
                 id: other_secret.public(),
                 secret: other_secret,
@@ -2733,6 +2745,7 @@ mod tests {
                 .port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,
@@ -2840,6 +2853,7 @@ mod tests {
                 .port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,

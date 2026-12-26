@@ -44,8 +44,13 @@
 mod beacon_who;
 pub(crate) mod claim;
 mod contest;
+#[cfg(test)]
+mod door_tests;
+mod doors;
 mod held;
 mod holder_contest;
+mod knock;
+mod knock_limits;
 mod later_rungs;
 mod lookups;
 mod rendezvous;
@@ -59,11 +64,14 @@ mod rung_watch;
 mod wire_vectors;
 pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
+pub(crate) use doors::{DoorPlan, Doors, SharedKnockLimits};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
 pub(crate) use holder_contest::{
     ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
     log_claim_on_free, log_holder_probe,
 };
+pub(crate) use knock::Knock;
+pub(crate) use knock_limits::KnockLimits;
 pub(crate) use later_rungs::LaterRungs;
 pub(crate) use lookups::beacon_lookups;
 pub(crate) use rendezvous::{Rendezvous, RendezvousLane};

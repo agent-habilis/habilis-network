@@ -293,6 +293,7 @@ async fn run_checked<Driver: NodeDriver>(
         rival_probe,
         rendezvous_params: rendezvous.rendezvous_params,
         rung_rx: rendezvous.rung_rx,
+        knock_rx: rendezvous.knock_rx,
         rung_probe: rendezvous.rung_probe,
         prober_closes: rendezvous.prober_closes,
         rung_reports,
@@ -1209,6 +1210,8 @@ struct EventLoop<Driver: NodeDriver> {
     /// Bootstrap rung chosen off-loop (startup probe + beacon
     /// self-monitor); the loop applies changes via the rung-update arm.
     rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
+    /// The knocks at the doors of this node's beacon.
+    knock_rx: mpsc::Receiver<beacon::Knock>,
     /// The startup probe behind `rung_rx`, released with the rendezvous.
     rung_probe: Option<lookup::StoppableTask>,
     /// The closes of the endpoints that read the busy rungs at setup.
@@ -1263,6 +1266,17 @@ struct EventLoop<Driver: NodeDriver> {
 /// file == one process == one build). The `ready` JSON event carries the same
 /// `version`; this is the file-log counterpart. Explicit pinned target so it
 /// survives a release build's `error` base.
+/// A knock that passed the limits of the doors. The loop only records it: it makes no dial yet.
+fn log_knock(knock: &beacon::Knock) {
+    tracing::info!(
+        target: "habilis_network::beacon",
+        joiner = %knock.joiner.fmt_short(),
+        lane = ?knock.lane,
+        relay = %knock.relay,
+        "door knock"
+    );
+}
+
 fn log_daemon_start(author: &Nickname) {
     tracing::info!(
         target: "habilis_network::lifecycle",
@@ -1291,6 +1305,7 @@ struct Loop<'node, Driver: NodeDriver> {
     holder_prober: beacon::HolderProber,
     rendezvous_params: beacon::RendezvousParams,
     rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
+    knock_rx: mpsc::Receiver<beacon::Knock>,
     rung_probe: Option<lookup::StoppableTask>,
     prober_closes: Vec<oneshot::Receiver<()>>,
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
@@ -2124,6 +2139,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rival_probe,
         rendezvous_params,
         rung_rx,
+        knock_rx,
         rung_probe,
         prober_closes,
         rung_reports,
@@ -2213,6 +2229,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
+        knock_rx,
         rung_probe,
         prober_closes,
         rung_reports,
@@ -2344,6 +2361,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.heal.tick() => { lp.heal().await?; },
             _ = lp.intervals.digest_round.tick() => { lp.digest_round().await; },
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
+            Some(knock) = lp.knock_rx.recv() => log_knock(&knock),
             (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },

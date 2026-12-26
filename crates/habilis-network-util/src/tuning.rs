@@ -1129,6 +1129,27 @@ pub const RELAY_RETURN_HOLD: Duration = Duration::from_mins(3);
 /// payload the link also waits for a direct path.
 pub const LATER_RUNG_ASK_INTERVAL: Duration = Duration::from_mins(1);
 
+/// The most connections that 1 door serves at once. A further one is closed at once.
+pub const DOOR_MAX_CONNECTIONS: usize = 16;
+
+/// How long 1 knock at a door may take, from the accept to the close.
+pub const DOOR_KNOCK: Duration = Duration::from_secs(3);
+
+/// How long after a knock of a joiner leads to a dial before another one of it does.
+pub const DOOR_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// How many knocks, over all the doors of a node, lead to a dial at once.
+pub const DOOR_BURST: u32 = 8;
+
+/// How long until 1 more knock may lead to a dial, up to [`DOOR_BURST`].
+pub const DOOR_REFILL: Duration = Duration::from_secs(1);
+
+/// The wait after a door did not open, before the first retry. It doubles each time.
+pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);
+
+/// The longest wait between 2 tries to open a door.
+pub const DOOR_RETRY_MAX: Duration = Duration::from_mins(1);
+
 /// How long a member that moved its relay in place waits for the new relay to become its home
 /// before a read of the new rung counts as a failure. The old relay stays the home until the new
 /// one connects, so a read in that time finds the new rung not connected, and 2 such reads would

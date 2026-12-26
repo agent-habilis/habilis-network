@@ -1443,6 +1443,7 @@ mod tests {
         RungDecision, RungRefresh, next_relay_backoff, plan_rung_refresh, relay_list,
         select_bootstrap_rung, select_first_reachable, should_evict_rung,
     };
+    use crate::beacon::DoorPlan;
     use crate::lookup::{TransportOpts, build_peer_endpoint, build_peer_webrtc};
     use crate::protocol::meshes::LookupOpts;
     use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
@@ -2141,6 +2142,7 @@ mod tests {
     /// The parameters that the event loop holds for a beacon with the id `id`, homed on `home`.
     fn beacon_params(id: iroh::EndpointId, home: &RelayUrl) -> RendezvousParams {
         RendezvousParams {
+            doors: DoorPlan::none(),
             topic_id: TopicId::from_bytes([7u8; 32]),
             id,
             secret: iroh::SecretKey::generate(),
