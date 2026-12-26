@@ -82,6 +82,25 @@ pub(crate) fn quic_limits() -> endpoint::QuicTransportConfig {
         .build()
 }
 
+/// The limits of a connection to a door: anyone who holds the id of the mesh can open one, and it
+/// carries 1 byte in and 32 out. 1 bidirectional stream, no other stream and no datagram.
+pub(crate) fn door_quic_limits() -> endpoint::QuicTransportConfig {
+    use crate::util::tuning::{DOOR_IDLE_TIMEOUT, DOOR_WINDOW};
+    use iroh::endpoint::{QuicTransportConfig, VarInt};
+
+    let streams = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(1))
+        .max_concurrent_uni_streams(VarInt::from_u32(0));
+    let windows = streams
+        .stream_receive_window(VarInt::from_u32(DOOR_WINDOW))
+        .receive_window(VarInt::from_u32(DOOR_WINDOW))
+        .send_window(u64::from(DOOR_WINDOW));
+    let limits = windows.datagram_receive_buffer_size(None);
+    // An idle time of seconds fits the range of the type, which is that of a QUIC integer.
+    let idle = DOOR_IDLE_TIMEOUT.try_into().ok();
+    limits.max_idle_timeout(idle).build()
+}
+
 /// # Errors
 /// Returns an error if the inputs are invalid or the operation fails.
 ///

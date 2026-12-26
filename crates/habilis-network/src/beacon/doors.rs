@@ -7,16 +7,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::future;
-use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey};
 use n0_future::time;
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::lookup::{self, EndpointRole, StoppableTask, TransportHandles, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, Mesh, RelayChoice};
 use crate::util::clock::Instant;
-use crate::util::tuning::{DOOR_MAX_CONNECTIONS, DOOR_RETRY_MAX, DOOR_RETRY_MIN};
+use crate::util::tuning::{DOOR_MAX_CONNECTIONS, DOOR_MAX_PENDING, DOOR_RETRY_MAX, DOOR_RETRY_MIN};
 
 use super::knock::{DOOR_ALPN, DoorHandler};
 use super::{Knock, KnockLimits};
@@ -37,6 +37,8 @@ pub(crate) struct DoorPlan {
     sites: Vec<DoorSite>,
     limits: SharedKnockLimits,
     knocks: mpsc::Sender<Knock>,
+    /// The cap of attempts of each door.
+    pending: usize,
     /// How many sets of doors this plan opened. The clones of the plan count together.
     #[cfg(test)]
     opened: Arc<AtomicUsize>, // Shared with the clones, which count together.
@@ -51,22 +53,26 @@ impl DoorPlan {
         } else {
             lookup::relay_list(&mesh.lookups().relay_lookup).collect()
         };
-        let sites: Vec<DoorSite> = if relays.len() < 2 {
-            Vec::new()
-        } else {
-            relays
-                .into_iter()
-                .map(|relay| DoorSite {
-                    secret: mesh.door_secret(&relay),
-                    relay,
-                })
-                .collect()
-        };
+        // 2 spellings of 1 relay have 1 key, so they are 1 door.
+        let mut sites: Vec<DoorSite> = Vec::new();
+        for relay in relays {
+            let secret = mesh.door_secret(&relay);
+            if sites
+                .iter()
+                .all(|site| site.secret.public() != secret.public())
+            {
+                sites.push(DoorSite { relay, secret });
+            }
+        }
+        if sites.len() < 2 {
+            sites.clear();
+        }
         Self {
             sites,
             // Every door of the node takes from it.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks,
+            pending: DOOR_MAX_PENDING,
             #[cfg(test)]
             opened: Arc::default(),
         }
@@ -80,8 +86,16 @@ impl DoorPlan {
             // As in `of`.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks: mpsc::channel(1).0,
+            pending: DOOR_MAX_PENDING,
             opened: Arc::default(),
         }
+    }
+
+    /// Doors that take at most `pending` attempts at once.
+    #[cfg(test)]
+    pub(crate) fn with_pending(mut self, pending: usize) -> Self {
+        self.pending = pending;
+        self
     }
 
     #[cfg(test)]
@@ -110,6 +124,8 @@ impl DoorPlan {
                     relay: site.relay.clone(),
                     // Each connection of the door takes a slot from the handler's clone.
                     slots: Arc::new(Semaphore::new(DOOR_MAX_CONNECTIONS)),
+                    // The accept loop of the door and its tasks share it.
+                    pending: Arc::new(Semaphore::new(self.pending)),
                     limits: Arc::clone(&self.limits),
                     knocks: self.knocks.clone(),
                 };
@@ -170,12 +186,29 @@ async fn keep_door(
         wait = (wait * 2).min(DOOR_RETRY_MAX);
     };
     tracing::debug!(target: "habilis_network::beacon", relay = %handler.relay, "door endpoint bound");
-    let router = Router::builder(endpoint).accept(DOOR_ALPN, handler).spawn();
-    let _ = stopped.changed().await;
-    // It closes the endpoint too.
-    if let Err(error) = router.shutdown().await {
-        tracing::debug!(target: "habilis_network::beacon", %error, "door did not close cleanly");
+    // An accept loop of its own, and no router: the cap counts an attempt from before its
+    // handshake to its end.
+    let mut taken = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let Ok(place) = Arc::clone(&handler.pending).try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                let handler = handler.clone();
+                taken.spawn(async move {
+                    handler.take(incoming).await;
+                    drop(place);
+                });
+            }
+            Some(_) = taken.join_next() => {}
+        }
     }
+    // It closes every connection, and the tasks that hold them are aborted with the set.
+    endpoint.close().await;
 }
 
 /// The endpoint of a door: 1 relay, no IP transport, no lookup and no `WebRTC`.
@@ -190,9 +223,9 @@ async fn open_door(
     options.webrtc = false;
     let transports = TransportHandles {
         options,
-        // It takes knocks and resolves nothing, so it wires no lookup.
-        role: EndpointRole::Dialer,
+        role: EndpointRole::Door,
         ..TransportHandles::default()
     };
-    lookup::build_endpoint(&lookups, Some(secret), None, Vec::new(), transports).await
+    let alpns = vec![DOOR_ALPN.to_vec()];
+    lookup::build_endpoint(&lookups, Some(secret), None, alpns, transports).await
 }

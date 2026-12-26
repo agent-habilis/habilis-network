@@ -7,14 +7,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use iroh::endpoint::Connection;
-use iroh::protocol::{AcceptError, ProtocolHandler};
+use iroh::endpoint::{Connection, Incoming};
 use iroh::{EndpointId, RelayUrl};
 use n0_future::time;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::util::clock::Instant;
-use crate::util::tuning::DOOR_KNOCK;
+use crate::util::tuning::{DOOR_KNOCK, DOOR_LINGER};
 
 use super::SharedKnockLimits;
 
@@ -68,6 +67,8 @@ pub(super) struct DoorHandler {
     pub(super) relay: RelayUrl,
     /// The open connections of this door. The clones of the handler share it.
     pub(super) slots: Arc<Semaphore>,
+    /// Its handshakes and open connections together.
+    pub(super) pending: Arc<Semaphore>,
     pub(super) limits: SharedKnockLimits,
     pub(super) knocks: mpsc::Sender<Knock>,
 }
@@ -82,6 +83,41 @@ impl fmt::Debug for DoorHandler {
 }
 
 impl DoorHandler {
+    /// Serve 1 attempt to connect: the handshake and the knock have [`DOOR_KNOCK`] together.
+    pub(super) async fn take(&self, incoming: Incoming) {
+        let started = Instant::now();
+        let Ok(accepting) = incoming.accept() else {
+            return;
+        };
+        let Ok(Ok(connection)) = time::timeout(DOOR_KNOCK, accepting).await else {
+            return;
+        };
+        let Ok(_slot) = self.slots.try_acquire() else {
+            connection.close(1u32.into(), b"door full");
+            return;
+        };
+        let left = DOOR_KNOCK.saturating_sub(started.elapsed());
+        let _ = time::timeout(left, self.serve(&connection)).await;
+        connection.close(0u32.into(), b"door");
+    }
+
+    /// Give the knock of `joiner` to the loop, if there is room and the limits let it pass.
+    fn queue(&self, joiner: EndpointId, lane: Lane) {
+        // Both under the lock of the limits, which every door shares: a knock that the limits
+        // refuse never holds a place that another one needs, and one that a full queue drops
+        // spends nothing and starts no cooldown.
+        let mut limits = self.limits.lock();
+        if let Ok(room) = self.knocks.try_reserve()
+            && limits.admit(joiner, Instant::now())
+        {
+            room.send(Knock {
+                joiner,
+                lane,
+                relay: self.relay.clone(),
+            });
+        }
+    }
+
     /// Read the knock and answer it. A knock that is not 1 known byte gets no answer.
     async fn serve(&self, connection: &Connection) {
         let Ok((mut send, mut recv)) = connection.accept_bi().await else {
@@ -96,33 +132,11 @@ impl DoorHandler {
         let joiner = connection.remote_id();
         // The limits are on what a knock costs, which is the dial. The answer is 32 bytes, and a
         // joiner that knocks on each door at once needs each of them.
-        // The room in the queue is taken first: a knock that a full queue drops must spend nothing
-        // and start no cooldown, so that the next one can pass.
-        if let Ok(room) = self.knocks.try_reserve()
-            && self.limits.lock().admit(joiner, Instant::now())
-        {
-            room.send(Knock {
-                joiner,
-                lane,
-                relay: self.relay.clone(),
-            });
-        }
+        self.queue(joiner, lane);
         let written = send.write_all(self.holder.as_bytes()).await;
         if written.is_ok() && send.finish().is_ok() {
             // The joiner closes once it has read the id; a close here would cut the stream.
-            connection.closed().await;
+            let _ = time::timeout(DOOR_LINGER, connection.closed()).await;
         }
-    }
-}
-
-impl ProtocolHandler for DoorHandler {
-    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let Ok(_slot) = self.slots.try_acquire() else {
-            connection.close(1u32.into(), b"door full");
-            return Ok(());
-        };
-        let _ = time::timeout(DOOR_KNOCK, self.serve(&connection)).await;
-        connection.close(0u32.into(), b"door");
-        Ok(())
     }
 }

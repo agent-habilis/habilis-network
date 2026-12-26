@@ -1135,6 +1135,19 @@ pub const DOOR_MAX_CONNECTIONS: usize = 16;
 /// How long 1 knock at a door may take, from the accept to the close.
 pub const DOOR_KNOCK: Duration = Duration::from_secs(3);
 
+/// The most handshakes and open connections of 1 door together. A further attempt is refused
+/// before its handshake.
+pub const DOOR_MAX_PENDING: usize = 32;
+
+/// How long a door waits for the joiner to close after the answer.
+pub const DOOR_LINGER: Duration = Duration::from_secs(1);
+
+/// The receive and send windows of a connection to a door. A knock is 1 byte and its answer 32.
+pub const DOOR_WINDOW: u32 = 1024;
+
+/// The idle timeout of a connection to a door.
+pub const DOOR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long after a knock of a joiner leads to a dial before another one of it does.
 pub const DOOR_COOLDOWN: Duration = Duration::from_secs(15);
 
