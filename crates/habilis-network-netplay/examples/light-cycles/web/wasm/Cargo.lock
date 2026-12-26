@@ -1302,6 +1302,7 @@ dependencies = [
  "bs58",
  "bytes",
  "futures-util",
+ "habilis-network-browser-tokio",
  "habilis-network-chunks",
  "habilis-network-doc",
  "habilis-network-iroh-transport-util",
@@ -1324,6 +1325,13 @@ dependencies = [
  "uuid",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "habilis-network-browser-tokio"
+version = "0.10.2"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -1365,6 +1373,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "if-addrs",
  "iroh",
@@ -1400,6 +1409,7 @@ version = "0.10.2"
 dependencies = [
  "anyhow",
  "habilis-network",
+ "habilis-network-browser-tokio",
  "serde",
  "serde_json",
  "tokio",

@@ -115,7 +115,6 @@ host = [
 ]
 
 [dependencies]
-tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot = "0.12"
@@ -181,6 +180,7 @@ habilis-network-iroh-multihop-transport = { workspace = true, features = ["test-
 rustix = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native"] }
 # iroh's own defaults, re-added by name because the workspace entry turns them
 # off for the browser's sake. `unstable-net-report` is what 1.0.0 gated
@@ -203,6 +203,7 @@ iroh-relay = { workspace = true, optional = true }
 # iroh's defaults (portmapper, fast-apple-datapath, metrics) are host-only and
 # drag `tokio/net` -> `mio`, which refuses to build for wasm32.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+habilis-network-browser-tokio = { workspace = true }
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["web"] }
 iroh.workspace = true
 iroh-gossip.workspace = true

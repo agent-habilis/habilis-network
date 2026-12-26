@@ -28,10 +28,6 @@ habilis-network = { path = "../habilis-network", default-features = false, featu
 # The byte streams behind the `StreamNode` class.
 habilis-network-stream = { path = "../habilis-network-stream" }
 serde_json.workspace = true
-# Deliberately not the workspace entry: that one turns on `net`, which drags
-# `mio`, which refuses to build for wasm32. `sync` alone is the plain
-# channel/mutex data structures — no runtime, no `tokio::spawn`.
-tokio = { version = "1", default-features = false, features = ["sync"] }
 # `future::or`: a stream handle's waits race its close.
 n0-future.workspace = true
 tracing.workspace = true
@@ -43,6 +39,15 @@ wasm-bindgen-futures.workspace = true
 # `unreachable executed` the runtime would otherwise report.
 console_error_panic_hook = "0.1"
 web-sys = { workspace = true, features = ["console"] }
+
+# The workspace lint and check rows build this crate on a host too.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+# The name `tokio` of this crate in a browser: the channels and the macros, no runtime and no
+# `tokio::spawn`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+habilis-network-browser-tokio = { workspace = true }
 
 [lints]
 workspace = true
