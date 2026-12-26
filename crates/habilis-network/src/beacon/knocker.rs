@@ -18,7 +18,8 @@ use super::knock::{DOOR_ALPN, Lane};
 // starts the round, then a door that answers at the last moment.
 const _: () = assert!(
     DOOR_KNOCK_MAX_SPACING.as_secs() + HEAL_INTERVAL.as_secs() + DOOR_ANSWER.as_secs()
-        < ANSWER_HOLDS.as_secs()
+        < ANSWER_HOLDS.as_secs(),
+    "the next answer of a door must come before the last one stops counting"
 );
 
 /// The rounds of knocks of a member with no link to another one.
@@ -150,7 +151,10 @@ mod tests {
             .collect();
 
         // The answer of 1 round comes at once, that of the next one as late as it can.
-        let longest = rounds.windows(2).map(|pair| pair[1] - pair[0]).max();
+        let longest: Option<Duration> = rounds
+            .windows(2)
+            .map(|pair| pair[1].saturating_sub(pair[0]))
+            .max();
 
         assert!(
             longest.is_some_and(|gap| gap + DOOR_ANSWER < ANSWER_HOLDS),
