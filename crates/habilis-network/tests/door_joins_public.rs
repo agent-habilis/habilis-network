@@ -436,6 +436,12 @@ fn two_joiners_at_once_both_link() {
 fn a_join_just_after_the_holder_left_ends_in_1_group() {
     run(async {
         let relays = relays().await;
+        // The members re-graft the rendezvous at the address of the beacon that just left. The port
+        // is free, so an endpoint of another test binary can take it, and it speaks no gossip.
+        habilis_network_test_tracing::allow_warn(
+            "iroh_gossip::net",
+            "dial failed: aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol",
+        );
         let (creator, early) = formed(&relays.ladder).await;
         let mesh = creator.mesh();
         creator.leave().await;
