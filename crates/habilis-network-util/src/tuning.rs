@@ -1172,6 +1172,11 @@ pub const DOOR_CLAIM_HOLD: Duration = Duration::from_secs(30);
 
 /// At its connection ceiling a holder asks at most 1 `Join` for knocks in this time.
 pub const DOOR_JOIN_INTERVAL: Duration = Duration::from_secs(15);
+/// How long the link to the joiner of a knock may take. After it, the holder takes back what the
+/// knock made.
+pub const DOOR_LINK_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest wait between 2 rounds of knocks of a member that stays alone.
+pub const DOOR_KNOCK_MAX_SPACING: Duration = Duration::from_mins(1);
 
 /// The wait after a door did not open, before the first retry. It doubles each time.
 pub const DOOR_RETRY_MIN: Duration = Duration::from_secs(1);

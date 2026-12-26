@@ -2285,9 +2285,9 @@ impl EventLoopState {
     pub(crate) fn link(&mut self, peer: EndpointId) {
         // The link is here: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&peer);
-        self.door_links.take_join(peer);
+        self.door_links.linked(peer);
         if self.rendezvous_id != Some(peer) {
-            self.door_links.member_linked();
+            self.door_links.end_hold();
         }
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
@@ -2376,6 +2376,13 @@ impl EventLoopState {
                 .rival_holders
                 .values()
                 .any(|holder| *holder == endpoint)
+    }
+
+    /// Whether a link to a member is up now. The one to the rendezvous does not count.
+    pub(crate) fn has_member_link(&self) -> bool {
+        self.linked_endpoints
+            .iter()
+            .any(|peer| Some(*peer) != self.rendezvous_id)
     }
 
     /// Open the fast `beacon::ensure` burst; the only writer of

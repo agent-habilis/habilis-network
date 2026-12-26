@@ -79,7 +79,7 @@ use super::config::{
 };
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
-use super::door_links::{answer_knock, note_door_answer};
+use super::door_links::{self, answer_knock, note_door_answer};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
 #[cfg(feature = "host")]
@@ -1375,6 +1375,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The checks of every turn before the loop waits: the beacon's own flags, the arrivals on
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
+        // A round ends at once at a link to a member, and when this node takes the beacon.
+        if self.state.has_member_link() || self.rendezvous.is_some() {
+            self.knocker.stop();
+        }
         #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
         super::cohost_arm::shed_on_request(
             &mut self.state,
@@ -1698,19 +1702,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         lifecycle::retry_deferred_asks(&mut self.state, &context, None).await;
     }
 
-    /// Knock on the doors of the mesh, while this member never linked to another one and holds
+    /// Knock on the doors of the mesh, while this member has no link to another one and holds
     /// no beacon. The creator of a new mesh has nobody to find.
     fn knock_doors(&mut self) {
-        let rendezvous = self.rendezvous_params.id;
-        if self
-            .state
-            .linked_endpoints
-            .iter()
-            .any(|id| *id != rendezvous)
+        if self.state.has_member_link()
+            || self.rendezvous.is_some()
+            || self.cohost == CoHostPolicy::Eager
         {
-            self.knocker.note_linked();
-        }
-        if self.rendezvous.is_some() || self.cohost == CoHostPolicy::Eager {
             return;
         }
         let lane = if webrtc::lane_needs::local_needs_webrtc_lane(self.state.local_udp_transport) {
@@ -2055,6 +2053,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     async fn reclaim(&mut self) {
         self.state.idle.reclaim += 1;
+        door_links::expire(&mut self.state, Instant::now());
         if self
             .state
             .reclaim_until
