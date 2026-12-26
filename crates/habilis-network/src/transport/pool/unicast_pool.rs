@@ -30,6 +30,7 @@ use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
 use crate::transport::PendingSend;
+use crate::transport::probe::NO_PATH_GRACE;
 use crate::transport::unicast_acceptor::NOT_TAKEN;
 use crate::transport::webrtc::close_code::IDLE;
 use crate::transport::{
@@ -71,12 +72,14 @@ type OutcomeHold = (EndpointId, oneshot::Sender<()>, oneshot::Receiver<()>);
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(in crate::transport::pool) struct LostPaths {
-    /// Connections with no path at all.
-    pub(in crate::transport::pool) pathless: HashSet<usize>,
+    /// Connections that read as having no path, each with how many more reads say so.
+    pub(in crate::transport::pool) pathless: HashMap<usize, u32>,
     /// Connections whose paths are not allowed for a payload.
     pub(in crate::transport::pool) refused: HashSet<usize>,
     /// Every connection, also the ones that are not dialed yet.
     pub(in crate::transport::pool) every: bool,
+    /// How long the wait for an allowed path takes to fail.
+    pub(in crate::transport::pool) wait: Duration,
 }
 
 /// A pooled connection and when a send last used it.
@@ -865,7 +868,7 @@ impl UnicastPool {
             pooled_before.is_some_and(|pooled| pooled.stable_id() == connection.stable_id());
         let replaceable = reused && self.may_replace(eid).await;
         // With no path at all there is nothing to wait for.
-        if replaceable && self.is_pathless(&connection) {
+        if replaceable && self.stays_pathless(&connection).await {
             return self.replace(eid, &connection).await;
         }
         // A connection this call just dialed is milliseconds old: its
@@ -878,16 +881,21 @@ impl UnicastPool {
         if self.allows_payload(&connection).await {
             return Ok(connection);
         }
-        if replaceable {
+        // Asked again after the wait: another send may have replaced it in vain meanwhile.
+        if replaceable && self.may_replace(eid).await {
             return self.replace(eid, &connection).await;
         }
         bail!("{RELAY_REFUSED}");
     }
 
-    /// Whether a pooled connection of `eid` may be given up for a new dial: not while the peer is on
-    /// the dial-failure cooldown, since the dial would be refused and the connection lost for
+    /// Whether a pooled connection of `eid` may be given up for a new dial: not while the peer is
+    /// pinned, whose route only the loop holds, not while it is on the dial-failure cooldown, since the dial would be refused and the connection lost for
     /// nothing, and not soon after a replacement that was relay only too.
     async fn may_replace(&self, eid: EndpointId) -> bool {
+        let mut table = self.inner.admission.get().into_iter();
+        if table.any(|table| table.is_pinned(eid)) {
+            return false;
+        }
         let now = Instant::now();
         if self.inner.dial_failures.lock().await.on_cooldown(&eid, now) {
             return false;
@@ -926,6 +934,16 @@ impl UnicastPool {
         bail!("{RELAY_REFUSED}");
     }
 
+    /// [`Self::is_pathless`], and still so after [`NO_PATH_GRACE`]: between 2 path events the list
+    /// can read empty for a moment.
+    async fn stays_pathless(&self, connection: &Connection) -> bool {
+        if !self.is_pathless(connection) {
+            return false;
+        }
+        time::sleep(NO_PATH_GRACE).await;
+        self.is_pathless(connection)
+    }
+
     /// Whether `connection` has no path left at all. A new connection always has 1: iroh records it
     /// before it hands the connection out.
     #[cfg_attr(
@@ -934,12 +952,15 @@ impl UnicastPool {
     )]
     fn is_pathless(&self, connection: &Connection) -> bool {
         #[cfg(test)]
-        if self
-            .inner
-            .lost
-            .lock()
-            .is_ok_and(|lost| lost.pathless.contains(&connection.stable_id()))
-        {
+        if self.inner.lost.lock().is_ok_and(|mut lost| {
+            match lost.pathless.get_mut(&connection.stable_id()) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        }) {
             return true;
         }
         connection.paths().is_empty()
@@ -949,6 +970,8 @@ impl UnicastPool {
     async fn allows_payload(&self, connection: &Connection) -> bool {
         #[cfg(test)]
         if self.reads_as_refused(connection) {
+            let wait = self.inner.lost.lock().map(|lost| lost.wait);
+            time::sleep(wait.unwrap_or_default()).await;
             return false;
         }
         self.inner.relay_transport
@@ -958,9 +981,9 @@ impl UnicastPool {
     #[cfg(test)]
     fn reads_as_refused(&self, connection: &Connection) -> bool {
         self.inner.lost.lock().is_ok_and(|lost| {
-            lost.every
-                || lost.refused.contains(&connection.stable_id())
-                || lost.pathless.contains(&connection.stable_id())
+            let id = connection.stable_id();
+            let pathless = lost.pathless.get(&id).is_some_and(|left| *left > 0);
+            lost.every || pathless || lost.refused.contains(&id)
         })
     }
 
@@ -1423,6 +1446,7 @@ impl UnicastPool {
             pooled.connection.close(0u32.into(), b"peer left");
         }
         self.inner.dial_failures.lock().await.forget(&eid);
+        self.inner.vain_replacements.lock().await.forget(&eid);
         self.inner.routes.lock().remove(&eid);
         self.release_plan(eid);
         // A rejoin may come back at another address; its `PeerInfo` notes it.
