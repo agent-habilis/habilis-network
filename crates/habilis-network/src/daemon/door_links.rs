@@ -59,9 +59,10 @@ impl DoorLinks {
     }
 
     /// A door named `holder`, which is not in our mesh. Returns whether that starts a hold: once
-    /// for each holder.
+    /// for each holder, and never while one runs, so that the claim waits no longer than
+    /// [`DOOR_CLAIM_HOLD`] for any number of holders.
     fn hold_claim_for(&mut self, holder: EndpointId, now: Instant) -> bool {
-        if !self.held_for.insert(holder) {
+        if !self.held_for.insert(holder) || self.holds_claim(now) {
             return false;
         }
         self.hold_until = Some(now + DOOR_CLAIM_HOLD);
@@ -770,5 +771,27 @@ mod tests {
             );
             holder.endpoint.close().await;
         });
+    }
+
+    #[test]
+    fn a_second_holder_does_not_extend_a_hold_that_runs() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+        assert!(links.hold_claim_for(endpoint_id(2), start), "the first");
+        let later = start + Duration::from_secs(10);
+
+        assert!(!links.hold_claim_for(endpoint_id(3), later), "a new hold");
+
+        let end = start + DOOR_CLAIM_HOLD;
+        assert!(!links.holds_claim(end), "the hold was extended");
+        assert!(
+            !links.hold_claim_for(endpoint_id(3), end),
+            "a holder that was seen holds nothing"
+        );
+        assert!(
+            links.hold_claim_for(endpoint_id(4), end),
+            "a holder not yet seen does, after the hold"
+        );
     }
 }
