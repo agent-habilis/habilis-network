@@ -1262,10 +1262,6 @@ struct EventLoop<Driver: NodeDriver> {
 /// The daemon's `select!` loop. Never returns normally on the CLI
 /// path (ctrl-c / SIGTERM `std::process::exit`s); in-process drivers
 /// break out via their external quit channel and get `Ok(())`.
-/// Log the one per-daemon build-stamp line into the always-on file (one log
-/// file == one process == one build). The `ready` JSON event carries the same
-/// `version`; this is the file-log counterpart. Explicit pinned target so it
-/// survives a release build's `error` base.
 /// A knock that passed the limits of the doors. The loop only records it: it makes no dial yet.
 fn log_knock(knock: &beacon::Knock) {
     tracing::info!(
@@ -1277,6 +1273,10 @@ fn log_knock(knock: &beacon::Knock) {
     );
 }
 
+/// Log the one per-daemon build-stamp line into the always-on file (one log
+/// file == one process == one build). The `ready` JSON event carries the same
+/// `version`; this is the file-log counterpart. Explicit pinned target so it
+/// survives a release build's `error` base.
 fn log_daemon_start(author: &Nickname) {
     tracing::info!(
         target: "habilis_network::lifecycle",
