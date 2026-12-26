@@ -21,8 +21,8 @@ use habilis_network::membership;
 use tokio::time::Instant;
 
 use super::{
-    BunServer, Cell, CellFailure, JoinMode, Native, NativeSelector, Paths, Policy, logs_contain,
-    native_opts, page_url, unless_the_page_panicked,
+    BunServer, Cell, CellFailure, JoinMode, Native, NativeSelector, Paths, Policy, drain_logs,
+    logs_contain, native_opts, page_url, unless_the_page_panicked,
 };
 use crate::e2e::page::{Page, call_page, urlencode};
 use crate::util::page::wait_ready;
@@ -51,6 +51,13 @@ impl Repair {
         self.native_roster.is_some() && self.to_tab.is_some() && self.from_tab.is_some()
     }
 
+    /// Whether all 3 were seen, and none past [`REPAIR_LIMIT`].
+    fn is_in_time(&self) -> bool {
+        [self.native_roster, self.to_tab, self.from_tab]
+            .iter()
+            .all(|taken| taken.is_some_and(|taken| taken <= REPAIR_LIMIT))
+    }
+
     fn report(&self) -> String {
         let seconds = |taken: Option<Duration>| {
             taken.map_or_else(
@@ -67,11 +74,12 @@ impl Repair {
     }
 }
 
-async fn native_count(native: &Native) -> usize {
+/// `None` when the node did not answer: that is no count.
+async fn native_count(native: &Native) -> Option<usize> {
     native
         .request(|reply| membership::Request::Inspect(membership::Inspect::PeerCount { reply }))
         .await
-        .unwrap_or_default()
+        .ok()
 }
 
 fn tab_count(page: &Page) -> String {
@@ -79,10 +87,8 @@ fn tab_count(page: &Page) -> String {
 }
 
 /// The ticks of a 1 s page timer: the proof that the freeze stopped the page.
-fn tab_ticks(page: &Page) -> u64 {
-    page.evaluate("window.freezeTicks")
-        .parse()
-        .unwrap_or_default()
+fn tab_ticks(page: &Page) -> Option<u64> {
+    page.evaluate("window.freezeTicks").parse().ok()
 }
 
 pub(super) fn run(
@@ -111,6 +117,7 @@ async fn freeze_and_thaw(
         paths: Paths::UdpAndWebRtc,
         join: JoinMode::IdFromNative,
     };
+    drain_logs();
     let mut native = Native::open(&native_opts(&cell, relay_url, NativeSelector::Create))
         .await
         .map_err(|skip| CellFailure(skip.0))?;
@@ -142,12 +149,13 @@ async fn freeze_and_thaw(
 
     page.evaluate("window.freezeTicks=0; setInterval(()=>window.freezeTicks++, 1000); 1");
     time::sleep(Duration::from_secs(3)).await;
-    let ticks_before = tab_ticks(page);
+    let ticks_before =
+        tab_ticks(page).ok_or_else(|| fail("the page gave no timer count before the freeze"))?;
     if !browser.set_lifecycle("frozen") {
         return Err(fail("Chrome refused to freeze the page"));
     }
     let frozen_at = Instant::now();
-    while native_count(&native).await > 1 {
+    while !native_count(&native).await.is_some_and(|count| count <= 1) {
         if frozen_at.elapsed() >= FREEZE_LIMIT {
             return Err(fail("the native side never dropped the frozen tab"));
         }
@@ -158,7 +166,8 @@ async fn freeze_and_thaw(
         return Err(fail("Chrome refused to thaw the page"));
     }
     let thawed_at = Instant::now();
-    let ticks_at_thaw = tab_ticks(page);
+    let ticks_at_thaw =
+        tab_ticks(page).ok_or_else(|| fail("the page gave no timer count at the thaw"))?;
     let roster_at_thaw = tab_count(page);
     if ticks_at_thaw > ticks_before + 5 {
         return Err(CellFailure(format!(
@@ -187,19 +196,21 @@ async fn freeze_and_thaw(
         }
         round += 1;
         time::sleep(Duration::from_millis(250)).await;
-        let now = thawed_at.elapsed();
-        if repair.native_roster.is_none() && native_count(&native).await > 1 {
-            repair.native_roster = Some(now);
+        // Each time is taken after its read, which can be slow.
+        if repair.native_roster.is_none()
+            && native_count(&native).await.is_some_and(|count| count > 1)
+        {
+            repair.native_roster = Some(thawed_at.elapsed());
         }
         if repair.to_tab.is_none()
             && page
                 .evaluate("(document.getElementById('messages')||{}).textContent||''")
                 .contains("from-native-")
         {
-            repair.to_tab = Some(now);
+            repair.to_tab = Some(thawed_at.elapsed());
         }
         if repair.from_tab.is_none() && sent.iter().any(|text| native.saw_msg(text, false)) {
-            repair.from_tab = Some(now);
+            repair.from_tab = Some(thawed_at.elapsed());
         }
     }
     let detail = format!(
@@ -208,8 +219,10 @@ async fn freeze_and_thaw(
         repair.report()
     );
     output::detail(&detail);
-    if !repair.is_done() {
-        return Err(CellFailure(format!("the tab did not repair: {detail}")));
+    if !repair.is_in_time() {
+        return Err(CellFailure(format!(
+            "the tab did not repair in {REPAIR_LIMIT:?}: {detail}"
+        )));
     }
     Ok(detail)
 }

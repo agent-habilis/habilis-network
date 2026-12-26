@@ -315,15 +315,18 @@ fn unless_the_page_panicked(
     page: &Page,
     outcome: Result<String, CellFailure>,
 ) -> Result<String, CellFailure> {
-    let panic =
-        page.evaluate("(window.harnessLog||[]).find(line=>line.includes('panicked at'))||''");
-    let Some(first) = panic.lines().next() else {
-        return outcome;
+    // A word for "no panic": an empty answer is a page that did not answer, which proves nothing.
+    let panic = page
+        .evaluate("(window.harnessLog||[]).find(line=>line.includes('panicked at'))||'no panic'");
+    let found = match panic.lines().next() {
+        Some("no panic") => return outcome,
+        Some(first) => format!("the page panicked: {first}"),
+        None => "the page did not answer the check for a panic".to_owned(),
     };
     let also = outcome
         .err()
         .map_or_else(String::new, |failure| format!(" (and: {failure})"));
-    Err(CellFailure(format!("the page panicked: {first}{also}")))
+    Err(CellFailure(format!("{found}{also}")))
 }
 
 impl fmt::Display for CellFailure {
@@ -523,14 +526,39 @@ async fn run_cell(
 
 // ── the sweep ───────────────────────────────────────────────────────────
 
+/// What a run does with the frozen tab case: `None` when the run does not select it, and the
+/// reason to skip it when the run selects only a browser that it cannot use. `--list` and the run
+/// both ask here.
+fn freeze_plan(args: &Args, cell_filter: Option<&str>) -> Option<Result<(), &'static str>> {
+    let selected = cell_filter.map_or(!args.quick, |filter| freeze::LABEL.contains(filter));
+    // Only Chrome can freeze a page from outside.
+    let chrome = args
+        .only
+        .as_deref()
+        .is_none_or(|only| "cft".contains(only) || only.contains("cft"));
+    selected.then_some(if chrome {
+        Ok(())
+    } else {
+        Err("needs Chrome, and --only selects another browser")
+    })
+}
+
 pub(super) fn run(args: &Args) -> TaskOutcome {
     let cells = cells(args.quick);
+    // `MESH_CELL=<substring>` narrows the sweep to matching cell labels —
+    // for iterating on one failing cell without paying for the rest.
+    let cell_filter = env::var("MESH_CELL").ok();
+    let freeze = freeze_plan(args, cell_filter.as_deref());
     if args.list {
         for cell in &cells {
             output::verbatim(&format!("{}  would run", cell.label()));
         }
-        if !args.quick {
-            output::verbatim(&format!("{}  would run", freeze::LABEL));
+        match freeze {
+            Some(Ok(())) => output::verbatim(&format!("{}  would run", freeze::LABEL)),
+            Some(Err(reason)) => {
+                output::verbatim(&format!("{}  would skip: {reason}", freeze::LABEL));
+            }
+            None => {}
         }
         return Ok(());
     }
@@ -565,9 +593,6 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
     );
 
     let only = args.page_browser().to_owned();
-    // `MESH_CELL=<substring>` narrows the sweep to matching cell labels —
-    // for iterating on one failing cell without paying for the rest.
-    let cell_filter = env::var("MESH_CELL").ok();
     let mut failures = 0usize;
     for cell in &cells {
         if let Some(filter) = &cell_filter
@@ -630,19 +655,19 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         output::detail(&page.version());
     }
 
-    let wants_freeze = cell_filter.as_ref().map_or(!args.quick, |filter| {
-        freeze::LABEL.contains(filter.as_str())
-    });
-    // Only Chrome can freeze a page from outside.
-    if wants_freeze {
-        output::status("Running", freeze::LABEL);
-        match freeze::run(&runtime, relay_url.as_str(), &harness) {
-            Ok(detail) => output::status("ok", &format!("{}  {detail}", freeze::LABEL)),
-            Err(CellFailure(reason)) => {
-                failures += 1;
-                output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
+    match freeze {
+        Some(Ok(())) => {
+            output::status("Running", freeze::LABEL);
+            match freeze::run(&runtime, relay_url.as_str(), &harness) {
+                Ok(detail) => output::status("ok", &format!("{}  {detail}", freeze::LABEL)),
+                Err(CellFailure(reason)) => {
+                    failures += 1;
+                    output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
+                }
             }
         }
+        Some(Err(reason)) => output::caution("skip", &format!("{}  {reason}", freeze::LABEL)),
+        None => {}
     }
 
     if failures > 0 {
