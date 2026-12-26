@@ -16,12 +16,14 @@ use std::time::Duration;
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
 
+use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::config::CoHostPolicy;
 use super::handler_ctx::HandlerCtx;
 use super::state::EventLoopState;
 use crate::beacon;
 use crate::gossip::event::NodeEvent;
 use crate::util::clock::Instant;
+use crate::util::jitter::Spread;
 
 use crate::gossip::heal;
 use crate::lookup;
@@ -189,6 +191,15 @@ pub(super) struct CohostArm<'params> {
     pub(super) params: &'params beacon::RendezvousParams,
     pub(super) started: Instant,
 }
+
+impl CohostArm<'_> {
+    /// Whether this member may serve the rendezvous now ([`may_cohost`]).
+    pub(super) fn may_host(&self, state: &EventLoopState) -> bool {
+        let wait = StartupWait::of(self.started);
+        may_cohost(self.policy, state.overlay.is_meshed(), wait)
+    }
+}
+
 /// Heal-tick co-host: stand up the beacon if this member may serve it
 /// now (`may_cohost`). Claim-if-free in private; in public a non-`Eager`
 /// member probes first (`beacon::ensure`) so it never registers a
@@ -258,17 +269,13 @@ async fn maybe_cohost_inner(
             return;
         }
     }
-    if may_cohost(
-        arm.policy,
-        state.overlay.is_meshed(),
-        StartupWait::of(arm.started),
-    ) {
+    if arm.may_host(state) {
         // A member that keeps finding the rival probes less often; the reclaim window is not held back.
         let would_probe = arm.params.bind_ports.is_empty() && probes_before_claim(arm.policy);
         if would_probe && probe.is_none() && !state.probe_backoff.due(Instant::now()) {
             return;
         }
-        let held = if may_probe_to_claim(state) {
+        let held = if may_probe_to_claim(state, Instant::now()) {
             if arm.params.answers_jsep()
                 && !probes_before_claim(arm.policy)
                 && let Some(slot) = pending_bind
@@ -314,7 +321,7 @@ async fn maybe_cohost_inner(
                 state.arm_reclaim(Instant::now());
                 offer_to_the_new_holder(state, context);
             }
-            beacon::Held::Rival => state.note_holder_outside_mesh(Instant::now()),
+            beacon::Held::Rival => state.note_holder_outside_mesh(None, Instant::now()),
             beacon::Held::NoRung => note_no_rung_free(state, context, arm.params.bind_ports.len()),
             beacon::Held::Idle => {}
         }
@@ -351,7 +358,7 @@ pub(super) fn offer_to_the_new_holder(state: &mut EventLoopState, context: &Hand
     webrtc::rendezvous::offer_rendezvous_off_tick(state, context);
 }
 
-/// A probe found a holder of the rendezvous that is not us ("staying peer"), at `beacon` if the answer named it. A
+/// A probe found a holder of the rendezvous that is not us ("staying peer"), and `answer` can name it and its beacon. A
 /// round or a session with another beacon is over, so the offer is made anew, as at a claim. The first held reading, and
 /// the first one after a free reading, ends only a round that reached nobody: it can have started while nobody held the
 /// rendezvous. The same beacon as before ends no round and no session that waits for its link: they are with that beacon.
@@ -362,9 +369,9 @@ pub(super) fn offer_to_the_new_holder(state: &mut EventLoopState, context: &Hand
 pub(super) fn note_rival_holds(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
-    beacon: Option<beacon::BeaconNumber>,
+    answer: beacon::WhoAnswer,
 ) {
-    match state.holder_reading.note_held(beacon) {
+    match state.holder_reading.note_held(answer.beacon_of_rival()) {
         HolderNews::Changed => {
             state.cancel_rendezvous_round();
             webrtc::rendezvous::detach_session_of_the_old_beacon(state, context);
@@ -376,7 +383,53 @@ pub(super) fn note_rival_holds(
     if !webrtc::rendezvous::holds_session(state, context) {
         webrtc::rendezvous::offer_rendezvous_off_tick(state, context);
     }
-    state.note_holder_outside_mesh(Instant::now());
+    state.note_holder_outside_mesh(answer.rival(), Instant::now());
+}
+
+/// What the answer of a probe before a claim lets this member do, read at `now`. The state keeps the
+/// reading and the wait of the next probe.
+///
+/// One free verdict is not enough to claim: one probe can read "free" while a live holder is slow to
+/// answer (a lost datagram, a holder in the middle of a bind), and claiming on it stands up a second
+/// copy of the id. Two frees in a row cut those odds, and a genuinely dead beacon costs one extra
+/// probe. This reason is read, not measured. The second probe starts at the next reclaim tick while the
+/// reclaim window is open, and else at the next heal tick that may claim.
+///
+/// Both ticks start probes, and every claim on a probe passes here, so the grace of a joiner is asked here:
+/// until it `may_host`, each free reading is a first one. On a private ladder no probe comes before a claim:
+/// the bind of the port takes the rung or finds it taken.
+pub(super) fn gate_of_verdict(
+    state: &mut EventLoopState,
+    answer: beacon::WhoAnswer,
+    now: Instant,
+    spread: Spread,
+    may_host: bool,
+) -> ClaimGate {
+    let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), state, now);
+    state.probe_backoff.note_verdict(found_rival, now, spread);
+    let read_free = state
+        .rendezvous_flags
+        .contains(&RendezvousFlag::ProbeReadFree);
+    let before = if may_host && read_free {
+        Reading::Free
+    } else {
+        Reading::NoneKept
+    };
+    let probe = if found_rival {
+        Probe::FoundRival
+    } else {
+        Probe::ReadFree
+    };
+    let gate = ClaimGate::after(probe, before);
+    if gate.reading_after() == Reading::Free {
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+        state.holder_reading.note_free();
+    } else {
+        state
+            .rendezvous_flags
+            .remove(&RendezvousFlag::ProbeReadFree);
+    }
+    gate
 }
 
 /// Fast event-driven failover: while the post-`NeighborDown` reclaim
@@ -407,12 +460,12 @@ pub(super) async fn maybe_reclaim(
     if state.claims_are_held() || pending_bind.is_some() {
         return;
     }
+    let now = Instant::now();
+    state.note_known_holder(now);
     if arm.policy != CoHostPolicy::Never
-        && state
-            .reclaim_until
-            .is_some_and(|deadline| Instant::now() < deadline)
+        && state.reclaim_until.is_some_and(|deadline| now < deadline)
     {
-        let held = if may_probe_to_claim(state) {
+        let held = if may_probe_to_claim(state, now) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
                 if beacon::releasable(current) {
                     *pending_bind = Some(beacon::spawn_public_bind(
@@ -443,7 +496,7 @@ pub(super) async fn maybe_reclaim(
                 offer_to_the_new_holder(state, context);
                 return;
             }
-            beacon::Held::Rival => state.note_holder_outside_mesh(Instant::now()),
+            beacon::Held::Rival => state.note_holder_outside_mesh(None, Instant::now()),
             beacon::Held::NoRung => note_no_rung_free(state, context, arm.params.bind_ports.len()),
             beacon::Held::Idle => {}
         }
@@ -614,13 +667,17 @@ pub(super) fn cohost_after_a_yield(policy: CoHostPolicy) -> CoHostPolicy {
 /// Whether a member that does not hold the rendezvous may probe it in order to claim it. Not
 /// while it knows a holder: its own shed makes the shared id read free for a moment, and a claim
 /// on that reading stands up the second holder again.
-pub(super) fn may_probe_to_claim(state: &EventLoopState) -> bool {
-    !state.rival_holder_known()
+pub(super) fn may_probe_to_claim(state: &EventLoopState, now: Instant) -> bool {
+    !state.rival_holder_known(now)
 }
 
 /// A probe that was already in flight when a holder became known must not decide a claim.
-pub(super) fn verdict_after_known_holders(found_rival: bool, state: &EventLoopState) -> bool {
-    found_rival || state.rival_holder_known()
+pub(super) fn verdict_after_known_holders(
+    found_rival: bool,
+    state: &EventLoopState,
+    now: Instant,
+) -> bool {
+    found_rival || state.rival_holder_known(now)
 }
 
 /// Arm the probe of the holder after a claim, and end the round of this member that was started
@@ -1045,6 +1102,7 @@ mod tests {
     use crate::protocol::{MeshId, Nickname, meshes};
     use crate::transport::probe::{GraftRequest, GraftTarget, graft_request};
     use crate::transport::{MeshSender, PayloadPath, probe};
+    use crate::util::jitter::Spread;
     use crate::util::{clock, tuning};
     use crate::{beacon, lookup, protocol, testing};
     use iroh::endpoint::Connection;
@@ -1197,6 +1255,11 @@ mod tests {
             }),
             "a member that holds the beacon does not read its own rung"
         );
+    }
+
+    /// The answer of the beacon `number`, which another member serves.
+    fn served_by_another(number: beacon::BeaconNumber) -> beacon::WhoAnswer {
+        beacon::WhoAnswer::Rival(testing::endpoint_id(8), number)
     }
 
     /// Public-mesh rendezvous parameters: the ask of the holder applies to them.
@@ -1699,7 +1762,13 @@ mod tests {
         let own = iroh::SecretKey::generate().public();
         let holder = iroh::SecretKey::generate().public();
         let now = clock::Instant::now();
-        assert!(super::may_probe_to_claim(&state), "no holder known: probe");
+        assert!(
+            super::may_probe_to_claim(&state, now),
+            "no holder known: probe"
+        );
+        state
+            .heard
+            .insert(protocol::AuthorKey::from([9u8; 32]), now);
 
         state.note_rival_beacon_flag(
             own,
@@ -1711,7 +1780,7 @@ mod tests {
             },
             now,
         );
-        assert!(!super::may_probe_to_claim(&state), "a holder is known");
+        assert!(!super::may_probe_to_claim(&state, now), "a holder is known");
 
         state.note_rival_beacon_flag(
             own,
@@ -1723,7 +1792,10 @@ mod tests {
             },
             now,
         );
-        assert!(super::may_probe_to_claim(&state), "it let go: probe again");
+        assert!(
+            super::may_probe_to_claim(&state, now),
+            "it let go: probe again"
+        );
     }
 
     /// A probe that was already out when the holder became known reads the id as free. It must
@@ -1734,8 +1806,12 @@ mod tests {
         let mut state = testing::fresh_state();
         let own = iroh::SecretKey::generate().public();
         let holder = iroh::SecretKey::generate().public();
+        let now = clock::Instant::now();
+        state
+            .heard
+            .insert(protocol::AuthorKey::from([9u8; 32]), now);
         assert!(
-            !super::verdict_after_known_holders(false, &state),
+            !super::verdict_after_known_holders(false, &state, now),
             "a probe that reads free does not claim while a holder is known"
         );
 
@@ -1747,16 +1823,349 @@ mod tests {
                 proven: true,
                 held: true,
             },
-            clock::Instant::now(),
+            now,
         );
 
         assert!(
-            super::verdict_after_known_holders(false, &state),
+            super::verdict_after_known_holders(false, &state, now),
             "free is read as held"
         );
         assert!(
-            super::verdict_after_known_holders(true, &state),
+            super::verdict_after_known_holders(true, &state, now),
             "the verdict after a known holder is still taken"
+        );
+    }
+
+    /// A member that holds nothing, on the ticks of its loop. The test moves the clock. Nobody serves the rendezvous, so
+    /// each ask takes its whole time and reads free.
+    struct FreeAsker {
+        state: state::EventLoopState,
+        grace: Duration,
+        started: clock::Instant,
+        now: clock::Instant,
+        next_heal: clock::Instant,
+        ask_ends: Option<clock::Instant>,
+        /// How long the close of the endpoint of an ask takes.
+        close: Duration,
+        asks: u32,
+    }
+
+    /// The key that signs for the holder of [`FreeAsker`].
+    const HOLDER_KEY: [u8; 32] = [9u8; 32];
+
+    impl FreeAsker {
+        /// A member of a mesh that has let go of the rendezvous. Its next heal tick comes `to_heal` from now.
+        fn new(to_heal: Duration) -> Self {
+            let mut state = testing::fresh_state();
+            state.overlay = Overlay::Meshed;
+            state.rendezvous_release_links = 1;
+            state.linked_endpoints.insert(testing::endpoint_id(1));
+            Self::with_state(state, Duration::ZERO, to_heal)
+        }
+
+        /// A member that starts now and has no link. The start of the loop opens the reclaim window.
+        fn joiner(grace: Duration) -> Self {
+            let mut member =
+                Self::with_state(testing::fresh_state(), grace, tuning::heal_interval());
+            member.state.arm_reclaim(member.now);
+            member
+        }
+
+        fn with_state(state: state::EventLoopState, grace: Duration, to_heal: Duration) -> Self {
+            let now = clock::Instant::now();
+            Self {
+                state,
+                grace,
+                started: now,
+                now,
+                next_heal: now + to_heal,
+                ask_ends: None,
+                close: Duration::from_secs(1),
+                asks: 0,
+            }
+        }
+
+        /// A frame of the holder comes now. It says that the member holds the rendezvous.
+        fn hears_the_holder(&mut self) {
+            let key = protocol::AuthorKey::from(HOLDER_KEY);
+            self.state.heard.insert(key, self.now);
+            self.state.note_rival_beacon_flag(
+                testing::endpoint_id(5),
+                key,
+                testing::endpoint_id(7),
+                RivalFlag {
+                    proven: true,
+                    held: true,
+                },
+                self.now,
+            );
+        }
+
+        /// One step of the loop: the clock moves by one reclaim tick, and the arms that are due run in the order of
+        /// the loop. Gives the gate of an ask that ended.
+        fn step(&mut self) -> Option<super::ClaimGate> {
+            self.now += tuning::RECLAIM_INTERVAL;
+            let wait = StartupWait {
+                since_start: self.now - self.started,
+                grace: self.grace,
+            };
+            let meshed = self.state.overlay.is_meshed();
+            let may_host = super::may_cohost(CoHostPolicy::Deferred, meshed, wait);
+            if self.ask_ends.is_some_and(|ends| self.now >= ends) {
+                self.ask_ends = None;
+                let nobody = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+                let spread = Spread::new(0.0);
+                let gate =
+                    super::gate_of_verdict(&mut self.state, nobody, self.now, spread, may_host);
+                return Some(gate);
+            }
+            self.state.note_known_holder(self.now);
+            let window = self.state.reclaim_until;
+            let mut asks = window.is_some_and(|deadline| self.now < deadline);
+            if self.now >= self.next_heal {
+                self.next_heal += tuning::heal_interval();
+                asks |= may_host && self.state.probe_backoff.due(self.now);
+            }
+            if asks && self.ask_ends.is_none() && super::may_probe_to_claim(&self.state, self.now) {
+                self.asks += 1;
+                self.ask_ends = Some(self.now + tuning::HEAL_PROBE + self.close);
+            }
+            None
+        }
+
+        /// Runs the loop until the member claims, for `bound` at most. Gives the asks that the claim took, and nothing
+        /// when it did not claim in time.
+        fn asks_before_a_claim_within(&mut self, bound: Duration) -> Option<u32> {
+            let (deadline, before) = (self.now + bound, self.asks);
+            while self.now < deadline {
+                if self.step() == Some(super::ClaimGate::Claim) {
+                    return Some(self.asks - before);
+                }
+            }
+            None
+        }
+    }
+
+    /// The longest time from the end of the word of the last holder to the claim: 2 asks that find nobody, and a reclaim
+    /// tick before each.
+    const CLAIM_BOUND: Duration = Duration::from_millis(12_800);
+
+    /// Each phase of the heal tick, in steps of a second.
+    fn heal_phases() -> impl Iterator<Item = Duration> {
+        (0..tuning::heal_interval().as_secs()).map(Duration::from_secs)
+    }
+
+    /// A holder says goodbye. The member claims after 2 asks, whatever the time to its next heal tick.
+    #[test]
+    fn a_member_claims_after_two_asks_when_the_holder_says_goodbye() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.hears_the_holder();
+            member.step();
+
+            member
+                .state
+                .forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+
+            assert_eq!(
+                member.asks_before_a_claim_within(CLAIM_BOUND),
+                Some(2),
+                "the claim after a goodbye waits for more than 2 asks, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// The close of the endpoint of an ask takes its longest time, [`tuning::RENDEZVOUS_CLOSE`]. The window of a goodbye is
+    /// still open for the second ask.
+    #[test]
+    fn a_slow_first_ask_does_not_outlive_the_window_of_a_goodbye() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let slowest =
+            (tuning::HEAL_PROBE + tuning::RENDEZVOUS_CLOSE + tuning::RECLAIM_INTERVAL) * 2;
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.close = tuning::RENDEZVOUS_CLOSE;
+            member.hears_the_holder();
+            member.step();
+
+            member
+                .state
+                .forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+
+            assert_eq!(
+                member.asks_before_a_claim_within(slowest + tuning::RECLAIM_INTERVAL),
+                Some(2),
+                "the second ask after a slow first one waits, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// The link to the rendezvous ends just after the goodbye of its holder, and opens its own window. The window of the
+    /// goodbye stays open for the second ask.
+    #[test]
+    fn a_lost_link_does_not_end_the_window_of_a_goodbye() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.hears_the_holder();
+            member.step();
+            member
+                .state
+                .forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+            member.step();
+
+            assert_eq!(
+                member.asks, 1,
+                "the first ask starts at the tick after the goodbye"
+            );
+
+            member.state.arm_reclaim(member.now);
+
+            let claims = member.asks_before_a_claim_within(CLAIM_BOUND).is_some();
+            assert_eq!(
+                (claims, member.asks),
+                (true, 2),
+                "the link that ended after the goodbye closes the window early, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// A joiner that knew no holder reads the rendezvous as free. A holder can be slow to answer, and nothing says that one
+    /// ended, so the second ask waits for the heal tick.
+    #[test]
+    fn a_free_reading_with_no_holder_before_it_waits_for_the_heal_tick() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::joiner(tuning::BEACON_COHOST_GRACE);
+        while member.now + tuning::RECLAIM_INTERVAL < member.next_heal {
+            member.step();
+        }
+        assert_eq!(member.asks, 1, "the second ask came before the heal tick");
+
+        assert_eq!(
+            member.asks_before_a_claim_within(CLAIM_BOUND),
+            Some(1),
+            "the ask of the next heal tick is not the last one before the claim"
+        );
+    }
+
+    /// A joiner with no link claims only after its grace, whichever tick starts its asks: here the reclaim window stays
+    /// open for the whole grace.
+    #[test]
+    fn a_joiner_with_no_link_does_not_claim_in_its_grace() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let grace = Duration::from_mins(1);
+        let mut member = FreeAsker::joiner(grace);
+        while member.now + tuning::RECLAIM_INTERVAL < member.started + grace {
+            member.state.arm_reclaim(member.now);
+            assert_ne!(
+                member.step(),
+                Some(super::ClaimGate::Claim),
+                "a joiner claims in its grace, after {} asks",
+                member.asks
+            );
+        }
+        assert!(member.asks > 1, "the open window started no second ask");
+
+        assert!(
+            member.asks_before_a_claim_within(CLAIM_BOUND).is_some(),
+            "a joiner does not claim after its grace"
+        );
+    }
+
+    /// A holder says nothing any more. The member claims after 2 asks from the end of its word, whatever the time to its
+    /// next heal tick.
+    #[test]
+    fn a_member_claims_after_two_asks_when_the_word_of_the_holder_ends() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.hears_the_holder();
+
+            assert_eq!(
+                member.asks_before_a_claim_within(Duration::from_secs(45) + CLAIM_BOUND),
+                Some(2),
+                "the claim after the last frame waits for more than 2 asks, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// The word of a holder counts from one of its frames to the next, and while we have a link to it.
+    #[test]
+    fn a_member_asks_nothing_while_the_word_of_a_holder_counts() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::new(Duration::ZERO);
+        for _beat in 0..20 {
+            member.hears_the_holder();
+            let next_frame = member.now + tuning::ALIVE_INTERVAL;
+            while member.now < next_frame {
+                member.step();
+            }
+        }
+        assert_eq!(
+            member.asks, 0,
+            "a holder that sends its frames is asked for"
+        );
+
+        let holder = testing::endpoint_id(7);
+        member.state.linked_endpoints.insert(holder);
+        assert_eq!(
+            member.asks_before_a_claim_within(Duration::from_mins(5)),
+            None,
+            "a holder that we have a link to lost its word"
+        );
+        member.state.linked_endpoints.remove(&holder);
+        assert_eq!(
+            member.asks_before_a_claim_within(CLAIM_BOUND),
+            Some(2),
+            "the word of a holder with no link and no frame still counts"
+        );
+    }
+
+    /// A free reading from before a holder was known is not the first of the 2 that a claim needs after it.
+    #[test]
+    fn a_free_reading_from_before_a_holder_does_not_count_after_it() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::new(Duration::ZERO);
+        while member.step().is_none() {}
+        assert_eq!(member.asks, 1, "the first ask read the rendezvous as free");
+        member.hears_the_holder();
+        member.step();
+
+        member
+            .state
+            .forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+
+        assert_eq!(
+            member.asks_before_a_claim_within(CLAIM_BOUND),
+            Some(2),
+            "an old free reading counts for the claim after the holder"
+        );
+    }
+
+    /// An ask that names a member of our mesh owes no return to it, also when its word does not count any more. An ask that
+    /// names a stranger, or nobody, owes one.
+    #[test]
+    fn an_answer_that_names_a_member_of_our_mesh_owes_no_return() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let owes_after = |named: Option<iroh::EndpointId>| {
+            let mut member = FreeAsker::new(Duration::ZERO);
+            member.hears_the_holder();
+            let later = member.now + Duration::from_mins(1);
+            member.state.note_holder_outside_mesh(named, later);
+            member.state.rendezvous_comeback_until.is_some()
+        };
+        assert!(
+            !owes_after(Some(testing::endpoint_id(7))),
+            "a holder of our mesh is owed a return"
+        );
+        assert!(
+            owes_after(Some(testing::endpoint_id(8))),
+            "a holder outside our mesh is owed nothing"
+        );
+        assert!(
+            owes_after(None),
+            "a holder with no name is owed nothing while no word counts"
         );
     }
 
@@ -2023,10 +2432,9 @@ mod tests {
             let (state, holds_nothing) = Box::pin(heal_tick_beside_a_foreign_holder(|state| {
                 state.rendezvous_release_links = 1;
                 state.linked_endpoints.insert(testing::endpoint_id(1));
-                state.rival_holders.insert(
-                    protocol::AuthorKey::from([9u8; 32]),
-                    testing::endpoint_id(2),
-                );
+                let holder = protocol::AuthorKey::from([9u8; 32]);
+                state.heard.insert(holder, clock::Instant::now());
+                state.rival_holders.insert(holder, testing::endpoint_id(2));
             }))
             .await;
 
@@ -2909,7 +3317,8 @@ mod tests {
                 "one admission slot is in flight after the held verdict"
             );
 
-            super::note_rival_holds(&mut state, &context, None);
+            let unnamed = beacon::WhoAnswer::Reached(beacon::Cause::NoFrame);
+            super::note_rival_holds(&mut state, &context, unnamed);
 
             let round_running = state.webrtc_admission.in_flight() != 0;
             endpoint.close().await;
@@ -2981,7 +3390,7 @@ mod tests {
         let mut state = fresh_state();
         state.rendezvous_id = Some(rendezvous_id);
         if let ReadBefore::Beacon(old) | ReadBefore::BeaconThenFree(old) = before {
-            super::note_rival_holds(&mut state, &context, Some(old));
+            super::note_rival_holds(&mut state, &context, served_by_another(old));
         }
 
         let hub = lookup::build_webrtc_handle(endpoint.id());
@@ -2995,7 +3404,7 @@ mod tests {
         if matches!(before, ReadBefore::BeaconThenFree(_)) {
             state.holder_reading.note_free();
         }
-        super::note_rival_holds(&mut state, &context, Some(now));
+        super::note_rival_holds(&mut state, &context, served_by_another(now));
 
         let survives = state.webrtc_admission.in_flight() != 0;
         drop(round);
@@ -3164,7 +3573,11 @@ mod tests {
         state.address_book.add_endpoint_info(
             iroh::EndpointAddr::new(rendezvous_id).with_relay_url(relay.clone()),
         );
-        super::note_rival_holds(&mut state, &context, Some(beacon::BeaconNumber(1)));
+        super::note_rival_holds(
+            &mut state,
+            &context,
+            served_by_another(beacon::BeaconNumber(1)),
+        );
         match before {
             FirstBeacon::Silent => offered.recv().await.expect("the first beacon is offered"),
             FirstBeacon::Closed => {
@@ -3182,7 +3595,11 @@ mod tests {
         let second_router = Router::builder(second.clone())
             .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
             .spawn();
-        super::note_rival_holds(&mut state, &context, Some(beacon::BeaconNumber(2)));
+        super::note_rival_holds(
+            &mut state,
+            &context,
+            served_by_another(beacon::BeaconNumber(2)),
+        );
         let joined = time::timeout(Duration::from_secs(5), async {
             while !second_hub.has_session(&endpoint.id()) {
                 time::sleep(Duration::from_millis(10)).await;
@@ -3264,7 +3681,7 @@ mod tests {
         state
             .rendezvous_flags
             .insert(state::RendezvousFlag::OfferFallback);
-        let same = Some(beacon::BeaconNumber(1));
+        let same = served_by_another(beacon::BeaconNumber(1));
         super::note_rival_holds(&mut state, &context, same);
         let attached = time::timeout(Duration::from_secs(5), async {
             while !has_session() {

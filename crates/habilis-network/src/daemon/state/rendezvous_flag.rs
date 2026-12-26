@@ -42,6 +42,9 @@ pub(crate) enum RendezvousFlag {
     /// must fall in one arbitration, so every reopen or settle of the
     /// rendezvous identity clears it (`forget_rendezvous_verdict`).
     ProbeReadFree,
+    /// Whether the last reclaim tick knew a holder of the rendezvous. The tick that knows none any
+    /// more opens the reclaim window (`EventLoopState::note_known_holder`).
+    HolderKnown,
     /// Whether grafting the rendezvous must wait for an attached `WebRTC`
     /// session — true for a webrtc-shaped node on a lookup-only mesh; see
     /// `transport::webrtc::rendezvous::rendezvous_graftable`.

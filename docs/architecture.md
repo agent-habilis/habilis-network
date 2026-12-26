@@ -403,6 +403,14 @@ Two answers of `Ours` in a row end a contest.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
 
+**A member that holds nothing asks only while it knows no holder.**
+A holder says in its `PeerInfo` that it holds the rendezvous.
+Its word counts while the member has a link to it, and for 45 s after its last frame (`HOLDER_WORD`).
+When the word of the last known holder ends, the member asks at once who serves the rendezvous.
+It claims after 2 free answers in a row, and the second ask starts at the next reclaim tick.
+A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
+An answer that names a member of the mesh owes no return to the rendezvous.
+
 **A holder also looks at the later relays of the relay list.**
 A relay that is full keeps its clients and refuses new ones.
 Its clients stay on it, and the beacon too.

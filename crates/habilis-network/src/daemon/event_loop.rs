@@ -65,13 +65,13 @@ use n0_future::time::Instant as TokioInstant;
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
-use super::claim_gate::{ClaimGate, Probe, Reading};
+use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    apply_later_rung_answer, arm_holder_probe, claims_at_startup, maybe_cohost_with_bind,
-    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
-    reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
-    start_later_rung_probe_if_due, verdict_after_known_holders,
+    apply_later_rung_answer, arm_holder_probe, claims_at_startup, gate_of_verdict,
+    maybe_cohost_with_bind, maybe_reclaim, note_rival_holds, offer_to_the_new_holder,
+    probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
+    start_holder_probe_if_due, start_later_rung_probe_if_due,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -1938,84 +1938,57 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// was meant to leave untouched.
     async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
         self.state.idle.ext.probe_verdict += 1;
-        let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), &self.state);
         let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-        self.state
-            .probe_backoff
-            .note_verdict(found_rival, Instant::now(), spread);
-        // One free verdict is not enough to claim: one probe can read
-        // "free" while a live holder is slow to answer (a lost datagram, a
-        // holder in the middle of a bind), and claiming on it stands up a
-        // second copy of the id. Two frees in a row (the next reclaim tick
-        // re-probes) cut those odds; a genuinely dead beacon costs one
-        // extra probe round. This reason is read, not measured.
-        let before = if self
-            .state
-            .rendezvous_flags
-            .contains(&RendezvousFlag::ProbeReadFree)
-        {
-            Reading::Free
-        } else {
-            Reading::NoneKept
+        let arm = CohostArm {
+            policy: self.cohost,
+            params: &self.rendezvous_params,
+            started: self.started,
         };
-        let probe = if found_rival {
-            Probe::FoundRival
-        } else {
-            Probe::ReadFree
-        };
-        let gate = ClaimGate::after(probe, before);
-        if gate.reading_after() == Reading::Free {
-            self.state
-                .rendezvous_flags
-                .insert(RendezvousFlag::ProbeReadFree);
-            self.state.holder_reading.note_free();
-        } else {
-            self.state
-                .rendezvous_flags
-                .remove(&RendezvousFlag::ProbeReadFree);
-            if gate == ClaimGate::StayPeer {
+        let may_host = arm.may_host(&self.state);
+        let gate = gate_of_verdict(&mut self.state, answer, Instant::now(), spread, may_host);
+        match gate {
+            ClaimGate::WaitForSecondReading => return,
+            ClaimGate::StayPeer => {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(
                     &mut self.state,
                     &self.parts.handler_ctx(&self.sender),
-                    answer.beacon_of_rival(),
+                    answer,
                 );
                 return;
             }
-            beacon::log_claim_on_free(self.parts.endpoint.id());
-            if self.rendezvous_params.answers_jsep() {
-                if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
-                    beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
-                    return;
+            ClaimGate::Claim => {}
+        }
+        beacon::log_claim_on_free(self.parts.endpoint.id());
+        if self.rendezvous_params.answers_jsep() {
+            if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
+                beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
+                return;
+            }
+            self.pending_bind = Some(beacon::spawn_public_bind(
+                &self.rendezvous_params,
+                self.parts.endpoint.id(),
+                beacon::BindKind::Claim,
+            ));
+        } else {
+            let claim = beacon::claim_after_probe(
+                &self.rendezvous_params,
+                self.parts.endpoint,
+                &self.state.address_book,
+                &mut self.rendezvous,
+                &mut self.state.rungs,
+            )
+            .await;
+            match claim {
+                Ok(()) => {
+                    // Two joiners that start together both read free twice and claim in the same
+                    // instant; the first ask of who serves the rendezvous merges that split.
+                    arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
+                    // The new rendezvous never dials us; the reclaim tick re-grafts it.
+                    self.state.arm_reclaim(Instant::now());
+                    offer_to_the_new_holder(&mut self.state, &self.parts.handler_ctx(&self.sender));
                 }
-                self.pending_bind = Some(beacon::spawn_public_bind(
-                    &self.rendezvous_params,
-                    self.parts.endpoint.id(),
-                    beacon::BindKind::Claim,
-                ));
-            } else {
-                let claim = beacon::claim_after_probe(
-                    &self.rendezvous_params,
-                    self.parts.endpoint,
-                    &self.state.address_book,
-                    &mut self.rendezvous,
-                    &mut self.state.rungs,
-                )
-                .await;
-                match claim {
-                    Ok(()) => {
-                        // Two joiners that start together both read free twice and claim in the same
-                        // instant; the first ask of who serves the rendezvous merges that split.
-                        arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
-                        // The new rendezvous never dials us; the reclaim tick re-grafts it.
-                        self.state.arm_reclaim(Instant::now());
-                        offer_to_the_new_holder(
-                            &mut self.state,
-                            &self.parts.handler_ctx(&self.sender),
-                        );
-                    }
-                    Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
-                }
+                Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
             }
         }
     }

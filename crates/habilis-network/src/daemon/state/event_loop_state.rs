@@ -65,8 +65,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    HOLDER_END_WINDOW, HOLDER_WORD, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP,
+    QUIET_CAP, REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN,
+    SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -834,8 +835,8 @@ pub struct EventLoopState {
     pub(crate) beacon_notes: BTreeSet<BeaconNote>,
     /// The members that said in their `PeerInfo` that they hold the rendezvous, by the signing
     /// key and the endpoint that key proved. A `PeerInfo` of the same signer without the flag,
-    /// or the roster removal of the member, takes it out again. While it is not empty and we do
-    /// not hold the rendezvous, we do not probe to claim it.
+    /// or the roster removal of the member, takes it out again. While the word of one of them counts
+    /// ([`Self::rival_holder_known`]) and we do not hold the rendezvous, we do not probe to claim it.
     pub(crate) rival_holders: HashMap<AuthorKey, EndpointId>,
     /// How many links to other members make this node release the rendezvous.
     /// A field, not a constant, so a test can set it.
@@ -2497,9 +2498,30 @@ impl EventLoopState {
         self.next_holder_probe = Some(now);
     }
 
-    /// Whether some member is known to hold the rendezvous.
-    pub(crate) fn rival_holder_known(&self) -> bool {
-        !self.rival_holders.is_empty()
+    /// Whether some member is known to hold the rendezvous: it said so, and its word counts.
+    pub(crate) fn rival_holder_known(&self, now: Instant) -> bool {
+        let mut holders = self.rival_holders.iter();
+        holders.any(|(key, holder)| self.word_counts(key, *holder, now))
+    }
+
+    /// Whether the word of the member `key` at `holder`, that it holds the rendezvous, counts at `now`: while we have a
+    /// link to it, and for [`HOLDER_WORD`] after its last frame. Its next frame makes the word count again.
+    fn word_counts(&self, key: &AuthorKey, holder: EndpointId, now: Instant) -> bool {
+        let lately = |at: &Instant| now.saturating_duration_since(*at) < HOLDER_WORD;
+        self.linked_endpoints.contains(&holder) || self.heard.real(key).is_some_and(lately)
+    }
+
+    /// Remember whether a holder is known at `now`, for the next reclaim tick. When the word of the
+    /// last one ended since the tick before, by a goodbye, by a `PeerInfo` without the flag or by its
+    /// age, a new arbitration starts: no reading from before it counts, and the reclaim window opens
+    /// for the 2 asks of a claim.
+    pub(crate) fn note_known_holder(&mut self, now: Instant) {
+        if self.rival_holder_known(now) {
+            self.rendezvous_flags.insert(RendezvousFlag::HolderKnown);
+        } else if self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown) {
+            self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+            self.open_reclaim_until(now + HOLDER_END_WINDOW);
+        }
     }
 
     /// Whether `endpoint` is in our mesh, as a neighbor or as a member that says that it holds the
@@ -2512,10 +2534,14 @@ impl EventLoopState {
                 .any(|holder| *holder == endpoint)
     }
 
-    /// Open the fast `beacon::ensure` burst; the only writer of
-    /// [`Self::reclaim_until`].
+    /// Open the fast `beacon::ensure` burst.
     pub(crate) fn arm_reclaim(&mut self, now: Instant) {
-        self.reclaim_until = Some(now + RECLAIM_WINDOW);
+        self.open_reclaim_until(now + RECLAIM_WINDOW);
+    }
+
+    /// Keep the reclaim window open until `end` at least; the only writer of [`Self::reclaim_until`].
+    fn open_reclaim_until(&mut self, end: Instant) {
+        self.reclaim_until = self.reclaim_until.max(Some(end));
         self.probe_backoff.reset();
     }
 
@@ -2555,19 +2581,23 @@ impl EventLoopState {
     }
 
     /// A live holder of the rendezvous was read, and it is not us: a ladder walk answered "ours",
-    /// or a probe found a beacon. If no member of our mesh is known to host it, the holder is
-    /// outside our mesh, and a node that let go of the rendezvous on purpose would never learn of
-    /// it: it owes a return, which the heal tick pays with a join. Nothing is owed while we host
+    /// or a probe found a beacon, of the member `named` if the answer said whose it is. If no
+    /// member of our mesh is known to host it, the holder is outside our mesh, and a node that
+    /// let go of the rendezvous on purpose would never learn of it: it owes a return, which the heal tick pays with a join. Nothing is owed while we host
     /// it, while we still hold the link, while we want the rendezvous anyway (so a joiner under
     /// the release count gets no longer visit), or while a holder of our own mesh is known: that
-    /// is the healthy case, and every released member reads it on every heal tick.
+    /// is the healthy case. An answer that names a member of our mesh owes nothing either, also one
+    /// whose word does not count any more: that holder is not outside our mesh. The answer records
+    /// no holder.
     ///
     /// Owing makes [`Self::rendezvous_wanted`] true, so the next read owes nothing more: the debt
     /// is paid by the link, or it runs out after its window and the next read owes it once again.
-    pub(crate) fn note_holder_outside_mesh(&mut self, now: Instant) {
-        if self.rendezvous_flags.contains(&RendezvousFlag::Linked)
+    pub(crate) fn note_holder_outside_mesh(&mut self, named: Option<EndpointId>, now: Instant) {
+        let names_a_member = named.is_some_and(|holder| self.holder_is_in_mesh(holder));
+        if names_a_member
+            || self.rendezvous_flags.contains(&RendezvousFlag::Linked)
             || self.rendezvous_wanted()
-            || self.rival_holder_known()
+            || self.rival_holder_known(now)
         {
             return;
         }

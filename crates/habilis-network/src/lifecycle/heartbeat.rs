@@ -1651,7 +1651,7 @@ mod tests {
 
     /// A holder that crashed or was killed never sends a `PeerInfo` without the flag. The sweep
     /// keeps its binding (a quiet peer returns), and must drop its claim to hold the rendezvous:
-    /// a flag that stays known shuts every debt to a new holder for as long as it lives.
+    /// an answer that names a member of the table owes no return to it.
     #[test]
     fn the_flag_of_an_evicted_holder_is_forgotten() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -1664,7 +1664,7 @@ mod tests {
         );
         state.rival_holders.insert(test_key("lost-heron"), holder);
         assert!(
-            state.rival_holder_known(),
+            state.holder_is_in_mesh(holder),
             "the evicted holder's flag is known before the sweep"
         );
         let expired_at = Instant::now()
@@ -1684,7 +1684,10 @@ mod tests {
             state.peer_endpoints.contains_key("lost-heron"),
             "its binding stays, a quiet peer returns"
         );
-        assert!(!state.rival_holder_known(), "its claim to hold is void");
+        assert!(
+            !state.holder_is_in_mesh(holder),
+            "its claim to hold is void"
+        );
     }
 
     #[test]

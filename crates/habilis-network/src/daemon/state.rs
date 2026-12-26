@@ -899,11 +899,12 @@ mod tests {
         let (low, high) = lower_and_higher();
         let now = Instant::now();
         let mut state = holder_with_a_far_ask(now + Duration::from_hours(1));
+        state.heard.insert(AuthorKey::from([9u8; 32]), now);
 
         state.note_rival_beacon_flag(high, AuthorKey::from([9u8; 32]), low, held_flag(), now);
 
         assert_eq!(state.next_holder_probe, Some(now), "the ask is due now");
-        assert!(state.rival_holder_known(), "the flag is remembered");
+        assert!(state.rival_holder_known(now), "the flag is remembered");
     }
 
     /// The winner keeps its beacon and its ask: the holder with the higher id reads us in its own
@@ -915,11 +916,12 @@ mod tests {
         let now = Instant::now();
         let far = now + Duration::from_hours(1);
         let mut state = holder_with_a_far_ask(far);
+        state.heard.insert(AuthorKey::from([9u8; 32]), now);
 
         state.note_rival_beacon_flag(low, AuthorKey::from([9u8; 32]), high, held_flag(), now);
 
         assert_eq!(state.next_holder_probe, Some(far), "the ask stays");
-        assert!(state.rival_holder_known(), "the flag is remembered");
+        assert!(state.rival_holder_known(now), "the flag is remembered");
     }
 
     /// A flag read while we hold nothing is remembered, and moves no ask: there is none.
@@ -927,18 +929,14 @@ mod tests {
     fn a_flag_read_while_we_do_not_hold_is_remembered_and_moves_no_ask() {
         let _guard = ::habilis_network_test_tracing::init();
         let (low, high) = lower_and_higher();
+        let now = Instant::now();
         let mut state = fresh_state();
+        state.heard.insert(AuthorKey::from([9u8; 32]), now);
 
-        state.note_rival_beacon_flag(
-            high,
-            AuthorKey::from([9u8; 32]),
-            low,
-            held_flag(),
-            Instant::now(),
-        );
+        state.note_rival_beacon_flag(high, AuthorKey::from([9u8; 32]), low, held_flag(), now);
 
         assert_eq!(state.next_holder_probe, None, "no ask is armed");
-        assert!(state.rival_holder_known(), "the flag is remembered");
+        assert!(state.rival_holder_known(now), "the flag is remembered");
     }
 
     /// A flag that is not proven, that does not say held, or that our own endpoint sent, moves
@@ -951,6 +949,7 @@ mod tests {
         let far = now + Duration::from_hours(1);
         let mut state = holder_with_a_far_ask(far);
         let signer = AuthorKey::from([9u8; 32]);
+        state.heard.insert(signer, now);
 
         let unproven = RivalFlag {
             proven: false,
@@ -959,17 +958,17 @@ mod tests {
         state.note_rival_beacon_flag(high, signer, low, unproven, now);
         state.note_rival_beacon_flag(high, signer, high, held_flag(), now);
         assert_eq!(state.next_holder_probe, Some(far), "nothing moved the ask");
-        assert!(!state.rival_holder_known(), "no holder is known");
+        assert!(!state.rival_holder_known(now), "no holder is known");
 
         state.note_rival_beacon_flag(high, signer, low, held_flag(), now);
-        assert!(state.rival_holder_known(), "a proven holder is known");
+        assert!(state.rival_holder_known(now), "a proven holder is known");
         let released = RivalFlag {
             proven: true,
             held: false,
         };
         state.note_rival_beacon_flag(high, signer, low, released, now);
         assert!(
-            !state.rival_holder_known(),
+            !state.rival_holder_known(now),
             "a flag that says not held forgets it"
         );
     }
@@ -1072,7 +1071,7 @@ mod tests {
         state.linked_endpoints.insert(endpoint_id(1));
         assert!(!state.rendezvous_wanted(), "enough links: it let go");
 
-        state.note_holder_outside_mesh(Instant::now());
+        state.note_holder_outside_mesh(Some(endpoint_id(2)), Instant::now());
 
         assert!(state.rendezvous_wanted(), "a return is owed");
         assert!(state.reclaim_until.is_some(), "the reclaim ticker pays it");
@@ -1088,6 +1087,8 @@ mod tests {
         let mut state = fresh_state();
         state.rendezvous_release_links = 1;
         state.linked_endpoints.insert(endpoint_id(1));
+        let now = Instant::now();
+        state.heard.insert(AuthorKey::from([9u8; 32]), now);
         state.note_rival_beacon_flag(
             high,
             AuthorKey::from([9u8; 32]),
@@ -1096,14 +1097,14 @@ mod tests {
                 proven: true,
                 held: true,
             },
-            Instant::now(),
+            now,
         );
         assert!(
-            state.rival_holder_known(),
+            state.rival_holder_known(now),
             "a holder of our own mesh still records a rival flag"
         );
 
-        state.note_holder_outside_mesh(Instant::now());
+        state.note_holder_outside_mesh(None, now);
 
         assert!(
             state.rendezvous_comeback_until.is_none(),
@@ -1125,7 +1126,7 @@ mod tests {
         linked.rendezvous_release_links = 1;
         linked.linked_endpoints.insert(endpoint_id(1));
         linked.rendezvous_flags.insert(RendezvousFlag::Linked);
-        linked.note_holder_outside_mesh(Instant::now());
+        linked.note_holder_outside_mesh(None, Instant::now());
         assert!(
             linked.rendezvous_comeback_until.is_none(),
             "it holds the link"
@@ -1136,11 +1137,11 @@ mod tests {
         host.linked_endpoints.insert(endpoint_id(1));
         host.rendezvous_flags
             .insert(RendezvousFlag::HostsRendezvous);
-        host.note_holder_outside_mesh(Instant::now());
+        host.note_holder_outside_mesh(None, Instant::now());
         assert!(host.rendezvous_comeback_until.is_none(), "it hosts it");
 
         let mut joiner = fresh_state();
-        joiner.note_holder_outside_mesh(Instant::now());
+        joiner.note_holder_outside_mesh(None, Instant::now());
         assert!(
             joiner.rendezvous_comeback_until.is_none(),
             "it wants it anyway"
@@ -1157,11 +1158,11 @@ mod tests {
         state.rendezvous_release_links = 1;
         state.linked_endpoints.insert(endpoint_id(1));
         let first = Instant::now();
-        state.note_holder_outside_mesh(first);
+        state.note_holder_outside_mesh(None, first);
         let due = state.rendezvous_comeback_until;
         assert!(due.is_some(), "the first read opens a comeback window");
 
-        state.note_holder_outside_mesh(first + Duration::from_secs(5));
+        state.note_holder_outside_mesh(None, first + Duration::from_secs(5));
 
         assert_eq!(
             state.rendezvous_comeback_until, due,
@@ -1174,7 +1175,10 @@ mod tests {
     fn the_flag_of_a_forgotten_member_is_dropped() {
         let _guard = ::habilis_network_test_tracing::init();
         let (low, high) = lower_and_higher();
+        let now = Instant::now();
         let mut state = fresh_state();
+        state.heard.insert(AuthorKey::from([1u8; 32]), now);
+        state.heard.insert(AuthorKey::from([2u8; 32]), now);
         state.note_rival_beacon_flag(
             high,
             AuthorKey::from([1u8; 32]),
@@ -1198,10 +1202,10 @@ mod tests {
 
         state.forget_rival_holder(low);
 
-        assert!(state.rival_holder_known(), "the other holder stays");
+        assert!(state.rival_holder_known(now), "the other holder stays");
         state.forget_rival_holder(endpoint_id(7));
         assert!(
-            !state.rival_holder_known(),
+            !state.rival_holder_known(now),
             "a forgotten member takes its rival flag with it"
         );
     }
@@ -1213,7 +1217,9 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (low, high) = lower_and_higher();
         let signer = AuthorKey::from([9u8; 32]);
+        let now = Instant::now();
         let mut state = fresh_state();
+        state.heard.insert(signer, now);
         state.note_rival_beacon_flag(
             high,
             signer,
@@ -1225,7 +1231,7 @@ mod tests {
             Instant::now(),
         );
         assert!(
-            state.rival_holder_known(),
+            state.rival_holder_known(now),
             "a holder counts until it drops the flag or leaves"
         );
 
@@ -1239,7 +1245,7 @@ mod tests {
             },
             Instant::now(),
         );
-        assert!(!state.rival_holder_known(), "no flag takes it out");
+        assert!(!state.rival_holder_known(now), "no flag takes it out");
 
         state.note_rival_beacon_flag(
             high,
@@ -1254,7 +1260,7 @@ mod tests {
         state.bind_peer_endpoint(test_key("bob"), nick("bob"), iroh::EndpointAddr::new(low));
         state.forget_peer_endpoint("bob");
         assert!(
-            !state.rival_holder_known(),
+            !state.rival_holder_known(now),
             "the roster removal takes it out"
         );
     }

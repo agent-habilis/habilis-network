@@ -154,6 +154,14 @@ impl<Peer: Copy> WhoAnswer<Peer> {
         }
     }
 
+    /// The member that serves the beacon that answered, if it is another one.
+    pub(crate) fn rival(self) -> Option<Peer> {
+        match self {
+            Self::Rival(member, _) => Some(member),
+            Self::Ours | Self::Reached(_) | Self::Unknown(_) => None,
+        }
+    }
+
     /// The word of the answer in the log line of the holder probe. A parser reads this word, not the
     /// `Debug` text; the words are pinned by a test.
     pub(crate) fn kind(self) -> &'static str {

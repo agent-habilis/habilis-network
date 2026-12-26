@@ -211,8 +211,8 @@ pub fn sweep_interval() -> Duration {
 
 /// Grace before an **unmeshed joiner** co-hosts the rendezvous anyway
 /// (empty mesh ⇒ become the beacon for the next joiner). Rationale:
-/// `EventLoopConfig::cohost`. Non-blocking — only consulted
-/// on heal ticks, never delays `ready`; a joiner that meshes co-hosts
+/// `EventLoopConfig::cohost`. Non-blocking — consulted on heal ticks and
+/// at the claim that follows a probe, never delays `ready`; a joiner that meshes co-hosts
 /// the moment it has a neighbor, well before this. Hidden flag
 /// `--beacon-cohost-grace-secs`.
 pub const BEACON_COHOST_GRACE: Duration = Duration::from_secs(10);
@@ -774,8 +774,9 @@ pub const HEAL_HARD_PROBE: Duration = Duration::from_secs(20);
 ///
 /// Cost: when the host of the rendezvous dies, the first probe after the death comes sooner
 /// than this wait. The members that hold a link to the rendezvous do not wait: the
-/// reclaim window opens at the `NeighborDown` and is not held back. The members that hold
-/// none probe on their own phases. With N such members at the longest wait, the first probe
+/// reclaim window opens at the `NeighborDown` and is not held back. Nor does a member that knew
+/// the host by its word: the window opens when that word ends ([`HOLDER_WORD`]). The members with
+/// neither probe on their own phases. With N such members at the longest wait, the first probe
 /// comes after about 120 / N s on average: 40 s at N = 4, 5 s at N = 24. The worst case, with
 /// all phases aligned, is the full 120 s; a new joiner then waits that long, plus the two
 /// free readings and the claim, as it does today. The jitter on the wait keeps the phases apart.
@@ -830,6 +831,37 @@ pub const STARVATION_THRESHOLD: Duration = ALIVE_TIMEOUT.saturating_mul(2);
 pub fn starvation_threshold() -> Duration {
     current().starvation_threshold
 }
+
+/// How long the word of a member that it holds the rendezvous counts after its last frame, while no link to it is up.
+/// A live member sends a frame each [`ALIVE_INTERVAL`] at least, so its word ends only when a frame did not come and
+/// half an interval more passed.
+///
+/// When the last word ends, a member that holds nothing asks at once who serves the rendezvous, and claims it after 2
+/// free readings in a row. An ask that finds nobody takes [`HEAL_PROBE`] and 1 s for the close of its endpoint, and each
+/// ask starts at the next reclaim tick ([`HOLDER_END_WINDOW`]), so the claim comes at most 2 x (5 + 1 + 0.4) = 12.8 s
+/// after the end of the last word:
+/// - 13.3 s after a holder starts to leave (0.5 s for its goodbye);
+/// - 57.8 s after the last frame of a holder that says nothing any more.
+pub const HOLDER_WORD: Duration = Duration::from_secs(45);
+
+const _: () = assert!(
+    HOLDER_WORD.as_millis() > ALIVE_INTERVAL.as_millis()
+        && HOLDER_WORD.as_millis() < ALIVE_TIMEOUT.as_millis(),
+    "the word of a holder outlives the wait for its next frame, and ends before the member is evicted"
+);
+
+/// How long the reclaim window stays open after the word of the last known holder ended: until the second of the 2 asks
+/// that a claim needs has started. The first one takes [`HEAL_PROBE`] and the close of its endpoint, [`RENDEZVOUS_CLOSE`]
+/// at most, and a reclaim tick starts each of them.
+pub const HOLDER_END_WINDOW: Duration = HEAL_PROBE
+    .saturating_add(RENDEZVOUS_CLOSE)
+    .saturating_add(RECLAIM_INTERVAL.saturating_mul(2));
+
+const _: () = assert!(
+    HOLDER_END_WINDOW.as_millis()
+        > HEAL_PROBE.as_millis() + RENDEZVOUS_CLOSE.as_millis() + RECLAIM_INTERVAL.as_millis(),
+    "a reclaim tick falls in the window after the longest first ask"
+);
 
 /// How long the event-driven failover burst keeps retrying
 /// `beacon::ensure` after a beacon-loss `NeighborDown`. Must
