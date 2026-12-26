@@ -1413,6 +1413,41 @@ mod tests {
             .await
         }
 
+        /// The end of a bind off the loop, given as the loop gives it.
+        async fn finish_bind(
+            &mut self,
+            params: &beacon::RendezvousParams,
+            outcome: beacon::BindOutcome,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            let arm = super::CohostArm {
+                policy: CoHostPolicy::Eager,
+                params,
+                started: clock::Instant::now(),
+            };
+            let mut closes = Vec::new();
+            super::apply_bind_outcome(
+                &mut self.state,
+                &context,
+                &arm,
+                &mut self.rendezvous,
+                &mut closes,
+                outcome,
+            );
+            super::wait_for_prober_closes(closes).await;
+        }
+
         fn sockets(&self) -> Vec<net::SocketAddr> {
             self.rendezvous
                 .as_ref()
@@ -1550,6 +1585,62 @@ mod tests {
             );
             let held = holder.rendezvous.take().expect("the beacon");
             held.shed_and_wait().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// **A rebind that the loop finishes keeps the doors of the beacon, and opens no second set.**
+    #[test]
+    fn a_rebind_that_the_loop_finishes_keeps_the_doors() {
+        use crate::beacon::door_tests::{
+            ANSWERS, OPENS, client, connect, door_of, knock, mesh_with, relays,
+        };
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (urls, _servers) = relays(2).await;
+            let mesh = mesh_with(&urls);
+            let (knocks, _queue) = mpsc::channel(32);
+            let mut params = public_params();
+            params.doors = beacon::DoorPlan::of(&mesh, knocks);
+            let mut holder = Member::new(&params).await;
+            holder.claim(&params).await;
+            let joiner = client(&urls[0]).await;
+            let holder_id = holder.endpoint.id();
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+                assert_eq!(answer, Some(holder_id), "up on {url}");
+            }
+            // A door that closed and opened again would have closed these.
+            let mut held = Vec::new();
+            for url in &urls {
+                let connection = connect(&joiner, door_of(&mesh, url), ANSWERS).await;
+                held.push(connection.expect("a connection that the door holds"));
+            }
+            let before = holder.sockets();
+
+            let built = beacon::build_public_rendezvous_endpoint(&params, holder_id).await;
+            let outcome = beacon::BindOutcome {
+                kind: beacon::BindKind::Rebind,
+                built,
+                stale: false,
+            };
+            holder.finish_bind(&params, outcome).await;
+
+            assert_ne!(before, holder.sockets(), "the beacon is a new one");
+            super::wait_for_shed_close(&mut holder.state).await;
+            assert!(
+                held.iter()
+                    .all(|connection| connection.close_reason().is_none()),
+                "no door was closed"
+            );
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), ANSWERS).await;
+                assert_eq!(answer, Some(holder_id), "answers on {url} after the rebind");
+            }
+            assert_eq!(params.doors.opened(), 1, "no second set was opened");
+            joiner.close().await;
+            let beacon = holder.rendezvous.take().expect("the beacon");
+            beacon.shed_and_wait().await;
             holder.endpoint.close().await;
         });
     }

@@ -20,15 +20,15 @@ use crate::transport::PayloadPath;
 use crate::util::tuning::{DOOR_BURST, DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
 
 /// How long a door may take to open and to answer its first knock.
-const OPENS: Duration = Duration::from_secs(20);
+pub(crate) const OPENS: Duration = Duration::from_secs(20);
 
 /// How long a knock at a door that is up may take.
-const ANSWERS: Duration = Duration::from_secs(5);
+pub(crate) const ANSWERS: Duration = Duration::from_secs(5);
 
 /// How long a knock waits before the test reads that no door is there.
 const SILENT: Duration = Duration::from_secs(2);
 
-async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
+pub(crate) async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
     let mut urls = Vec::new();
     let mut servers = Vec::new();
     for _ in 0..count {
@@ -41,7 +41,7 @@ async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
     (urls, servers)
 }
 
-fn mesh_with(relays: &[RelayUrl]) -> Mesh {
+pub(crate) fn mesh_with(relays: &[RelayUrl]) -> Mesh {
     let lookups = LookupOpts::new(RelayChoice::Custom(relays.to_vec()));
     let transport = MeshConfig::default_transport(&lookups);
     let config = MeshConfig::new(lookups, None, None, transport);
@@ -50,7 +50,7 @@ fn mesh_with(relays: &[RelayUrl]) -> Mesh {
 }
 
 /// A node with no IP transport on `relay`, as a joiner that knocks.
-async fn client(relay: &RelayUrl) -> Endpoint {
+pub(crate) async fn client(relay: &RelayUrl) -> Endpoint {
     let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
     let options = TransportOpts {
         udp: false,
@@ -67,11 +67,15 @@ async fn client(relay: &RelayUrl) -> Endpoint {
         .expect("the client binds")
 }
 
-fn door_of(mesh: &Mesh, relay: &RelayUrl) -> EndpointAddr {
+pub(crate) fn door_of(mesh: &Mesh, relay: &RelayUrl) -> EndpointAddr {
     EndpointAddr::new(mesh.door_secret(relay).public()).with_relay_url(relay.clone())
 }
 
-async fn connect(client: &Endpoint, door: EndpointAddr, within: Duration) -> Option<Connection> {
+pub(crate) async fn connect(
+    client: &Endpoint,
+    door: EndpointAddr,
+    within: Duration,
+) -> Option<Connection> {
     time::timeout(within, client.connect(door, DOOR_ALPN))
         .await
         .ok()?
@@ -88,7 +92,11 @@ async fn ask(connection: &Connection, request: &[u8]) -> Option<EndpointId> {
     EndpointId::from_bytes(&bytes).ok()
 }
 
-async fn knock(client: &Endpoint, door: EndpointAddr, within: Duration) -> Option<EndpointId> {
+pub(crate) async fn knock(
+    client: &Endpoint,
+    door: EndpointAddr,
+    within: Duration,
+) -> Option<EndpointId> {
     let connection = connect(client, door, within).await?;
     let holder = time::timeout(within, ask(&connection, &Lane::AsItIs.frame()))
         .await

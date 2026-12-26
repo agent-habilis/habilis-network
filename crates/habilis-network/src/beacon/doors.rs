@@ -1,6 +1,8 @@
 //! The doors that the holder of a beacon keeps: 1 on each relay of the list.
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::future;
 use iroh::protocol::Router;
@@ -33,6 +35,9 @@ pub(crate) struct DoorPlan {
     sites: Vec<DoorSite>,
     limits: SharedKnockLimits,
     knocks: mpsc::Sender<Knock>,
+    /// How many sets of doors this plan opened. The clones of the plan count together.
+    #[cfg(test)]
+    opened: Arc<AtomicUsize>, // Shared with the clones, which count together.
 }
 
 impl DoorPlan {
@@ -60,6 +65,8 @@ impl DoorPlan {
             // Every door of the node takes from it.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks,
+            #[cfg(test)]
+            opened: Arc::default(),
         }
     }
 
@@ -71,6 +78,7 @@ impl DoorPlan {
             // As in `of`.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks: mpsc::channel(1).0,
+            opened: Arc::default(),
         }
     }
 
@@ -79,11 +87,18 @@ impl DoorPlan {
         &self.sites
     }
 
+    #[cfg(test)]
+    pub(crate) fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
     /// Open the doors, each off the caller. `holder` is the member that they name.
     pub(crate) fn open(&self, holder: EndpointId, bind: TransportOpts) -> Option<Doors> {
         if self.sites.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        self.opened.fetch_add(1, Ordering::SeqCst);
         let doors: Vec<(SecretKey, DoorHandler)> = self
             .sites
             .iter()
@@ -143,7 +158,7 @@ async fn keep_door(
         }
         wait = (wait * 2).min(DOOR_RETRY_MAX);
     };
-    tracing::debug!(target: "habilis_network::beacon", relay = %handler.relay, "door open");
+    tracing::debug!(target: "habilis_network::beacon", relay = %handler.relay, "door endpoint bound");
     let router = Router::builder(endpoint).accept(DOOR_ALPN, handler).spawn();
     let _ = stopped.changed().await;
     // It closes the endpoint too.

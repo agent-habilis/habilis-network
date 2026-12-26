@@ -45,7 +45,7 @@ mod beacon_who;
 pub(crate) mod claim;
 mod contest;
 #[cfg(test)]
-mod door_tests;
+pub(crate) mod door_tests;
 mod doors;
 mod held;
 mod holder_contest;
@@ -75,6 +75,8 @@ pub(crate) use knock_limits::KnockLimits;
 pub(crate) use later_rungs::LaterRungs;
 pub(crate) use lookups::beacon_lookups;
 pub(crate) use rendezvous::{Rendezvous, RendezvousLane};
+#[cfg(test)]
+pub(crate) use rendezvous_bind::build_public_rendezvous_endpoint;
 pub(crate) use rendezvous_bind::{
     BindKind, BindOutcome, RendezvousBind, bind_outcome, spawn_bounded_endpoint_close,
     spawn_public_bind,
