@@ -310,6 +310,7 @@ pub(crate) async fn bind_outcome(pending: &mut Option<RendezvousBind>) -> BindOu
 
 #[cfg(all(test, feature = "host"))]
 mod tests {
+    #[cfg(feature = "iroh-test-utils")]
     use crate::beacon::DoorPlan;
     use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
