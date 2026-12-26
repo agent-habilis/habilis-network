@@ -2538,6 +2538,17 @@ impl EventLoopState {
             .is_some_and(|probe| probe.strong_count() > 0)
     }
 
+    /// Whether a remote endpoint that is not our own beacon proved itself lately, or we hold
+    /// a link to the beacon of another holder. The path verdicts in `direct` are no evidence:
+    /// `Pending` is set before any dial, and a dial that nobody answers ends `RelayOnly`.
+    pub(crate) fn member_answered(&self, now: Instant) -> bool {
+        // `Linked` can outlive the beacon that it was set for, so a node that ever began to bind
+        // one does not read it: it may then say `NobodyAnswered` where `NoPath` is true.
+        let others_beacon = self.rendezvous_flags.contains(&RendezvousFlag::Linked)
+            && !self.webrtc_admission.began_beacon();
+        others_beacon || self.webrtc_admission.saw_answer(now)
+    }
+
     /// A probe reported no direct path to `peer`. A peer that proved itself
     /// another way while the probe ran (its inbound graft landed), or that
     /// left meanwhile, keeps what it has.

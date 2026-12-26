@@ -36,6 +36,9 @@ export async function runHuman(mesh: Mesh): Promise<void> {
         case 'returned':
           console.log(`* ${event.nick} returned`)
           break
+        case 'join_stalled':
+          console.log(`* ${event.message}`)
+          break
         case 'info':
           console.log(`* ${event.message}`)
           break

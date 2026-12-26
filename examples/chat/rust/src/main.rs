@@ -178,7 +178,7 @@ fn show_msg(msg: &Inbound, robot: bool) {
 }
 
 /// Engine events arrive as JSON already; the robot passes them through and
-/// the human reading gets the two that matter as prose.
+/// the human reading gets the ones that matter as prose.
 fn show_event(event: &str, robot: bool) {
     if robot {
         println!("{event}");
@@ -192,6 +192,11 @@ fn show_event(event: &str, robot: bool) {
         parsed.get("nick").and_then(serde_json::Value::as_str),
     ) {
         (Some("ready"), _) => println!("* connected — type to chat, /quit to leave"),
+        (Some("join_stalled"), _) => {
+            if let Some(text) = parsed.get("text").and_then(serde_json::Value::as_str) {
+                println!("* {text}");
+            }
+        }
         (Some(kind @ ("joined" | "left" | "returned")), Some(nick)) => {
             println!("* {nick} {kind}");
         }

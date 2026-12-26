@@ -50,6 +50,7 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     params: &RendezvousParams,
     node: EndpointId,
 ) -> Option<(Endpoint, RendezvousLane)> {
+    params.beacon_begun.set();
     let lookups = beacon_lookups(params);
     // A public rendezvous carries the `WebRTC` transport and answers JSEP: a browser-shaped peer
     // has no IP to punch with, so on a mesh whose relay is lookup only the data channel is the
@@ -91,6 +92,7 @@ pub(crate) async fn build_rendezvous_endpoint(
     peer_book: &memory::MemoryLookup,
     rungs: &mut RungWatch,
 ) -> Walk {
+    params.beacon_begun.set();
     let node = peer.id();
     if params.answers_jsep() {
         return match build_public_rendezvous_endpoint(params, node).await {
@@ -363,6 +365,7 @@ mod tests {
                 relay_transport: transport::PayloadPath::DirectOnly,
                 bootstrap_relay: Some("https://relay.example/".parse().expect("a relay URL")),
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: transport::BeaconBegun::default(),
             };
             let peer = lookup::build_peer_endpoint(&LookupOpts::loopback())
                 .await

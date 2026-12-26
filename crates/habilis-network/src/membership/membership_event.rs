@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::embed::{NodeEvent, NodeSink};
+use crate::embed::{JoinStall, NodeEvent, NodeSink};
 use crate::protocol::{MessageKind, PresenceSubtype};
 use serde::Serialize;
 
@@ -78,6 +78,13 @@ pub enum MembershipEvent {
         nick: String,
         /// The key of the member: 64 lowercase hex digits. Two members can share a nickname.
         key: String,
+    },
+    /// This node joined and has no link to a member yet. See [`NodeEvent::JoinStalled`].
+    JoinStalled {
+        /// Why there is no link.
+        cause: JoinStall,
+        /// What is wrong and what to check, for people.
+        text: String,
     },
     /// The shared state changed.
     StateChanged {
@@ -157,6 +164,10 @@ fn classify(event: NodeEvent) -> Option<MembershipEvent> {
             nick: nickname.to_string(),
             key: key.to_string(),
         }),
+        NodeEvent::JoinStalled { cause, topic } => Some(MembershipEvent::JoinStalled {
+            cause,
+            text: cause.message(topic).to_owned(),
+        }),
         NodeEvent::StateChanged {
             channel,
             event,
@@ -234,7 +245,7 @@ pub fn json_sink() -> (Arc<impl NodeSink>, mpsc::UnboundedReceiver<String>) {
 
 #[cfg(test)]
 mod tests {
-    use crate::embed::{NodeEvent, NodeSink};
+    use crate::embed::{JoinStall, NodeEvent, NodeSink};
     use crate::membership;
     use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{Identity, MeshId, Message, Nickname};
@@ -264,6 +275,26 @@ mod tests {
             serde_json::json!(MAX_SAFE_INTEGER),
             "the age saturates at the bound"
         );
+    }
+
+    #[test]
+    fn each_cause_of_a_stalled_join_is_queued_as_json() {
+        for (cause, name) in [
+            (JoinStall::NoRelay, "no_relay"),
+            (JoinStall::NobodyAnswered, "nobody_answered"),
+            (JoinStall::NoPath, "no_path"),
+        ] {
+            let json = emitted(NodeEvent::JoinStalled { cause, topic: true });
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "kind": "join_stalled",
+                    "cause": name,
+                    "text": cause.message(true),
+                }),
+                "the JSON of {name}"
+            );
+        }
     }
 
     /// A nickname is a label that two live peers can share, so an event that names a peer by its

@@ -1,5 +1,6 @@
 use crate::lookup::{EndpointRole, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
+use crate::transport::BeaconBegun;
 
 #[cfg(all(feature = "host", feature = "dht"))]
 use iroh::address_lookup::{AddressLookup, EndpointData, Error as LookupError, Item};
@@ -987,6 +988,7 @@ fn public_params() -> RendezvousParams {
         relay_transport: PayloadPath::DirectOnly,
         bootstrap_relay: None,
         rung_tx: mpsc::unbounded_channel().0,
+        beacon_begun: BeaconBegun::default(),
     }
 }
 
@@ -2497,6 +2499,31 @@ fn a_holder_keeps_its_rung_offered_while_the_check_of_that_rung_is_out() {
 /// A rung that a foreign listener held and that this member then binds is its own rung: it
 /// is not foreign any more, or `register_rendezvous` would leave it out of the book after each
 /// heal.
+/// The flag is up when the claim returns, so no loop turn stands between a bind and a handshake
+/// with it.
+#[test]
+fn a_claim_marks_that_this_run_began_to_bind_a_beacon() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let mut params = public_params();
+        params.bind_ports = vec![0];
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        let before = params.beacon_begun.is_set();
+
+        let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+        let after = params.beacon_begun.is_set();
+
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
+        peer.close().await;
+        assert!(claimed, "the free rung is claimed");
+        assert!(!before, "no bind has started yet");
+        assert!(after, "the claim began a bind");
+    });
+}
+
 #[test]
 fn a_rung_that_this_member_binds_is_no_longer_foreign() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {

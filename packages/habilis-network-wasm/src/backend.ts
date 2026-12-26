@@ -7,7 +7,7 @@
  */
 
 import { parseSafeJson } from 'habilis-network-api'
-import type { BackendOpen, BackendSink, JsonPath, Opener } from 'habilis-network-api'
+import type { BackendOpen, BackendSink, JoinStall, JsonPath, Opener } from 'habilis-network-api'
 
 import type { HabilisNetworkWasmModule, MeshPeerHandle } from './module.ts'
 
@@ -32,6 +32,7 @@ type WireEvent =
   /** `last_seen_secs_ago` is a whole number of seconds, at most 2^53 - 1: the engine saturates there. */
   | { kind: 'quiet'; nick: string; key: string; last_seen_secs_ago: number }
   | { kind: 'returned'; nick: string; key: string }
+  | { kind: 'join_stalled'; cause: JoinStall; text: string }
   | { kind: 'state_changed'; channel: string; author: string; document: unknown; is_self: boolean }
   | { kind: 'info'; text: string }
   | { kind: 'error'; text: string }
@@ -102,6 +103,9 @@ export function openWasm(module: HabilisNetworkWasmModule, optsJson: string): Op
             break
           case 'state_changed':
             sink.state(JSON.stringify(event.document))
+            break
+          case 'join_stalled':
+            sink.event?.({ kind: event.kind, cause: event.cause, message: event.text })
             break
           case 'info':
             sink.event?.({ kind: 'info', message: event.text })

@@ -166,6 +166,26 @@ describe('openWasm', () => {
     await opened.backend.close()
   })
 
+  test('a stalled join reaches the sink, with the text as its message', async () => {
+    const wasm = fake()
+    const extras: MeshEvent[] = []
+    const opened = await openWasm(wasm.module, '{}')({
+      msg: () => {},
+      roster: () => {},
+      state: () => {},
+      presence: () => {},
+      failed: () => {},
+      closed: () => {},
+      event: (event) => extras.push(event),
+    })
+
+    wasm.events.put(JSON.stringify({ kind: 'join_stalled', cause: 'no_path', text: 'why' }))
+    await settle()
+
+    expect(extras).toEqual([{ kind: 'join_stalled', cause: 'no_path', message: 'why' }])
+    await opened.backend.close()
+  })
+
   test('an engine field above 2^53 - 1 is a failure, the app document in the frame is not, and the loops go on', async () => {
     const wasm = fake()
     const failures: string[] = []
