@@ -155,7 +155,7 @@ async fn freeze_and_thaw(
         return Err(fail("Chrome refused to freeze the page"));
     }
     let frozen_at = Instant::now();
-    while !native_count(&native).await.is_some_and(|count| count <= 1) {
+    while native_count(&native).await.is_none_or(|count| count > 1) {
         if frozen_at.elapsed() >= FREEZE_LIMIT {
             return Err(fail("the native side never dropped the frozen tab"));
         }
