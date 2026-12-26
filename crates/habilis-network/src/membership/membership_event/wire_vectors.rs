@@ -9,10 +9,11 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::MembershipEvent;
+use crate::embed::JoinStall;
 use crate::util::js_number::JsUint;
 
 /// The events of the fixtures, one for each variant, from fixed inputs.
-fn events() -> [MembershipEvent; 8] {
+fn events() -> [MembershipEvent; 9] {
     let key = "ab".repeat(32);
     [
         MembershipEvent::Ready {
@@ -36,6 +37,10 @@ fn events() -> [MembershipEvent; 8] {
         MembershipEvent::Returned {
             nick: "bob".to_owned(),
             key: key.clone(),
+        },
+        MembershipEvent::JoinStalled {
+            cause: JoinStall::NoRelay,
+            text: JoinStall::NoRelay.message(false).to_owned(),
         },
         MembershipEvent::StateChanged {
             channel: "state".to_owned(),
@@ -70,6 +75,9 @@ fn fixture_of(event: &MembershipEvent) -> &'static str {
         MembershipEvent::Returned { .. } => {
             include_str!("../../../wire-vectors/membership-event-returned.json")
         }
+        MembershipEvent::JoinStalled { .. } => {
+            include_str!("../../../wire-vectors/membership-event-join-stalled.json")
+        }
         MembershipEvent::StateChanged { .. } => {
             include_str!("../../../wire-vectors/membership-event-state-changed.json")
         }
@@ -102,6 +110,14 @@ fn expected(event: &MembershipEvent) -> Value {
         }
         MembershipEvent::Returned { nick, key } => {
             json!({"kind": "returned", "nick": nick, "key": key})
+        }
+        MembershipEvent::JoinStalled { cause, text } => {
+            let cause = match cause {
+                JoinStall::NoRelay => "no_relay",
+                JoinStall::NobodyAnswered => "nobody_answered",
+                JoinStall::NoPath => "no_path",
+            };
+            json!({"kind": "join_stalled", "cause": cause, "text": text})
         }
         MembershipEvent::StateChanged {
             channel,

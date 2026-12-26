@@ -12,7 +12,7 @@
 use super::setup;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{BeaconNote, RendezvousFlag, Standing};
+use crate::daemon::state::{BeaconNote, DirectState, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
@@ -38,6 +38,7 @@ use std::time::Duration;
 use anyhow::Result;
 #[cfg(feature = "multihop")]
 use iroh::RelayUrl;
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -47,7 +48,8 @@ use tokio::task;
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
 use crate::gossip::event::{NodeEvent, NodeSink};
-use crate::protocol::meshes::MeshName;
+use crate::gossip::join_stall::{JoinWatch, StallFacts};
+use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
@@ -1296,6 +1298,8 @@ struct Loop<'node, Driver: NodeDriver> {
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
     cohost: CoHostPolicy,
     started: Instant,
+    /// Why this joiner has no link yet: off for a creator and for a loopback mesh.
+    join_watch: JoinWatch,
     external_quit_rx: Option<mpsc::Receiver<()>>,
     external_req_rx: Option<mpsc::Receiver<Driver::Session>>,
     quit_rx: mpsc::Receiver<()>,
@@ -1581,6 +1585,27 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             stamp_cleared,
             "a peer closed our gossip dial as relay-only"
         );
+        self.state.webrtc_admission.note_no_path();
+    }
+
+    /// Says why this joiner has no link to a member yet, when the cause is new.
+    fn join_check(&mut self) {
+        self.state.idle.ext.deadlines += 1;
+        if self.state.overlay != Overlay::NeverMeshed {
+            self.join_watch.linked();
+            return;
+        }
+        let facts = stall_facts(
+            &self.rendezvous_params.lookups,
+            self.parts.endpoint,
+            &self.state,
+        );
+        if let Some(cause) = self.join_watch.read(facts, TokioInstant::now()) {
+            self.parts.sink.emit(NodeEvent::JoinStalled {
+                cause,
+                topic: self.cohost == CoHostPolicy::EagerProbed,
+            });
+        }
     }
 
     async fn path_change(&mut self, change: probe::PathChange) {
@@ -2210,6 +2235,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rendezvous,
         rival_probe,
         pending_bind: None,
+        join_watch: join_watch(cohost, &rendezvous_params),
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
@@ -2273,6 +2299,7 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            () = sleep_until_opt(lp.join_watch.due()) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },
@@ -2437,6 +2464,30 @@ async fn sleep_until_opt(deadline: Option<TokioInstant>) {
     } else {
         let forever: future::Pending<()> = future::pending();
         forever.await;
+    }
+}
+
+/// The watch of a run that starts now. Only the creator of a room co-hosts eagerly: every other
+/// member joined.
+fn join_watch(cohost: CoHostPolicy, params: &beacon::RendezvousParams) -> JoinWatch {
+    JoinWatch::new(
+        TokioInstant::now(),
+        cohost != CoHostPolicy::Eager,
+        params.lookups.is_loopback(),
+    )
+}
+
+/// What the cause of a stalled join is read from.
+fn stall_facts(lookups: &LookupOpts, endpoint: &Endpoint, state: &EventLoopState) -> StallFacts {
+    let relays = endpoint.home_relay_status().get();
+    let unproven = state
+        .direct
+        .values()
+        .any(|path| *path != DirectState::Direct);
+    StallFacts {
+        uses_relay: lookups.relay_lookup != RelayChoice::Disabled,
+        has_relay: relays.iter().any(RelayStatus::is_connected),
+        found: unproven || state.webrtc_admission.saw_no_path(),
     }
 }
 

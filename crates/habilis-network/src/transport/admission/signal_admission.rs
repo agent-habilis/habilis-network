@@ -91,6 +91,7 @@ impl SignalAdmission {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
                 failed_rounds: HashSet::new(),
+                no_path: false,
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -419,6 +420,18 @@ impl SignalAdmission {
     }
 
     /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    /// Note that a member or the beacon answered and no path to it came up: it refused a
+    /// relayed link, or a `WebRTC` round got an answer and no data channel. Kept for the life
+    /// of the table, and read only while the node has no link at all.
+    pub(crate) fn note_no_path(&self) {
+        self.lock().no_path = true;
+    }
+
+    /// Whether [`Self::note_no_path`] was called.
+    pub(crate) fn saw_no_path(&self) -> bool {
+        self.lock().no_path
+    }
+
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
         self.lock().failed_rounds.insert(peer);
     }

@@ -1,3 +1,4 @@
+use crate::gossip::join_stall::JoinStall;
 use crate::protocol::meshes::MeshName;
 use crate::protocol::messages::Authored;
 use crate::protocol::{AuthorKey, Channel, MeshId, Nickname};
@@ -80,6 +81,15 @@ pub enum NodeEvent {
         peers: Vec<(Nickname, u64)>,
         /// How many peers the node knows.
         known: usize,
+    },
+    /// This node joined a mesh and has no link to a member yet. It comes 20 s after the start,
+    /// again only when the cause changes, and never after the first link. The creator of a room
+    /// and a loopback mesh never send it.
+    JoinStalled {
+        /// Why there is no link. [`JoinStall::message`] gives a text for people.
+        cause: JoinStall,
+        /// The node joined a topic, where it can be the first one.
+        topic: bool,
     },
     /// The shared state changed.
     StateChanged {
