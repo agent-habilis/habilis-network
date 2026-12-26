@@ -1389,6 +1389,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         }
         #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
         super::cohost_arm::stall_on_request(&mut self.state, self.rendezvous.as_ref());
+        #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+        if self.state.test_holds.contains(&TestHold::NoDoors)
+            && let Some(held) = self.rendezvous.as_mut()
+        {
+            // Dropped, they close on their own.
+            drop(held.doors.take());
+        }
         // Whether this process hosts the beacon is read here, once per turn,
         // from the one place that owns it, so that no path that claims or sheds
         // the beacon has to remember to say so.
