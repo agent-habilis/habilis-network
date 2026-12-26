@@ -88,7 +88,7 @@ fn urls(ladder: &[RelayUrl]) -> Vec<String> {
     ladder.iter().map(ToString::to_string).collect()
 }
 
-/// The creator of a mesh with the relay list `ladder`, and relay lookup only.
+/// With relay lookup only, so no member finds another one but through `ladder`.
 fn created(nick: &str, ladder: &[RelayUrl]) -> membership::JoinOptions {
     let options = base(nick).lookup(vec![Lookup::Relay]);
     options.relay_urls(urls(ladder))
@@ -102,6 +102,7 @@ fn joining(nick: &str, mesh: &str) -> membership::JoinOptions {
 /// 3 relays, the first of which can be full.
 struct Relays {
     ladder: [RelayUrl; 3],
+    /// Shared with the first relay, which reads it for each client.
     full: Arc<AtomicBool>,
     _servers: [Server; 3],
 }
@@ -124,18 +125,13 @@ fn beacons_up() -> usize {
 }
 
 async fn holds_the_beacon(creator: &Member) {
-    let id = creator
-        .membership
-        .node
-        .endpoint_id()
-        .fmt_short()
-        .to_string();
+    let node = &creator.membership.node;
+    let id = node.endpoint_id().fmt_short().to_string();
     let started = Instant::now();
     loop {
         let logs = habilis_network_test_tracing::captured_logs();
-        let held = logs
-            .lines()
-            .any(|line| line.contains("holder probe: ours") && line.contains(&id));
+        let mut lines = logs.lines();
+        let held = lines.any(|line| line.contains("holder probe: ours") && line.contains(&id));
         if held {
             return;
         }
@@ -331,7 +327,8 @@ fn two_joiners_at_once_both_link() {
     });
 }
 
-/// **A join just after the holder left ends in 1 group.**
+/// **A join just after the holder left ends in 1 group**, although nobody may hold a beacon when
+/// it knocks.
 #[test]
 fn a_join_just_after_the_holder_left_ends_in_1_group() {
     run(async {
