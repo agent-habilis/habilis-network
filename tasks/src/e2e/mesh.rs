@@ -14,10 +14,14 @@
 //! broadcast, directed, state merge — and agree on the roster. The one
 //! non-linking cell (policy off × native relay-only) must *never* link, and
 //! must say why in the engine's own words (`relay-only path refused`).
+//!
+//! One more case follows the cells, in Chrome: a tab that is frozen until the
+//! native side drops it, then thawed (`freeze`). `MESH_CELL=frozen` runs it alone.
 
 use std::{env, fs, io, mem};
 use tokio::time;
 mod bun_server;
+mod freeze;
 mod native;
 
 use std::fmt;
@@ -508,6 +512,9 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         for cell in &cells {
             output::verbatim(&format!("{}  would run", cell.label()));
         }
+        if !args.quick {
+            output::verbatim(&format!("{}  would run", freeze::LABEL));
+        }
         return Ok(());
     }
 
@@ -604,6 +611,21 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
             }
         }
         output::detail(&page.version());
+    }
+
+    let wants_freeze = cell_filter.as_ref().map_or(!args.quick, |filter| {
+        freeze::LABEL.contains(filter.as_str())
+    });
+    // Only Chrome can freeze a page from outside.
+    if wants_freeze {
+        output::status("Running", freeze::LABEL);
+        match freeze::run(&runtime, relay_url.as_str(), &harness) {
+            Ok(detail) => output::status("ok", &format!("{}  {detail}", freeze::LABEL)),
+            Err(CellFailure(reason)) => {
+                failures += 1;
+                output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
+            }
+        }
     }
 
     if failures > 0 {
