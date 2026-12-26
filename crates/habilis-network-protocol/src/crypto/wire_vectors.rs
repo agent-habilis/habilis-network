@@ -56,7 +56,7 @@ fn ports(ports: [u16; 8]) -> String {
 
 /// The id of the door on the relay that `url` names.
 fn door_id(source: Keying<'_>, url: &str) -> String {
-    let relay = url.parse().expect("the literal is a valid relay URL");
+    let relay: iroh_base::RelayUrl = url.parse().expect("the literal is a valid relay URL");
     door_secret(source, &relay).public().to_string()
 }
 
