@@ -13,6 +13,7 @@ use super::{
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
+use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
@@ -907,6 +908,8 @@ pub struct EventLoopState {
     /// died — so a survivor claims the freed rendezvous port in ~1s rather
     /// than waiting for the next 15s heal tick.
     pub(crate) reclaim_until: Option<Instant>,
+    /// The tries of a member that never linked, see [`JoinRetry`].
+    pub(crate) join_retry: JoinRetry,
     /// When the holder of the beacon next asks who serves the rendezvous on its own rung (`None`
     /// while it holds nothing, or when the probe does not apply to it).
     pub(crate) next_holder_probe: Option<Instant>,
@@ -1054,6 +1057,11 @@ fn state_file_holding_the_key_lock(
     key_lock: Option<Arc<KeyLock>>,
 ) -> Option<StateFile> {
     state_file.map(|file| file.key_lock(key_lock))
+}
+
+/// A draw in `-1.0..=1.0` for the jitter of one wait.
+fn join_retry_spread() -> Spread {
+    Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0))
 }
 
 impl EventLoopState {
@@ -1219,6 +1227,7 @@ impl EventLoopState {
             address_book: init.address_book,
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
+            join_retry: JoinRetry::default(),
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
             later_rungs: beacon::LaterRungs::default(),
@@ -2369,6 +2378,22 @@ impl EventLoopState {
     pub(crate) fn arm_reclaim(&mut self, now: Instant) {
         self.reclaim_until = Some(now + RECLAIM_WINDOW);
         self.probe_backoff.reset();
+    }
+
+    /// The member started or woke: open the fast window, and arm the tries that follow it for
+    /// a member that never linked.
+    pub(crate) fn arm_after_start_or_wake(&mut self, now: Instant) {
+        self.arm_reclaim(now);
+        self.join_retry.start(now, join_retry_spread());
+    }
+
+    /// Whether a member that never linked has a try due at `now`.
+    pub(crate) fn join_retry_due(&mut self, now: Instant) -> bool {
+        if self.overlay != Overlay::NeverMeshed {
+            self.join_retry.stop();
+            return false;
+        }
+        self.join_retry.take_due(now, join_retry_spread())
     }
 
     /// Whether a test holds this node's claims back (`Beacons::HoldClaims`).

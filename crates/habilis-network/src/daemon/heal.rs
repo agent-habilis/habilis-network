@@ -26,6 +26,7 @@ use crate::{beacon, gossip, lookup};
 
 use crate::transport::webrtc;
 use crate::util::tuning;
+use iroh::EndpointId;
 
 use resubscribe::Resubscribe;
 
@@ -51,6 +52,25 @@ pub(super) fn is_wall_resume(
 ) -> bool {
     wall_gap.saturating_sub(mono_gap) > stall_threshold
 }
+/// The try of a member that never linked, on the reclaim ticker (see `join_retry`). It does what
+/// the heal tick does for the rendezvous, and claims nothing.
+pub(super) async fn retry_join(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    rendezvous_id: EndpointId,
+) {
+    if !state.join_retry_due(Instant::now())
+        || state.rendezvous_flags.contains(&RendezvousFlag::Linked)
+        || !state.rendezvous_wanted()
+    {
+        return;
+    }
+    webrtc::rendezvous::negotiate_rendezvous_session(state, context);
+    if webrtc::rendezvous::rendezvous_graftable(state) {
+        gossip::heal::tick_heal(rendezvous_id, context.sender).await;
+    }
+}
+
 /// One heal tick (factored out of `event_loop` for the line budget).
 /// On a resume edge the steady probe can't rebuild a mesh that fully
 /// died while the timers were frozen, so re-enter cold-joiner mode,
@@ -102,7 +122,7 @@ pub(super) async fn run_heal(
         state.owe_rendezvous_return(Instant::now());
         // The links are dead and the network may be seconds away: repair fast, not at the next
         // tick. It comes before the forgetting below, so that no old reading counts here.
-        state.arm_reclaim(Instant::now());
+        state.arm_after_start_or_wake(Instant::now());
         // A free reading taken before the freeze is stale for the same
         // reason, across the widest gap any of these deadlines can span.
         state.forget_rendezvous_verdict();

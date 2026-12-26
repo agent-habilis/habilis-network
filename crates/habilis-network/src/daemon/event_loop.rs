@@ -80,7 +80,9 @@ use super::config::{
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
-use super::heal::{GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, run_heal};
+use super::heal::{
+    GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, retry_join, run_heal,
+};
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
 #[cfg(feature = "host")]
@@ -880,7 +882,7 @@ async fn start_rendezvous(
     // heal cadence — long enough that a two-peer mesh looks simply broken.
     // With the window open, `maybe_reclaim` re-grafts within
     // `RECLAIM_INTERVAL` instead, and stops as soon as the link is up.
-    state.arm_reclaim(Instant::now());
+    state.arm_after_start_or_wake(Instant::now());
     (rendezvous, rival_probe, rung_reports)
 }
 
@@ -2030,6 +2032,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.endpoint,
         )
         .await;
+        retry_join(&mut self.state, &context, self.rendezvous_params.id).await;
         probe::regraft_due(&mut self.state, &context).await;
         probe::refill_isolated(&mut self.state, &context).await;
         webrtc::session_policy::detach_sessions_under_udp(&mut self.state, &context);
