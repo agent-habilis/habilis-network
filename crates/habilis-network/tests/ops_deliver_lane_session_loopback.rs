@@ -191,8 +191,8 @@ fn the_session_of_a_pair_that_lost_ip_opens_with_no_send() {
 /// that iroh still has selected, ride a `WebRTC` path that a dial finds, or meet the relay and be
 /// refused. Each case is checked in full, and the test does not count which one a run takes. The
 /// read of the rung before the send opens a connection if the member holds none (`rung None` then
-/// means that no connection was there), and the property holds with or without it. A second send
-/// after the session is open is delivered and read.
+/// means that no connection was there), and the send waits until the rung reads a selection that
+/// is not IP. A second send after the session is open is delivered and read.
 #[test]
 fn a_send_by_ops_deliver_after_the_ip_cut_ends_with_a_verdict_and_the_next_one_is_delivered() {
     let guard = habilis_network_test_tracing::init();
@@ -200,8 +200,13 @@ fn a_send_by_ops_deliver_after_the_ip_cut_ends_with_a_verdict_and_the_next_one_i
         let (alice, mut bob, cut_at, _server) = pair_with_ip_cut().await;
 
         // The cut of the harness is not instant: iroh keeps the IP path selected until its path
-        // statistics move. A send before that carries the frame on IP, and tests nothing.
-        while alice.rung_to("bob").await == Some("ip") && cut_at.elapsed() < SESSION_DEADLINE {
+        // statistics move. A send before that carries the frame on IP, and tests nothing. With no
+        // selection (`None`: the read opened a connection), a send dials a connection whose only
+        // path is still IP: the frame goes on it, then the relay path is added and selected, and
+        // the rung read after the send says relay for a frame that never rode it.
+        while matches!(alice.rung_to("bob").await, Some("ip") | None)
+            && cut_at.elapsed() < SESSION_DEADLINE
+        {
             time::sleep(Duration::from_millis(250)).await;
         }
         let before = alice.rung_to("bob").await;

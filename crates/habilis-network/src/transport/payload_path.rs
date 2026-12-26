@@ -129,12 +129,19 @@ impl PathFact {
 /// The library selects one path for each remote, and sets the paths of every connection that
 /// are not that one to Backup. A connection that holds another address of the remote, or that
 /// the remote reached while its selection sat elsewhere, reads none of its own paths as selected.
-/// It may carry payload when it has an open path that is not the relay and the selection of the
-/// remote is a path that is not the relay: the remote is then not on the relay. A remote selected
-/// on the relay, and a connection with only the relay path, stay refused.
+/// It may carry payload when it selected no path of its own, has an open path that is not the
+/// relay, and the selection of the remote is a path that is not the relay: the remote is then not
+/// on the relay. A connection that selected its relay path is refused even when another connection
+/// still reads a direct path as selected: each connection reads the selection on its own path
+/// events, so the two disagree for a moment after a path goes, and the payload would ride this
+/// one's relay. A remote selected on the relay, and a connection with only the relay path, stay
+/// refused.
 pub(crate) fn gate_admits(own: &[PathFact], others: &[Vec<PathFact>]) -> bool {
     if PathFact::any_selected_direct(own) {
         return true;
+    }
+    if own.iter().any(|path| path.selected) {
+        return false;
     }
     let has_direct_path = own.iter().any(|path| path.direct());
     let remote_selected_direct = others
@@ -683,6 +690,20 @@ mod tests {
         assert!(
             gate_admits(&own, &others),
             "an open direct path of a remote that is selected elsewhere is admitted"
+        );
+    }
+
+    /// Each connection reads its selection on its own path events, so for a moment after a path
+    /// goes, another connection of the remote can still read a direct path as selected while this
+    /// one has moved to the relay. Its payload would ride the relay.
+    #[test]
+    fn a_connection_whose_own_selection_is_the_relay_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let own = [fact(false, false), fact(true, true)];
+        let others = [vec![fact(false, true)]];
+        assert!(
+            !gate_admits(&own, &others),
+            "a connection that selected its relay path is refused, whatever the others read"
         );
     }
 
