@@ -11,6 +11,7 @@
  *   {"kind":"message","from","text","directed"}
  *   {"kind":"joined"|"left","nick"}
  *   {"kind":"error","text"}                  the same shape as the Rust robot's
+ *   {"kind":"join_stalled","cause","text"}   no link to a member yet, and why
  *   {"kind":"closed","reason"}               terminal
  *   {"kind":"peers","peers":[...]}           reply to {"cmd":"peers"}
  *   {"kind":"state","value":{...}}           reply to {"cmd":"state"}
@@ -57,6 +58,8 @@ export async function runJson(mesh: Mesh): Promise<void> {
       // `ready` already went out above, with the identity attached.
       if (event.kind === 'error' || event.kind === 'info') {
         out({ kind: event.kind, text: event.message })
+      } else if (event.kind === 'join_stalled') {
+        out({ kind: event.kind, cause: event.cause, text: event.message })
       } else if (event.kind !== 'ready') {
         out({ ...event })
       }
