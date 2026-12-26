@@ -33,7 +33,8 @@ fn fresh_seed() -> Seed {
         .expect("after the epoch")
         .as_nanos();
     let mut bytes = [0u8; 32];
-    for (index, chunk) in bytes.chunks_mut(16).enumerate() {
+    let chunks = bytes.chunks_mut(16).enumerate();
+    for (index, chunk) in chunks {
         let value = nanos.rotate_left(u32::try_from(index * 17).expect("small"))
             ^ u128::from(process::id());
         chunk.copy_from_slice(&value.to_le_bytes());
