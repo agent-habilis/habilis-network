@@ -18,4 +18,6 @@ pub(crate) enum TestHold {
     Stall,
     /// While held, the beacon of this node has no doors (`Beacons::CloseDoors`).
     NoDoors,
+    /// While held, a knock is answered at its door and nothing more (`Beacons::DropKnocks`).
+    DropKnocks,
 }

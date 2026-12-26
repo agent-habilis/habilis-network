@@ -31,6 +31,10 @@ const LINK_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a claim that a door held back for 30 s has to lead to 1 roster.
 const HELD_DEADLINE: Duration = Duration::from_secs(90);
 
+/// The 30 s of the hold, then the claim at once: without the claim window that the end of the hold
+/// opens, it waits for heal ticks and takes about 68 s.
+const ORPHAN_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The quiet moment before the holders are counted.
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -69,6 +73,13 @@ impl Member {
     async fn close_doors(&self) {
         self.membership
             .request(|reply| Request::Beacons(Beacons::CloseDoors { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
+    async fn drop_knocks(&self) {
+        self.membership
+            .request(|reply| Request::Beacons(Beacons::DropKnocks { reply }))
             .await
             .expect("the loop answers");
     }
@@ -304,6 +315,63 @@ fn a_lookup_only_holder_at_its_ceiling_still_ends_in_1_group() {
         late.leave().await;
         future::join_all(others.into_iter().map(Member::leave)).await;
         creator.leave().await;
+    });
+}
+
+/// **A joiner with no UDP links through a door**: the holder opens a `WebRTC` session to it.
+#[test]
+fn a_joiner_with_no_udp_links_through_a_door() {
+    run(async {
+        let relays = relays().await;
+        // The transport list is of the mesh: the joiner takes it from the id.
+        let options = created("creator", &relays.ladder);
+        let creator = Member::open(options.transport([Transport::WebRtc])).await;
+        holds_the_beacon(&creator).await;
+        relays.full.store(true, Ordering::SeqCst);
+
+        let late = Member::open(joining("late", &creator.mesh())).await;
+        let linked = one_roster(&[&creator, &late], 2, LINK_DEADLINE).await;
+
+        let logs = habilis_network_test_tracing::captured_logs();
+        assert!(linked, "no roster of 2");
+        assert!(logs.contains("lane=WebRtc"), "no knock asked for the lane");
+        assert_eq!(beacons_up(), 1, "1 holder");
+        late.leave().await;
+        creator.leave().await;
+    });
+}
+
+/// **A holder that answers and dies before the link does not leave the joiner waiting for ever**:
+/// the joiner takes the rendezvous over once its claim is no longer held.
+#[test]
+fn a_joiner_takes_over_when_the_holder_dies_after_its_answer() {
+    run(async {
+        let relays = relays().await;
+        let creator = Member::open(created("creator", &relays.ladder)).await;
+        holds_the_beacon(&creator).await;
+        creator.drop_knocks().await;
+        relays.full.store(true, Ordering::SeqCst);
+        let mesh = creator.mesh();
+
+        let late = Member::open(joining("late", &mesh)).await;
+        let started = Instant::now();
+        while !habilis_network_test_tracing::captured_logs().contains("the claim waits") {
+            assert!(started.elapsed() < LINK_DEADLINE, "no answer of a door");
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        habilis_network_test_tracing::clear_captured_logs();
+        creator.leave().await;
+
+        let left = Instant::now();
+        while !habilis_network_test_tracing::captured_logs().contains("beacon assumed") {
+            assert!(
+                left.elapsed() < ORPHAN_DEADLINE,
+                "nobody took the rendezvous over"
+            );
+            time::sleep(Duration::from_millis(250)).await;
+        }
+        println!("taken over after {:?}", left.elapsed());
+        late.leave().await;
     });
 }
 

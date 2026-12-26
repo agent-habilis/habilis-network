@@ -1738,6 +1738,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// A joiner knocked on a door of our beacon.
     async fn knocked(&mut self, knock: beacon::Knock) {
+        #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+        if self.state.test_holds.contains(&TestHold::DropKnocks) {
+            return;
+        }
         let context = self.parts.handler_ctx(&self.sender);
         answer_knock(
             &mut self.state,
