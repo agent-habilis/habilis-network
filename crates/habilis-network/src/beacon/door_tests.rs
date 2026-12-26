@@ -58,6 +58,11 @@ pub(crate) fn mesh_with(relays: &[RelayUrl]) -> Mesh {
 
 /// A node with no IP transport on `relay`, as a joiner that knocks.
 pub(crate) async fn client(relay: &RelayUrl) -> Endpoint {
+    endpoint_on(relay, EndpointRole::Dialer).await
+}
+
+/// An endpoint with `role`, no IP transport and 1 relay.
+async fn endpoint_on(relay: &RelayUrl, role: EndpointRole) -> Endpoint {
     let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
     let options = TransportOpts {
         udp: false,
@@ -65,8 +70,8 @@ pub(crate) async fn client(relay: &RelayUrl) -> Endpoint {
         ..TransportOpts::default()
     };
     let transports = TransportHandles {
+        role,
         options,
-        role: EndpointRole::Dialer,
         ..TransportHandles::default()
     };
     lookup::build_endpoint(&lookups, None, None, Vec::new(), transports)
@@ -753,10 +758,10 @@ fn a_door_does_not_wait_long_for_the_close_of_the_joiner() {
     });
 }
 
-/// **An endpoint with no UDP makes no captive portal check**, which is an HTTP request of its own.
+/// **A door makes no captive portal check**, which is an HTTP request of its own.
 #[cfg(feature = "multihop")]
 #[test]
-fn an_endpoint_with_no_udp_makes_no_portal_check() {
+fn a_door_makes_no_portal_check() {
     let _guard = habilis_network_test_tracing::init();
     // 1 thread, so that the capture of this thread sees the tasks of the endpoint.
     let runtime = runtime::Builder::new_current_thread()
@@ -766,7 +771,7 @@ fn an_endpoint_with_no_udp_makes_no_portal_check() {
     let (capture, _capturing) = testing::LogCapture::start(tracing::Level::TRACE);
     runtime.block_on(async {
         let (urls, _servers) = relays(1).await;
-        let endpoint = client(&urls[0]).await;
+        let endpoint = endpoint_on(&urls[0], EndpointRole::Door).await;
         time::timeout(OPENS, endpoint.online())
             .await
             .expect("the endpoint reaches its relay");

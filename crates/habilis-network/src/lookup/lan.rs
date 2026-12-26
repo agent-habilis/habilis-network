@@ -191,13 +191,6 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // and is not one. The IP *discovery* legs are skipped further down
         // instead, where mDNS and DHT are wired.
         builder = builder.clear_ip_transports();
-        // Neither has a use with no IP path: there is no port to map, and the portal check is
-        // an HTTP request on each full report. The HTTPS probes stay: they choose the relay.
-        let mut report = NetReportConfig::default();
-        report.captive_portal_check = false;
-        builder = builder
-            .portmapper_config(PortmapperConfig::Disabled)
-            .net_report_config(report);
         if !matches!(
             role,
             super::EndpointRole::Dialer | super::EndpointRole::Door
@@ -207,6 +200,17 @@ pub(crate) async fn build_endpoint_keeping_mdns(
                 "IP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
             );
         }
+    }
+
+    // A door has no IP path, so neither has a use for it: there is no port to map, and the portal
+    // check is an HTTP request on each full report. The HTTPS probes stay: they choose the relay.
+    #[cfg(not(target_arch = "wasm32"))]
+    if role == super::EndpointRole::Door {
+        let mut report = NetReportConfig::default();
+        report.captive_portal_check = false;
+        builder = builder
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(report);
     }
 
     // Transport config is left at iroh's defaults, but for the memory windows: iroh tunes
