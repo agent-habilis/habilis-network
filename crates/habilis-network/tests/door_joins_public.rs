@@ -162,22 +162,22 @@ async fn holds_the_beacon(creator: &Member) {
     }
 }
 
-/// Wait until each of `members` has a roster of `size`, for at most `deadline`.
+/// Wait until each of `members` has a roster of `size`, for at most `deadline`, which bounds each
+/// read too.
 async fn one_roster(members: &[&Member], size: usize, deadline: Duration) -> bool {
-    let started = Instant::now();
-    loop {
-        let mut all = true;
-        for member in members {
-            all &= member.roster_size().await == size;
+    let formed = async {
+        loop {
+            let mut all = true;
+            for member in members {
+                all &= member.roster_size().await == size;
+            }
+            if all {
+                return;
+            }
+            time::sleep(Duration::from_millis(250)).await;
         }
-        if all {
-            return true;
-        }
-        if started.elapsed() >= deadline {
-            return false;
-        }
-        time::sleep(Duration::from_millis(250)).await;
-    }
+    };
+    time::timeout(deadline, formed).await.is_ok()
 }
 
 fn run(body: impl Future<Output = ()>) {
@@ -207,7 +207,7 @@ async fn formed(ladder: &[RelayUrl]) -> (Member, Member) {
     (creator, early)
 }
 
-/// **A holder with no doors, as one of 0.10.2, is joined as before**: through the rendezvous.
+/// **A holder with no doors is joined as before**: through the rendezvous.
 #[test]
 fn a_holder_with_no_doors_is_joined_through_the_rendezvous() {
     run(async {

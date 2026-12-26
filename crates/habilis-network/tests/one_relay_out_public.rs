@@ -22,8 +22,8 @@ use habilis_network::protocol::Lookup;
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
 use iroh_relay::server::Server;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 use tokio::{io, time};
 
@@ -111,17 +111,18 @@ enum Outage {
 enum FirstRelay {
     // The relay reads the flag that the test sets.
     Full(Server, Arc<AtomicBool>),
-    Blocked(Server, mpsc::Sender<()>),
+    Blocked(Server, mpsc::Sender<oneshot::Sender<()>>),
     Down(Server),
 }
 
-/// A TCP proxy in front of `upstream`. After a message on the returned channel it blocks each new
+/// A TCP proxy in front of `upstream`. After a message on the returned channel, which it answers
+/// once it has applied the outage, it blocks each new
 /// connection and keeps the open ones: with `refuse` it stops listening, so that a connect is
 /// refused; without it, a new connection is accepted and then gets no byte.
 async fn spawn_proxy_that_blocks(
     upstream: &RelayUrl,
     refuse: bool,
-) -> (RelayUrl, mpsc::Sender<()>) {
+) -> (RelayUrl, mpsc::Sender<oneshot::Sender<()>>) {
     let host = upstream.host_str().expect("the relay URL has a host");
     let port = upstream.port().expect("the relay URL has a port");
     let target = format!("{host}:{port}");
@@ -129,15 +130,15 @@ async fn spawn_proxy_that_blocks(
         .await
         .expect("a free loopback port");
     let address = listener.local_addr().expect("the bound address");
-    let (block, mut blocked) = mpsc::channel(1);
+    let (block, mut blocked) = mpsc::channel::<oneshot::Sender<()>>(1);
     // The task ends with the runtime of the test, and its connections with it.
     tokio::spawn(async move {
         let mut connections = JoinSet::new();
-        loop {
+        let applied = loop {
             tokio::select! {
-                _ = blocked.recv() => break,
+                applied = blocked.recv() => break applied,
                 accepted = listener.accept() => {
-                    let Ok((mut client, _)) = accepted else { break };
+                    let Ok((mut client, _)) = accepted else { break None };
                     let target = target.clone();
                     connections.spawn(async move {
                         if let Ok(mut server) = TcpStream::connect(target).await {
@@ -147,10 +148,14 @@ async fn spawn_proxy_that_blocks(
                     });
                 }
             }
-        }
+        };
+        // From here no connection is forwarded any more.
+        let applied = || applied.map(|applied| applied.send(()));
         if refuse {
             drop(listener);
+            applied();
         } else {
+            applied();
             let mut held: Vec<TcpStream> = Vec::new();
             while let Ok((client, _)) = listener.accept().await {
                 held.push(client);
@@ -190,7 +195,8 @@ async fn wait_for_line(node: &str, needle: &str, deadline: Duration) -> bool {
 }
 
 /// Wait until each member of `members` has a roster of `size`. Returns `false` when `deadline`
-/// passes since `started`. `most_beacons` takes the most beacons that were up at once on the way.
+/// passes since `started`, which bounds each read too. `most_beacons` takes the most beacons that
+/// were up at once on the way.
 async fn wait_for_roster(
     members: &[&Member],
     size: usize,
@@ -198,20 +204,21 @@ async fn wait_for_roster(
     deadline: Duration,
     most_beacons: &mut usize,
 ) -> bool {
-    loop {
-        *most_beacons = (*most_beacons).max(beacons_up());
-        let mut all = true;
-        for member in members {
-            all &= member.roster_size().await == size;
+    let formed = async {
+        loop {
+            *most_beacons = (*most_beacons).max(beacons_up());
+            let mut all = true;
+            for member in members {
+                all &= member.roster_size().await == size;
+            }
+            if all {
+                return;
+            }
+            time::sleep(Duration::from_millis(250)).await;
         }
-        if all {
-            return true;
-        }
-        if started.elapsed() >= deadline {
-            return false;
-        }
-        time::sleep(Duration::from_millis(250)).await;
-    }
+    };
+    let left = deadline.saturating_sub(started.elapsed());
+    time::timeout(left, formed).await.is_ok()
 }
 
 fn allow_relay_warnings(outage: Outage) {
@@ -266,7 +273,9 @@ async fn take_out(first: FirstRelay) -> Option<Server> {
             Some(server)
         }
         FirstRelay::Blocked(server, block) => {
-            block.send(()).await.expect("the proxy runs");
+            let (applied, done) = oneshot::channel();
+            block.send(applied).await.expect("the proxy runs");
+            done.await.expect("the proxy applied the outage");
             Some(server)
         }
         FirstRelay::Down(server) => {
