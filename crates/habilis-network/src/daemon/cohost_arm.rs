@@ -1160,6 +1160,7 @@ mod tests {
     use crate::{beacon, gossip, lookup, protocol, testing};
     use iroh::endpoint::Connection;
     use iroh::protocol::{AcceptError, ProtocolHandler};
+    use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
     use n0_future::task;
     use std::{future, net};
@@ -1351,6 +1352,8 @@ mod tests {
     /// state, and the beacon that it holds.
     struct Member {
         endpoint: iroh::Endpoint,
+        /// Its actor ends with it, and `sender` sends to that actor.
+        _gossip: Gossip,
         sender: MeshSender,
         mesh: MeshId,
         author: Nickname,
@@ -1369,8 +1372,6 @@ mod tests {
             params: &beacon::RendezvousParams,
             endpoint: iroh::Endpoint,
         ) -> Self {
-            use iroh_gossip::net::Gossip;
-
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let (gossip_sender, _receiver) = gossip
                 .subscribe(params.topic_id, Vec::new())
@@ -1381,6 +1382,7 @@ mod tests {
             state.rungs = beacon::RungWatch::detached();
             Self {
                 endpoint,
+                _gossip: gossip,
                 sender: MeshSender::new(gossip_sender),
                 mesh: MeshId::from("test"),
                 author: testing::nick("member"),
