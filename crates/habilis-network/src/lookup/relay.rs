@@ -3088,6 +3088,20 @@ mod tests {
         (url, accepted)
     }
 
+    /// How many connections a closing rung ([`spawn_closing_rung`]) accepted, with 1 of our own as
+    /// the last. The rung accepts in turn, so each earlier connection is in the count once ours is
+    /// closed.
+    async fn accepted_up_to_now(rung: &RelayUrl, accepted: &AtomicUsize) -> usize {
+        use tokio::io::AsyncReadExt as _;
+        let port = rung.port().expect("the rung URL has a port");
+        let mut own = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("the rung accepts");
+        let mut nothing = Vec::new();
+        drop(own.read_to_end(&mut nothing).await);
+        accepted.load(Ordering::SeqCst)
+    }
+
     /// **A peer endpoint homes on the fastest relay that accepts it.** The relay of rung 1 is as
     /// near, but it is full: it answers a plain request and refuses the relay connection.
     #[test]
@@ -3689,17 +3703,18 @@ mod tests {
         });
     }
 
+    /// **The member and the blob endpoint share one measurement, and so one home.**
+    ///
+    /// The first relay of the list closes each connection, so no endpoint homes on it and only a
+    /// measurement connects to it. An endpoint has its home after its measurement closed its probes,
+    /// so a count that grows after the first home is a second measurement.
     #[test]
     fn the_member_and_the_blob_endpoint_share_one_home_rung() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
-            let (behind, slow_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
+            allow_refused_rung_warnings();
+            let (closing, accepted) = spawn_closing_rung().await;
             let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let lookups = lookups_on(vec![slow, fast.clone()]);
+            let lookups = lookups_on(vec![closing.clone(), fast.clone()]);
             let blob = build_peer_endpoint(&lookups)
                 .await
                 .expect("a blob endpoint");
@@ -3708,17 +3723,20 @@ mod tests {
                 vec![fast.clone()],
                 "the blob endpoint"
             );
+            let measured = accepted_up_to_now(&closing, &accepted).await;
+            assert!(measured > 1, "the measurement asked each relay of the list");
 
             let (member, _handle) = build_peer_webrtc(&lookups, TransportOpts::default())
                 .await
                 .expect("a member endpoint");
             assert_eq!(home_of(&member).await, vec![fast], "the member endpoint");
-            time::sleep(std_Duration::from_secs(2)).await;
+            let at_the_end = accepted_up_to_now(&closing, &accepted).await;
             blob.close().await;
             member.close().await;
 
-            // No endpoint homes on the slow relay, so only a measurement connects to it.
-            assert_eq!(relay_clients(&slow_server), 1, "1 measurement serves both");
+            // The member measures the list again if its home does not answer in `RELAY_KEPT_PROBE`,
+            // 2 s. The home is a relay on loopback.
+            assert_eq!(at_the_end, measured + 1, "1 measurement serves both");
         });
     }
 
