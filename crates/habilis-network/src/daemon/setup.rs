@@ -27,7 +27,9 @@ use super::DaemonHolder;
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
 #[cfg(all(unix, feature = "host"))]
-use super::key_file::{KeyFile, RUN_AT};
+use super::foreign_file::{ForeignFile, check_state_path};
+#[cfg(all(unix, feature = "host"))]
+use super::key_file::{KeyFile, RUN_AT, parse_run};
 use super::key_lock::KeyLock;
 #[cfg(all(unix, feature = "host"))]
 use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
@@ -705,6 +707,9 @@ pub async fn setup_mesh(
     // Read before the setup, which takes the kind and the params.
     #[cfg(all(unix, feature = "host"))]
     let path = StartPath::of(&kind, &params).map_err(SetupError::of_setup)?;
+    // Before the first write of the start.
+    #[cfg(all(unix, feature = "host"))]
+    path.check().map_err(SetupError::ForeignFile)?;
     let set_up = async move {
         #[cfg(feature = "host")]
         refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
@@ -783,6 +788,17 @@ impl StartPath {
             author: params.author.clone(),
             state,
         })
+    }
+
+    /// The check of each file that the run writes or removes at its state path. A run with no path of its keys can
+    /// still write a readiness file at the default state path of its mesh, and remove the files beside it.
+    fn check(&self) -> Result<(), ForeignFile> {
+        let default_path = || {
+            let (base, mesh) = self.base.as_deref().zip(self.mesh.as_ref())?;
+            Some(default_state_path(base, mesh, &self.author))
+        };
+        let state = self.state.clone().or_else(default_path);
+        state.map_or(Ok(()), |state| check_state_path(&state))
     }
 
     /// What holds the path, with the line of the key lock of the holder: the key lock of the state path of the start,
@@ -881,7 +897,8 @@ fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
 }
 
 /// The identity of this member, kept across restarts. Its seed lives in `<state>.key`, mode 0600.
-/// A key file of the wrong length is replaced, with a warning. No state file means a new key.
+/// A key file that is empty or all zeros is replaced, with a warning. A file that holds anything else that no run
+/// wrote is an error. No state file means a new key.
 #[cfg(all(unix, feature = "host"))]
 fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
     use std::io::Read as _;
@@ -904,7 +921,10 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
             if let Some(seed) = seed {
                 return Ok(identity::Identity::from_seed(&seed));
             }
-            tracing::warn!(target: "habilis_network::lifecycle", "identity key file has the wrong length; a new key replaces it");
+            if bytes.iter().any(|byte| *byte != 0) {
+                return Err(SetupError::ForeignFile(ForeignFile::unrecognized(&key_path)).into());
+            }
+            tracing::warn!(target: "habilis_network::lifecycle", "identity key file holds no key; a new key replaces it");
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => anyhow::bail!(
@@ -1004,9 +1024,9 @@ fn next_run(
     // counter file is replaced by a rename; it is held until `run_lock` drops at the end of the call.
     let run_lock = lock_run_counter(state, cancel)?;
     let last = match read_run_file(&run_path) {
-        Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => u64::from_le_bytes(last),
-            Err(_) => run_without_counter(state),
+        Ok(bytes) => match parse_run(&bytes) {
+            Some(last) => last,
+            None => run_without_counter(state),
         },
         // No counter, but a member key from an earlier start: the counter was deleted.
         Err(error) if error.kind() == ErrorKind::NotFound && member_known => {
@@ -1085,8 +1105,8 @@ pub(crate) fn keep_seen_run(state: &Path, seen: u64) -> Result<()> {
     let run_lock = lock_run_counter(state, &AtomicBool::new(false))?;
     let kept = read_run_file(&run_path(state))
         .ok()
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
-        .map_or(0, u64::from_le_bytes);
+        .and_then(|bytes| parse_run(&bytes))
+        .unwrap_or(0);
     if seen > kept {
         write_run(state, seen)?;
         record_last_run(state, seen);
@@ -1113,7 +1133,7 @@ pub(crate) fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     let mut counter = [0u8; 8];
     file.read_exact_at(&mut counter, u64::try_from(RUN_AT).ok()?)
         .ok()?;
-    Some(u64::from_le_bytes(counter))
+    parse_run(&counter)
 }
 
 /// Take the exclusive lock on `<state>.key.lock` and keep it as long as the returned file lives, so two
@@ -1182,6 +1202,19 @@ struct KeyLine {
     replaced: bool,
     /// The run said that it ends, see [`say_holder_ends`].
     ends: bool,
+}
+
+/// The most bytes of a key lock that a start reads.
+#[cfg(all(unix, feature = "host"))]
+pub(super) const KEY_LINE_BOUND: usize = 128;
+
+/// Whether `bytes` are what a run keeps in a key lock: the line of its holder.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn is_key_lock(bytes: &[u8]) -> bool {
+    str::from_utf8(bytes)
+        .ok()
+        .and_then(KeyLine::parse)
+        .is_some()
 }
 
 /// The word before the pid and the start of the owner of a holder.
@@ -1320,7 +1353,7 @@ fn key_line(lock: &File) -> Option<KeyLine> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
-    let mut bytes = [0u8; 128];
+    let mut bytes = [0u8; KEY_LINE_BOUND];
     let count = lock.read_at(&mut bytes, 0).unwrap_or(0);
     let read: &[u8] = bytes.get(..count).unwrap_or_default();
     let line = KeyLine::parse(str::from_utf8(read).unwrap_or_default())?;
@@ -1429,6 +1462,12 @@ pub(crate) fn key_path(state: &Path) -> PathBuf {
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn run_path(state: &Path) -> PathBuf {
     state.with_extension("run")
+}
+
+/// The file that a write of the run counter of `state` is made in, before it takes the place of the counter.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_tmp_path(state: &Path) -> PathBuf {
+    state.with_extension("run.tmp")
 }
 
 /// The lock of the run counter of the state file `state`, held for the one step that allocates a run.
@@ -1930,7 +1969,7 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let run_path = run_path(state);
     // A crash after the write and before the rename leaves the old counter, never a cut short one.
-    let tmp_path = state.with_extension("run.tmp");
+    let tmp_path = run_tmp_path(state);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true).mode(0o600);
     options.custom_flags(no_link_flags());
@@ -3529,14 +3568,16 @@ mod tests {
         );
     }
 
-    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound, or past it (a file
-    /// that holds the end of a `u64`), gives the bound again, never a run that a reader refuses.
+    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound gives the
+    /// bound again, never a run that a reader refuses. No run writes a larger counter, so a file that holds one (the end of a
+    /// `u64`) is not read as a counter.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn the_run_number_stops_at_the_bound_of_a_json_integer() {
+        let guard = ::habilis_network_test_tracing::init();
         let dir = TempDir::new("habilis-run-bound");
         let state = dir.path().join("session.json");
-        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
+        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER] {
             fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
 
             let run = super::next_run(
@@ -3549,6 +3590,45 @@ mod tests {
 
             assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
         }
+        guard.expect_warn(
+            "habilis_network::lifecycle",
+            "run counter file is unreadable",
+        );
+        fs::write(state.with_extension("run"), u64::MAX.to_le_bytes()).expect("a counter file");
+
+        let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED, Some(42))
+            .expect("a run number");
+
+        assert_eq!(run, 42, "the count restarts from the clock");
+    }
+
+    // The check of the start refuses such a file first. A file that came there after the check gets no new key either.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_key_file_that_no_run_wrote_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-foreign-key");
+        let state = dir.path().join("session.json");
+        let key = state.with_extension("key");
+        fs::write(&key, "keep me\n").expect("a file that no run wrote");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private file");
+
+        let loaded = super::load_or_create_identity(Some(&state));
+
+        let Err(error) = loaded else {
+            panic!("a file that no run wrote is taken as a key");
+        };
+        assert!(
+            error.to_string().contains("a start replaces only a file"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read(&key).expect("the file is there"),
+            b"keep me\n",
+            "the file changed"
+        );
     }
 
     /// A key file that another user could have planted or read is not loaded: its seed would become the
@@ -3560,7 +3640,9 @@ mod tests {
         let dir = TempDir::new("habilis-key-trust");
         let state = dir.path().join("session.json");
         let key = state.with_extension("key");
-        fs::write(&key, [7u8; 40]).expect("a key file");
+        let mut written = [0u8; 40];
+        written[..32].fill(7);
+        fs::write(&key, written).expect("a key file");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a loose mode");
         let loose = super::load_or_create_identity(Some(&state));
         assert!(
@@ -6237,6 +6319,217 @@ mod tests {
                 failed,
                 "a setup whose daemon lock cannot be taken did not fail"
             );
+        });
+    }
+
+    // A start reads the files at its state path before its first write, so a refused start makes no file there.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_on_a_file_that_no_run_made_is_refused_and_writes_nothing() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::SetupError;
+            use crate::protocol::{MeshConfig, MeshName};
+            let (base, _mesh, _id, author) = held_lock_start("foreign-state-path");
+            let folder = base.path().join("state");
+            fs::create_dir(&folder).expect("a folder for the state path");
+            let notes = folder.join("s.run");
+            fs::write(&notes, "keep me\n").expect("a file that no run wrote");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(folder.join("s.json"));
+            let kind = super::SetupKind::Create {
+                name: MeshName::try_new("chat").expect("a name"),
+                config: MeshConfig::resolve(&[], None, &[]).expect("a loopback config"),
+                advertise: None,
+                password: None,
+                invite_only: false,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            match started {
+                Ok(Err(SetupError::ForeignFile(refused))) => {
+                    assert_eq!(refused.path(), notes, "{refused}");
+                }
+                other => panic!("no refusal of the file: {:?}", other.map(Result::err)),
+            }
+            let entries = fs::read_dir(&folder).expect("the folder is there");
+            let names: Vec<_> = entries
+                .map(|entry| entry.expect("a readable entry").file_name())
+                .collect();
+            assert_eq!(names, ["s.run"], "the start made a file at the state path");
+            assert_eq!(
+                fs::read_to_string(&notes).expect("the file is there"),
+                "keep me\n",
+                "the file that no run wrote changed"
+            );
+        });
+    }
+
+    /// A run with no path of its keys writes a readiness file at the default state path of its mesh, and with no owner
+    /// it removes the files beside it at its end.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_with_no_keys_path_checks_the_default_state_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let words = "keep me: a file that no run wrote\n";
+            let mut taken = Vec::new();
+            for extension in ["json", "key", "run", "run.tmp"] {
+                let (base, mesh, id, author) = held_lock_start("default-readiness");
+                util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                    .expect("the folder of the mesh");
+                let state = super::default_state_path(base.path(), &id, &author);
+                let file = state.with_extension(extension);
+                fs::write(&file, words).expect("a file that no run wrote");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+                let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(base.path().to_path_buf());
+                let kind = super::SetupKind::Join {
+                    mesh,
+                    password: None,
+                };
+
+                let started =
+                    time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+                let said = match started {
+                    Ok(Err(error)) => error.to_string(),
+                    Ok(Ok(set_up)) => {
+                        drop(leave_and_keep_handles(set_up).await);
+                        "a start".to_owned()
+                    }
+                    Err(_) => "a timeout".to_owned(),
+                };
+                let kept = fs::read_to_string(&file).expect("the file is there");
+                assert_eq!(kept, words, "{extension}: a setup writes nothing there");
+                if !said.contains("a start replaces only a file") {
+                    taken.push(format!("{extension}: {said}"));
+                }
+            }
+            assert!(taken.is_empty(), "a file at a default path: {taken:?}");
+        });
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_with_no_keys_path_starts_over_the_files_of_an_earlier_run() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let (base, mesh, id, author) = held_lock_start("default-earlier-run");
+            util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                .expect("the folder of the mesh");
+            let state = super::default_state_path(base.path(), &id, &author);
+            // the snapshot that a killed run leaves, and the key and the counter of a run that had them
+            let key = [[7_u8; 32].as_slice(), [0; 8].as_slice()].concat();
+            let run = 1_u64.to_le_bytes();
+            let files: [(&str, &[u8]); 3] = [
+                ("json", br#"{"ready":true,"last_updated":1}"#),
+                ("key", &key),
+                ("run", &run),
+            ];
+            for (extension, contents) in files {
+                let file = state.with_extension(extension);
+                fs::write(&file, contents).expect("a file of a run");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+            }
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(base.path().to_path_buf());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            match started {
+                Ok(Ok(set_up)) => drop(leave_and_keep_handles(set_up).await),
+                other => panic!("no start: {:?}", other.map(Result::err)),
+            }
+        });
+    }
+
+    // The check reads each file of a state path by what a run writes there, also a file with the length of a counter
+    // or of a key, and it reads the default path of a mesh too.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_on_a_counter_or_a_key_that_no_run_wrote_is_refused_and_keeps_the_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut key = [0u8; 48];
+            key[..32].fill(7);
+            key[40..].fill(0xff);
+            let counter = vec![0xff_u8; 8];
+            for (case, extension, contents, in_default_state) in [
+                ("number-run", "run", counter.clone(), false),
+                ("number-key", "key", key.to_vec(), false),
+                ("number-default", "run", counter, true),
+            ] {
+                let (base, mesh, id, author) = held_lock_start(case);
+                let state = if in_default_state {
+                    util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                        .expect("the folder of the mesh");
+                    super::default_state_path(base.path(), &id, &author)
+                } else {
+                    base.path().join("s.json")
+                };
+                let file = state.with_extension(extension);
+                fs::write(&file, &contents).expect("a file that no run wrote");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+                let runtime_base: PathBuf = base.path().to_path_buf();
+                let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(runtime_base);
+                let params = if in_default_state {
+                    params.keys_in_default_state(true)
+                } else {
+                    params.state_file(state)
+                };
+                let kind = super::SetupKind::Join {
+                    mesh,
+                    password: None,
+                };
+
+                let started =
+                    time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+                let said = match started {
+                    Ok(Err(error)) => error.to_string(),
+                    Ok(Ok(set_up)) => {
+                        drop(leave_and_keep_handles(set_up).await);
+                        "a start".to_owned()
+                    }
+                    Err(_) => "a timeout".to_owned(),
+                };
+                assert!(
+                    said.contains("a start replaces only a file"),
+                    "{case}: {said}"
+                );
+                assert_eq!(
+                    fs::read(&file).expect("the file is there"),
+                    contents,
+                    "{case}"
+                );
+                if !in_default_state {
+                    let folder = util::mesh_runtime_dir(base.path(), id.as_str());
+                    assert!(
+                        !folder.exists(),
+                        "{case}: a refused start made the folder of the mesh"
+                    );
+                }
+            }
         });
     }
 

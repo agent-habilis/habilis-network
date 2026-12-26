@@ -6,7 +6,7 @@
 
 use std::{fs, str};
 
-use super::KeyFile;
+use super::{KeyFile, parse_run};
 
 /// A fixture file and the key file that it holds.
 struct Row {
@@ -28,7 +28,7 @@ const ROWS: &[Row] = &[
     Row {
         file: "key-file-with-run.hex",
         text: include_str!("../../../wire-vectors/key-file-with-run.hex"),
-        value: (0x22, Some(0x0807_0605_0403_0201)),
+        value: (0x22, Some(0x0007_0605_0403_0201)),
     },
 ];
 
@@ -95,7 +95,7 @@ fn each_fixture_decodes_to_its_key_file() {
     }
 }
 
-/// A file of a release up to 0.9.5 holds the start time of an owner process between the seed and the last run. It is the
+/// A file of a release up to 0.10.2 holds the start time of an owner process between the seed and the last run. It is the
 /// same member with the same run.
 #[test]
 fn a_file_with_an_owner_time_gives_the_same_seed_and_run() {
@@ -113,18 +113,82 @@ fn a_file_with_an_owner_time_gives_the_same_seed_and_run() {
     );
 }
 
-/// A seed makes a key file: bytes that do not reach the last run name no run.
+/// A file with no last run names no run. A length that no run writes is no key file.
 #[test]
-fn a_file_with_a_seed_and_no_run_is_a_key_file() {
+fn only_the_2_lengths_that_a_run_writes_are_a_key_file() {
     let _guard = ::habilis_network_test_tracing::init();
-    assert_eq!(KeyFile::parse(&[0; 31]), None, "31 bytes hold no seed");
-    for short in [32, 39, 47] {
-        assert_eq!(
-            KeyFile::parse(&vec![0; short]).map(|file| file.last_run),
-            Some(None),
-            "{short} bytes are a key file with no run"
-        );
+    let of_length = |length: usize| {
+        let mut bytes = vec![0x33; 32];
+        bytes.resize(length, 0);
+        bytes
+    };
+    assert_eq!(
+        KeyFile::parse(&of_length(40)).map(|file| file.last_run),
+        Some(None),
+        "40 bytes are a key file with no run"
+    );
+    for other in [32, 39, 41, 47, 49, 64] {
+        assert_eq!(KeyFile::parse(&of_length(other)), None, "{other} bytes");
     }
+    for short in [0, 31] {
+        assert_eq!(KeyFile::parse(&vec![0x33; short]), None, "{short} bytes");
+    }
+    assert_eq!(KeyFile::parse(&[0; 40]), None, "a seed of zeros");
+    assert_eq!(KeyFile::parse(&[0; 48]), None, "a seed of zeros with a run");
+}
+
+/// Releases up to 0.10.2 kept the start of an owner process between the seed and the run: on macOS in microseconds
+/// since 1970. Their files are key files, with and without a run.
+#[test]
+fn a_key_file_of_an_earlier_release_is_a_key_file() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let owner_start = 1_798_000_000_000_000_u64.to_le_bytes();
+    let mut bytes = vec![0x33; 32];
+    bytes.extend_from_slice(&owner_start);
+    assert_eq!(
+        KeyFile::parse(&bytes).map(|file| file.last_run),
+        Some(None),
+        "40 bytes"
+    );
+    bytes.extend_from_slice(&7_u64.to_le_bytes());
+    assert_eq!(
+        KeyFile::parse(&bytes).map(|file| file.last_run),
+        Some(Some(7)),
+        "48 bytes"
+    );
+}
+
+/// A state file is no key file, at no length.
+#[test]
+fn a_state_file_is_no_key_file() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let snapshot = br#"{"gossip":"AbCdEf1234","last_updated":1,"nickname":"alice","ready":true}"#;
+    for length in [40, 48, snapshot.len()] {
+        assert_eq!(KeyFile::parse(&snapshot[..length]), None, "{length} bytes");
+    }
+}
+
+/// A run writes no number above 2^53 - 1, so a larger one is a file that no run wrote: a text file is such a file.
+#[test]
+fn a_number_that_no_run_writes_makes_no_key_file() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let largest = ((1_u64 << 53) - 1).to_le_bytes();
+    let above = (1_u64 << 53).to_le_bytes();
+    for (unused, last_run, is_a_key_file) in [
+        (largest, largest, true),
+        (above, largest, false),
+        (largest, above, false),
+    ] {
+        let mut bytes = vec![0x33; 32];
+        bytes.extend_from_slice(&unused);
+        bytes.extend_from_slice(&last_run);
+        assert_eq!(KeyFile::parse(&bytes).is_some(), is_a_key_file, "{bytes:?}");
+    }
+    assert_eq!(KeyFile::parse(&[b'a'; 40]), None, "a text of 40 bytes");
+    assert_eq!(parse_run(&largest), Some((1 << 53) - 1), "the largest run");
+    assert_eq!(parse_run(&above), None, "above the largest run");
+    assert_eq!(parse_run(b"a text!\n"), None, "a text of 8 bytes");
+    assert_eq!(parse_run(&[0; 7]), None, "7 bytes are no run");
 }
 
 /// Every key file fixture of the folder is named by a row, and every row names a file that is there.

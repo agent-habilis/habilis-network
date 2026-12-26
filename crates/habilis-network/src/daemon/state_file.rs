@@ -579,6 +579,26 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
             path: path.to_path_buf(),
             source: Box::new(source),
         })?;
+    snapshot_of(path, &value).map(Some)
+}
+
+/// Whether `contents` are a state file: an object with the 2 fields that [`read_snapshot`] asks for. The other
+/// fields are skipped, so a large file costs no memory.
+pub(crate) fn is_snapshot(contents: impl io::Read) -> bool {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Required {
+        #[serde(rename = "ready")]
+        _ready: bool,
+        #[serde(rename = "last_updated")]
+        _last_updated: JsUint,
+    }
+    let required: serde_json::Result<Required> = serde_json::from_reader(contents);
+    required.is_ok()
+}
+
+fn snapshot_of(path: &Path, value: &serde_json::Value) -> Result<ReadySnapshot, StateFileError> {
     let ready = value["ready"]
         .as_bool()
         .ok_or_else(|| StateFileError::MissingField {
@@ -592,10 +612,10 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
             path: path.to_path_buf(),
             what: "integer field `last_updated` of at most 2^53 - 1",
         })?;
-    Ok(Some(ReadySnapshot {
+    Ok(ReadySnapshot {
         ready,
         last_updated,
-    }))
+    })
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {

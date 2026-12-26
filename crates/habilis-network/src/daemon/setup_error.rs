@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::DaemonHolder;
+use super::{DaemonHolder, ForeignFile};
 use crate::invite::InviteError;
 use crate::protocol::{MeshId, Nickname, UnlockError};
 use crate::resolver::ResolveError;
@@ -96,6 +96,8 @@ pub enum SetupError {
         /// How long the start waited.
         waited: Duration,
     },
+    /// A file at the state path that no run made. The start wrote nothing.
+    ForeignFile(ForeignFile),
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
 }
@@ -146,6 +148,7 @@ impl fmt::Display for SetupError {
             Self::Invite(error) => fmt::Display::fmt(error, formatter),
             Self::Resolve(error) => fmt::Display::fmt(error, formatter),
             Self::Config(error) => fmt::Display::fmt(error, formatter),
+            Self::ForeignFile(file) => fmt::Display::fmt(file, formatter),
             Self::MeshAndTopic => formatter.write_str("pass only one of mesh / topic"),
             Self::EmptyTopic => formatter.write_str("topic string must not be empty"),
             Self::MaxConnectionsBelowMinimum { value, minimum } => write!(
@@ -224,7 +227,8 @@ impl Error for SetupError {
             | Self::DaemonRuns { .. }
             | Self::KeyHeld { .. }
             | Self::HolderReplaced { .. }
-            | Self::LocksFolderHeld { .. } => return None,
+            | Self::LocksFolderHeld { .. }
+            | Self::ForeignFile(_) => return None,
         };
         inner.source()
     }
