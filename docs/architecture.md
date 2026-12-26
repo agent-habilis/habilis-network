@@ -412,6 +412,11 @@ It claims after 2 free answers in a row, and the second ask starts at the next r
 A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
 An answer that names a member of the mesh owes no return to the rendezvous.
 
+**An answer counts only for the state that its ask started for.**
+An answer comes up to seconds after its ask, and it goes to one of three states: the free readings before a claim, the contest of the holder, or the asks of the later relays.
+Each state has a generation (`lookup::Generation`), a state that starts anew has a new one, and the ask carries the generation of its state (`beacon/ask.rs`).
+The event loop drops the answer of an ask from another generation, and it ends such an ask at once so that the next one can start.
+
 **A holder also looks at the later relays of the relay list.**
 A relay that is full keeps its clients and refuses new ones.
 Its clients stay on it, and the beacon too.

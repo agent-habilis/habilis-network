@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use super::rung_ladder::{forget_rungs, settle_on_rung};
 use super::{
-    Rendezvous, RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, claim,
+    Ask, Rendezvous, RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, claim,
     releasable, rendezvous, rung_is_busy, spawn_rival_probe,
 };
 
@@ -171,6 +171,8 @@ pub(crate) enum Held {
 /// again. The bind is milliseconds, and `subscribe_and_join` runs inside the
 /// spawned co-host task.
 ///
+/// `ask_first` is the ask of a member that asks before it claims.
+///
 /// Returns what the call left behind: [`Held::Claimed`] is a **new**
 /// rendezvous (a `None`/dead → live transition), the edge that arms the ask of the holder
 /// (`arm_holder_probe`). Starting a probe is not that edge.
@@ -179,7 +181,7 @@ pub(crate) async fn walk_ladder(
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
     current: &mut Option<Rendezvous>,
-    probe_first: bool,
+    ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
     rungs: &mut RungWatch,
 ) -> Held {
@@ -187,12 +189,14 @@ pub(crate) async fn walk_ladder(
         return Held::Idle;
     }
     // Public probe-before-claim. Skipped for the eager origin
-    // (`probe_first == false`): it has no peers to collide with and must be
+    // (`ask_first` is `None`): it has no peers to collide with and must be
     // the beacon from t=0. One probe at a time — a second would answer the
     // same question at the same cost.
-    if params.bind_ports.is_empty() && probe_first {
+    if params.bind_ports.is_empty()
+        && let Some(ask) = ask_first
+    {
         if probe.is_none() {
-            *probe = spawn_rival_probe(params, peer.id()).await;
+            *probe = spawn_rival_probe(params, peer.id(), ask).await;
         }
         return Held::Idle;
     }

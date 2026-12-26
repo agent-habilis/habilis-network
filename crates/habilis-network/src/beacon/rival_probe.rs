@@ -19,7 +19,8 @@ use crate::util::clock::Instant;
 use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{
-    Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
+    Ask, AskOutcome, Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr,
+    rung_is_busy,
 };
 
 use n0_future::task;
@@ -229,11 +230,24 @@ pub(crate) struct RivalProbe {
     /// Tells the task to stop dialing and go straight to its own close.
     /// `None` when there is no dial to stop.
     pub(crate) cancel: Option<oneshot::Sender<()>>,
-    /// Who asked, and so who reads the answer.
-    pub(crate) purpose: ProbePurpose,
+    pub(crate) ask: Ask,
 }
 
 impl RivalProbe {
+    /// An ask that already has its answer, for a test of who reads it.
+    #[cfg(test)]
+    pub(crate) fn answered(ask: Ask, answer: WhoAnswer) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(answer);
+        Self {
+            rx,
+            task: task::spawn(future::pending()),
+            endpoints: Vec::new(),
+            cancel: None,
+            ask,
+        }
+    }
+
     /// Stop the probe and wait for its endpoint to close gracefully — the
     /// departure counterpart to letting the task finish, and the same bounded
     /// shape as `Rendezvous::shed_and_wait` for the same reason.
@@ -268,6 +282,18 @@ impl Drop for RivalProbe {
     }
 }
 
+/// End the ask that runs, if there is one, so that the next one can start: its dial stops, and its
+/// endpoint closes off the loop, which `closes` tracks.
+pub(crate) fn end_ask(probe: &mut Option<RivalProbe>, closes: &mut Vec<oneshot::Receiver<()>>) {
+    prune_finished_closes(closes);
+    if let Some(running) = probe.take() {
+        closes.push(super::rendezvous::spawn_bounded_close(
+            RENDEZVOUS_CLOSE,
+            running.abort_and_close(),
+        ));
+    }
+}
+
 /// Await the outstanding rival probe's verdict, or pend forever when none
 /// is running — the [`recv_opt`] shape, so the event loop can give this its
 /// own `select!` arm.
@@ -278,22 +304,23 @@ impl Drop for RivalProbe {
 /// claiming blind is the one outcome the probe exists to prevent.
 ///
 /// [`recv_opt`]: crate::daemon::event_loop
-pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpose, WhoAnswer) {
+pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> AskOutcome {
     let Some(active) = probe.as_mut() else {
         return future::pending().await;
     };
-    let purpose = active.purpose;
+    let ask = active.ask;
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
     *probe = None;
-    (purpose, answer)
+    AskOutcome::new(ask, answer)
 }
 
 /// [`probe_outcome`] for a probe before a claim: whether a holder serves the id.
 #[cfg(test)]
 pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
-    holder_is_there(probe_outcome(probe).await.1)
+    let (_, answer) = probe_outcome(probe).await.into_parts();
+    holder_is_there(answer)
 }
 
 /// Whether the answer of the ask says that a holder serves the id. A node that holds nothing reads
@@ -351,9 +378,10 @@ fn answer_of(result: Result<WhoAnswer, oneshot::error::RecvError>) -> WhoAnswer 
 pub(crate) async fn spawn_rival_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
 ) -> Option<RivalProbe> {
     if !params.bind_ports.is_empty() {
-        return spawn_ladder_probe(params, node).await;
+        return spawn_ladder_probe(params, node, ask).await;
     }
     let target = match rendezvous_addr(params) {
         Some(address) => address,
@@ -372,19 +400,11 @@ pub(crate) async fn spawn_rival_probe(
                 task: task::spawn(async {}),
                 endpoints: Vec::new(),
                 cancel: None,
-                purpose: ProbePurpose::BeforeClaim,
+                ask,
             });
         }
     };
-    spawn_ask(
-        params,
-        node,
-        Dial::At(target),
-        ProbePurpose::BeforeClaim,
-        None,
-        None,
-    )
-    .await
+    spawn_ask(params, node, Dial::At(target), ask, None, None).await
 }
 
 /// Whether the holder of a public rendezvous has a way to ask who serves it: the relay rung that its
@@ -559,10 +579,11 @@ async fn ask_dial(
 pub(crate) async fn spawn_holder_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     own: BTreeSet<TransportAddr>,
     services: AddressLookupServices,
 ) -> Option<RivalProbe> {
-    spawn_holder_probe_with(params, node, own, services, None).await
+    spawn_holder_probe_with(params, node, ask, own, services, None).await
 }
 
 /// Start the probe of a holder with an optional [`ProberSlot`] owned by [`HolderProber`]. When
@@ -572,6 +593,7 @@ pub(crate) async fn spawn_holder_probe(
 pub(crate) async fn spawn_holder_probe_with(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     own: BTreeSet<TransportAddr>,
     services: AddressLookupServices,
     slot: Option<ProberSlot>,
@@ -594,15 +616,7 @@ pub(crate) async fn spawn_holder_probe_with(
         Some(ProberSlot::Bind(tx)) => (None, Some(tx)),
         None => (None, None),
     };
-    spawn_ask(
-        params,
-        node,
-        dial,
-        ProbePurpose::OfHolder,
-        reused,
-        prober_tx,
-    )
-    .await
+    spawn_ask(params, node, dial, ask, reused, prober_tx).await
 }
 
 /// Start the ask of a holder on `rung`, a later rung of the relay ladder than its own. The prober is
@@ -610,6 +624,7 @@ pub(crate) async fn spawn_holder_probe_with(
 pub(crate) async fn spawn_later_rung_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     rung: RelayUrl,
 ) -> Option<RivalProbe> {
     let target = EndpointAddr::new(params.id).with_relay_url(rung.clone());
@@ -617,15 +632,7 @@ pub(crate) async fn spawn_later_rung_probe(
         bootstrap_relay: Some(rung),
         ..params.clone()
     };
-    spawn_ask(
-        &there,
-        node,
-        Dial::At(target),
-        ProbePurpose::OfLaterRung,
-        None,
-        None,
-    )
-    .await
+    spawn_ask(&there, node, Dial::At(target), ask, None, None).await
 }
 
 /// The role of the prober of a probe. A probe of a holder dials an address that it names, so its prober
@@ -654,11 +661,12 @@ async fn spawn_ask(
     params: &RendezvousParams,
     node: EndpointId,
     dial: Dial,
-    purpose: ProbePurpose,
+    ask: Ask,
     reused: Option<Endpoint>,
     prober_tx: Option<oneshot::Sender<(Option<RelayUrl>, Endpoint)>>,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
+    let purpose = ask.purpose;
     let spec = ProberSpec::of(params, purpose);
     let rung = params.bootstrap_relay.clone();
     let is_reused = reused.is_some();
@@ -736,7 +744,7 @@ async fn spawn_ask(
         task,
         endpoints,
         cancel: Some(cancel),
-        purpose,
+        ask,
     })
 }
 
@@ -746,7 +754,11 @@ async fn spawn_ask(
 /// dial ends on it, and the verdict says "free" while the beacon of this mesh is live on another
 /// rung. A rung that nobody holds has no listener to ask, so a ladder with no busy rung is free at
 /// once.
-async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Option<RivalProbe> {
+async fn spawn_ladder_probe(
+    params: &RendezvousParams,
+    node: EndpointId,
+    ask: Ask,
+) -> Option<RivalProbe> {
     use tracing::Instrument as _;
     let rungs: Vec<u16> = params
         .bind_ports
@@ -762,7 +774,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             task: task::spawn(async {}),
             endpoints: Vec::new(),
             cancel: None,
-            purpose: ProbePurpose::BeforeClaim,
+            ask,
         });
     }
     let lookups = beacon_lookups(params);
@@ -833,7 +845,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         task,
         endpoints,
         cancel: Some(cancel),
-        purpose: ProbePurpose::BeforeClaim,
+        ask,
     })
 }
 

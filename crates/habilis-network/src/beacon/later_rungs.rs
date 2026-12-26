@@ -10,13 +10,16 @@ use std::collections::HashSet;
 
 use iroh::{EndpointId, RelayUrl};
 
+use super::{Ask, ProbePurpose};
+use crate::lookup::Generation;
 use crate::util::clock::Instant;
 use crate::util::tuning::LATER_RUNG_ASK_INTERVAL;
 
 /// The asks of a holder on the later rungs. The default is a member that holds nothing: its first
 /// ask comes one interval after it holds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct LaterRungs {
+    generation: Generation,
     next: Option<Instant>,
     round: usize,
     asked: Option<RelayUrl>,
@@ -26,7 +29,28 @@ pub(crate) struct LaterRungs {
     pub(crate) join_wanted: HashSet<EndpointId>,
 }
 
+impl Default for LaterRungs {
+    fn default() -> Self {
+        Self {
+            generation: Generation::next(),
+            next: None,
+            round: 0,
+            asked: None,
+            ladder: Vec::new(),
+            join_wanted: HashSet::new(),
+        }
+    }
+}
+
 impl LaterRungs {
+    /// The ask whose answer goes to these.
+    pub(crate) fn ask(&self) -> Ask {
+        Ask {
+            purpose: ProbePurpose::OfLaterRung,
+            state: self.generation,
+        }
+    }
+
     /// The rung to ask at `now`, for a holder on `own`. `None` when no ask is due, or when no rung
     /// comes after `own`. A rung that is returned counts as asked.
     pub(crate) fn take_due(

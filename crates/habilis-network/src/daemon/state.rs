@@ -4,6 +4,7 @@ mod event_loop_state;
 mod exposure;
 
 mod ask_budget;
+mod claim_readings;
 mod gossip_msgs;
 mod heard_book;
 mod holder_reading;
@@ -85,6 +86,7 @@ pub(crate) use wire_out_tally::app_frame_with_tag;
 pub(crate) use wire_out_tally::{Arrival, FrameShape, WireOut, WireOutTally, by_arrival, by_class};
 
 pub(crate) use beacon_note::BeaconNote;
+pub(crate) use claim_readings::ClaimReadings;
 pub(crate) use direct_counts::DirectCounts;
 pub(crate) use direct_state::{DirectState, ProbeId};
 #[cfg(feature = "multihop")]
@@ -4323,13 +4325,11 @@ mod tests {
     fn only_a_rendezvous_change_drops_a_free_verdict() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
-        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+        state.claim_readings.read_free = true;
 
         state.arm_reclaim(Instant::now());
         assert!(
-            state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree),
+            state.claim_readings.read_free,
             "the free-read verdict holds before the rendezvous changes"
         );
         assert!(
@@ -4339,9 +4339,7 @@ mod tests {
 
         state.forget_rendezvous_verdict();
         assert!(
-            !state
-                .rendezvous_flags
-                .contains(&RendezvousFlag::ProbeReadFree),
+            !state.claim_readings.read_free,
             "the rendezvous change drops the free-read verdict"
         );
     }

@@ -68,10 +68,10 @@ use super::app::NodeDriver;
 use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    apply_later_rung_answer, arm_holder_probe, claims_at_startup, gate_of_verdict,
-    maybe_cohost_with_bind, maybe_reclaim, note_rival_holds, offer_to_the_new_holder,
-    probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
-    start_holder_probe_if_due, start_later_rung_probe_if_due,
+    apply_later_rung_answer, arm_holder_probe, awaited_answer, claims_at_startup,
+    end_an_ask_not_awaited, gate_of_verdict, maybe_cohost_with_bind, maybe_reclaim,
+    note_rival_holds, offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed,
+    release_rendezvous, start_holder_probe_if_due, start_later_rung_probe_if_due,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -860,7 +860,7 @@ async fn start_rendezvous(
             endpoint,
             &state.address_book,
             &mut rendezvous,
-            probes_before_claim(cohost),
+            probes_before_claim(cohost).then(|| state.claim_readings.ask()),
             &mut rival_probe,
             &mut state.rungs,
         )
@@ -1476,6 +1476,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state.end_later_rung_asks();
             self.holder_prober.retire(&mut self.prober_closes);
         }
+        end_an_ask_not_awaited(
+            &mut self.rival_probe,
+            &self.state,
+            self.rendezvous.as_ref(),
+            &mut self.holder_prober,
+            &mut self.prober_closes,
+        );
         // A member that links to our beacon and that we do not know is a sign of another group.
         if let Some(held) = self.rendezvous.as_mut() {
             for arrived in held.take_arrivals() {
@@ -1800,6 +1807,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.state,
                 &context,
                 &self.rendezvous_params,
+                self.rendezvous.as_mut(),
             )
             .await;
             maybe_cohost_with_bind(
@@ -1874,7 +1882,17 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// An off-loop probe answered. A probe before a claim goes to the claim path. The probe of the
     /// holder goes to its contest.
-    async fn probe_answer(&mut self, purpose: beacon::ProbePurpose, answer: beacon::WhoAnswer) {
+    async fn probe_answer(&mut self, outcome: beacon::AskOutcome) {
+        let awaited = awaited_answer(
+            outcome,
+            &self.state,
+            self.rendezvous.as_ref(),
+            &mut self.holder_prober,
+            &mut self.prober_closes,
+        );
+        let Some((purpose, answer)) = awaited else {
+            return;
+        };
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
                 self.probe_verdict(answer).await;
@@ -2409,7 +2427,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.heal.tick() => { lp.heal().await?; },
             _ = lp.intervals.digest_round.tick() => { lp.digest_round().await; },
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
-            (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
+            outcome = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(outcome).await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },

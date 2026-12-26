@@ -35,13 +35,6 @@ pub(crate) enum RendezvousFlag {
     /// no `WebRTC` handle, so an offer to it can never attach, and the offer
     /// fallback must never arm there.
     AnswersJsep,
-    /// Whether the previous rival probe read the public rendezvous as free.
-    /// A claim needs two: a single free verdict may have landed inside a
-    /// live beacon's rival-re-check release window, and claiming on it is
-    /// what created rival copies that shed each other indefinitely. Both
-    /// must fall in one arbitration, so every reopen or settle of the
-    /// rendezvous identity clears it (`forget_rendezvous_verdict`).
-    ProbeReadFree,
     /// Whether the last reclaim tick knew a holder of the rendezvous. The tick that knows none any
     /// more opens the reclaim window (`EventLoopState::note_known_holder`).
     HolderKnown,

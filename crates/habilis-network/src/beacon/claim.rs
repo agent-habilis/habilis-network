@@ -6,19 +6,18 @@ use crate::lookup::{add_peer_addr, build_mesh, replace_peer_addr};
 use crate::util::tuning;
 
 use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
+#[cfg(test)]
+use super::{Ask, RivalProbe, walk_ladder};
 use super::{
     BEACON_WHO_ALPN, BeaconWho, Held, HolderContest, Rendezvous, RendezvousLane, RendezvousParams,
     RungWatch, Walk, rendezvous_bind,
 };
-#[cfg(test)]
-use super::{RivalProbe, walk_ladder};
 
 use crate::{lookup, transport};
 use iroh_gossip::api::Event;
 use n0_future::task;
 #[cfg(test)]
 use n0_future::time;
-use std::mem;
 #[cfg(test)]
 use std::time::Duration;
 /// [`walk_ladder`] for a test that has no loop: it waits for the probe tasks that the walk
@@ -29,7 +28,7 @@ pub(crate) async fn ensure_holder(
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
     current: &mut Option<Rendezvous>,
-    probe_first: bool,
+    ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
 ) -> Held {
     use crate::util::clock::Instant;
@@ -38,13 +37,7 @@ pub(crate) async fn ensure_holder(
     let mut rungs = RungWatch::new(reports);
     loop {
         let held = walk_ladder(
-            params,
-            peer,
-            peer_book,
-            current,
-            probe_first,
-            probe,
-            &mut rungs,
+            params, peer, peer_book, current, ask_first, probe, &mut rungs,
         )
         .await;
         if held != Held::Idle || !rungs.waiting() {
@@ -70,10 +63,10 @@ pub(crate) async fn ensure(
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
     current: &mut Option<Rendezvous>,
-    probe_first: bool,
+    ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
 ) -> bool {
-    ensure_holder(params, peer, peer_book, current, probe_first, probe).await == Held::Claimed
+    ensure_holder(params, peer, peer_book, current, ask_first, probe).await == Held::Claimed
 }
 
 /// Bind the rendezvous endpoint and stand the beacon up on it. The rival
@@ -108,11 +101,11 @@ pub(crate) async fn claim_again(
     rungs: &mut RungWatch,
     closing: &mut Option<oneshot::Receiver<()>>,
 ) -> Held {
-    let mut old = current.take();
+    let old = current.take();
     let held = claim_holder(params, peer, peer_book, current, rungs).await;
     let claimed = held == Held::Claimed;
-    if let (Some(new), Some(old)) = (current.as_mut(), old.as_mut()) {
-        new.contest = mem::take(&mut old.contest);
+    if let (Some(new), Some(old)) = (current.as_mut(), old.as_ref()) {
+        new.contest = HolderContest::carried_from(&old.contest);
     }
     match old {
         Some(old) if claimed => {

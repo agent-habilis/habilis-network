@@ -66,6 +66,7 @@ pub(super) async fn run_heal(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     params: &beacon::RendezvousParams,
+    rendezvous: Option<&mut beacon::Rendezvous>,
 ) {
     // A periodic return that fell due is owed from this tick, for a bounded time.
     state.pay_periodic_return(Instant::now(), context.endpoint.id());
@@ -108,6 +109,10 @@ pub(super) async fn run_heal(
         // a mesh that is still re-forming; push it out a period so the re-bootstrap settles first.
         if state.next_holder_probe.is_some() {
             state.next_holder_probe = Some(Instant::now() + tuning::heal_interval());
+        }
+        // An ask that ran into the freeze reads no answer for that reason alone.
+        if let Some(held) = rendezvous {
+            held.contest = beacon::HolderContest::default();
         }
         // Re-assert the rendezvous hint (the network changed). The rung
         // is re-validated off-loop by the beacon's liveness self-monitor,
@@ -302,9 +307,9 @@ pub(crate) fn apply_rung_change(
     }
     let selected = decision.rung;
     // The beacon moved its own relay in place, and serves on. It is no new claim, so nothing of
-    // a re-home applies: the beacon is not shed, the arbitration epoch goes on, and the reading of
-    // the rendezvous stays. The loop only follows the rung: joiners are told where it is, and the
-    // next claim homes on it.
+    // a re-home applies: the beacon is not shed, and the reading of the rendezvous stays. The loop
+    // follows the rung: joiners are told where it is, and the next claim homes on it. Only the
+    // contest starts anew: it is about the claims on one relay.
     if decision.change == lookup::RungChange::Moved {
         if let lookup::RungRefresh::Rehome(new) =
             lookup::plan_rung_refresh(params.bootstrap_relay.as_ref(), selected)
@@ -317,6 +322,9 @@ pub(crate) fn apply_rung_change(
             );
             params.bootstrap_relay = new;
             register_the_rung(state, params);
+            if let Some(held) = rendezvous {
+                held.contest = beacon::HolderContest::default();
+            }
         }
         return;
     }
@@ -523,7 +531,7 @@ mod tests {
             mono: Duration::ZERO,
             wall: late,
         };
-        run_heal(gap, &mut state, &node.context(), &params).await;
+        run_heal(gap, &mut state, &node.context(), &params, None).await;
         // The tick dials the rendezvous. A close of the endpoint in the middle of that dial logs a WARN.
         node.stop_gossip().await;
         node.endpoint.close().await;

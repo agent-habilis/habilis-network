@@ -6,7 +6,8 @@ use iroh::{EndpointId, RelayUrl};
 
 use std::fmt;
 
-use super::{Cause, Contest, Held, WhoAnswer};
+use super::{Ask, Cause, Contest, Held, ProbePurpose, WhoAnswer};
+use crate::lookup::Generation;
 
 /// How many answers of `Unknown` in a row a holder reads before it claims its rendezvous again.
 pub(crate) const UNKNOWN_BEFORE_CLAIM: u32 = 3;
@@ -159,6 +160,7 @@ pub(crate) fn log_claim_missed(node: EndpointId, miss: Miss) {
 /// What a holder remembers between two answers.
 #[derive(Debug)]
 pub(crate) struct HolderContest<Peer = EndpointId> {
+    generation: Generation,
     unknown: u32,
     ours: u32,
     claims: Option<(Peer, u32)>,
@@ -167,6 +169,7 @@ pub(crate) struct HolderContest<Peer = EndpointId> {
 impl<Peer> Default for HolderContest<Peer> {
     fn default() -> Self {
         Self {
+            generation: Generation::next(),
             unknown: 0,
             ours: 0,
             claims: None,
@@ -174,7 +177,26 @@ impl<Peer> Default for HolderContest<Peer> {
     }
 }
 
+impl<Peer> HolderContest<Peer> {
+    /// The ask whose answer goes to this contest. A contest that starts anew is another one.
+    pub(crate) fn ask(&self) -> Ask {
+        Ask {
+            purpose: ProbePurpose::OfHolder,
+            state: self.generation,
+        }
+    }
+}
+
 impl<Peer: Copy + Ord> HolderContest<Peer> {
+    /// The contest of `old`, for the beacon of its next claim. The counts go on. An answer to an ask about the old
+    /// beacon says nothing about the new one, so the asks of `old` are not asks of this contest.
+    pub(crate) fn carried_from(old: &Self) -> Self {
+        Self {
+            generation: Generation::next(),
+            ..*old
+        }
+    }
+
     /// The action for `answer`, from the holder `own`.
     ///
     /// `Ours` clears the count of `Unknown`, and `OURS_BEFORE_PEACE` of them in a row clear the

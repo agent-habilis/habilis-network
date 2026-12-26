@@ -97,7 +97,7 @@ pub(super) async fn release_rendezvous(
     );
 }
 /// Whether a co-hosting member probes the rendezvous before claiming it —
-/// the single source of truth for the `probe_first` flag passed to
+/// the single source of truth for the `ask_first` argument passed to
 /// `beacon::ensure` from every claim site (startup, heal tick, reclaim
 /// window). Only `Eager` (the mesh origin) skips the probe: a brand-new
 /// mesh has no peers to self-collide with. Every other policy probes, so
@@ -294,7 +294,7 @@ async fn maybe_cohost_inner(
                     context.endpoint,
                     &state.address_book,
                     current,
-                    probes_before_claim(arm.policy),
+                    probes_before_claim(arm.policy).then(|| state.claim_readings.ask()),
                     probe,
                     &mut state.rungs,
                 )
@@ -407,10 +407,7 @@ pub(super) fn gate_of_verdict(
 ) -> ClaimGate {
     let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), state, now);
     state.probe_backoff.note_verdict(found_rival, now, spread);
-    let read_free = state
-        .rendezvous_flags
-        .contains(&RendezvousFlag::ProbeReadFree);
-    let before = if may_host && read_free {
+    let before = if may_host && state.claim_readings.read_free {
         Reading::Free
     } else {
         Reading::NoneKept
@@ -421,13 +418,9 @@ pub(super) fn gate_of_verdict(
         Probe::ReadFree
     };
     let gate = ClaimGate::after(probe, before);
-    if gate.reading_after() == Reading::Free {
-        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+    state.claim_readings.read_free = gate.reading_after() == Reading::Free;
+    if state.claim_readings.read_free {
         state.holder_reading.note_free();
-    } else {
-        state
-            .rendezvous_flags
-            .remove(&RendezvousFlag::ProbeReadFree);
     }
     gate
 }
@@ -481,7 +474,7 @@ pub(super) async fn maybe_reclaim(
                     context.endpoint,
                     &state.address_book,
                     current,
-                    probes_before_claim(arm.policy),
+                    probes_before_claim(arm.policy).then(|| state.claim_readings.ask()),
                     probe,
                     &mut state.rungs,
                 )
@@ -684,7 +677,7 @@ pub(super) fn verdict_after_known_holders(
 /// while nobody held the rendezvous: that round cannot find the beacon just claimed. The one funnel
 /// that every claim passes. A claim again passes it too, so it does not reset the contest: the
 /// count of claims against a rival must survive a claim. A contest starts clean with each beacon that
-/// is not claimed again.
+/// is not claimed again, on another relay, and after a freeze of the process.
 pub(super) fn arm_holder_probe(
     state: &mut EventLoopState,
     policy: CoHostPolicy,
@@ -726,10 +719,66 @@ pub(super) async fn start_holder_probe_if_due(
     // The lookups of an endpoint can be read until it closes: a closed beacon has no ask to make.
     if let Ok(services) = rendezvous.endpoint.address_lookup() {
         let slot = holder_prober.prepare(arm.params.bootstrap_relay.as_ref(), prober_closes);
-        *probe =
-            beacon::spawn_holder_probe_with(arm.params, node, own, services.clone(), Some(slot))
-                .await;
+        *probe = beacon::spawn_holder_probe_with(
+            arm.params,
+            node,
+            rendezvous.contest.ask(),
+            own,
+            services.clone(),
+            Some(slot),
+        )
+        .await;
     }
+}
+
+/// Whether the state that the answer of `ask` goes to is still the one that the ask started for. An
+/// answer comes seconds after its ask, and says nothing about a state that started anew.
+fn is_awaited(
+    ask: beacon::Ask,
+    state: &EventLoopState,
+    rendezvous: Option<&beacon::Rendezvous>,
+) -> bool {
+    let of_now: Option<beacon::Ask> = match ask.purpose {
+        beacon::ProbePurpose::BeforeClaim => Some(state.claim_readings.ask()),
+        beacon::ProbePurpose::OfHolder => rendezvous.map(|held| held.contest.ask()),
+        beacon::ProbePurpose::OfLaterRung => Some(state.later_rungs.ask()),
+    };
+    of_now == Some(ask)
+}
+
+/// The answer of an ask that ended, if it [`is_awaited`]. The endpoint that the probe of the holder
+/// keeps between its asks goes with an answer that is dropped, as with each one that is not `Ours`.
+pub(super) fn awaited_answer(
+    outcome: beacon::AskOutcome,
+    state: &EventLoopState,
+    rendezvous: Option<&beacon::Rendezvous>,
+    holder_prober: &mut beacon::HolderProber,
+    prober_closes: &mut Vec<oneshot::Receiver<()>>,
+) -> Option<(beacon::ProbePurpose, beacon::WhoAnswer)> {
+    let read = outcome.read(|ask| is_awaited(ask, state, rendezvous));
+    if read.is_none() {
+        holder_prober.retire(prober_closes);
+    }
+    read
+}
+
+/// End the ask that runs when it is not awaited any more ([`is_awaited`]), so that the next one does
+/// not wait for it. [`awaited_answer`] would drop its answer.
+pub(super) fn end_an_ask_not_awaited(
+    probe: &mut Option<beacon::RivalProbe>,
+    state: &EventLoopState,
+    rendezvous: Option<&beacon::Rendezvous>,
+    holder_prober: &mut beacon::HolderProber,
+    prober_closes: &mut Vec<oneshot::Receiver<()>>,
+) {
+    if probe
+        .as_ref()
+        .is_none_or(|running| is_awaited(running.ask, state, rendezvous))
+    {
+        return;
+    }
+    beacon::end_ask(probe, prober_closes);
+    holder_prober.retire(prober_closes);
 }
 
 /// Start the ask of the holder on a later rung of the relay ladder when it is due
@@ -758,7 +807,8 @@ pub(super) async fn start_later_rung_probe_if_due(
     let ladder: Vec<RelayUrl> = lookup::relay_list(&arm.params.lookups.relay_lookup).collect();
     let own = arm.params.bootstrap_relay.as_ref();
     if let Some(rung) = state.later_rungs.take_due(&ladder, own, Instant::now()) {
-        *probe = beacon::spawn_later_rung_probe(arm.params, node, rung).await;
+        *probe =
+            beacon::spawn_later_rung_probe(arm.params, node, state.later_rungs.ask(), rung).await;
     }
 }
 
@@ -975,8 +1025,8 @@ pub(super) fn apply_bind_outcome(
             *rendezvous = Some(built);
         }
         beacon::BindKind::Rebind => {
-            if let Some(mut old) = rendezvous.take() {
-                built.contest = mem::take(&mut old.contest);
+            if let Some(old) = rendezvous.take() {
+                built.contest = beacon::HolderContest::carried_from(&old.contest);
                 if let Some(previous) = state.beacon_closing.replace(old.shed_then()) {
                     prober_closes.push(previous);
                 }
@@ -1098,14 +1148,16 @@ mod tests {
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::DirectState;
     use crate::daemon::{cohost_arm, config, state};
+    use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
+    use crate::protocol::messages::Authored;
     use crate::protocol::{MeshId, Nickname, meshes};
     use crate::transport::probe::{GraftRequest, GraftTarget, graft_request};
     use crate::transport::{MeshSender, PayloadPath, probe};
     use crate::util::jitter::Spread;
     use crate::util::{clock, tuning};
-    use crate::{beacon, lookup, protocol, testing};
+    use crate::{beacon, gossip, lookup, protocol, testing};
     use iroh::endpoint::Connection;
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh_gossip::proto;
@@ -1499,7 +1551,7 @@ mod tests {
                 &self.endpoint,
                 &self.state.address_book,
                 &mut self.rendezvous,
-                false,
+                None,
                 &mut None,
                 &mut self.state.rungs,
             )
@@ -1730,6 +1782,440 @@ mod tests {
         });
     }
 
+    /// What starts a state anew that the answer of an ask goes to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Anew {
+        /// The rung changes, and the beacon is shed.
+        Rehome,
+        /// The beacon moves to another rung in place, and serves on.
+        Moved,
+        /// The process was frozen.
+        Freeze,
+        /// The link to the rendezvous comes up.
+        LinkUp,
+        /// The link to the rendezvous goes down.
+        LinkDown,
+        /// The word of the last holder that is known ends.
+        LastWord,
+        /// The holder yields to a rival.
+        Yield,
+        /// The holder sheds its beacon.
+        Shed,
+        /// The beacon ended by itself, and the same walk of the ladder binds the next one.
+        NextClaim,
+    }
+
+    impl Anew {
+        const EACH: [Self; 9] = [
+            Self::Rehome,
+            Self::Moved,
+            Self::Freeze,
+            Self::LinkUp,
+            Self::LinkDown,
+            Self::LastWord,
+            Self::Yield,
+            Self::Shed,
+            Self::NextClaim,
+        ];
+
+        /// The asks whose answer still counts after it.
+        fn keeps(self) -> &'static [beacon::ProbePurpose] {
+            use beacon::ProbePurpose::{BeforeClaim, OfHolder, OfLaterRung};
+            match self {
+                Self::Rehome | Self::Yield | Self::Shed => &[],
+                // A member that holds a beacon asks nothing before a claim, so the first ask of these 2
+                // cannot run. The holder that was found on a later relay is still there.
+                Self::Moved | Self::NextClaim => &[BeforeClaim, OfLaterRung],
+                Self::Freeze => &[OfLaterRung],
+                // A holder links to its own rendezvous too, so the link says nothing about its beacon.
+                Self::LinkUp | Self::LinkDown | Self::LastWord => &[OfHolder, OfLaterRung],
+            }
+        }
+    }
+
+    /// An app that takes no part in what a test looks at.
+    struct NoApp;
+
+    #[async_trait::async_trait]
+    impl NodeApp for NoApp {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::VALID
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut state::EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    impl Member {
+        /// `anew` happens, through the code that the loop runs for it.
+        async fn meet(&mut self, params: &mut beacon::RendezvousParams, anew: Anew) {
+            use crate::daemon::event_loop::tick_gap::TickGap;
+            use crate::daemon::heal;
+            use iroh_gossip::api::Event;
+
+            let now = clock::Instant::now();
+            let from = self.rendezvous.as_ref().map(|held| held.generation);
+            let rung = |change| lookup::RungDecision {
+                from,
+                rung: Some("https://second.invalid/".parse().expect("a test URL")),
+                change,
+            };
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            let state = &mut self.state;
+            let held = &mut self.rendezvous;
+            match anew {
+                Anew::Rehome => {
+                    let decision = rung(lookup::RungChange::Rehome);
+                    heal::apply_rung_change(state, params, held, decision);
+                }
+                Anew::Moved => {
+                    let decision = rung(lookup::RungChange::Moved);
+                    heal::apply_rung_change(state, params, held, decision);
+                }
+                Anew::Freeze => {
+                    let gap = TickGap {
+                        mono: Duration::ZERO,
+                        wall: Duration::from_hours(1),
+                    };
+                    heal::run_heal(gap, state, &context, params, held.as_mut()).await;
+                }
+                Anew::LinkUp => {
+                    let event = Some(Ok(Event::NeighborUp(params.id)));
+                    gossip::handle_gossip_event(event, state, &mut NoApp, &context).await;
+                }
+                Anew::LinkDown => {
+                    let event = Some(Ok(Event::NeighborDown(params.id)));
+                    gossip::handle_gossip_event(event, state, &mut NoApp, &context).await;
+                }
+                Anew::LastWord => {
+                    state.forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+                    state.note_known_holder(now);
+                }
+                Anew::Yield => {
+                    let arm = super::CohostArm {
+                        policy: CoHostPolicy::Eager,
+                        params,
+                        started: now,
+                    };
+                    super::release_to_rival(state, &arm, held);
+                }
+                Anew::Shed => super::shed_beacon(state, params, held),
+                Anew::NextClaim => Box::pin(self.end_and_bind_the_next(params)).await,
+            }
+        }
+
+        /// A member that knows a holder, as the word of one that ends needs.
+        fn knows_a_holder(&mut self) {
+            let key = protocol::AuthorKey::from(HOLDER_KEY);
+            let now = clock::Instant::now();
+            self.state.heard.insert(key, now);
+            self.state.note_rival_beacon_flag(
+                testing::endpoint_id(5),
+                key,
+                testing::endpoint_id(7),
+                RivalFlag {
+                    proven: true,
+                    held: true,
+                },
+                now,
+            );
+            self.state.note_known_holder(now);
+        }
+
+        /// The ask for each reason that starts now.
+        fn asks(&self) -> [beacon::Ask; 3] {
+            let held = self.rendezvous.as_ref().expect("the beacon of the member");
+            [
+                self.state.claim_readings.ask(),
+                held.contest.ask(),
+                self.state.later_rungs.ask(),
+            ]
+        }
+
+        /// `answer` comes for `ask`, and the loop reads it.
+        async fn read(
+            &self,
+            ask: beacon::Ask,
+            answer: beacon::WhoAnswer,
+        ) -> Option<(beacon::ProbePurpose, beacon::WhoAnswer)> {
+            let mut probe = Some(beacon::RivalProbe::answered(ask, answer));
+            super::awaited_answer(
+                beacon::probe_outcome(&mut probe).await,
+                &self.state,
+                self.rendezvous.as_ref(),
+                &mut beacon::HolderProber::default(),
+                &mut Vec::new(),
+            )
+        }
+    }
+
+    /// **An answer counts only for the state that its ask started for.**
+    ///
+    /// An answer comes seconds after its ask. When the state that it goes to started anew in that time,
+    /// the answer says nothing about the new one. Each other answer still counts.
+    #[test]
+    fn an_answer_counts_only_for_the_state_that_its_ask_started_for() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "heal: hard re-bootstrap edge",
+            );
+            let answer = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+            let mut wrong = Vec::new();
+            for anew in Anew::EACH {
+                let mut params = public_params();
+                let mut member = Member::new(&params).await;
+                member.rendezvous = Some(beacon::Rendezvous::for_test(loopback_endpoint().await));
+                member.knows_a_holder();
+                let asks = member.asks();
+
+                member.meet(&mut params, anew).await;
+
+                for ask in asks {
+                    let counts = member.read(ask, answer).await.is_some();
+                    if counts != anew.keeps().contains(&ask.purpose) {
+                        wrong.push((anew, ask.purpose, counts));
+                    }
+                }
+                member.close().await;
+            }
+            assert_eq!(
+                wrong,
+                [],
+                "the answers that count, and must not, or the other way"
+            );
+        });
+    }
+
+    /// **The answer of a later relay names the holder there, whatever our own beacon did by then.**
+    ///
+    /// It moved to another rung, the process was frozen, or it ended and the same turn bound the next one.
+    /// The answer is still about the relay that was asked, so the member links to the holder on it.
+    #[test]
+    fn the_answer_of_a_later_relay_stays_true_when_our_beacon_changes() {
+        use iroh::address_lookup::EndpointInfo;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                ::habilis_network_test_tracing::expect_warn(
+                    "habilis_network::gossip",
+                    "heal: hard re-bootstrap edge",
+                );
+                for anew in [Anew::Moved, Anew::Freeze, Anew::NextClaim] {
+                    let mut params = public_params();
+                    let mut member = Member::new(&params).await;
+                    lookup_only_with_webrtc(&mut member);
+                    let beacon = beacon::Rendezvous::for_test(loopback_endpoint().await);
+                    member.rendezvous = Some(beacon);
+                    let (proven, mut verdicts) = mpsc::unbounded_channel();
+                    member.state.direct_proven = proven;
+                    let mut now = clock::Instant::now();
+                    ask_the_second_relay(&mut member.state, &unserved_list(), &mut now);
+                    let ask = member.state.later_rungs.ask();
+                    let holder = iroh::SecretKey::generate().public();
+                    let there = beacon::WhoAnswer::Rival(holder, beacon::BeaconNumber(1));
+
+                    member.meet(&mut params, anew).await;
+                    let read = member.read(ask, there).await;
+                    let (_purpose, answer) = read.expect("the answer still counts");
+                    member.apply_later(&params, answer).await;
+
+                    let waits = member.state.later_rungs.join_wanted.contains(&holder);
+                    let known = member.state.address_book.get_endpoint_info(holder);
+                    let relays = known.map(EndpointInfo::into_endpoint_addr);
+                    let on_the_asked = relays.is_some_and(|address| {
+                        address.relay_urls().any(|url| *url == unserved_list()[1])
+                    });
+                    let _verdict = time::timeout(Duration::from_secs(30), verdicts.recv()).await;
+                    member.state.webrtc_admission.close();
+                    member.close().await;
+                    assert!(waits, "the member does not want the link after {anew:?}");
+                    assert!(
+                        on_the_asked,
+                        "the holder is not dialled on the relay that was asked, after {anew:?}"
+                    );
+                }
+            },
+        );
+    }
+
+    /// Each place that starts an ask starts it for the state that its answer goes to.
+    #[test]
+    fn each_ask_starts_for_the_state_that_its_answer_goes_to() {
+        use crate::lookup::test_relay;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (first, _first) = test_relay::spawn_plain().await.expect("a local relay");
+            let (second, _second) = test_relay::spawn_plain().await.expect("a local relay");
+            let list = [first, second];
+            let mut params = public_params();
+            params.lookups = meshes::LookupOpts::new(meshes::RelayChoice::Custom(list.to_vec()));
+            params.bootstrap_relay = list.first().cloned();
+            let mut member = Member::new(&params).await;
+            let node = member.endpoint.id();
+            let held = beacon::Rendezvous::for_test(loopback_endpoint().await);
+            let started = clock::Instant::now();
+            let arm = super::CohostArm {
+                policy: CoHostPolicy::EagerProbed,
+                params: &params,
+                started,
+            };
+            let (mut before_claim, mut of_holder, mut of_later_rung) = (None, None, None);
+
+            let context = HandlerCtx {
+                sender: &member.sender,
+                endpoint: &member.endpoint,
+                mesh: &member.mesh,
+                author: &member.author,
+                identity: &member.identity,
+                our_pubkey: member.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &member.sink,
+            };
+            let state = &mut member.state;
+            state.arm_reclaim(started);
+            let (unheld, unbound) = (&mut None, &mut None);
+            super::maybe_reclaim(state, &context, &arm, unheld, &mut before_claim, unbound).await;
+            state.next_holder_probe = Some(started);
+            super::start_holder_probe_if_due(
+                state,
+                &arm,
+                Some(&held),
+                &mut of_holder,
+                &mut beacon::HolderProber::default(),
+                &mut Vec::new(),
+                node,
+            )
+            .await;
+            let long_ago = started.checked_sub(tuning::LATER_RUNG_ASK_INTERVAL);
+            let first_ask = long_ago.expect("the clock is older than one interval");
+            let early = state.later_rungs.take_due(&list, list.first(), first_ask);
+            super::start_later_rung_probe_if_due(state, &arm, true, &mut of_later_rung, node).await;
+
+            let mut started_for = Vec::new();
+            for probe in [&before_claim, &of_holder, &of_later_rung] {
+                started_for.push(probe.as_ref().map(|running| running.ask));
+            }
+            let running: Vec<beacon::RivalProbe> = [before_claim, of_holder, of_later_rung]
+                .into_iter()
+                .flatten()
+                .collect();
+            for probe in running {
+                probe.abort_and_close().await;
+            }
+            member.rendezvous = Some(held);
+            let of_now = member.asks();
+            member.close().await;
+            assert_eq!(early, None, "the first call only arms the ask");
+            assert_eq!(
+                started_for,
+                of_now.map(Some),
+                "each ask starts, and for the state of now"
+            );
+        });
+    }
+
+    /// An ask that nothing awaits any more ends at once: its place is free for the next one, and its
+    /// endpoint closes. A state that starts anew again and again leaves no row of finished closes. An
+    /// ask that is awaited goes on.
+    #[test]
+    fn an_ask_that_nothing_awaits_ends_and_frees_its_place() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut params = public_params();
+            params.bootstrap_relay = unserved_list().first().cloned();
+            let node = iroh::SecretKey::generate().public();
+            let mut state = testing::fresh_state();
+            let mut kept = beacon::HolderProber::default();
+            let mut closes = Vec::new();
+            let mut most = 0;
+            for _ in 0..4 {
+                let ask = state.claim_readings.ask();
+                let mut probe = beacon::spawn_rival_probe(&params, node, ask).await;
+                let endpoints = probe.as_ref().map(|running| running.endpoints.clone());
+                let endpoints = endpoints.expect("an ask");
+
+                super::end_an_ask_not_awaited(&mut probe, &state, None, &mut kept, &mut closes);
+                assert!(probe.is_some(), "an ask that is awaited goes on");
+                state.forget_rendezvous_verdict();
+                super::end_an_ask_not_awaited(&mut probe, &state, None, &mut kept, &mut closes);
+
+                assert!(probe.is_none(), "the next ask can start");
+                most = most.max(closes.len());
+                let every_close = async {
+                    for endpoint in &endpoints {
+                        endpoint.closed().await;
+                    }
+                };
+                time::timeout(tuning::RENDEZVOUS_CLOSE, every_close)
+                    .await
+                    .expect("the endpoint of the ask closes");
+                // The task tells the end of the close after the endpoint is closed.
+                time::sleep(Duration::from_millis(100)).await;
+            }
+            super::wait_for_prober_closes(closes).await;
+            assert_eq!(
+                most, 1,
+                "a close that is done leaves the list at the next one"
+            );
+        });
+    }
+
+    /// The endpoint that the probe of the holder keeps, and the one that an ask gives back, close with
+    /// an answer that is dropped.
+    #[test]
+    fn a_dropped_answer_closes_the_endpoints_of_the_probe_of_the_holder() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let state = testing::fresh_state();
+            let rung = unserved_list().first().cloned();
+            let ended: beacon::HolderContest = beacon::HolderContest::default();
+            let old = ended.ask();
+            for kept in [true, false] {
+                let endpoint = loopback_endpoint().await;
+                let mut prober = beacon::HolderProber::default();
+                let mut closes = Vec::new();
+                if kept {
+                    prober.store(rung.clone(), endpoint.clone(), &mut closes);
+                } else {
+                    let slot = prober.prepare(rung.as_ref(), &mut closes);
+                    let beacon::ProberSlot::Bind(back) = slot else {
+                        panic!("an endpoint is kept, and none was given");
+                    };
+                    let given = back.send((rung.clone(), endpoint.clone()));
+                    assert!(given.is_ok(), "the ask gives its endpoint back");
+                }
+                let mut probe = Some(beacon::RivalProbe::answered(old, beacon::WhoAnswer::Ours));
+                let outcome = beacon::probe_outcome(&mut probe).await;
+
+                let read = super::awaited_answer(outcome, &state, None, &mut prober, &mut closes);
+
+                super::wait_for_prober_closes(closes).await;
+                assert_eq!(read, None, "no beacon awaits the answer");
+                assert!(endpoint.is_closed(), "the endpoint is open, kept: {kept}");
+            }
+        });
+    }
+
     /// **The next beacon after one that ended by itself starts a new contest.**
     ///
     /// A holder claims the rendezvous again 2 times against a rival with a higher id, and its beacon ends.
@@ -1772,7 +2258,8 @@ mod tests {
     ///
     /// A holder reads the same rival with a higher id each time. It binds a new beacon 2 times and then
     /// yields, whether the bind runs in the turn of the answer or off the loop. It is the same when the old beacon ends
-    /// by itself during the bind: the claim again is the next claim of the same contest.
+    /// by itself during the bind: the claim again is the next claim of the same contest. An answer to an ask about an
+    /// old beacon does not count for the new one.
     #[test]
     fn a_claim_again_gives_the_contest_to_the_new_beacon() {
         use crate::lookup::test_relay;
@@ -1794,6 +2281,7 @@ mod tests {
                 let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
 
                 let mut beacons = Vec::new();
+                let mut late = Vec::new();
                 while let Some(held) = holder.rendezvous.as_ref()
                     && beacons.len() < 6
                 {
@@ -1803,11 +2291,13 @@ mod tests {
                         "a new beacon is bound"
                     );
                     beacons.push(held.generation);
+                    let asked = held.contest.ask();
                     if off_loop {
                         Box::pin(holder.apply_off_loop(&params, answer, ends)).await;
                     } else {
                         holder.apply(&params, answer).await;
                     }
+                    late.push(holder.read(asked, answer).await);
                 }
 
                 holder.close().await;
@@ -1815,6 +2305,10 @@ mod tests {
                     beacons.len(),
                     3,
                     "the holder yields after 2 new beacons, off the loop: {off_loop}, ended: {ends}"
+                );
+                assert!(
+                    late.iter().all(Option::is_none),
+                    "an answer about the old beacon counts for the new one, off the loop: {off_loop}"
                 );
             }
         });
@@ -2022,7 +2516,8 @@ mod tests {
         started: clock::Instant,
         now: clock::Instant,
         next_heal: clock::Instant,
-        ask_ends: Option<clock::Instant>,
+        /// The ask that runs, and when it ends.
+        asking: Option<(beacon::Ask, clock::Instant)>,
         /// How long the close of the endpoint of an ask takes.
         close: Duration,
         asks: u32,
@@ -2057,7 +2552,7 @@ mod tests {
                 started: now,
                 now,
                 next_heal: now + to_heal,
-                ask_ends: None,
+                asking: None,
                 close: Duration::from_secs(1),
                 asks: 0,
             }
@@ -2089,8 +2584,11 @@ mod tests {
             };
             let meshed = self.state.overlay.is_meshed();
             let may_host = super::may_cohost(CoHostPolicy::Deferred, meshed, wait);
-            if self.ask_ends.is_some_and(|ends| self.now >= ends) {
-                self.ask_ends = None;
+            self.asking = self
+                .asking
+                .take_if(|(ask, _ends)| super::is_awaited(*ask, &self.state, None));
+            if self.asking.is_some_and(|(_ask, ends)| self.now >= ends) {
+                self.asking = None;
                 let nobody = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
                 let spread = Spread::new(0.0);
                 let gate =
@@ -2104,9 +2602,10 @@ mod tests {
                 self.next_heal += tuning::heal_interval();
                 asks |= may_host && self.state.probe_backoff.due(self.now);
             }
-            if asks && self.ask_ends.is_none() && super::may_probe_to_claim(&self.state, self.now) {
+            if asks && self.asking.is_none() && super::may_probe_to_claim(&self.state, self.now) {
                 self.asks += 1;
-                self.ask_ends = Some(self.now + tuning::HEAL_PROBE + self.close);
+                let ask = self.state.claim_readings.ask();
+                self.asking = Some((ask, self.now + tuning::HEAL_PROBE + self.close));
             }
             None
         }
@@ -2150,6 +2649,31 @@ mod tests {
                 member.asks_before_a_claim_within(CLAIM_BOUND),
                 Some(2),
                 "the claim after a goodbye waits for more than 2 asks, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// A member asks, hears of a holder, and the holder says goodbye before that ask ends. The ask ran before the
+    /// arbitration of now, so it is no reading of it: the claim takes 2 asks more. The reclaim tick that sees the end of
+    /// the word still finds the old ask in the place, so the first of the 2 starts at the tick after it.
+    #[test]
+    fn an_ask_from_before_the_goodbye_is_no_reading_after_it() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.state.arm_reclaim(member.now);
+            member.step();
+            assert_eq!(member.asks, 1, "the premise: an ask runs");
+            member.hears_the_holder();
+            member.step();
+            member
+                .state
+                .forget_key(protocol::AuthorKey::from(HOLDER_KEY));
+
+            assert_eq!(
+                member.asks_before_a_claim_within(CLAIM_BOUND + tuning::RECLAIM_INTERVAL),
+                Some(2),
+                "the claim after a goodbye takes 2 asks of its own, with a heal tick in {to_heal:?}"
             );
         }
     }
@@ -2509,7 +3033,7 @@ mod tests {
                 &holder_endpoint,
                 &holder_book,
                 &mut held,
-                false,
+                None,
                 &mut holder_probe,
             )
             .await,
@@ -2698,7 +3222,7 @@ mod tests {
                     &other_endpoint,
                     &other_book,
                     &mut other_held,
-                    false,
+                    None,
                     &mut other_probe,
                 )
                 .await,
@@ -2833,7 +3357,7 @@ mod tests {
                     &other_endpoint,
                     &other_book,
                     &mut other_beacon,
-                    false,
+                    None,
                     &mut other_probe,
                 )
                 .await,
@@ -2845,15 +3369,7 @@ mod tests {
             let mut rendezvous = None;
             let mut probe = None;
             assert!(
-                claim::ensure(
-                    &params,
-                    &endpoint,
-                    &book,
-                    &mut rendezvous,
-                    false,
-                    &mut probe
-                )
-                .await,
+                claim::ensure(&params, &endpoint, &book, &mut rendezvous, None, &mut probe).await,
                 "the member walks past the foreign rung and binds the second"
             );
             if let Some(held) = other_beacon.take() {
@@ -2884,7 +3400,7 @@ mod tests {
             let mut beacon = None;
             let mut probe = None;
             assert!(
-                claim::ensure(&self.params, &member, &book, &mut beacon, false, &mut probe).await,
+                claim::ensure(&self.params, &member, &book, &mut beacon, None, &mut probe).await,
                 "a member of the mesh binds the first rung"
             );
             (member, beacon.expect("it holds the beacon"))
@@ -3883,7 +4399,7 @@ mod tests {
                     mono: Duration::ZERO,
                     wall: Duration::ZERO,
                 };
-                heal::run_heal(gap, &mut state, &context, &public_params()).await;
+                heal::run_heal(gap, &mut state, &context, &public_params(), None).await;
             }
         }
         let kept = has_session();
@@ -4319,9 +4835,7 @@ mod tests {
             let mut params = public_params();
             params.bootstrap_relay = Some(rung_of("second"));
             let mut state = testing::fresh_state();
-            state
-                .rendezvous_flags
-                .insert(state::RendezvousFlag::ProbeReadFree);
+            state.claim_readings.read_free = true;
             let beacon = beacon::Rendezvous::for_test(loopback_endpoint().await);
             let decision = lookup::RungDecision {
                 from: Some(beacon.generation),
@@ -4352,9 +4866,7 @@ mod tests {
                 "joiners are not given the rung that the beacon moved to"
             );
             assert!(
-                state
-                    .rendezvous_flags
-                    .contains(&state::RendezvousFlag::ProbeReadFree),
+                state.claim_readings.read_free,
                 "a move in place forgot the reading of the rendezvous"
             );
             let held = rendezvous

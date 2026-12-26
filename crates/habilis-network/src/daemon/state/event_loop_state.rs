@@ -7,10 +7,10 @@ use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, HolderReading,
-    IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay,
-    PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
-    Standing, StateInit, Syncing, key_of_error, watchdog,
+    BeaconNote, ClaimReadings, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook,
+    HolderReading, IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets,
+    Overlay, PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry,
+    RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -927,6 +927,8 @@ pub struct EventLoopState {
     /// When the holder of the beacon next asks who serves the rendezvous on its own rung (`None`
     /// while it holds nothing, or when the probe does not apply to it).
     pub(crate) next_holder_probe: Option<Instant>,
+    /// What the asks before a claim read.
+    pub(crate) claim_readings: ClaimReadings,
     /// The asks of the holder on the later rungs of the relay ladder.
     pub(crate) later_rungs: beacon::LaterRungs,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
@@ -1249,6 +1251,7 @@ impl EventLoopState {
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
             next_holder_probe: None,
+            claim_readings: ClaimReadings::default(),
             later_rungs: beacon::LaterRungs::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
@@ -2516,7 +2519,7 @@ impl EventLoopState {
         if self.rival_holder_known(now) {
             self.rendezvous_flags.insert(RendezvousFlag::HolderKnown);
         } else if self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown) {
-            self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+            self.claim_readings = ClaimReadings::default();
             self.open_reclaim_until(now + HOLDER_END_WINDOW);
         }
     }
@@ -2683,7 +2686,7 @@ impl EventLoopState {
     /// rendezvous keeps its id, and the old holder's "at my cap" is not the new
     /// holder's.
     pub(crate) fn forget_rendezvous_verdict(&mut self) {
-        self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.claim_readings = ClaimReadings::default();
         self.holder_reading.note_free();
         self.probe_backoff.reset();
         if let Some(rendezvous) = self.rendezvous_id {
