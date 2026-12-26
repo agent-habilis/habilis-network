@@ -1,12 +1,16 @@
 //! The doors on local test relays: a raw client knocks, as a joiner does.
 
+use std::future;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iroh::address_lookup::memory;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use iroh_gossip::proto::TopicId;
-use iroh_relay::server::Server;
+use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
@@ -315,6 +319,131 @@ fn a_knock_that_a_full_queue_drops_starts_no_cooldown() {
         assert_eq!(passed.joiner, second.id(), "with no cooldown to wait out");
         first.close().await;
         second.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+/// The access rule of a relay that can be full: then it refuses each new client.
+#[derive(Debug)]
+struct Gate {
+    /// The test sets it and the relay reads it.
+    full: Arc<AtomicBool>,
+}
+
+impl AccessControl for Gate {
+    fn on_connect(&self, _request: &ClientRequest) -> impl Future<Output = Access> + Send {
+        future::ready(if self.full.load(Ordering::SeqCst) {
+            Access::Deny {
+                reason: Some("relay full".to_owned()),
+            }
+        } else {
+            Access::Allow
+        })
+    }
+}
+
+/// A relay on the loopback port `port`, full while the flag is set.
+async fn relay_on(port: u16, full: &Arc<AtomicBool>) -> Server {
+    let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, port));
+    // The relay config takes a shared access rule.
+    relay.access = Arc::new(Gate {
+        full: Arc::clone(full),
+    });
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    config.quic = None;
+    Server::spawn(config).await.expect("local relay")
+}
+
+fn url_on(port: u16) -> RelayUrl {
+    format!("http://127.0.0.1:{port}/")
+        .parse()
+        .expect("a literal http URL parses")
+}
+
+/// How long a door may take to come up once its relay takes it. iroh tries the relay again with a
+/// growing wait.
+const COMES_UP: Duration = Duration::from_secs(60);
+
+/// Knock until the door answers, or `within` passes.
+async fn knock_until_up(
+    client: &Endpoint,
+    door: &EndpointAddr,
+    within: Duration,
+) -> Option<EndpointId> {
+    let started = time::Instant::now();
+    while started.elapsed() < within {
+        if let Some(holder) = knock(client, door.clone(), SILENT).await {
+            return Some(holder);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_door_whose_relay_is_down_comes_up_when_the_relay_does() {
+    run(async {
+        habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
+        let port = {
+            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            reserved.local_addr().expect("the bound address").port()
+        };
+        let (mut urls, _servers) = relays(1).await;
+        urls.push(url_on(port));
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, _queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        // Long enough for the door to have been refused by the port that nothing listens on.
+        time::sleep(Duration::from_secs(5)).await;
+
+        // The gate of this relay shares it.
+        let open = Arc::new(AtomicBool::new(false));
+        let _server = relay_on(port, &open).await;
+        let joiner = client(&urls[1]).await;
+        let answer = knock_until_up(&joiner, &door_of(&mesh, &urls[1]), COMES_UP).await;
+
+        assert_eq!(answer, Some(holder), "the door came up");
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn a_door_that_a_full_relay_refuses_comes_up_when_it_has_room() {
+    run(async {
+        habilis_network_test_tracing::allow_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::allow_warn("iroh_relay::server::http_server", "relay full");
+        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
+        // The relay reads the flag that the test clears.
+        let full = Arc::new(AtomicBool::new(true));
+        let port = {
+            let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            reserved.local_addr().expect("the bound address").port()
+        };
+        let _server = relay_on(port, &full).await;
+        let (mut urls, _servers) = relays(1).await;
+        urls.push(url_on(port));
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, _queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        // Long enough for the relay to have refused the door.
+        time::sleep(Duration::from_secs(5)).await;
+
+        full.store(false, Ordering::SeqCst);
+        let joiner = client(&urls[1]).await;
+        let answer = knock_until_up(&joiner, &door_of(&mesh, &urls[1]), COMES_UP).await;
+
+        assert_eq!(answer, Some(holder), "the door came up");
+        joiner.close().await;
         beacon.shed_and_wait().await;
     });
 }
