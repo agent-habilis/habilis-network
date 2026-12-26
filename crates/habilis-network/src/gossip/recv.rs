@@ -2051,6 +2051,7 @@ async fn handle_peer_info(
     // the healer's per-peer backstop.
     // No `rendezvous_wanted` gate on this graft: `peer_id` is never the
     // rendezvous here, which returned above.
+    state.door_links.known(peer_id);
     if plan == DialPlan::Dial {
         state.note_relink(peer_id, now);
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());

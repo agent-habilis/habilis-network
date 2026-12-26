@@ -162,8 +162,13 @@ pub(crate) fn ensure_direct(
                     peer,
                     peer_addr.clone(),
                 );
-                // A round can be refused: at the cap, or cooling off.
-                return if state.webrtc_admission.holds_round(peer) {
+                // A round can be refused: at the cap, or cooling off. A session that attached in the
+                // meantime refuses it too, and its attach grafts.
+                let attached = state
+                    .webrtc
+                    .as_ref()
+                    .is_some_and(|handle| handle.has_session(&peer));
+                return if attached || state.webrtc_admission.holds_round(peer) {
                     Ensured::Dialing
                 } else {
                     Ensured::Nothing

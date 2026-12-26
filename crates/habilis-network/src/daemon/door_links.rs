@@ -117,6 +117,12 @@ impl DoorLinks {
     pub(crate) fn linked(&mut self, peer: EndpointId) {
         self.waiting.remove(&peer);
         self.held_for.remove(&peer);
+        self.known(peer);
+    }
+
+    /// `peer` is a member: its address is no knock's to take out of the book.
+    pub(crate) fn known(&mut self, peer: EndpointId) {
+        self.booked.remove(&peer);
     }
 
     /// The joiners whose link did not come in time, out of the record.
@@ -141,9 +147,7 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         state.arm_reclaim(now);
     }
     for peer in state.door_links.take_late(now) {
-        // A member of the roster that knocked after it lost its links: directed messages can ride
-        // its session with us, and none of it is the knock's alone to take back.
-        if state.holder_is_in_mesh(peer) || state.member_address_of(peer).is_some() {
+        if is_more_than_a_joiner(state, peer) {
             continue;
         }
         if state.direct.get(&peer) == Some(&DirectState::Pending) {
@@ -156,6 +160,15 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         }
         forget_address(state, peer);
     }
+}
+
+/// Whether `peer` is held by more than a knock of it, so that nothing of it is a knock's alone to
+/// take back: it is in our mesh, it is a member of the roster (one that knocked after it lost its
+/// links, whose directed messages can ride its session with us), or a later rung waits to join it.
+fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
+    state.holder_is_in_mesh(peer)
+        || state.member_address_of(peer).is_some()
+        || state.later_rungs.join_wanted.contains(&peer)
 }
 
 /// Take the address of `joiner` out of the book, if a knock put it there.
@@ -229,7 +242,7 @@ pub(super) async fn answer_knock(
     let relayed = relays.fold(EndpointAddr::new(joiner), EndpointAddr::with_relay_url);
     if state.address_book.get_endpoint_info(joiner).is_none()
         && let Some(oldest) = state.door_links.booked.insert_evicting(joiner)
-        && !state.holder_is_in_mesh(oldest)
+        && !is_more_than_a_joiner(state, oldest)
     {
         state.address_book.remove_endpoint_info(oldest);
     }
@@ -242,10 +255,17 @@ pub(super) async fn answer_knock(
     };
     let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
         || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
+    // The limits of the lanes bound a new round, not a link that the relay or a session carries.
+    let lane = state.webrtc.as_ref();
+    let no_session = lane.is_some_and(|handle| !handle.has_session(&joiner));
+    let starts_a_round = needs_lane
+        && no_session
+        && !state.relay_transport.relay_allowed()
+        && !state.webrtc_admission.holds_round(joiner);
     let was_marked = state.direct.contains_key(&joiner);
     // A refusal of an earlier link says nothing about a joiner that asks for one.
     state.graft_backoff.reset(joiner);
-    let ensured = if needs_lane && !lane_has_room(state, joiner) {
+    let ensured = if starts_a_round && !lane_has_room(state, joiner) {
         probe::Ensured::Nothing
     } else {
         probe::ensure_direct(state, context, joiner, &known)
@@ -538,16 +558,8 @@ mod tests {
         run(async {
             let holder = Holder::new().await;
             let mut state = testing::fresh_state();
-            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
-            state.webrtc = Some(webrtc.clone());
-            let busy: Vec<_> = (0..LANE_OFFERS_IN_FLIGHT)
-                .map(|_| {
-                    state
-                        .webrtc_admission
-                        .try_admit_offer(SecretKey::generate().public(), &webrtc)
-                        .expect("a free round")
-                })
-                .collect();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let busy = busy_rounds(&holder, &mut state);
             let joiner = SecretKey::generate().public();
 
             holder
@@ -668,5 +680,95 @@ mod tests {
             note_door_answer(&mut state, us, false, endpoint_id(2)),
             "after a new loss the same holder holds nothing"
         );
+    }
+
+    /// A state with `WebRTC` and as many rounds in flight as the member lanes may have.
+    fn busy_rounds(holder: &Holder, state: &mut EventLoopState) -> Vec<impl Sized + use<>> {
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc.clone());
+        (0..LANE_OFFERS_IN_FLIGHT)
+            .map(|_| {
+                state
+                    .webrtc_admission
+                    .try_admit_offer(SecretKey::generate().public(), &webrtc)
+                    .expect("a free round")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_knock_that_needs_no_round_is_not_bounded_by_the_rounds() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::RelayAllowed;
+            let busy = busy_rounds(&holder, &mut state);
+            let joiner = SecretKey::generate().public();
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 0)
+                .await;
+
+            assert!(
+                !state.door_links.join_allowed(Instant::now()),
+                "the knock of a joiner that the relay carries was dropped"
+            );
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free, so the book has a bound, but it never costs a member its address.
+    #[test]
+    fn later_knocks_do_not_take_the_address_of_a_member() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let member = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, member, beacon::Lane::AsItIs, 1024)
+                .await;
+            state
+                .peer_endpoints
+                .insert(testing::nick("member"), EndpointAddr::new(member));
+
+            for _ in 0..DOOR_COOLDOWN_SLOTS {
+                let joiner = SecretKey::generate().public();
+                holder
+                    .knocked(&mut state, joiner, beacon::Lane::AsItIs, 1024)
+                    .await;
+            }
+
+            assert!(
+                state.address_book.get_endpoint_info(member).is_some(),
+                "the address of a member was evicted"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_peer_that_a_later_rung_waits_for_keeps_what_it_has() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+            state.later_rungs.join_wanted.insert(joiner);
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                state.direct.contains_key(&joiner),
+                "its dial was taken back"
+            );
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_some(),
+                "its address was taken back"
+            );
+            holder.endpoint.close().await;
+        });
     }
 }
