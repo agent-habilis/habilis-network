@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use n0_future::time::Instant;
 
+use crate::directory::directory_mesh;
+use crate::protocol::MeshId;
+use crate::protocol::meshes::{LookupOpts, MeshName};
+
 /// The time that a joiner has no link to a member before it says why.
 pub(crate) const STALL_AFTER: Duration = Duration::from_secs(20);
 
@@ -61,6 +65,13 @@ impl JoinStall {
             }
         }
     }
+}
+
+/// Whether the mesh `id` is the directory of its name. A node joins a directory on its own
+/// account and not on the user's, and an empty one is normal, so it has nothing to report.
+pub(crate) fn is_directory(id: &MeshId, name: &MeshName, lookups: &LookupOpts) -> bool {
+    let directory = directory_mesh(name, lookups.clone()).to_string();
+    id.as_str() == directory
 }
 
 /// What the cause is read from.
@@ -124,7 +135,13 @@ impl JoinWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{JoinStall, JoinWatch, STALL_AFTER, STALL_RECHECK, StallFacts, stall_cause};
+    use super::{
+        JoinStall, JoinWatch, STALL_AFTER, STALL_RECHECK, StallFacts, is_directory, stall_cause,
+    };
+    use crate::daemon::params::derive_topic_mesh_with;
+    use crate::directory::directory_mesh;
+    use crate::protocol::MeshId;
+    use crate::protocol::meshes::{LookupOpts, Mesh, MeshName, RelayChoice};
     use n0_future::time::Instant;
 
     fn facts(uses_relay: bool, has_relay: bool, found: bool) -> StallFacts {
@@ -182,6 +199,23 @@ mod tests {
             stall_cause(facts(true, false, true)),
             JoinStall::NoRelay,
             "no relay wins over no path"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_told_from_a_room_of_the_same_name() {
+        let lookups = LookupOpts::new(RelayChoice::Disabled);
+        let name = MeshName::try_new("global").expect("a name");
+        let id = |mesh: Mesh| MeshId::from(mesh.to_string().as_str());
+        let directory_id = id(directory_mesh(&name, lookups.clone()));
+        let topic = derive_topic_mesh_with("global", lookups.clone()).expect("a topic mesh");
+        assert!(
+            is_directory(&directory_id, &name, &lookups),
+            "the directory of the name"
+        );
+        assert!(
+            !is_directory(&id(topic), &name, &lookups),
+            "a topic of the same name is a room"
         );
     }
 

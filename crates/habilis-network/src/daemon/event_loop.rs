@@ -48,7 +48,7 @@ use tokio::task;
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
 use crate::gossip::event::{NodeEvent, NodeSink};
-use crate::gossip::join_stall::{JoinWatch, StallFacts};
+use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
 use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
@@ -2220,6 +2220,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // the next flood, and the watcher keeps only the latest value.
     let mut address_changes = endpoint.watch_addr().stream_updates_only();
 
+    let join_watch = join_watch(cohost, &rendezvous_params, &mesh_str, &mesh_name);
+
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
@@ -2235,7 +2237,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rendezvous,
         rival_probe,
         pending_bind: None,
-        join_watch: join_watch(cohost, &rendezvous_params),
+        join_watch,
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
@@ -2468,11 +2470,17 @@ async fn sleep_until_opt(deadline: Option<TokioInstant>) {
 }
 
 /// The watch of a run that starts now. Only the creator of a room co-hosts eagerly: every other
-/// member joined.
-fn join_watch(cohost: CoHostPolicy, params: &beacon::RendezvousParams) -> JoinWatch {
+/// member joined. A directory is joined by no user.
+fn join_watch(
+    cohost: CoHostPolicy,
+    params: &beacon::RendezvousParams,
+    mesh: &MeshId,
+    name: &MeshName,
+) -> JoinWatch {
+    let joiner = cohost != CoHostPolicy::Eager && !is_directory(mesh, name, &params.lookups);
     JoinWatch::new(
         TokioInstant::now(),
-        cohost != CoHostPolicy::Eager,
+        joiner,
         params.lookups.is_loopback(),
     )
 }
