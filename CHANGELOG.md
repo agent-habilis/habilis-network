@@ -1,3 +1,39 @@
+## 0.10.6 (2026-12-26)
+
+### Fixes
+
+#### A member repairs faster after a wake, and before it has any link
+
+A process that woke from a suspend opens a 6 s repair window at the heal tick that notices the wake, where it waited for the tick after it. A member that never linked tries again about 1, 2, 4 and 8 s after that window, so a mesh that appears late is found sooner.
+
+## 0.10.5 (2026-12-26)
+
+### Features
+
+#### A joiner says why it has no link to a member
+
+A node that joined by id, invite or topic and has no link to a member after 20 s now sends `NodeEvent::JoinStalled` with a `JoinStall` cause: `NoRelay`, `NoPath` or `NobodyAnswered`. It sends it again only when the cause changes, and never after the first link. The creator of a room, a loopback mesh and a directory mesh never send it. The JSON of the membership API has it as `{"kind":"join_stalled","cause":"no_relay","text":"…"}`, and `MeshEvent` of `habilis-network-api` has a `join_stalled` kind. When and how a node joins does not change.
+
+`NodeEvent`, `MembershipEvent` and `JoinStall` are `#[non_exhaustive]`, so no Rust consumer breaks. A TypeScript consumer that matches every `MeshEvent` kind needs an arm for `join_stalled`.
+
+The C ABI has no event channel, so a C caller does not get the event.
+
+## 0.10.4 (2026-12-26)
+
+### Fixes
+
+#### A browser tab takes a message sent to it alone without a panic
+
+The acceptor of unicast frames spawned on Tokio's `JoinSet`, which panics in a browser. The first frame sent to a tab alone, a proof request about when the link comes up, stopped the tab's unicast plane: no directed message reached it, while broadcasts went on, so the tab looked connected. Native nodes are not changed.
+
+## 0.10.3 (2026-12-26)
+
+### Fixes
+
+#### The payload gate refuses a connection that selected its relay path
+
+With the relay lookup only, the gate admitted a connection that had an open direct path when another connection of the same remote read a direct path as selected. That rule is for a connection that selected no path of its own. It also admitted a connection whose own selection was the relay: each connection reads the selection on its own path events, so for a moment after a direct path goes the two disagree, and a send in that moment rode the relay. The gate now refuses a connection that selected its relay path, whatever the other connections read.
+
 ## 0.10.2 (2026-12-25)
 
 ### Fixes

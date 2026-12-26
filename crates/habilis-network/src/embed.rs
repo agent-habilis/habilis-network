@@ -19,5 +19,6 @@ pub use crate::daemon::state::{
 };
 pub use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
 pub use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
+pub use crate::gossip::join_stall::JoinStall;
 pub use crate::topology::{PathLabel, PeerLink, TopologyGraph, TopologyLink, TopologySnapshot};
 pub use crate::transport::Lane;

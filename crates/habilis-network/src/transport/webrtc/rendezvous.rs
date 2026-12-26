@@ -209,6 +209,22 @@ pub(crate) fn offer_rendezvous_off_tick(
     }
 }
 
+/// The offer of a try of a member that never linked. The tries are seconds apart and not a heal
+/// interval, so a try never reads a held session as stale, never detaches one, and never arms the
+/// offer fallback: those are of the heal tick alone. A held session is left to it.
+pub(crate) fn offer_rendezvous_on_retry(
+    state: &mut state::EventLoopState,
+    context: &HandlerCtx<'_>,
+) {
+    let held = state
+        .webrtc
+        .as_ref()
+        .is_some_and(|handle| handle.has_session(&context.rendezvous_id));
+    if !held {
+        offer_rendezvous_off_tick(state, context);
+    }
+}
+
 pub(crate) fn offers_off_tick(state: &state::EventLoopState) -> bool {
     lane_needs::local_needs_webrtc_lane(state.local_udp_transport)
         || state

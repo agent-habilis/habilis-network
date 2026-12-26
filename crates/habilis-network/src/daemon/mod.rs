@@ -61,6 +61,7 @@ mod door_links;
 pub(crate) mod event_loop;
 /// Mesh healing and resubscribe, split out of `event_loop`.
 mod heal;
+mod join_retry;
 mod probe_backoff;
 #[cfg(all(unix, feature = "host"))]
 pub(crate) mod registry;

@@ -454,6 +454,7 @@ mod tests {
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: crate::transport::BeaconBegun::default(),
             };
             let mesh = MeshId::from("test");
             let author = testing::nick("holder");
@@ -546,6 +547,7 @@ mod tests {
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: crate::transport::BeaconBegun::default(),
             };
             Self {
                 endpoint,

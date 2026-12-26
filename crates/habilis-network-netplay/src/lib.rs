@@ -50,6 +50,10 @@
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+// A browser has no Tokio runtime: on wasm32, `tokio` is only the part of it that works there.
+#[cfg(target_arch = "wasm32")]
+extern crate habilis_network_browser_tokio as tokio;
+
 #[cfg(test)]
 mod test_game;
 

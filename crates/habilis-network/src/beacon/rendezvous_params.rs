@@ -58,6 +58,8 @@ pub(crate) struct RendezvousParams {
     pub(crate) rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,
     /// The doors that the holder of the beacon opens, and where their knocks go.
     pub(crate) doors: super::DoorPlan,
+    /// Set when the first bind of a beacon starts, see [`transport::BeaconBegun`].
+    pub(crate) beacon_begun: transport::BeaconBegun,
 }
 
 impl RendezvousParams {

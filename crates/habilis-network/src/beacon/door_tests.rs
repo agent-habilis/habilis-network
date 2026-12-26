@@ -530,6 +530,7 @@ fn params(mesh: &Mesh, knocks: mpsc::Sender<Knock>) -> RendezvousParams {
         relay_transport: PayloadPath::DirectOnly,
         bootstrap_relay: None,
         rung_tx: mpsc::unbounded_channel().0,
+        beacon_begun: crate::transport::BeaconBegun::default(),
     }
 }
 

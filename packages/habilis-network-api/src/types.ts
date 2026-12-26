@@ -117,6 +117,12 @@ export interface Message {
   directed: boolean
 }
 
+/**
+ * Why a node has no link to a member: it has no relay connection, nobody answered, or a member
+ * was found and no allowed path to it came up.
+ */
+export type JoinStall = 'no_relay' | 'nobody_answered' | 'no_path'
+
 export type MeshEvent =
   | { kind: 'ready' }
   /**
@@ -128,6 +134,11 @@ export type MeshEvent =
   /** Heartbeat-evicted but still in the roster (`quiet: true`) — not `left`. */
   | { kind: 'quiet'; nick: string; key: string }
   | { kind: 'returned'; nick: string; key: string }
+  /**
+   * This node joined and has no link to a member yet. `cause` says why, and `message` says what
+   * to check. It comes again only when the cause changes, and never after the first link.
+   */
+  | { kind: 'join_stalled'; cause: JoinStall; message: string }
   | { kind: 'info'; message: string }
   | { kind: 'error'; message: string }
   | { kind: 'closed'; reason: string }

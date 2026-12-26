@@ -390,11 +390,10 @@ pub(super) async fn maybe_reclaim(
     if state.claims_are_held() || pending_bind.is_some() {
         return;
     }
-    if arm.policy != CoHostPolicy::Never
-        && state
-            .reclaim_until
-            .is_some_and(|deadline| Instant::now() < deadline)
-    {
+    let now = Instant::now();
+    let claims = arm.policy != CoHostPolicy::Never
+        && state.reclaim_until.is_some_and(|deadline| now < deadline);
+    if claims {
         let held = if may_probe_to_claim(state) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
                 if beacon::releasable(current) {
@@ -430,17 +429,19 @@ pub(super) async fn maybe_reclaim(
             beacon::Held::NoRung => note_no_rung_free(state, context, arm.params.bind_ports.len()),
             beacon::Held::Idle => {}
         }
-        if regrafts_rendezvous(
+    }
+    if (claims || state.wake_until.is_some_and(|deadline| now < deadline))
+        && regrafts_rendezvous(
             state.rendezvous_flags.contains(&RendezvousFlag::Linked),
             state.rendezvous_wanted(),
-        ) && webrtc::rendezvous::rendezvous_graftable(state)
-        {
-            tracing::info!(
-                target: "habilis_network::gossip",
-                "reclaim tick: re-graft the rendezvous (link lost)"
-            );
-            heal::tick_heal(arm.params.id, context.sender).await;
-        }
+        )
+        && webrtc::rendezvous::rendezvous_graftable(state)
+    {
+        tracing::info!(
+            target: "habilis_network::gossip",
+            "reclaim tick: re-graft the rendezvous (link lost)"
+        );
+        heal::tick_heal(arm.params.id, context.sender).await;
     }
 }
 
@@ -1054,6 +1055,7 @@ mod tests {
         claims_at_startup, probes_before_claim, regrafts_rendezvous, rival_recheck_applies,
     };
     use crate::daemon::state::Overlay;
+    use crate::transport::BeaconBegun;
     use std::time::Duration;
 
     use crate::beacon::claim;
@@ -1231,6 +1233,7 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: None,
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
             bind_options: lookup::TransportOpts::default(),
         }
     }
@@ -1928,6 +1931,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 
@@ -2027,6 +2031,7 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: None,
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
             bind_options: lookup::TransportOpts::default(),
         };
 
@@ -2218,6 +2223,7 @@ mod tests {
                     relay_transport: PayloadPath::DirectOnly,
                     bootstrap_relay: None,
                     rung_tx: mpsc::unbounded_channel().0,
+                    beacon_begun: BeaconBegun::default(),
                     bind_options: lookup::TransportOpts::default(),
                 }
             };
@@ -2345,6 +2351,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
             // A beacon of another mesh holds the first rung: this member reads it as foreign and
@@ -2360,6 +2367,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
             let other_endpoint = loopback_endpoint().await;
@@ -2872,6 +2880,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 
@@ -2980,6 +2989,7 @@ mod tests {
                 relay_transport: PayloadPath::DirectOnly,
                 bootstrap_relay: None,
                 rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
                 bind_options: lookup::TransportOpts::default(),
             };
 
