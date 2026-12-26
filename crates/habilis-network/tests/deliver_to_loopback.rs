@@ -103,29 +103,25 @@ impl NodeDriver for Recorder {
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Request::Key(response) => {
                 let _ = response.send(state.identity().author_key());
-                false
             }
             Request::Flood(done) => {
                 let _flood = send_app(state, context, shard_frame(context, 0, "first half, "))
                     .await
                     .expect("shard 0 is broadcast");
                 let _ = done.send(());
-                true
             }
             Request::Repair(requester, done) => {
                 let second = shard_frame(context, 1, "second half");
                 // The verdict of the repair is Bob's surfacing, which the test reads.
                 let sent = deliver_to(&requester, &second, state).await;
                 let _ = done.send(sent.map(|_| ()).map_err(|error| format!("{error:?}")));
-                true
             }
             Request::PartialGroups(response) => {
                 let _ = response.send(state.reassembly_mut().size().0);
-                false
             }
         }
     }

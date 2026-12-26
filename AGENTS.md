@@ -339,9 +339,9 @@ Twenty-one `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (t
 
 | File | Lint | Reason |
 | --- | --- | --- |
-| `habilis-network-stream-cli/src/main.rs` | `unsafe_code` | `libc::sigaction` read: std has no way to query a signal's disposition |
 | `habilis-network-test-tracing/src/guard.rs` | `unsafe_code` | `libc::atexit` and `libc::_exit` are FFI calls |
-| `habilis-network-util/src/process.rs` | `unsafe_code` | `libc::proc_pidinfo` FFI: no safe wrapper exists |
+| `habilis-network-util/src/process.rs` (process facts) | `unsafe_code` | `libc::proc_pidinfo` FFI: no safe wrapper exists |
+| `habilis-network-util/src/process.rs` (`hangup_ignored`) | `unsafe_code` | `libc::sigaction` read: std has no way to query a signal's disposition |
 | `habilis-network-util/src/resident_memory.rs` (task info) | `unsafe_code` | `libc` `task_info` FFI: no safe wrapper for the task's resident size |
 | `habilis-network-util/src/resident_memory.rs` (mach call) | `deprecated` | `libc` points to the `mach2` crate for the mach calls; one read does not warrant a dependency |
 | `habilis-network-util/src/resident_memory.rs` (getrusage) | `unsafe_code` | `libc` `getrusage` FFI: no safe wrapper for `RUSAGE_SELF` maxrss |
@@ -493,7 +493,7 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 ### Roles and argument pairs
 
 - Give each role of an id its own type when one node holds two ids of one primitive type. In the multihop transport, `AppId` is the endpoint that the topology and the routes name, and `UnderlayId` is the endpoint that carries the cells and that a forwarder dials. A swap of the two is a compile error.
-- Keep the raw `EndpointId` where it is the id of the iroh layer: `linked_endpoints`, `peer_endpoints`, `path_kinds`, and `route_dialed`. Wrap it with `AppId::new` or `UnderlayId::new` at the call into the multihop transport.
+- Keep the raw `EndpointId` where it is the id of the iroh layer: `linked_endpoints`, `peer_endpoints`, `path_watches`, and `route_dialed`. Wrap it with `AppId::new` or `UnderlayId::new` at the call into the multihop transport.
 - Do not write two arguments of one type in a row when a swap changes the result. Name them with a small struct: `Leg { src, dst }`, `Contest { own, rival }`, `GraftTarget { peer, rendezvous }`, `RivalFlag { proven, held }`, and `Frame { dst, src, datagram }`.
 
 ### Options and sentinels

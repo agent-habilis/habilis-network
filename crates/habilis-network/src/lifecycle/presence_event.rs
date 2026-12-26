@@ -202,6 +202,7 @@ pub(crate) async fn end_session(
         // for the key: it goes too, with the state of an endpoint that nothing else binds, and with its
         // pooled connection and cooldown (`end_unbound_endpoints` keeps the shared-endpoint check).
         let retained = state.release_refused_endpoint(&key);
+        state.forget_card_addresses_of(key);
         let hinted = stranger_hints.iter().map(|hint| hint.id);
         end_unbound_endpoints(state, hinted.chain(retained).collect(), leave).await;
         end_pending_endpoints(state).await;
@@ -298,7 +299,6 @@ pub(crate) async fn handle_presence(
         let now = Instant::now();
         if state.joined_refloods_peerinfo(update.enters_roster(), now) {
             gossip::broadcast_peer_info(state, context).await;
-            state.last_sent_at = now;
         } else if update.enters_roster() {
             // A burst of newcomers: the flood that serves the rest is paid at the end of the window.
             state.defer_peerinfo();
@@ -372,16 +372,49 @@ fn proof_ask_target(
     target
 }
 
-/// Send the proof request for a session that has no proof here, to that member alone over a warm
-/// path. The retry clock of the session starts only after a send that worked. With no warm path the ask
-/// is deferred: it waits for a connection to the member ([`retry_deferred_asks`]), and the next alive
-/// frame of the session asks again.
+/// Send the proof request for a session that has no proof here, by the path that [`ask_path`] gives. The
+/// retry clock of the session starts only after a send that worked. With no path the ask is deferred: it
+/// waits for a connection to the member ([`retry_deferred_asks`]), and the next alive frame of the session
+/// asks again.
 pub(crate) async fn ask_for_proof(
     alive: &Verified,
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
     send_proof_ask(&alive.key(), &alive.author, state, context, None).await;
+}
+
+/// How a proof request reaches its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskPath {
+    /// To that member alone: a warm connection, or a neighbor that the send dials in the background.
+    Unicast(EndpointId),
+    /// A dial back to the endpoint that just sent a unicast frame.
+    DialBack(EndpointId),
+    /// To the mesh. The request is how the other node of our nickname learns that the name is shared, and a
+    /// mesh does not link each 2 members.
+    Mesh,
+}
+
+/// The path of the request for `key`, which claims `nickname`: `None` when the ask has to wait. An address
+/// with no path costs a lookup, and no signature, however many frames come.
+async fn ask_path(
+    key: &AuthorKey,
+    nickname: &Nickname,
+    inbound: Option<EndpointId>,
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+) -> Option<AskPath> {
+    if let Some(eid) = proof_ask_target(key, nickname, context.author, inbound, state) {
+        if inbound == Some(eid) {
+            return Some(AskPath::DialBack(eid));
+        }
+        if state.linked_endpoints.contains(&eid) || state.unicast_pool.has_warm(eid).await {
+            return Some(AskPath::Unicast(eid));
+        }
+        tracing::debug!(target: "habilis_network::lifecycle", member = %nickname, "no warm path for a proof request");
+    }
+    (nickname == context.author).then_some(AskPath::Mesh)
 }
 
 /// [`ask_for_proof`] for a session named by its key and its nickname.
@@ -401,45 +434,44 @@ async fn send_proof_ask(
         state.proofs.undefer(key);
         return;
     }
-    let Some(eid) = proof_ask_target(key, nickname, context.author, inbound, state) else {
-        // A session with no address that an ask can take waits like an ask that waits for a path: the
-        // sweep tick sends it once the address and a path are there, and not at the next alive frame.
-        // It has no address yet (a restart sends its alive frame before its endpoint, and a meta card
-        // gives the endpoint with no ask of its own), or the one address it has is the rendezvous,
-        // which carries no ask. A frame from another endpoint does not use the ask up: a deferred ask
-        // is tried by the endpoint of its own address (`deferred_asks_to_try`).
+    let Some(path) = ask_path(key, nickname, inbound, state, context).await else {
+        // A session that no ask can reach waits: the sweep tick sends it once the address and a path are
+        // there, and not at the next alive frame. It has no address yet (a restart sends its alive frame
+        // before its endpoint, and a meta card gives the endpoint with no ask of its own), or the one
+        // address it has is the rendezvous, which carries no ask. A frame from another endpoint does not use
+        // the ask up: a deferred ask is tried by the endpoint of its own address (`deferred_asks_to_try`).
         state.proofs.defer_ask(*key, nickname, Instant::now());
         return;
     };
-    // A path that can carry the request: a warm connection, a neighbour that the send dials in the
-    // background, or an endpoint that just sent a unicast frame (the same dial). An address with none of
-    // them costs a lookup, and no signature, however many frames come.
-    let dials_back = inbound == Some(eid);
-    let linked = state.linked_endpoints.contains(&eid);
-    if !(linked || dials_back || state.unicast_pool.has_warm(eid).await) {
-        tracing::debug!(target: "habilis_network::lifecycle", member = %nickname, "proof request skipped: no warm path");
-        state.proofs.defer_ask(*key, nickname, Instant::now());
-        return;
-    }
+    // The budget counts by where the request goes. The mesh is 1 destination, under our own id.
+    let destination = match path {
+        AskPath::Unicast(eid) | AskPath::DialBack(eid) => eid,
+        AskPath::Mesh => context.endpoint.id(),
+    };
     // The budget comes before the signature: a peer that makes fresh session keys must not set off a signature
     // and a task that holds a frame for each of them. An ask over the budget waits in the same map as the asks
     // that wait for a path, and goes when the window has moved.
     let claim = state
         .claims_bound_nickname(key, nickname, context.author)
         .then_some(nickname);
-    if !state.proofs.may_ask_for(eid, claim, Instant::now()) {
+    if !state.proofs.may_ask_for(destination, claim, Instant::now()) {
         tracing::debug!(target: "habilis_network::lifecycle", member = %nickname, "proof request deferred: the budget of the endpoint or of the node is used");
         state.proofs.defer_ask(*key, nickname, Instant::now());
         return;
     }
     #[cfg(test)]
-    state.note_ask_dial_address(eid);
-    let request = state.proof_request_to(key, context.author, context.mesh);
+    if let AskPath::Unicast(eid) | AskPath::DialBack(eid) = path {
+        state.note_ask_dial_address(eid);
+    }
+    let request = state.proof_request_to(key, nickname, context.author, context.mesh);
     messages::log_out(&request);
-    let sent = match request.serialize() {
-        Ok(bytes) if dials_back => transport::send_dialing_back(eid, bytes, state).await,
-        Ok(bytes) => transport::send_best_effort(eid, bytes, state).await,
-        Err(_) => false,
+    let sent = match (request.serialize(), path) {
+        (Ok(bytes), AskPath::DialBack(eid)) => {
+            transport::send_dialing_back(eid, bytes, state).await
+        }
+        (Ok(bytes), AskPath::Unicast(eid)) => transport::send_best_effort(eid, bytes, state).await,
+        (Ok(bytes), AskPath::Mesh) => context.sender.broadcast(bytes).await.is_ok(),
+        (Err(_), _) => false,
     };
     if sent {
         let claimed = (!state.peers.contains(key)).then_some(nickname);

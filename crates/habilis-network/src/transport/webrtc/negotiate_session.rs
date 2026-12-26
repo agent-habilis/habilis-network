@@ -1,6 +1,6 @@
 //! Negotiating one `WebRTC` session with a peer.
 
-use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
+use super::session_policy::{self, Gate, Leave, PairFacts, Role, Session, SessionPlan};
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -13,17 +13,17 @@ use crate::daemon::state::DirectState;
 use crate::util::clock;
 
 use n0_future::task;
-pub(crate) fn negotiate_session(
-    state: &mut state::EventLoopState,
+
+/// What this node reads of the pair with the peer at `address` now. `None` with no transport registered: the
+/// beacon, or a multihop peer.
+pub(crate) fn facts_of(
+    state: &state::EventLoopState,
     context: &HandlerCtx<'_>,
-    peer: EndpointId,
-    address: EndpointAddr,
-) {
-    let Some(handle) = state.webrtc.clone() else {
-        // No transport registered: the beacon, or a multihop peer.
-        return;
-    };
-    // The facts are read once, and the plan is the whole decision of the gates that read no shared
+    address: &EndpointAddr,
+) -> Option<PairFacts> {
+    let handle = state.webrtc.as_ref()?;
+    let peer = address.id;
+    // The facts are read here, and the plan is the whole decision of the gates that read no shared
     // state: a pinned peer rides multihop and nothing else; a cold pair stays where it is until the next
     // send; a pair where both ends run UDP races the punch (the data channel gives 6x less throughput at
     // 36x the latency, docs/architecture.md section 11), so it is worth a JSEP round only while UDP has not
@@ -33,19 +33,17 @@ pub(crate) fn negotiate_session(
     // offer crosses per pair, unless a frame is held for the peer (see `WebRtcSignalAcceptor::accept` for
     // the offers that cross).
     let local = context.endpoint.id();
-    let needs_lane = session_policy::pair_needs_lane(&address, state.local_udp_transport);
-    let kind = state.pair_path_kind(peer);
     let gate = if state.webrtc_admission.is_pinned(peer) {
         Gate::Pinned
-    } else if retry::held_back(state, &address) {
+    } else if retry::held_back(state, address) {
         Gate::HeldBack
     } else {
         Gate::Open
     };
-    let facts = session_policy::PairFacts {
+    Some(PairFacts {
         gate,
-        needs_lane,
-        kind,
+        needs_lane: session_policy::pair_needs_lane(address, state.local_udp_transport),
+        kind: state.pair_path_kind(peer),
         proven: state.direct.get(&peer) == Some(&DirectState::Direct),
         role: if local > peer {
             Role::Higher
@@ -58,6 +56,29 @@ pub(crate) fn negotiate_session(
         } else {
             Session::Absent
         },
+    })
+}
+
+/// The pair with `peer` reads as the relay, so its proof of a direct path is stale.
+pub(crate) fn take_proof_back(state: &mut state::EventLoopState, peer: EndpointId) {
+    state.direct.insert(peer, DirectState::RelayOnly);
+    tracing::info!(
+        target: LOG_TARGET,
+        %peer,
+        detector = "admission",
+        "direct path lost; racing again"
+    );
+}
+
+pub(crate) fn negotiate_session(
+    state: &mut state::EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    address: EndpointAddr,
+) {
+    let (Some(handle), Some(facts)) = (state.webrtc.clone(), facts_of(state, context, &address))
+    else {
+        return;
     };
     let (offer, demote, nudge) = match session_policy::session_plan(facts) {
         SessionPlan::Leave(Leave::Pinned) => {
@@ -72,14 +93,14 @@ pub(crate) fn negotiate_session(
             tracing::debug!(
                 target: LOG_TARGET,
                 %peer,
-                ?kind,
+                kind = ?facts.kind,
                 "pair proven direct; leaving it on iroh's own transports"
             );
             return;
         }
         SessionPlan::Leave(Leave::WaitsForTheOffer) => return,
         SessionPlan::LeaveUnderUdp => {
-            if !session_policy::detach_session_under_udp(state, peer, needs_lane) {
+            if !session_policy::detach_session_under_udp(state, peer, facts.needs_lane) {
                 tracing::debug!(
                     target: LOG_TARGET,
                     %peer,
@@ -104,13 +125,7 @@ pub(crate) fn negotiate_session(
         task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, peer).await });
     }
     if demote {
-        state.direct.insert(peer, DirectState::RelayOnly);
-        tracing::info!(
-            target: LOG_TARGET,
-            %peer,
-            detector = "admission",
-            "direct path lost; racing again"
-        );
+        take_proof_back(state, peer);
     }
     // Every other gate — already have a session, already negotiating, at the
     // cap, cooling off after a refusal — is one synchronous decision under one

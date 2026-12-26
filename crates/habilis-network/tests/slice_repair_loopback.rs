@@ -73,7 +73,7 @@ impl NodeDriver for Store {
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Request::Write(merge, done) => {
                 broadcast_state_merge(
@@ -83,25 +83,20 @@ impl NodeDriver for Store {
                 .await
                 .expect("a small merge is accepted");
                 let _ = done.send(());
-                true
             }
             Request::Read(response) => {
                 let _ = response.send(state.view(Channel::State));
-                false
             }
             Request::Key(response) => {
                 let _ = response.send(state.identity().author_key());
-                false
             }
             Request::DropFrom(author, done) => {
                 state.drop_slices_from(author);
                 let _ = done.send(());
-                false
             }
             Request::DropLeft(author, done) => {
                 state.drop_left_from(author);
                 let _ = done.send(());
-                false
             }
             Request::WriteMeta(merge, done) => {
                 broadcast_state_merge(
@@ -111,11 +106,9 @@ impl NodeDriver for Store {
                 .await
                 .expect("a small merge is accepted");
                 let _ = done.send(());
-                true
             }
             Request::ReadMeta(response) => {
                 let _ = response.send(state.view(Channel::Meta));
-                false
             }
         }
     }

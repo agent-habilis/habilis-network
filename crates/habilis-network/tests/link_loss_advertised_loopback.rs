@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use habilis_network::embed::TopologySnapshot;
 use habilis_network::iroh::{EndpointId, RelayUrl};
 use habilis_network::membership::{
-    self, Blocking, Inspect, InspectTest, Membership, Messaging, Request,
+    self, Blocking, Inspect, InspectTest, Membership, Messaging, Request, UnderlayCut,
 };
 use habilis_network::net;
 use habilis_network::net::Bind;
@@ -88,12 +88,16 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    fn underlay_id(&self) -> EndpointId {
-        self.membership.node.underlay_id().expect("multihop is on")
-    }
-
     fn underlay_ports(&self) -> Vec<u16> {
         self.membership.node.underlay_ports().to_vec()
+    }
+
+    /// Take a path away from the underlay of this member.
+    async fn cut_underlay(&self, cut: UnderlayCut) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::CutUnderlay { cut, reply }))
+            .await
+            .expect("multihop is on");
     }
 
     async fn block_ip_to(&self, ports: Vec<u16>) {
@@ -249,7 +253,8 @@ async fn cut_ip_between(first: &Member, second: &Member) {
     first.block_ip_to(second.ports()).await;
     second.block_ip_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
-        habilis_network_iroh_webrtc_transport::block_ip_to(from.underlay_id(), to.underlay_ports());
+        from.cut_underlay(UnderlayCut::IpTo(to.underlay_ports()))
+            .await;
     }
 }
 

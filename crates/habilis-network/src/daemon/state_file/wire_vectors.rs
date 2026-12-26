@@ -61,6 +61,13 @@ fn full() -> StateFile {
     file
 }
 
+/// A state file of a run that a newer run of its member replaced. It counts no peer, whatever the write passes.
+fn superseded() -> StateFile {
+    let mut file = bare();
+    file.mark_superseded(1_776_720_600_000_000);
+    file
+}
+
 /// The rows, in the order of the folder.
 const ROWS: &[Row] = &[
     Row {
@@ -74,6 +81,13 @@ const ROWS: &[Row] = &[
         file: "state-file-full.json",
         text: include_str!("../../../wire-vectors/state-file-full.json"),
         value: full,
+        write: (3, true),
+        clock: (34299, 1_776_720_604),
+    },
+    Row {
+        file: "state-file-superseded.json",
+        text: include_str!("../../../wire-vectors/state-file-superseded.json"),
+        value: superseded,
         write: (3, true),
         clock: (34299, 1_776_720_604),
     },
@@ -123,6 +137,7 @@ fn each_fixture_decodes_to_the_fields_it_was_built_from() {
             write_failing: _,
             key_lock: _,
             keeps_identity: _,
+            superseded_by,
         } = &file;
         let (peer_count, ready) = row.write;
         let (pid, now) = row.clock;
@@ -151,8 +166,14 @@ fn each_fixture_decodes_to_the_fields_it_was_built_from() {
         assert_eq!(decoded["ready"], json!(ready), "{}: ready", row.file);
         assert_eq!(
             decoded["peer_count"],
-            json!(peer_count),
+            json!(superseded_by.map_or(peer_count, |_| 0)),
             "{}: peer_count",
+            row.file
+        );
+        assert_eq!(
+            decoded.get("superseded_by"),
+            superseded_by.map(|run| json!(run)).as_ref(),
+            "{}: superseded_by",
             row.file
         );
         assert_eq!(

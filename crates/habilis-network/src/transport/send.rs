@@ -13,9 +13,9 @@ mod route;
 pub(crate) use deliver::resolve;
 pub(crate) use deliver::{ask_lane, can_unicast, lane_for, send_best_effort, send_dialing_back};
 pub use deliver::{deliver, deliver_in_background, deliver_to, deliver_to_in_background};
-pub(crate) use route::directed_endpoint;
 #[cfg(test)]
 use route::{Route, route};
+pub(crate) use route::{directed_endpoint, unproven};
 mod lane;
 pub use lane::Lane;
 pub(crate) use lane::LaneFacts;
@@ -243,7 +243,7 @@ mod tests {
         );
         state.local_udp_transport = UdpTransport::Present;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Relay);
+        state.path_watches.assume_kind(bob, PathKind::Relay);
 
         assert!(
             resolve(
@@ -337,6 +337,69 @@ mod tests {
                 1,
                 "the dial runs in the background"
             );
+        });
+    }
+
+    /// **A courtesy reply whose connection goes takes no place for itself.** The peer closes the warm connection under
+    /// the reply, and another peer has the one unit of the ceiling by then.
+    #[test]
+    fn a_courtesy_reply_whose_connection_was_lost_dials_nobody_at_the_ceiling() {
+        use crate::transport::admission::SignalAdmission;
+        use tokio::sync::oneshot;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let bind = |alpns| {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .alpns(alpns)
+                    .bind()
+            };
+            let server = bind(vec![transport::UNICAST_ALPN.to_vec()])
+                .await
+                .expect("a server");
+            let client = bind(Vec::new()).await.expect("a client");
+            lookup::add_peer_addr(&lookup::address_book(&client), server.addr());
+            let peer = server.id();
+            let pool = transport::UnicastPool::new(client.clone(), false);
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let mut state = fresh_state();
+            state.unicast_pool = pool.clone();
+            let (reached_tx, reached) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel();
+            let serving = task::spawn(async move {
+                let incoming = server.accept().await.expect("a dial");
+                let connection = incoming.await.expect("a connection");
+                let _streams = connection.accept_bi().await.expect("the reply");
+                let _ = reached_tx.send(());
+                let _ = release_rx.await;
+                connection.close(0u32.into(), b"lost");
+                server
+            });
+            pool.warm_or_dial(peer).await.expect("a warm connection");
+            let frame = directed_msg().serialize().expect("serialize");
+            assert!(
+                super::send_best_effort(peer, frame, &state).await,
+                "the reply goes on the warm connection"
+            );
+            reached.await.expect("the peer reads the reply");
+
+            admission.note_success(endpoint_id(7));
+            let _ = release.send(());
+
+            let dials = async {
+                while !pool.is_dialing(peer) {
+                    tokio_time::sleep(std_Duration::from_millis(1)).await;
+                }
+            };
+            let dialed = tokio_time::timeout(std_Duration::from_millis(500), dials).await;
+            assert!(
+                dialed.is_err(),
+                "the reply dials for a place of another peer"
+            );
+            let answerer = serving.await.expect("the server ends");
+            answerer.close().await;
+            client.close().await;
         });
     }
 
@@ -1244,6 +1307,7 @@ mod tests {
     /// state lags the connection by a few milliseconds after a join, so it must not refuse alone.
     #[test]
     fn a_directed_frame_to_a_pair_that_a_probe_proved_relay_only_is_sent() {
+        use crate::daemon::state::ProbeId;
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, bob) = state_knowing_bob();
         state.direct.insert(bob, DirectState::RelayOnly);
@@ -1256,7 +1320,10 @@ mod tests {
         state.relay_transport = PayloadPath::DirectOnly;
         for (reading, expected) in [
             (None, Route::Unicast(bob)),
-            (Some(DirectState::Pending), Route::Unicast(bob)),
+            (
+                Some(DirectState::Pending(ProbeId::default())),
+                Route::Unicast(bob),
+            ),
             (Some(DirectState::RelayOnly), Route::Unicast(bob)),
             (Some(DirectState::Direct), Route::Unicast(bob)),
         ] {
@@ -1386,7 +1453,7 @@ mod tests {
         let (mut state, bob) = state_knowing_bob();
         state.relay_transport = PayloadPath::DirectOnly;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Multihop);
+        state.path_watches.assume_kind(bob, PathKind::Multihop);
         let frame = directed_msg();
         assert_eq!(
             route(&frame, &state),
@@ -1422,8 +1489,8 @@ mod tests {
         let (mut state, bob) = state_knowing_bob();
         state.relay_transport = PayloadPath::DirectOnly;
         state.direct.insert(bob, DirectState::RelayOnly);
-        state.path_kinds.insert(bob, PathKind::Multihop);
-        state.path_watchers.insert(bob, None);
+        state.path_watches.assume_kind(bob, PathKind::Multihop);
+        state.path_watches.assume_watch(bob);
         let frame = directed_msg();
 
         assert_eq!(

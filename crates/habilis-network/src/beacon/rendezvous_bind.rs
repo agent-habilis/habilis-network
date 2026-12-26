@@ -6,9 +6,9 @@ use n0_future::task::{self, JoinHandle};
 use tokio::sync::oneshot;
 
 use crate::util::clock::Instant;
-use crate::util::tuning::{self, RENDEZVOUS_CLOSE};
+use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use crate::lookup::{EndpointRole, TransportHandles, await_close, build_endpoint};
+use crate::lookup::{EndpointRole, LanService, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
 use super::{
@@ -40,6 +40,7 @@ fn public_beacon_handles(
         webrtc: Some(webrtc.clone()),
         admission: Some(admission.clone()),
         role: beacon_role(configured),
+        mesh_relays: Some(configured.relay_lookup.clone()),
         ..TransportHandles::default()
     }
 }
@@ -57,9 +58,10 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     let webrtc = lookup::build_webrtc_handle(params.secret.public());
     // Made before the endpoint: the endpoint reports its connections to it from the first
     // handshake on.
-    let admission = transport::SignalAdmission::new(tuning::MAX_CONNECTIONS);
+    let admission = transport::SignalAdmission::of_the_beacon(node);
     let transport_handles = TransportHandles {
         options: params.bind_options,
+        lan_service: LanService::Mesh(params.topic_id),
         ..public_beacon_handles(&params.lookups, &webrtc, &admission)
     };
     let endpoint = build_endpoint(
@@ -115,6 +117,7 @@ pub(crate) async fn build_rendezvous_endpoint(
             TransportHandles {
                 role: beacon_role(&params.lookups),
                 options: params.bind_options,
+                lan_service: LanService::Mesh(params.topic_id),
                 ..TransportHandles::default()
             },
         )
@@ -320,8 +323,9 @@ mod tests {
 
     use crate::lookup::{self, EndpointRole};
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
+    #[cfg(feature = "iroh-test-utils")]
+    use crate::testing;
     use crate::transport;
-    use crate::util::tuning;
 
     /// The beacon of a public rendezvous carries a `WebRTC` handle and is the beacon still: a role that
     /// the handles do not give is lost, and then the DHT publish does not run on the public path.
@@ -329,7 +333,8 @@ mod tests {
     fn the_beacon_of_a_public_rendezvous_has_the_beacon_role() {
         let _guard = ::habilis_network_test_tracing::init();
         let webrtc = lookup::build_webrtc_handle(SecretKey::generate().public());
-        let admission = transport::SignalAdmission::new(tuning::MAX_CONNECTIONS);
+        let holder = SecretKey::generate().public();
+        let admission = transport::SignalAdmission::of_the_beacon(holder);
         let configured = LookupOpts::new(RelayChoice::Pinned).dht(true);
 
         let handles = super::public_beacon_handles(&configured, &webrtc, &admission);
@@ -345,25 +350,31 @@ mod tests {
         );
     }
 
+    /// A public rendezvous that listens on this host only.
+    #[cfg(feature = "iroh-test-utils")]
+    fn params_on_loopback() -> super::RendezvousParams {
+        let secret = SecretKey::generate();
+        super::RendezvousParams {
+            topic_id: TopicId::from_bytes([7u8; 32]),
+            id: secret.public(),
+            secret,
+            bind_ports: Vec::new(),
+            lookups: LookupOpts::new(RelayChoice::Pinned),
+            bind_options: lookup::TransportOpts::default().bind(lookup::Bind::Loopback),
+            relay_transport: transport::PayloadPath::DirectOnly,
+            bootstrap_relay: Some("https://relay.example/".parse().expect("a relay URL")),
+            rung_tx: mpsc::unbounded_channel().0,
+        }
+    }
+
     /// The rendezvous endpoint of a node that listens on this host only listens there too: it is
     /// an endpoint of the node, and a public rendezvous names a relay, not a bind.
     #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn the_rendezvous_endpoint_of_a_node_that_binds_loopback_binds_loopback() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let secret = SecretKey::generate();
             let (reports, _arrivals) = mpsc::unbounded_channel();
-            let params = super::RendezvousParams {
-                topic_id: TopicId::from_bytes([7u8; 32]),
-                id: secret.public(),
-                secret,
-                bind_ports: Vec::new(),
-                lookups: LookupOpts::new(RelayChoice::Pinned),
-                bind_options: lookup::TransportOpts::default().bind(lookup::Bind::Loopback),
-                relay_transport: transport::PayloadPath::DirectOnly,
-                bootstrap_relay: Some("https://relay.example/".parse().expect("a relay URL")),
-                rung_tx: mpsc::unbounded_channel().0,
-            };
+            let params = params_on_loopback();
             let peer = lookup::build_peer_endpoint(&LookupOpts::loopback())
                 .await
                 .expect("a loopback peer endpoint");
@@ -382,6 +393,30 @@ mod tests {
                 sockets.iter().all(|socket| socket.ip().is_loopback()),
                 "the rendezvous endpoint of a loopback node listens on loopback only: {sockets:?}"
             );
+        });
+    }
+
+    /// **The beacon remembers no round that ended.** It answers offers and makes none, so nothing reads how a round
+    /// ended, and each run of a browser is a new peer.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn the_beacon_of_a_public_rendezvous_remembers_no_round_that_ended() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let params = params_on_loopback();
+            let bound = super::build_public_rendezvous_endpoint(&params, params.id).await;
+            let (endpoint, lane) = bound.expect("the public rendezvous binds");
+            let (webrtc, admission) = lane.expect("a public beacon answers offers");
+
+            for seed in 1..=3 {
+                let peer = testing::endpoint_id(seed);
+                let round = admission.try_admit(peer, &webrtc).expect("a round");
+                round.note_failed();
+                drop(round);
+                admission.note_success(peer);
+            }
+
+            assert_eq!(admission.remembered_rounds(), 0, "after 3 peers");
+            endpoint.close().await;
         });
     }
 

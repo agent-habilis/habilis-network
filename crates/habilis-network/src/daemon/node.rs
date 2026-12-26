@@ -281,7 +281,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     }
 
     /// Ask the loop to broadcast `Left` and wind down, waiting up to
-    /// [`tuning::node_leave`]. `Ok(())` means that the loop ended and the node is closed. When the loop
+    /// [`tuning::NODE_LEAVE`]. `Ok(())` means that the loop ended and the node is closed. When the loop
     /// does not end in that time, the loop task is aborted and the result is an error that says
     /// the node was not closed. The abort drops the endpoints open, and iroh logs an ERROR for
     /// that: it is right for a state that must not occur, so do not remove the abort to hide it.
@@ -296,7 +296,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     pub async fn leave(mut self) -> Result<(), transport::SendError> {
         let _ = self.quit_tx.send(()).await;
         match self.task.take() {
-            Some(task) => wait_for_loop(task, tuning::node_leave()).await,
+            Some(task) => wait_for_loop(task, tuning::NODE_LEAVE).await,
             None => Ok(()),
         }
     }

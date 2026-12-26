@@ -64,6 +64,19 @@ pub const fn millis_saturating(duration: Duration) -> u64 {
         .saturating_add(duration.subsec_millis() as u64)
 }
 
+/// Microseconds since the Unix epoch, `None` on a clock before 1970.
+///
+/// ```
+/// use habilis_network_util::clock::unix_micros;
+///
+/// assert!(unix_micros().is_some_and(|micros| micros > 0));
+/// ```
+#[must_use]
+pub fn unix_micros() -> Option<u64> {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    since_epoch.and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok())
+}
+
 /// Milliseconds since the Unix epoch, 0 on a clock before 1970. Portable: it reads the clock of the
 /// browser on wasm32.
 #[must_use]

@@ -17,12 +17,6 @@ pub use join_options::blind_new_members;
 pub use join_options::{JoinOptions, Membership, depart, join, resolve_kind};
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub use membership_app::Rung;
-#[cfg(all(
-    feature = "iroh-test-utils",
-    not(target_arch = "wasm32"),
-    feature = "multihop"
-))]
-pub use membership_app::Ticks;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub use membership_app::UnknownPeer;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -37,6 +31,12 @@ pub use membership_app::{
     not(target_arch = "wasm32")
 ))]
 pub use membership_app::{InspectHost, LinkHold, Routing};
+#[cfg(all(
+    feature = "iroh-test-utils",
+    not(target_arch = "wasm32"),
+    feature = "multihop"
+))]
+pub use membership_app::{Ticks, UnderlayCut};
 
 pub use membership_event::{MembershipEvent, json_sink};
 

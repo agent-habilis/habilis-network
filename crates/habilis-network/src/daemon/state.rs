@@ -1,3 +1,4 @@
+pub(crate) mod card_addresses;
 mod collection_sizes;
 mod event_loop_state;
 mod exposure;
@@ -5,6 +6,7 @@ mod exposure;
 mod ask_budget;
 mod gossip_msgs;
 mod heard_book;
+mod holder_reading;
 mod idle_counters;
 mod join_ask;
 mod key_of_error;
@@ -17,6 +19,7 @@ mod placement;
 mod proof_book;
 mod proof_exchange;
 mod quiet_book;
+mod refusals;
 mod screen;
 mod socket_bytes;
 mod state_init;
@@ -83,9 +86,10 @@ pub(crate) use wire_out_tally::{Arrival, FrameShape, WireOut, WireOutTally, by_a
 
 pub(crate) use beacon_note::BeaconNote;
 pub(crate) use direct_counts::DirectCounts;
-pub(crate) use direct_state::DirectState;
+pub(crate) use direct_state::{DirectState, ProbeId};
 #[cfg(feature = "multihop")]
 pub(crate) use early_vector::EarlyVector;
+pub(crate) use holder_reading::{HolderNews, HolderReading};
 pub use key_of_error::KeyOfError;
 pub(crate) use overlay::Overlay;
 #[cfg(feature = "multihop")]
@@ -129,8 +133,8 @@ mod tests {
         AppFrameParams, AuthorKey, MeshId, Message, MessageBody, MessageId, Nickname, UnixSecs,
     };
     use crate::testing::{
-        endpoint_id, fresh_state, fresh_state_with_book, fresh_state_without_member_key, nick,
-        test_key,
+        addresses_of_each_kind, endpoint_id, fresh_state, fresh_state_with_book,
+        fresh_state_without_member_key, nick, test_key,
     };
     use habilis_network_util::js_number::JsUint;
 
@@ -412,6 +416,16 @@ mod tests {
             },
             "the request names the member"
         );
+        let again = state
+            .proof_request_for(&alive, &me, &mesh)
+            .expect("the request did not go out yet");
+        let bytes_of =
+            |frame: &messages::Verified| frame.serialize().expect("serialize").into_bytes();
+        assert_ne!(
+            bytes_of(&again),
+            bytes_of(&request),
+            "a request that goes again is a new frame: the mesh carries a frame once"
+        );
         state.note_proof_request_sent(&alive.key(), None);
         assert!(
             state.proof_request_for(&alive, &me, &mesh).is_none(),
@@ -593,32 +607,19 @@ mod tests {
         assert_eq!(receiver.proofs.bound_refused(), 1, "the refusal is counted");
     }
 
-    /// The nickname of this node is bound to its member key. The first proof of another member for
-    /// it is the join error of this node, told once for each session.
+    /// The nickname of this node is bound to its member key: the proof of another member for it is not held.
     #[test]
-    fn a_proof_of_another_member_for_our_nickname_is_the_join_error_once() {
+    fn a_proof_of_another_member_for_our_nickname_is_not_held() {
         let mut ours = fresh_state();
         let other = fresh_state();
         let mesh = MeshId::from("💬test");
         let mine = nick("alice");
         let joined: messages::Verified = other.own_joined(&mesh, &mine);
 
-        assert!(
-            ours.note_joined_proof(&joined, &mesh, &mine, true),
-            "the first proof of another member for our nickname is told"
-        );
-        assert!(
-            !ours.note_joined_proof(&joined, &mesh, &mine, true),
-            "the same session is told once"
-        );
+        ours.note_joined_proof(&joined, &mesh, &mine, true);
         assert!(
             ours.proofs.proof_of(&other.identity.author_key()).is_none(),
             "the proof is not held: our nickname is not up for binding"
-        );
-        let ours_joined: messages::Verified = ours.own_joined(&mesh, &mine);
-        assert!(
-            !ours.note_joined_proof(&ours_joined, &mesh, &mine, true),
-            "a proof of our own member key is no error"
         );
     }
 
@@ -632,10 +633,7 @@ mod tests {
         let mesh = MeshId::from("💬test");
         let (mine, other_name) = (nick("alice"), nick("bob"));
         let for_bob: messages::Verified = session.own_joined(&mesh, &other_name);
-        assert!(
-            !ours.note_joined_proof(&for_bob, &mesh, &mine, true),
-            "a proof of our own member for another nickname is no error"
-        );
+        ours.note_joined_proof(&for_bob, &mesh, &mine, true);
         assert!(
             ours.proofs
                 .proof_of(&session.identity.author_key())
@@ -665,10 +663,7 @@ mod tests {
         let proof = member.prove(&session.author_key(), "bob", mesh.as_ref(), JsUint::from(6));
         let for_bob: messages::Verified =
             Message::new_joined_with_proof(&mesh, &other_name, &proof).sign(&session);
-        assert!(
-            !ours.note_joined_proof(&for_bob, &mesh, &mine, true),
-            "a proof of our own member for another nickname is no error"
-        );
+        ours.note_joined_proof(&for_bob, &mesh, &mine, true);
         let as_alice: messages::Verified = Message::new_alive(&mesh, &mine).sign(&session);
 
         assert_eq!(
@@ -845,11 +840,14 @@ mod tests {
 
     use crate::protocol::messages;
     use crate::transport::probe::PathKind;
+    use crate::transport::proven_endpoints::ProvenEndpoints;
+    use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{Lane, PayloadPath};
     use crate::util::tuning;
     use crate::{lookup, protocol};
     use iroh::address_lookup::memory;
     use std::net;
+    use tokio::time;
     fn lower_and_higher() -> (EndpointId, EndpointId) {
         let first = endpoint_id(1);
         let second = endpoint_id(2);
@@ -1282,6 +1280,191 @@ mod tests {
         assert!(
             book.get_endpoint_info(bob).is_some(),
             "an address written through the accessor reaches the book of the endpoint"
+        );
+    }
+
+    /// iroh keeps a max of addresses of each kind for each Address Lookup service. The entry of an endpoint
+    /// fits in it, whatever its sources name, so no address of the entry takes the place of another one.
+    #[test]
+    fn an_entry_of_the_address_book_has_a_max_of_addresses_of_each_kind() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let of_each_kind = |numbers| addresses_of_each_kind(bob, numbers);
+        for card in [false, true] {
+            let book = memory::MemoryLookup::new();
+            let mut state = fresh_state_with_book(book.clone());
+            state.note_peer_endpoint(nick("bob"), of_each_kind(1000..1100));
+            if card {
+                state.note_card_address(test_key("bob"), 1, of_each_kind(2000..2100));
+            }
+            let on_lan = of_each_kind(3000..3100);
+            assert!(
+                state.lan_grafts.plan(&on_lan, false, Instant::now()),
+                "the member is asked"
+            );
+
+            state.register_addresses(bob);
+            web_rtc_signal_acceptor::register_session_addr(&book, bob);
+
+            let info = book.get_endpoint_info(bob);
+            let entry = info.expect("the book has the peer").into_endpoint_addr();
+            let (ips, relays) = (entry.ip_addrs().count(), entry.relay_urls().count());
+            assert_eq!(
+                [ips, relays, entry.addrs.len() - ips - relays],
+                [32, 8, 8],
+                "[IP, relay, custom], with a card: {card}"
+            );
+        }
+    }
+
+    /// A restart that keeps the key of its endpoint holds the endpoint before the roster admits it, and the
+    /// roster still trusts the old run then. A late frame of the old run leaves the address of the new one.
+    #[test]
+    fn a_late_frame_of_an_older_run_keeps_the_address_of_the_new_run() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.peers.insert(old);
+        for (signer, stamp) in [(old, 100), (new, 200)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+        }
+        let proven = &state.proven_endpoints;
+        assert_eq!(proven.get(&new), Some(bob), "the new run has the pair");
+        assert_eq!(proven.trusted(&old), Some(bob), "the old run is trusted");
+
+        for (signer, port) in [(old, 4001), (new, 4002), (old, 4001)] {
+            let address = iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+            state.note_card_address(signer, 1, address);
+        }
+        state.register_addresses(bob);
+
+        let info = book.get_endpoint_info(bob);
+        let entry = info.expect("the book has the peer").into_endpoint_addr();
+        let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+        assert_eq!(ips, [at(4001), at(4002)], "the addresses of both runs");
+    }
+
+    /// **The address of the session that holds an endpoint stays, whatever made it the holder.** A new run takes the
+    /// endpoint before the roster admits it, and the proof table drops that pair at its cap. The old run, which the
+    /// roster trusts, holds the endpoint again then, and it sends no frame for that.
+    #[test]
+    fn a_frame_of_another_session_keeps_the_address_of_the_holder() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (bob, carol) = (endpoint_id(1), endpoint_id(2));
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let told = |port| iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+        let mut state = fresh_state();
+        state.proven_endpoints = ProvenEndpoints::new(1);
+        state.peers.insert(old);
+        for (signer, stamp, port) in [(old, 100, 4001), (new, 200, 4002)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+            state.note_card_address(signer, 1, told(port));
+        }
+        state.note_card_address(old, 2, told(4003));
+        state.note_proven_endpoint(test_key("carol"), carol, UnixSecs::from(100));
+        assert_eq!(
+            state.proven_endpoints.holder_of(bob),
+            Some(old),
+            "the old run holds the endpoint again"
+        );
+
+        state.note_proven_endpoint(new, bob, UnixSecs::from(200));
+        state.note_card_address(new, 2, told(4004));
+
+        let entry = state.register_addresses(bob);
+        let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+        assert_eq!(ips, [at(4003), at(4004)], "the last address of both runs");
+    }
+
+    /// **The address of a run goes with its session.** Both runs of a restart that keeps the key of its endpoint gave
+    /// an address, and a dial does not try the one of the run that ended.
+    #[test]
+    fn the_address_of_a_session_that_ended_goes_when_another_session_gave_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let bob = endpoint_id(1);
+        let (old, new) = (test_key("old"), test_key("new"));
+        let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.peers.insert(old);
+        for (signer, stamp) in [(old, 100), (new, 200)] {
+            state.note_proven_endpoint(signer, bob, UnixSecs::from(stamp));
+        }
+        for (signer, port) in [(new, 4002), (old, 4001)] {
+            let address = iroh::EndpointAddr::new(bob).with_ip_addr(at(port));
+            state.note_card_address(signer, 1, address);
+        }
+        state.register_addresses(bob);
+        let in_book = |peer| {
+            let info = book.get_endpoint_info(peer);
+            let entry = info.expect("the book has the peer").into_endpoint_addr();
+            let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+            ips
+        };
+        assert_eq!(in_book(bob), [at(4001), at(4002)], "both runs");
+
+        state.forget_key(old);
+        assert_eq!(in_book(bob), [at(4002)], "after the end of the old run");
+
+        state.forget_key(new);
+        assert_eq!(in_book(bob), [at(4002)], "the last address of the endpoint");
+    }
+
+    /// The relay list writes the entry of the rendezvous. A record on the LAN is no proof of an address, and
+    /// a beacon does not announce itself as a member.
+    #[test]
+    fn a_record_on_the_lan_does_not_change_the_entry_of_the_rendezvous() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let rendezvous = endpoint_id(7);
+        let at = |port| {
+            let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+            iroh::EndpointAddr::new(rendezvous).with_ip_addr(at)
+        };
+        let book = memory::MemoryLookup::new();
+        let mut state = fresh_state_with_book(book.clone());
+        state.rendezvous_id = Some(rendezvous);
+        lookup::add_peer_addr(&book, at(4001));
+        assert!(
+            state.lan_grafts.plan(&at(4002), false, Instant::now()),
+            "the member is asked"
+        );
+
+        state.register_addresses(rendezvous);
+
+        let info = book.get_endpoint_info(rendezvous);
+        let entry = info.expect("the rung is there").into_endpoint_addr();
+        assert_eq!(entry, at(4001), "the entry has the rung and nothing else");
+    }
+
+    /// The relay list knows the rungs of the rendezvous, so a `PeerInfo` that names the rendezvous gives no address
+    /// to a dial of it.
+    #[test]
+    fn a_peer_info_that_names_the_rendezvous_gives_no_address() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (rendezvous, member) = (endpoint_id(7), endpoint_id(8));
+        let mut state = fresh_state();
+        state.rendezvous_id = Some(rendezvous);
+        let told = |endpoint| {
+            let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, 4001));
+            iroh::EndpointAddr::new(endpoint).with_ip_addr(at)
+        };
+        for endpoint in [rendezvous, member] {
+            state.note_card_address(test_key("bob"), 1, told(endpoint));
+        }
+
+        assert_eq!(
+            state.register_addresses(rendezvous),
+            iroh::EndpointAddr::new(rendezvous),
+            "the address of a dial of the rendezvous"
+        );
+        assert_eq!(
+            state.register_addresses(member),
+            told(member),
+            "the address of a dial of a member"
         );
     }
 
@@ -2044,7 +2227,7 @@ mod tests {
             node.names.insert(test_key("bob"), nick("bob"));
             node.bind_peer_endpoint(test_key("bob"), nick("bob"), address.clone());
             node.direct.extend(direct.map(|verdict| (bob, verdict)));
-            node.path_kinds.insert(bob, kind);
+            node.path_watches.assume_kind(bob, kind);
             node
         };
 
@@ -2175,7 +2358,7 @@ mod tests {
         let lost = |kind: PathKind| {
             let mut node = fresh_state();
             node.direct.insert(bob, DirectState::Direct);
-            node.path_kinds.insert(bob, kind);
+            node.path_watches.assume_kind(bob, kind);
             node
         };
 
@@ -2887,7 +3070,7 @@ mod tests {
         state.relay_transport = PayloadPath::RelayAllowed;
         state.observe_path(endpoint_id(1), PathSummary::Direct);
         state.observe_path(endpoint_id(2), PathSummary::Relay);
-        state.direct.insert(endpoint_id(3), DirectState::Pending);
+        state.start_probe(endpoint_id(3));
         assert_eq!(
             state.direct_counts(),
             DirectCounts {
@@ -2960,7 +3143,7 @@ mod tests {
         let mut state = fresh_state();
         state.relay_transport = PayloadPath::RelayAllowed;
         state.direct.insert(endpoint_id(1), DirectState::Direct);
-        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        let probe = state.start_probe(endpoint_id(2));
         state.direct.insert(endpoint_id(3), DirectState::RelayOnly);
 
         for summary in [PathSummary::Relay, PathSummary::Mixed, PathSummary::Unknown] {
@@ -2978,7 +3161,7 @@ mod tests {
         );
         assert_eq!(
             state.direct.get(&endpoint_id(2)),
-            Some(&DirectState::Pending),
+            Some(&DirectState::Pending(probe)),
             "a peer with a probe in flight is not overwritten by any reading"
         );
         assert_eq!(
@@ -3370,7 +3553,7 @@ mod tests {
     // Replicates the mesh-wide CPU runaway at its mechanism: a peer whose
     // transport link flaps (each `NeighborDown` drops it from
     // `linked_endpoints`, each re-learned `PeerInfo` re-passes the novelty
-    // gate) must NOT re-dial + re-flood once per flap. See memory
+    // gate) must NOT re-dial once per flap. See memory
     // `cpu-runaway-membership-amplifier`.
     #[test]
     fn relink_cooldown_caps_a_flapping_peer() {
@@ -3483,6 +3666,106 @@ mod tests {
             ),
             "reordering the addresses floods nothing new"
         );
+    }
+
+    /// **Another IP address of our own ends the wait after a failed round, and the same address does not.** The rounds
+    /// that failed took the paths of before, and the endpoint publishes an address that is the same too.
+    #[test]
+    fn another_own_address_ends_the_wait_after_a_failed_round() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ip: net::SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let other_ip: net::SocketAddr = "192.0.2.2:4000".parse().expect("an address");
+            let flooded = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(ip);
+            let moved = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(other_ip);
+            let peer = endpoint_id(2);
+            let mut state = fresh_state();
+            state.last_flooded_addr = Some(flooded.clone());
+            state.webrtc_admission.note_round_failed(peer);
+
+            assert!(!state.note_own_address(&flooded), "the same address");
+            assert!(state.webrtc_admission.is_resting(&peer), "the peer rests");
+
+            assert!(
+                state.note_own_address(&moved),
+                "the other address is due a flood"
+            );
+            assert!(
+                !state.webrtc_admission.is_resting(&peer),
+                "the wait of before is over"
+            );
+        });
+    }
+
+    /// **A move of this node to another relay does not end the wait after a failed round, and its first relay does.** A
+    /// round takes the relay of the peer, so another relay of our own gives it no other path. A node that had no relay
+    /// was offline, or it just started. Each of the 2 is due a flood: the peers have to learn the relay.
+    #[test]
+    fn a_move_to_another_relay_ends_no_wait_after_a_failed_round() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ip: net::SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let no_relay = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(ip);
+            let relays: [iroh::RelayUrl; 2] = ["https://a.example", "https://b.example"]
+                .map(|url| url.parse().expect("a relay url"));
+            let [first, second] = relays.map(|relay| no_relay.clone().with_relay_url(relay));
+            let peer = endpoint_id(2);
+
+            for (flooded, current, rests, what) in [
+                (&first, &second, true, "a move to another relay"),
+                (&first, &no_relay, true, "the loss of the relay"),
+                (&no_relay, &first, false, "the first relay"),
+            ] {
+                let mut state = fresh_state();
+                state.last_flooded_addr = Some(flooded.clone());
+                state.webrtc_admission.note_round_failed(peer);
+
+                assert!(state.note_own_address(current), "{what} is due a flood");
+                assert_eq!(
+                    state.webrtc_admission.is_resting(&peer),
+                    rests,
+                    "whether the peer still rests after {what}"
+                );
+            }
+        });
+    }
+
+    /// **Another address of a peer ends the longest wait after failed rounds with it, once, and only that wait.** The
+    /// address is the word of the peer: if it ended each wait, the peer would say when we offer.
+    #[test]
+    fn another_address_of_a_peer_ends_its_longest_wait_and_no_shorter_one() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let [peer, other] = [2, 3].map(endpoint_id);
+            let at = |port: u16| {
+                iroh::EndpointAddr::new(peer)
+                    .with_ip_addr(net::SocketAddr::from(([192, 0, 2, 1], port)))
+            };
+            let mut state = fresh_state();
+            let admission = state.webrtc_admission.clone();
+            let fail = || [peer, other].map(|id| admission.note_round_failed(id));
+            let mut rests_at = |port| {
+                state.bind_peer_endpoint(test_key("bob"), nick("bob"), at(port));
+                [peer, other].map(|id| admission.is_resting(&id))
+            };
+            rests_at(1);
+
+            fail();
+            assert_eq!(rests_at(2), [true, true], "a move in a short wait");
+
+            let mut window = tuning::FAILED_ROUND_RETRY;
+            while window < tuning::FAILED_ROUND_RETRY_MAX {
+                time::sleep(window * 2).await;
+                fail();
+                window *= 2;
+            }
+            assert_eq!(rests_at(2), [true, true], "the same address");
+            assert_eq!(rests_at(3), [false, true], "a move in the longest wait");
+
+            fail();
+            assert_eq!(rests_at(4), [true, true], "a second move after it");
+        });
     }
 
     // The residual flap amplifier the re-link cooldown did NOT cover: every
@@ -3801,44 +4084,6 @@ mod tests {
     }
 
     #[test]
-    fn a_late_unproven_verdict_only_demotes_a_pending_peer() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut state = fresh_state();
-        let pending = endpoint_id(1);
-        let proven = endpoint_id(2);
-        let gone = endpoint_id(3);
-        state.direct.insert(pending, DirectState::Pending);
-        state.direct.insert(proven, DirectState::Direct);
-
-        assert!(
-            state.demote_unproven(pending),
-            "a late unproven verdict demotes a pending peer"
-        );
-        assert_eq!(
-            state.direct.get(&pending),
-            Some(&DirectState::RelayOnly),
-            "the pending peer reads as relay-only after the verdict"
-        );
-        assert!(
-            !state.demote_unproven(proven),
-            "a proven peer is not demoted by a late unproven verdict"
-        );
-        assert_eq!(
-            state.direct.get(&proven),
-            Some(&DirectState::Direct),
-            "the proven peer keeps its direct state"
-        );
-        assert!(
-            !state.demote_unproven(gone),
-            "an unknown peer is not demoted"
-        );
-        assert!(
-            !state.direct.contains_key(&gone),
-            "an unknown peer gets no direct entry"
-        );
-    }
-
-    #[test]
     fn forgetting_a_peer_endpoint_drops_its_path_verdict() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
@@ -3954,6 +4199,66 @@ mod tests {
         );
     }
 
+    /// A peer that restarts comes back with a new endpoint id, so what the rounds with an endpoint said must go with
+    /// the endpoint, or a node with much churn keeps an entry of each peer for its whole life.
+    #[test]
+    fn a_released_endpoint_leaves_nothing_of_its_rounds() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let mut state = fresh_state();
+                for number in 0_u16..1000 {
+                    let mut seed = [7_u8; 32];
+                    seed[..2].copy_from_slice(&number.to_le_bytes());
+                    let endpoint = iroh::SecretKey::from_bytes(&seed).public();
+                    state.webrtc_admission.note_round_failed(endpoint);
+                    state.forget_endpoint_state(endpoint);
+                }
+                assert_eq!(
+                    state.webrtc_admission.remembered_rounds(),
+                    0,
+                    "1000 endpoints failed one round each and were released"
+                );
+            },
+        );
+    }
+
+    /// A round that runs when its endpoint is released notes its end after the release. The sweep drops what it left. A
+    /// member and the rendezvous keep theirs: it is their place in the order of the offers.
+    #[test]
+    fn a_sweep_keeps_the_ended_rounds_of_the_members_only() {
+        use crate::embed::SilentSink;
+        use crate::lifecycle::heartbeat;
+
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut state = fresh_state();
+            let [member, released, rendezvous] = [2, 3, 4].map(endpoint_id);
+            state.names.insert(test_key("alice"), nick("alice"));
+            state.peers.insert(test_key("alice"));
+            state.bind_peer_endpoint(
+                test_key("alice"),
+                nick("alice"),
+                iroh::EndpointAddr::new(member),
+            );
+            state.rendezvous_id = Some(rendezvous);
+            state.forget_endpoint_state(released);
+            for endpoint in [member, released, rendezvous] {
+                state.webrtc_admission.note_round_failed(endpoint);
+            }
+
+            heartbeat::tick_sweep(&mut state, &SilentSink);
+
+            let kept = |endpoint| state.webrtc_admission.last_round_end(&endpoint).is_some();
+            assert_eq!(
+                [member, released, rendezvous].map(kept),
+                [true, false, true],
+                "an entry for the member, the released endpoint and the rendezvous"
+            );
+        });
+    }
+
     // After a failover the rendezvous keeps its id, but a refusal from the old
     // holder says nothing about the new one: the wait starts over.
     #[test]
@@ -3967,14 +4272,20 @@ mod tests {
         let hub = WebRtcHandle::new(WebRtcTransport::new(endpoint_id(0)));
         state.webrtc_admission.note_refused(rendezvous);
         assert!(
-            state.webrtc_admission.try_admit(rendezvous, &hub).is_err(),
+            state
+                .webrtc_admission
+                .try_admit_offer(rendezvous, &hub)
+                .is_err(),
             "the refusal makes us wait"
         );
 
         state.forget_rendezvous_verdict();
 
         assert!(
-            state.webrtc_admission.try_admit(rendezvous, &hub).is_ok(),
+            state
+                .webrtc_admission
+                .try_admit_offer(rendezvous, &hub)
+                .is_ok(),
             "a new verdict ends the wait"
         );
     }
@@ -3986,15 +4297,15 @@ mod tests {
         let mut state = fresh_state();
         let bob = endpoint_id(1);
         state.bind_peer_endpoint(test_key("bob"), nick("bob"), iroh::EndpointAddr::new(bob));
-        state.path_watchers.insert(bob, Some(7));
-        state.path_kinds.insert(bob, PathKind::WebRtc);
+        state.path_watches.assume_watch(bob);
+        state.path_watches.assume_kind(bob, PathKind::WebRtc);
         state.forget_peer_endpoint("bob");
         assert!(
-            state.path_watchers.is_empty(),
+            !state.path_watches.is_watched(bob),
             "forgetting a peer endpoint drops its path watchers"
         );
         assert!(
-            state.path_kinds.is_empty(),
+            state.path_watches.kind(bob).is_none(),
             "forgetting a peer endpoint drops its path kinds"
         );
     }
@@ -4690,6 +5001,36 @@ mod tests {
             json["peers"][0]["member"],
             serde_json::Value::String(member.author_key().to_string()),
             "the member key as hex"
+        );
+    }
+
+    /// Nothing names a released endpoint any more, so no step that was planned for it is left: no re-graft, no
+    /// wanted session, and no route that it was dialed over.
+    #[test]
+    fn a_released_endpoint_has_no_planned_step_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let peer = endpoint_id(7);
+        let mut state = fresh_state();
+        state.note_path_known(peer);
+        state.path_watches.assume_kind(peer, PathKind::Ip);
+        state.on_link_loss(peer, now, Spread::new(0.0));
+        assert!(state.regraft_planned(peer), "a lost link plans a re-graft");
+        state.want_lane_session(peer, now);
+        let route = iroh::TransportAddr::Ip(([192, 0, 2, 1], 7).into());
+        state.route_dialed.insert(peer, route);
+
+        state.forget_endpoint_state(peer);
+
+        let left = (
+            state.regraft_planned(peer),
+            state.lane_session_wanted(peer, now),
+            state.route_dialed.contains_key(&peer),
+        );
+        assert_eq!(
+            left,
+            (false, false, false),
+            "(planned re-graft, wanted session, dialed route) of a released endpoint"
         );
     }
 

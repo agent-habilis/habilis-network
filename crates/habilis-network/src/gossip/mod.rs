@@ -18,9 +18,12 @@ pub(crate) mod digest_round;
 pub(crate) mod event;
 mod first_path;
 pub(crate) mod heal;
+pub(crate) mod held_by_earlier_run;
 mod ingest_gate;
 pub(crate) mod lan;
 mod merge_ctx;
+mod name_refusal;
+pub use name_refusal::NameRefusal;
 pub(crate) mod outstanding_pulls;
 mod reclaim_reason;
 mod recv;
@@ -50,15 +53,15 @@ const _: () = assert!(
 
 #[cfg(feature = "multihop")]
 pub(crate) use json_body::json_body;
-#[cfg(test)]
-pub(crate) use merge_ctx::peer_info_seal_key;
 pub use merge_ctx::{
-    Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_msg, broadcast_state_merge,
-    seal_broadcast_body, sealed_body_len_bound, send_app, start_ping_round, unicast_farewell,
+    Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_state_merge, seal_broadcast_body,
+    sealed_body_len_bound, send_app, start_ping_round,
 };
 pub(crate) use merge_ctx::{
-    broadcast_peer_info, directed_send_started, send_second_probe, send_tombstones,
+    broadcast_msg, broadcast_peer_info, directed_send_started, send_second_probe, send_tombstones,
 };
+#[cfg(test)]
+pub(crate) use merge_ctx::{peer_info_json, peer_info_seal_key};
 pub(crate) use path_summary::PathSummary;
 
 pub(crate) use recv::{

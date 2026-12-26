@@ -5,8 +5,8 @@
 //! the hook, so none of it can be called out of band.
 
 pub use crate::gossip::{
-    Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_msg, broadcast_state_merge,
-    seal_broadcast_body, sealed_body_len_bound, send_app, start_ping_round, unicast_farewell,
+    Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_state_merge, seal_broadcast_body,
+    sealed_body_len_bound, send_app, start_ping_round,
 };
 pub use crate::transport::{
     Delivered, LONGEST_SEND_CALL, MeshSender, PendingSend, SendVerdict, deliver,

@@ -15,8 +15,8 @@
 //! pins its peer and takes no unit (see [`Ceiling::plan_dial`]). An inbound connection above `C`
 //! is accepted and takes no unit. A connection or a session that finds no free unit and no peer
 //! that can go (each is a gossip neighbor or busy) takes no unit either. These are the extras: they
-//! count toward `2C` and close after [`EXTRA_IDLE`] with no use. Above `2C` the least recently used
-//! extra goes.
+//! count toward `2C` and close after [`EXTRA_IDLE`] with no use. Above `2C` an extra or a session
+//! with no connection goes, in the order of rule 3.
 //!
 //! **An eviction is triggered only by an admission.** [`Ceiling::admit`] is the only call that
 //! returns victims; touching, closing or marking a peer never evicts.
@@ -26,8 +26,10 @@
 //! 2. A busy unit (a send or a stream is in flight on it) is never evicted. If every candidate is
 //!    busy, the newcomer is admitted and the count is over the ceiling by the busy units, which
 //!    [`Ceiling::over_ceiling`] reports; it shrinks as the sends finish.
-//! 3. Peers idle for [`PREFER_IDLE`] or more go first, least recently used first, then the others.
-//!    A peer younger than [`MIN_AGE`] goes last, and only if nothing else can: the ceiling wins.
+//! 3. The order is the one of [`Class`], least recently used first in each class. Peers idle for
+//!    [`PREFER_IDLE`] or more go first. A peer younger than [`MIN_AGE`] with a connection goes last,
+//!    and only if nothing else can: the ceiling wins. A session that waits for its first link gives
+//!    only its unit up at the ceiling: it becomes an extra, and it goes above `2C`.
 //! 4. Beyond what is needed, a batch evicts down to 90 percent of the ceiling (rounded up, so that a
 //!    ceiling of 2 evicts one peer for one newcomer), so that the next
 //!    admissions do not each evict. Batches are rate limited to one per [`BATCH_EVERY`], and
@@ -119,6 +121,8 @@ struct Entry {
     neighbor: bool,
     /// The peer is the rendezvous of the mesh: whatever it holds takes no unit.
     rendezvous: bool,
+    /// The peer was a gossip neighbor since its entry opened.
+    linked: bool,
     busy: u32,
 }
 
@@ -133,6 +137,20 @@ impl Entry {
     /// whether they hold a unit or an extra connection.
     fn evictable(&self) -> bool {
         !self.neighbor && self.busy == 0 && !self.rendezvous
+    }
+
+    /// The class of the peer in rule 3 at `now`.
+    fn class(&self, now: Instant) -> Class {
+        let opened = self.opened_at.unwrap_or(now);
+        let old_enough = now.saturating_duration_since(opened) >= MIN_AGE;
+        let unused = now.saturating_duration_since(self.last_use.unwrap_or(opened));
+        match (old_enough, self.quic == Quic::Absent) {
+            (true, _) if unused >= PREFER_IDLE => Class::Idle,
+            (_, true) if self.linked => Class::Served,
+            (_, true) => Class::Waits,
+            (true, false) => Class::InUse,
+            (false, false) => Class::Young,
+        }
     }
 
     /// Whether the peer holds a connection or a session that took no unit.
@@ -169,11 +187,25 @@ impl Entry {
     }
 }
 
+/// What a peer that an admission may evict is, the first to go first.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Class {
+    /// Older than [`MIN_AGE`], and not used for [`PREFER_IDLE`].
+    Idle,
+    /// A session with no connection, of a peer that had its gossip link.
+    Served,
+    /// A session with no connection, of a peer that waits for its first gossip link.
+    Waits,
+    /// A connection older than [`MIN_AGE`].
+    InUse,
+    /// A connection younger than [`MIN_AGE`].
+    Young,
+}
+
 /// A peer that an admission may evict, in the order of rule 3.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 struct Candidate {
-    /// 0: old enough and idle; 1: old enough; 2: younger than [`MIN_AGE`].
-    class: u8,
+    class: Class,
     used: Instant,
     peer: EndpointId,
 }
@@ -213,7 +245,8 @@ pub(crate) struct Ceiling {
     /// The peers whose direct dial holds a unit that no connection holds yet.
     reserved: HashSet<EndpointId>,
     /// The rendezvous of the mesh. A member at its ceiling may still return to it and hold it: the
-    /// link takes no unit, and no admission evicts it.
+    /// link takes no unit, and no admission evicts it. In the table of a beacon it is the member that
+    /// holds the rendezvous, the other end of that link.
     rendezvous: Option<EndpointId>,
     /// The peers that a dial reaches through multihop, from the plan of the dial to the opening of
     /// its connection: the pin before it has a connection. When the connection opens, the entry of
@@ -364,6 +397,7 @@ impl Ceiling {
         let entry = self.entries.entry(peer).or_insert_with(|| Entry {
             neighbor,
             rendezvous,
+            linked: neighbor,
             ..Entry::default()
         });
         entry.opened_at.get_or_insert(now);
@@ -537,9 +571,10 @@ impl Ceiling {
         self.entries.values().filter(|entry| entry.held()).count()
     }
 
-    /// The least recently used extra connections (pinned, or inbound above `C`) beyond `2C`. A direct
-    /// unit is bound by `C`, and a gossip neighbor, a busy peer, the rendezvous, the newcomer, and a peer that
-    /// `evicted` names already never go.
+    /// The peers beyond `2C`, in the order of rule 3: extras, and sessions with no connection, which go
+    /// the same way with a unit and without one. A connection that is a unit is bound by `C`, and a
+    /// gossip neighbor, a busy peer, the rendezvous, the newcomer, and a peer that `evicted` names
+    /// already never go.
     fn trim_total(
         &self,
         newcomer: EndpointId,
@@ -551,7 +586,9 @@ impl Ceiling {
         }
         let held = self.connections().saturating_sub(evicted.len());
         let need = held.saturating_sub(self.total_cap());
-        let mut candidates = self.candidates(now, newcomer, Entry::extra);
+        let mut candidates = self.candidates(now, newcomer, |entry| {
+            entry.extra() || entry.quic == Quic::Absent
+        });
         candidates.retain(|candidate| !evicted.contains(&candidate.peer));
         candidates
             .iter()
@@ -689,6 +726,7 @@ impl Ceiling {
             let was_counted = self.entries.get(peer).is_some_and(Entry::counted);
             let entry = self.entry(*peer, now);
             entry.neighbor = true;
+            entry.linked = true;
             if !was_counted && entry.counted() {
                 newly_counted.push(*peer);
             }
@@ -764,21 +802,10 @@ impl Ceiling {
             .entries
             .iter()
             .filter(|(id, entry)| **id != newcomer && pool(entry) && entry.evictable())
-            .map(|(id, entry)| {
-                let opened = entry.opened_at.unwrap_or(now);
-                let used = entry.last_use.unwrap_or(opened);
-                let old_enough = now.duration_since(opened) >= MIN_AGE;
-                let idle = now.duration_since(used) >= PREFER_IDLE;
-                let class = match (old_enough, idle) {
-                    (true, true) => 0,
-                    (true, false) => 1,
-                    (false, _) => 2,
-                };
-                Candidate {
-                    class,
-                    used,
-                    peer: *id,
-                }
+            .map(|(id, entry)| Candidate {
+                class: entry.class(now),
+                used: entry.last_use.or(entry.opened_at).unwrap_or(now),
+                peer: *id,
             })
             .collect();
         candidates.sort();
@@ -790,8 +817,7 @@ impl Ceiling {
         if !self.evicts {
             return Admission::default();
         }
-        let units = self.units();
-        let need = units.saturating_sub(self.cap);
+        let need = self.units().saturating_sub(self.cap);
         if need == 0 {
             return Admission::default();
         }
@@ -799,12 +825,18 @@ impl Ceiling {
         // not candidates.
         let candidates = self.candidates(now, peer, Entry::counted);
 
-        // Rule 1: what the ceiling needs.
-        let mut evict: Vec<EndpointId> = candidates
+        // Rule 1: what the ceiling needs. A session that waits gives its unit up and stays.
+        let (waiting, going): (Vec<Candidate>, Vec<Candidate>) = candidates
             .iter()
             .take(need)
-            .map(|candidate| candidate.peer)
-            .collect();
+            .partition(|candidate| candidate.class == Class::Waits);
+        for candidate in waiting {
+            if let Some(entry) = self.entries.get_mut(&candidate.peer) {
+                entry.demote();
+            }
+        }
+        let units = self.units();
+        let mut evict: Vec<EndpointId> = going.iter().map(|candidate| candidate.peer).collect();
         // Rule 4: the batch, down to 90 percent, at most once per `BATCH_EVERY`, from the first class only.
         let batch_due = self
             .last_batch
@@ -812,22 +844,21 @@ impl Ceiling {
         if batch_due {
             let target = batch_target(self.cap);
             let extra = units.saturating_sub(evict.len()).saturating_sub(target);
-            let already = evict.len();
-            let remaining = candidates.iter().skip(already);
+            let remaining = candidates.iter().skip(need);
             let victims = remaining
-                .take_while(|candidate| candidate.class == 0)
+                .take_while(|candidate| candidate.class == Class::Idle)
                 .take(extra);
             evict.extend(victims.map(|candidate| candidate.peer));
             self.last_batch = Some(now);
         }
         // The victims leave the count: a registered peer is still registered until the caller
         // closes it, so the ledger drops the unit at once and the close follows.
-        if evict.len() < need {
+        if units.saturating_sub(evict.len()) > self.cap {
             tracing::debug!(target: super::LOG_TARGET, units, cap = self.cap, "every other peer is busy: over the ceiling");
         }
         let young_candidates = candidates
             .iter()
-            .filter(|candidate| candidate.class == 2 && evict.contains(&candidate.peer));
+            .filter(|candidate| candidate.class == Class::Young && evict.contains(&candidate.peer));
         if let Some(young) = young_candidates.map(|candidate| candidate.peer).next() {
             tracing::info!(target: super::LOG_TARGET, victim = %young.fmt_short(), newcomer = %peer.fmt_short(), "evicting a peer younger than the minimum age: the ceiling holds");
         }
@@ -841,6 +872,8 @@ impl Ceiling {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::{
         Admission, Ceiling, DialPlan, Duration, EndpointId, EvictionBackoff, HashSet, Instant,
     };
@@ -1018,6 +1051,120 @@ mod tests {
         assert_eq!(admission.over_ceiling, 0, "the ceiling holds");
     }
 
+    /// Sessions of the peers `seeds`, a tenth of a second apart from `start`, with no gossip link.
+    fn joiners(ceiling: &mut Ceiling, start: Instant, seeds: Range<u8>) -> Vec<EndpointId> {
+        let mut evicted = Vec::new();
+        for seed in seeds {
+            let when = start + Duration::from_millis(100) * u32::from(seed);
+            let admission = ceiling.register_session(testing::endpoint_id(seed), when);
+            for peer in &admission.evict {
+                ceiling.unregister_session(*peer);
+            }
+            evicted.extend(admission.evict);
+        }
+        evicted
+    }
+
+    #[test]
+    fn a_session_that_waits_for_its_link_is_not_evicted_up_to_twice_the_ceiling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(4);
+        let evicted = joiners(&mut ceiling, start, 0..8);
+        assert_eq!(evicted, vec![], "every joiner keeps its session");
+        assert_eq!(ceiling.units(), 4, "the ceiling holds");
+        assert_eq!(ceiling.connections(), 8, "the others are extras");
+    }
+
+    #[test]
+    fn above_twice_the_ceiling_the_session_that_waited_longest_goes() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(4);
+        let evicted = joiners(&mut ceiling, start, 0..10);
+        assert_eq!(
+            evicted,
+            vec![testing::endpoint_id(0), testing::endpoint_id(1)],
+            "one goes for each newcomer above 2C"
+        );
+        assert_eq!(ceiling.connections(), 8, "twice the ceiling holds");
+    }
+
+    #[test]
+    fn a_session_that_had_its_link_goes_before_one_that_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        joiners(&mut ceiling, start, 0..2);
+        let served = testing::endpoint_id(1);
+        ceiling.set_neighbors(&HashSet::from([served]), at(start, 1));
+        ceiling.set_neighbors(&HashSet::new(), at(start, 2));
+        let admission = ceiling.register_session(testing::endpoint_id(2), at(start, 3));
+        assert_eq!(
+            admission.evict,
+            vec![served],
+            "the peer that had its link makes room, though it is the younger one"
+        );
+    }
+
+    #[test]
+    fn above_twice_the_ceiling_a_unit_that_had_its_link_goes_before_an_extra_that_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let (neighbor, served) = (testing::endpoint_id(10), testing::endpoint_id(11));
+        ceiling.set_neighbors(&HashSet::from([neighbor, served]), start);
+        ceiling.register_session(neighbor, start);
+        ceiling.register_session(served, start);
+        joiners(&mut ceiling, start, 0..2);
+        ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 1));
+        assert!(ceiling.holds(served), "the served peer still has its unit");
+        let admission = ceiling.register_inbound(testing::endpoint_id(3), at(start, 2));
+        assert_eq!(
+            admission.evict,
+            vec![served],
+            "the order is the same for a unit and for an extra"
+        );
+    }
+
+    #[test]
+    fn an_extra_that_gets_its_link_takes_a_unit_and_ends_no_session_that_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        joiners(&mut ceiling, start, 0..3);
+        let linked = testing::endpoint_id(0);
+        assert!(ceiling.is_extra(linked), "the first joiner is an extra now");
+        let admission = ceiling.set_neighbors(&HashSet::from([linked]), at(start, 1));
+        assert!(
+            admission.evict.is_empty(),
+            "the two that wait keep their sessions: {admission:?}"
+        );
+        assert!(ceiling.holds(linked), "the neighbor is a unit");
+        assert_eq!(ceiling.units(), 2, "one that waits gave its unit up");
+    }
+
+    #[test]
+    fn a_connection_in_use_goes_after_a_session_that_carried_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let (used, waits) = (testing::endpoint_id(1), testing::endpoint_id(2));
+        ceiling.register_quic(used, start);
+        ceiling.register_session(waits, at(start, 1));
+        let below = ceiling.register_quic(testing::endpoint_id(3), at(start, 2));
+        assert!(below.evict.is_empty(), "nobody goes up to 2C: {below:?}");
+        assert!(ceiling.holds(used), "the connection keeps its unit");
+        assert!(ceiling.is_extra(waits), "the session gave its unit up");
+        ceiling.register_inbound(testing::endpoint_id(4), at(start, 3));
+        let above = ceiling.register_inbound(testing::endpoint_id(5), at(start, 4));
+        assert_eq!(
+            above.evict,
+            vec![waits],
+            "above 2C the session goes, and each connection stays"
+        );
+    }
+
     #[test]
     fn a_busy_peer_is_never_evicted_and_a_ceiling_of_busy_peers_makes_the_newcomer_an_extra() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -1133,9 +1280,9 @@ mod tests {
             "peer 9 is not held by the refusing ceiling"
         );
         let mut cache = Ceiling::new(2);
-        cache.register_session(testing::endpoint_id(1), start);
-        cache.register_session(testing::endpoint_id(2), start);
-        let admission = cache.register_session(testing::endpoint_id(3), start);
+        cache.register_quic(testing::endpoint_id(1), start);
+        cache.register_quic(testing::endpoint_id(2), start);
+        let admission = cache.register_quic(testing::endpoint_id(3), start);
         assert_eq!(admission.evict.len(), 1, "the cache evicts, as before");
     }
 

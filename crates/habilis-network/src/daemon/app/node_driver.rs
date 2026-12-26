@@ -130,22 +130,18 @@ pub trait NodeDriver: NodeApp {
     /// Defaults to a no-op — an app with no parked waiters has none to close.
     fn close_poll_waiters(&mut self) {}
 
-    /// Dispatch one typed in-process session request. Returns `true` when it
-    /// broadcast a frame of a live kind (an app message, an `alive`, a `joined`, a ping or a pong),
-    /// so the loop refreshes the heartbeat-suppression clock: a peer that hears that frame knows
-    /// that this node is alive. Returns `false` for a durable write (a state or meta change): it
-    /// proves life only within one alive timeout, so it must not hold back the `alive`.
+    /// Dispatch one typed in-process session request. Keepalive timing is owned by
+    /// `MeshSender::broadcast`, so drivers never report whether they sent a frame.
     ///
-    /// Defaults to ignoring the request and returning `false` — an app whose
-    /// [`Self::Session`] is a trivial type takes no session requests.
+    /// Defaults to ignoring the request — an app whose [`Self::Session`] is a trivial type takes
+    /// no session requests.
     async fn handle_session(
         &mut self,
         request: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let _ = (request, state, context);
-        false
     }
 
     /// Dispatch one application's localhost JSON-RPC binding request against the live
@@ -162,21 +158,21 @@ pub trait NodeDriver: NodeApp {
         let _ = (request, state, context);
     }
 
-    /// Apply one parsed IPC command (the unix-socket `msg`/`poll`/… path),
-    /// answering on `req.resp`. Returns `true` when it broadcast.
+    /// Apply one parsed IPC command (the unix-socket `msg`/`poll`/… path), answering on
+    /// `request.response`. Keepalive timing is owned by `MeshSender::broadcast`, so drivers never
+    /// report whether they sent a frame.
     ///
-    /// Defaults to answering with a not-supported error and returning `false` —
-    /// an app whose [`Self::Ipc`] is a trivial type serves no IPC command set.
+    /// Defaults to answering with a not-supported error — an app whose [`Self::Ipc`] is a trivial
+    /// type serves no IPC command set.
     async fn handle_ipc(
         &mut self,
         request: IpcRequest<'_, Self::Ipc>,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let _ = (request.name, state, context);
         let _ = request
             .response
             .send("{\"error\":\"this app serves no IPC commands\"}".to_owned());
-        false
     }
 }

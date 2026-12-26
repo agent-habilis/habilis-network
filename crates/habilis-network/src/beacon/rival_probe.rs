@@ -11,10 +11,10 @@ use tokio::sync::{oneshot, watch};
 #[cfg(all(feature = "host", feature = "dht"))]
 use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
-    build_endpoint, probe_answer,
+    EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
+    await_close, build_endpoint, probe_answer,
 };
-use crate::protocol::meshes::LookupOpts;
+use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::util::clock::Instant;
 use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
@@ -301,7 +301,7 @@ pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
 /// when it sent no valid frame (a slow beacon), and a claim on the other reading stands up a
 /// second holder. Only `Unknown`, where nothing was reached, reads the id as free.
 pub(crate) fn holder_is_there(answer: WhoAnswer) -> bool {
-    matches!(answer, WhoAnswer::Rival(_) | WhoAnswer::Reached(_))
+    matches!(answer, WhoAnswer::Rival(..) | WhoAnswer::Reached(_))
 }
 
 /// Read a probe task's outcome. A dropped sender — the task was aborted, or
@@ -460,6 +460,8 @@ struct ProberSpec {
     lookups: LookupOpts,
     options: TransportOpts,
     role: EndpointRole,
+    mesh_relays: RelayChoice,
+    lan_service: LanService,
 }
 
 impl ProberSpec {
@@ -475,6 +477,8 @@ impl ProberSpec {
             lookups: beacon_lookups(params),
             options,
             role: prober_role(purpose),
+            mesh_relays: params.lookups.relay_lookup.clone(),
+            lan_service: LanService::Mesh(params.topic_id),
         }
     }
 
@@ -482,6 +486,8 @@ impl ProberSpec {
         let handles = TransportHandles {
             options: self.options,
             role: self.role,
+            mesh_relays: Some(self.mesh_relays.clone()),
+            lan_service: self.lan_service,
             ..TransportHandles::default()
         };
         build_endpoint(&self.lookups, None, None, Vec::new(), handles).await
@@ -767,7 +773,10 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             None,
             None,
             Vec::new(),
-            TransportHandles::default(),
+            TransportHandles {
+                lan_service: LanService::Mesh(params.topic_id),
+                ..TransportHandles::default()
+            },
         )
         .await
         {

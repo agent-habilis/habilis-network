@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::DaemonHolder;
+use super::{DaemonHolder, ForeignFile};
 use crate::invite::InviteError;
 use crate::protocol::{MeshId, Nickname, UnlockError};
 use crate::resolver::ResolveError;
@@ -70,6 +70,23 @@ pub enum SetupError {
         nickname: Nickname,
         /// What shows that the daemon runs: its socket, its pid, or a held lock file.
         holder: DaemonHolder,
+        /// How long the start waited for that daemon to end, when it waited for the whole bound.
+        waited: Option<Duration>,
+    },
+    /// Another daemon holds the member key of the state file of this start.
+    KeyHeld {
+        /// The key file that the other daemon holds.
+        key_file: PathBuf,
+        /// The pid of the other daemon, when its record names one.
+        holder: Option<u32>,
+        /// How long the start waited for that daemon to end, when it waited for the whole bound.
+        waited: Option<Duration>,
+    },
+    /// A run that a newer run of its member replaced holds the path of this start. It is no member now, and the app
+    /// that it runs for still reads it: that app leaves, and then a start here takes the member back.
+    HolderReplaced {
+        /// The pid of the replaced run.
+        holder: u32,
     },
     /// Another start or run held the locks folder of the runtime base for the whole wait of the start. Each holder
     /// holds it for a few file steps only, so a holder that keeps it is a stuck process.
@@ -79,6 +96,8 @@ pub enum SetupError {
         /// How long the start waited.
         waited: Duration,
     },
+    /// A file at the state path that no run made. The start wrote nothing.
+    ForeignFile(ForeignFile),
     /// A cause no caller acts on. The text and the chain are the cause's own.
     Internal(Box<dyn Error + Send + Sync>),
 }
@@ -89,12 +108,31 @@ impl SetupError {
         Self::Internal(error.into())
     }
 
+    /// Whether this refusal is about a run that holds the path of the start.
+    #[cfg(all(unix, feature = "host"))]
+    pub(crate) fn names_a_holder(&self) -> bool {
+        matches!(self, Self::DaemonRuns { .. } | Self::KeyHeld { .. })
+    }
+
+    /// This refusal, from a start that first waited `waited` for an earlier daemon that did not end.
+    pub(crate) fn after_wait(mut self, bound: Duration) -> Self {
+        if let Self::DaemonRuns { waited, .. } | Self::KeyHeld { waited, .. } = &mut self {
+            *waited = Some(bound);
+        }
+        self
+    }
+
     /// The error of a setup: a [`SetupError`] inside it keeps its type, so a caller can match it, and any other
     /// cause is [`SetupError::Internal`].
     pub(crate) fn of_setup(error: anyhow::Error) -> Self {
         let typed: Result<Self, anyhow::Error> = error.downcast();
         typed.unwrap_or_else(Self::internal)
     }
+}
+
+/// The words before a refusal that came after a wait of `waited` for an earlier daemon.
+fn stayed(waited: Duration) -> String {
+    format!("an earlier daemon did not end in {} s: ", waited.as_secs())
 }
 
 impl fmt::Display for SetupError {
@@ -110,6 +148,7 @@ impl fmt::Display for SetupError {
             Self::Invite(error) => fmt::Display::fmt(error, formatter),
             Self::Resolve(error) => fmt::Display::fmt(error, formatter),
             Self::Config(error) => fmt::Display::fmt(error, formatter),
+            Self::ForeignFile(file) => fmt::Display::fmt(file, formatter),
             Self::MeshAndTopic => formatter.write_str("pass only one of mesh / topic"),
             Self::EmptyTopic => formatter.write_str("topic string must not be empty"),
             Self::MaxConnectionsBelowMinimum { value, minimum } => write!(
@@ -117,25 +156,48 @@ impl fmt::Display for SetupError {
                 "max connections is {value}: the lowest value is {minimum} (the default is {})",
                 tuning::MAX_CONNECTIONS
             ),
+            Self::KeyHeld {
+                key_file,
+                holder,
+                waited,
+            } => {
+                let after: String = waited.map(stayed).unwrap_or_default();
+                let holder: String =
+                    holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
+                write!(
+                    formatter,
+                    "{after}another daemon still runs on this state file and holds the member key {} (pid {holder}): if it stops now, try again. If it stays, leave the mesh there, or use another --state-file",
+                    key_file.display()
+                )
+            }
+            Self::HolderReplaced { holder } => write!(
+                formatter,
+                "a newer session of this member replaced the daemon on this path (pid {holder}), which is no member now"
+            ),
             Self::DaemonRuns {
                 mesh,
                 nickname,
                 holder,
-            } => match holder {
-                DaemonHolder::Socket => write!(
-                    formatter,
-                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder, and it answers on its control socket: use it, or leave it before a new start, or use another nickname"
-                ),
-                DaemonHolder::Process(pid) => write!(
-                    formatter,
-                    "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {pid}): use it, or leave it before a new start, or use another nickname"
-                ),
-                DaemonHolder::Lock(path) => write!(
-                    formatter,
-                    "a process holds the daemon lock {} of {nickname} on mesh {mesh}, and the lock file names no live daemon: end that process, or use another nickname",
-                    path.display()
-                ),
-            },
+                waited,
+            } => {
+                let after: String = waited.map(stayed).unwrap_or_default();
+                formatter.write_str(&after)?;
+                match holder {
+                    DaemonHolder::Socket => write!(
+                        formatter,
+                        "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder, and it answers on its control socket: use it, or leave the mesh there. If it stops now, try again"
+                    ),
+                    DaemonHolder::Process(pid) => write!(
+                        formatter,
+                        "another daemon already runs as {nickname} on mesh {mesh} in this runtime folder (pid {pid}): use it, or leave the mesh there. If it stops now, try again"
+                    ),
+                    DaemonHolder::Lock(path) => write!(
+                        formatter,
+                        "a process holds the daemon lock {} of {nickname} on mesh {mesh}, and the lock file names no live daemon: end that process",
+                        path.display()
+                    ),
+                }
+            }
             Self::LocksFolderHeld { folder, waited } => write!(
                 formatter,
                 "another start or run held the locks folder {} for {} s: end the process that holds it, then start again",
@@ -163,7 +225,10 @@ impl Error for SetupError {
             | Self::EmptyTopic
             | Self::MaxConnectionsBelowMinimum { .. }
             | Self::DaemonRuns { .. }
-            | Self::LocksFolderHeld { .. } => return None,
+            | Self::KeyHeld { .. }
+            | Self::HolderReplaced { .. }
+            | Self::LocksFolderHeld { .. }
+            | Self::ForeignFile(_) => return None,
         };
         inner.source()
     }
@@ -199,6 +264,7 @@ mod chain_tests {
 
     use std::io;
     use std::io::ErrorKind;
+    use std::time::Duration;
     #[test]
     fn an_internal_cause_keeps_its_chain() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -209,6 +275,21 @@ mod chain_tests {
         assert!(
             text.contains("Address already in use"),
             "the io cause of SetupError is lost: {text}"
+        );
+    }
+
+    /// The words of a wait belong to the refusal of the earlier daemon. A start that waited and then failed for
+    /// another reason keeps the text and the causes of that failure.
+    #[test]
+    fn a_failure_of_another_cause_keeps_its_text_after_a_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let io = io::Error::new(ErrorKind::PermissionDenied, "Permission denied");
+        let cause = anyhow::Error::new(io).context("write the state folder");
+        let waited = SetupError::internal(cause).after_wait(Duration::from_secs(15));
+        let text = format!("{:#}", anyhow::Error::new(waited));
+        assert_eq!(
+            text, "write the state folder: Permission denied",
+            "a failure of another cause took the words of the wait"
         );
     }
 }

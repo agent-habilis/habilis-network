@@ -1,9 +1,10 @@
-//! Kani proofs of the slot of a peer in the admission table, with `u8` for the handle of a task.
+//! Kani proofs of the slot of a peer in the admission table, with `u8` for the handle of a task and `()` for the
+//! failure of a round.
 
 use crate::transport::admission::{Preempted, Round, RoundState, Side, Slot};
 
 /// A slot with no round: nothing is held.
-fn empty() -> Slot<u8, u8> {
+fn empty() -> Slot<u8, u8, ()> {
     Slot::new()
 }
 
@@ -170,6 +171,54 @@ fn a_peers_offer_gives_up_an_offer_and_never_an_answer() {
     kani::cover!(
         !outgoing && running,
         "a running answer that stays is reachable"
+    );
+}
+
+/// A newer offer of the peer gives up an answer of this node, and never an offer: the task of the answer is handed back,
+/// no guard of it holds the slot, and the next answer takes a free slot. An offer that holds the slot stays as it is.
+#[kani::proof]
+fn a_newer_offer_of_the_peer_gives_up_an_answer_and_never_an_offer() {
+    let mut slot = empty();
+    let side: Side = kani::any();
+    let answers = side == Side::Answering;
+    let epoch = slot.begin(side);
+    let running: bool = kani::any();
+    if running {
+        assert_eq!(
+            slot.track(epoch, 5),
+            None,
+            "the task of the round is recorded"
+        );
+    }
+
+    let given_up = slot.supersede_answer();
+
+    if answers {
+        assert_eq!(
+            given_up,
+            Preempted::GivenUp(if running { Some(5) } else { None }),
+            "an answer is given up, with its task handed back if it ran"
+        );
+        assert!(
+            !slot.state.is_held() && !slot.epoch.holds(epoch),
+            "the slot is free, and the guard of the older answer holds nothing"
+        );
+        let newer = slot.begin(Side::Answering);
+        assert!(
+            !slot.release(epoch) && slot.epoch.holds(newer),
+            "the older answer ends later and leaves the newer one in its place"
+        );
+    } else {
+        assert_eq!(given_up, Preempted::Kept, "an offer is never given up here");
+        assert!(
+            slot.state.is_offering() && slot.epoch.holds(epoch),
+            "the offer still holds the slot"
+        );
+    }
+    kani::cover!(answers && running, "a running answer given up is reachable");
+    kani::cover!(
+        !answers && running,
+        "a running offer that stays is reachable"
     );
 }
 

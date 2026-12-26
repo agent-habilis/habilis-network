@@ -7,12 +7,30 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::mem;
+#[cfg(unix)]
+use std::ptr;
 /// Bound on the parent-walk in [`ancestry_contains`]: real process trees are
 /// far shallower, and the bound keeps a pathological ppid cycle (pid reuse
 /// mid-walk) from looping forever.
 const MAX_ANCESTRY_DEPTH: usize = 64;
+
+/// Whether this process started with SIGHUP ignored, as under `nohup`. Then a closed terminal must not stop it, so
+/// such a process installs no handler for the signal: a handler replaces the inherited ignore.
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "libc::sigaction read; std has no way to query a signal's disposition"
+)]
+#[must_use]
+pub fn hangup_ignored() -> bool {
+    // SAFETY: `sigaction` is plain data, and all-zero is a valid value of it.
+    let mut old: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: a null new action only reads the current one into `old`.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), &raw mut old) } == 0;
+    read && old.sa_sigaction == libc::SIG_IGN
+}
 
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "libc::proc_pidinfo FFI; no safe wrapper exists")]

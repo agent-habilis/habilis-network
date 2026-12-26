@@ -13,7 +13,7 @@ use std::path::PathBuf;
 /// fn advice(holder: &DaemonHolder) -> String {
 ///     match holder {
 ///         DaemonHolder::Process(pid) => format!("leave the daemon of pid {pid}"),
-///         DaemonHolder::Socket | DaemonHolder::Lock(_) | _ => "use another nickname".to_owned(),
+///         DaemonHolder::Socket | DaemonHolder::Lock(_) | _ => "leave the mesh there".to_owned(),
 ///     }
 /// }
 /// assert_eq!(advice(&DaemonHolder::Process(7)), "leave the daemon of pid 7");

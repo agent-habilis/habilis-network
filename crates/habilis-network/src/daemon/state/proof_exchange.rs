@@ -8,8 +8,8 @@ use super::proof_book::ProofBook;
 use super::screen::{Binding, Claimant, HeldProof, Screen, ScreenFacts};
 use crate::protocol::identity::{IdentityProof, verify_proof};
 use crate::protocol::{AuthorKey, MeshId, Nickname};
-use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
+use crate::util::tuning::ALIVE_INTERVAL;
 use iroh::{EndpointId, PublicKey};
 
 /// The first retry waits 30 s, and each next one waits twice as long: 30 s, 60 s, 120 s.
@@ -86,8 +86,6 @@ pub(crate) struct ProofExchange {
     book: ProofBook<AuthorKey, (Nickname, IdentityProof)>,
     // the requests per session, as many as the book holds at most: when full, the oldest goes
     asked: ProofBook<AuthorKey, Retry>,
-    // the sessions told that their nickname is bound to another member: the oldest goes at the cap
-    told: BoundedFifoSet<AuthorKey>,
     // the sessions that a newer run of their member dropped, until the caller takes them: at most as
     // many as the book holds, and `roster_gate` takes them on each frame, so it holds a few at most
     // between two frames
@@ -123,7 +121,6 @@ impl ProofExchange {
         Self {
             book: ProofBook::with_cap(cap),
             asked: ProofBook::with_cap(cap),
-            told: BoundedFifoSet::new(cap),
             replaced: Vec::new(),
             evicted: Vec::new(),
             deferred: ProofBook::with_cap(DEFERRED_ASKS_MAX),
@@ -138,7 +135,7 @@ impl ProofExchange {
 
     /// The member key that holds `nickname` now: the proof of a session that `is_held` says is in
     /// the roster, live or quiet, names the nickname.
-    fn bound_to(
+    pub(crate) fn bound_to(
         &self,
         nickname: &Nickname,
         is_held: impl Fn(&AuthorKey) -> bool,
@@ -437,19 +434,27 @@ impl ProofExchange {
         self.gate_refused += 1;
     }
 
-    /// Whether `session` is told now that its nickname is bound to another member: once for each
-    /// session, so a resent `joined` frame makes one error line and not a stream.
-    pub(crate) fn tell_once(&mut self, session: &AuthorKey) -> bool {
-        self.told.insert(*session)
-    }
-
     /// An alive frame came from `session`. True means: send the session a proof request now. A
     /// request that got no answer is sent again, with a doubling back-off (3 fast retries, then one every 10
     /// minutes for as long as the entry lives). The caller tells [`Self::note_asked`] when the request went out.
     pub(crate) fn wants_proof(&self, session: &AuthorKey, now: Instant) -> bool {
-        if self.book.get(session).is_some() {
-            return false;
-        }
+        self.book.get(session).is_none() && self.may_retry(session, now)
+    }
+
+    /// The sessions that this node holds an active proof of `member` for.
+    pub(crate) fn sessions_of(&self, member: PublicKey) -> Vec<AuthorKey> {
+        self.book.keys_where(|(_, proof)| proof.identity == member)
+    }
+
+    /// Whether the proof that this node holds for `session` names another member than `holder`.
+    pub(crate) fn proves_another(&self, session: &AuthorKey, holder: PublicKey) -> bool {
+        self.book
+            .get(session)
+            .is_some_and(|(_, proof)| proof.identity != holder)
+    }
+
+    /// Whether the retry clock of `session` lets a request go.
+    pub(crate) fn may_retry(&self, session: &AuthorKey, now: Instant) -> bool {
         self.asked
             .get(session)
             .is_none_or(|retry| now >= retry.next_at)
@@ -489,7 +494,9 @@ impl ProofExchange {
         }
         let retry = Retry {
             tries: tries.saturating_add(1),
-            next_at: now + retry_wait(tries),
+            // A claim on a held name is asked again each alive period: the request also says that this node
+            // refuses the session, and the claimant forgets what is not said again.
+            next_at: now + claimed.map_or_else(|| retry_wait(tries), |_| ALIVE_INTERVAL),
             claimed: claimed.cloned(),
         };
         self.asked
@@ -721,10 +728,35 @@ mod tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::{AuthorKey, MeshId, Nickname};
     use crate::util::clock::Instant;
-    use crate::util::tuning::QUIET_CAP;
+    use crate::util::tuning::{ALIVE_INTERVAL, QUIET_CAP};
     use habilis_network_util::js_number::JsUint;
     use iroh::SecretKey;
     use std::time::Duration;
+
+    /// A refuser says again that it refuses for as long as the claimant talks: the claimant forgets a
+    /// refusal that is not said again. So the wait for a claim on a held name does not grow.
+    #[test]
+    fn a_claim_on_a_held_name_is_asked_again_every_alive_period() {
+        let mut exchange = ProofExchange::with_cap(QUIET_CAP);
+        let session = Identity::generate().author_key();
+        let name = Nickname::from("bob");
+        let now = Instant::now();
+        for _ in 0..10 {
+            exchange.note_asked(&session, now, Some(&name), |_| false);
+        }
+
+        assert!(
+            !exchange.wants_proof(
+                &session,
+                now + ALIVE_INTERVAL.saturating_sub(Duration::from_secs(1))
+            ),
+            "the claimant is asked again before an alive period passed"
+        );
+        assert!(
+            exchange.wants_proof(&session, now + ALIVE_INTERVAL),
+            "after 10 asks the claimant is not asked again within an alive period"
+        );
+    }
 
     /// The endpoint id of `index`: as many distinct ids as a test needs.
     fn endpoint_of(index: u32) -> EndpointId {

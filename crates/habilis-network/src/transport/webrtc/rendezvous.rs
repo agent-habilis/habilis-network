@@ -42,6 +42,42 @@ pub(crate) fn rendezvous_graftable(state: &state::EventLoopState) -> bool {
             .contains(&RendezvousFlag::OfferFallback)
 }
 
+/// Whether this node holds a session with the rendezvous.
+pub(crate) fn holds_session(state: &state::EventLoopState, context: &HandlerCtx<'_>) -> bool {
+    let handle = state.webrtc.as_ref();
+    handle.is_some_and(|handle| handle.has_session(&context.rendezvous_id))
+}
+
+/// Another beacon serves the rendezvous now: a session that waits for a link is with the beacon before it, and ends.
+/// The session of a link that is up is left to the link.
+pub(crate) fn detach_session_of_the_old_beacon(
+    state: &state::EventLoopState,
+    context: &HandlerCtx<'_>,
+) {
+    if state.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+        return;
+    }
+    if let Some(handle) = state.webrtc.as_ref()
+        && handle.detach(&context.rendezvous_id)
+    {
+        tracing::debug!(target: LOG_TARGET, "detached the session with the beacon before this one");
+    }
+}
+
+/// Ends the session with the rendezvous when this node does not want it and no link uses it: it holds one of the
+/// beacon's slots for nothing. The main case is the release: gossip closes the link, and the session ends once the link
+/// is down. The other is a joiner whose links to members came up before the link of its session.
+pub(crate) fn release_unwanted_session(state: &state::EventLoopState, context: &HandlerCtx<'_>) {
+    if state.rendezvous_wanted() || state.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+        return;
+    }
+    if let Some(handle) = state.webrtc.as_ref()
+        && handle.detach(&context.rendezvous_id)
+    {
+        tracing::debug!(target: LOG_TARGET, "detached a rendezvous session that is no longer wanted");
+    }
+}
+
 /// Offer a `WebRTC` session to the **rendezvous** itself.
 ///
 /// On a mesh whose relay is lookup only, the rendezvous link — like every
@@ -62,21 +98,8 @@ pub(crate) fn negotiate_rendezvous_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    if !state.rendezvous_wanted() {
-        // A session to the rendezvous that this node does not want. The main
-        // case is the release: gossip closes the link, and this detaches the
-        // session once the link is down. The other is a joiner whose links to
-        // members came up before its graft to the rendezvous landed. Either
-        // would hold one of the beacon's slots for ever.
-        if !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
-            && let Some(handle) = state.webrtc.as_ref()
-            && handle.detach(&context.rendezvous_id)
-        {
-            tracing::debug!(target: LOG_TARGET, "detached a rendezvous session that is no longer wanted");
-        }
-        return;
-    }
-    if state.relay_transport.relay_allowed()
+    if !state.rendezvous_wanted()
+        || state.relay_transport.relay_allowed()
         || state.rendezvous_flags.contains(&RendezvousFlag::Linked)
     {
         return;
@@ -180,7 +203,7 @@ pub(crate) fn offer_to_rendezvous(
     offer: Offer,
 ) {
     let rendezvous = context.rendezvous_id;
-    let guard = match state.webrtc_admission.try_admit(rendezvous, &handle) {
+    let guard = match state.webrtc_admission.try_admit_offer(rendezvous, &handle) {
         Ok(guard) => guard,
         Err(reason) => {
             tracing::debug!(target: LOG_TARGET, %rendezvous, ?reason, "not negotiating with the rendezvous");

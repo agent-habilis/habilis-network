@@ -43,6 +43,8 @@ pub(crate) mod params;
 // A byte-budgeted buffer of its own for partial multipart bodies.
 pub(crate) use crate::reassembly;
 pub(crate) mod daemon_holder;
+/// The files of a state path, and the check that a start overwrites no file that no run made.
+pub(crate) mod foreign_file;
 pub(crate) mod setup;
 pub(crate) mod setup_error;
 pub(crate) mod state;
@@ -65,6 +67,7 @@ pub(crate) mod registry;
 /// The graceful-exit path, split out of `event_loop`.
 mod shutdown;
 pub use daemon_holder::DaemonHolder;
+pub use foreign_file::ForeignFile;
 pub use setup_error::SetupError;
 #[cfg(feature = "host")]
 pub use shutdown::{OwnerPidError, validate_owner_pid};

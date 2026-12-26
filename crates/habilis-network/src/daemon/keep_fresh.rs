@@ -17,7 +17,7 @@ use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::locks_folder::LocksFolder;
 use super::setup::{self, LockTry};
-use super::shutdown::OwnedFiles;
+use super::shutdown::{OwnedFiles, Owner};
 use crate::util::folder_walk::{self, FolderWalk};
 use crate::util::tuning::LOCKS_FOLDER_END_WAIT;
 
@@ -95,6 +95,26 @@ struct KeptKeyLock {
     lock: Arc<KeyLock>,
     path: PathBuf,
     streak: Streak,
+    /// The process that the run lives for, which the lock names.
+    owner: Option<Owner>,
+    /// A newer run of the member replaced the run, which the lock says.
+    replaced: bool,
+}
+
+impl KeptKeyLock {
+    /// Writes in the line of the lock what the run has to say of itself: each new lock file needs it again.
+    fn write_words(&self) {
+        if let Some(owner) = self.owner
+            && let Err(error) = setup::say_holder_owner(self.lock.file(), owner)
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read the owner of this run");
+        }
+        if self.replaced
+            && let Err(error) = setup::say_holder_replaced(self.lock.file())
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run was replaced");
+        }
+    }
 }
 
 /// A file of the member key, and the file that this run opened at its path. The open file keeps the bytes of a file
@@ -131,6 +151,8 @@ impl KeepFresh {
                 lock,
                 path: setup::key_lock_path(state),
                 streak: Streak::Clear,
+                owner: None,
+                replaced: false,
             }),
             key: HeldCopy::open(setup::key_path(state)),
             run: HeldCopy::open(setup::run_path(state)),
@@ -145,6 +167,44 @@ impl KeepFresh {
             walk: FolderWalk::default(),
             socket: None,
             socket_streak: Streak::Clear,
+        }
+    }
+
+    /// Says in the key lock that this run ends, so that a start that meets it waits for it and is not refused.
+    pub(in crate::daemon) fn say_ends(&self) {
+        let kept = self
+            .member
+            .as_ref()
+            .and_then(|member| member.key_lock.as_ref());
+        if let Some(kept) = kept
+            && let Err(error) = setup::say_holder_ends(kept.lock.file())
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run ends");
+        }
+    }
+
+    /// Names in the key lock the process that this run lives for, also in each lock file that the refresh makes
+    /// again.
+    pub(in crate::daemon) fn say_owner(&mut self, owner: Owner) {
+        let kept = self
+            .member
+            .as_mut()
+            .and_then(|member| member.key_lock.as_mut());
+        if let Some(kept) = kept {
+            kept.owner = Some(owner);
+            kept.write_words();
+        }
+    }
+
+    /// Says in the key lock that a newer run of the member replaced this run.
+    pub(in crate::daemon) fn say_replaced(&mut self) {
+        let kept = self
+            .member
+            .as_mut()
+            .and_then(|member| member.key_lock.as_mut());
+        if let Some(kept) = kept {
+            kept.replaced = true;
+            kept.write_words();
         }
     }
 
@@ -351,6 +411,7 @@ impl MemberFiles {
                 // shared as the run shares the lock that it replaces
                 kept.lock = Arc::new(KeyLock::new(file));
                 kept.streak = Streak::Clear;
+                kept.write_words();
                 true
             }
             Ok(LockTry::Held { .. }) => {
@@ -1128,9 +1189,9 @@ mod tests {
         let mut fresh = KeepFresh::new(Some(lock), None, None, None);
         let (release_tx, holder) = hold_locks_folder_in_a_thread(&path);
         let other_steps = tuning::LEFT_PROPAGATION
-            .saturating_add(tuning::router_shutdown())
+            .saturating_add(tuning::ROUTER_SHUTDOWN)
             .saturating_add(tuning::RENDEZVOUS_CLOSE.saturating_mul(3));
-        let left_to_the_end = tuning::node_leave().saturating_sub(other_steps);
+        let left_to_the_end = tuning::NODE_LEAVE.saturating_sub(other_steps);
 
         let waited: Duration = on_runtime(true, async {
             let started = time::Instant::now();
@@ -1703,7 +1764,7 @@ mod tests {
         let key = state.with_extension("key");
         let run = state.with_extension("run");
         let key_lock = state.with_extension("key.lock");
-        // The seed and the owner start, then the last run, as a start writes them.
+        // The seed and the 8 unused bytes, then the last run, as a start writes them.
         let mut seed: Vec<u8> = (0u8..40).collect();
         seed.extend_from_slice(&7u64.to_le_bytes());
         private_file(&key, &seed);

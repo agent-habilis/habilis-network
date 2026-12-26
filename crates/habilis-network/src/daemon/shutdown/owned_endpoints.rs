@@ -7,7 +7,7 @@ use iroh::protocol;
 use n0_future::time;
 
 use crate::util::clock::Instant;
-use crate::util::tuning::{self, RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
+use crate::util::tuning::{RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
 
 /// The bounds of the close of the owned endpoints, 1 for each wait.
 #[derive(Debug, Clone, Copy)]
@@ -20,13 +20,10 @@ pub(in crate::daemon) struct CloseBounds {
 
 impl CloseBounds {
     /// The bounds of a leave: `NODE_LEAVE` is the sum of them and of the other steps of the leave.
-    /// The bound of the router is the one of the process tuning, 8 s unless a test sets more.
-    pub(in crate::daemon) fn leave() -> Self {
-        Self {
-            router: tuning::router_shutdown(),
-            endpoint: RENDEZVOUS_CLOSE,
-        }
-    }
+    const LEAVE: Self = Self {
+        router: ROUTER_SHUTDOWN,
+        endpoint: RENDEZVOUS_CLOSE,
+    };
 }
 
 /// What the loop closes as it ends: the router with its endpoint, and the multi-hop
@@ -62,7 +59,7 @@ impl OwnedEndpoints {
     /// closes run together, as each can wait on peers that are already gone. The wait is
     /// bounded: see [`Self::close_within`].
     pub(in crate::daemon) async fn close(self) {
-        self.close_within(CloseBounds::leave()).await;
+        self.close_within(CloseBounds::LEAVE).await;
     }
 
     /// [`Self::close`] with the bounds of the waits.
@@ -105,9 +102,13 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
         // the loop is ending either way.
         Ok(Err(error)) => {
             tracing::debug!(%error, role, "the router failed while it shut down");
-            report_close(role, started.elapsed());
         }
-        Ok(Ok(())) => report_close(role, started.elapsed()),
+        Ok(Ok(())) => tracing::debug!(
+            target: "habilis_network::lifecycle",
+            role,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "router shutdown ended"
+        ),
         Err(_) => {
             tracing::warn!(
                 target: "habilis_network::lifecycle",
@@ -132,24 +133,6 @@ async fn close_router_within(role: &'static str, router: &protocol::Router, boun
                 );
             }
         }
-    }
-}
-
-/// How long the router took to close. Every close is a DEBUG line. A close past the production
-/// bound ([`ROUTER_SHUTDOWN`]) is an INFO line that says so, because a test that sets a longer bound
-/// would otherwise hide a close that has slowed from 8 s to 60 s.
-fn report_close(role: &'static str, elapsed: Duration) {
-    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    if elapsed > ROUTER_SHUTDOWN {
-        tracing::info!(
-            target: "habilis_network::lifecycle",
-            role,
-            elapsed_ms,
-            production_bound_ms = u64::try_from(ROUTER_SHUTDOWN.as_millis()).unwrap_or(u64::MAX),
-            "router shutdown ended past the production bound"
-        );
-    } else {
-        tracing::debug!(target: "habilis_network::lifecycle", role, elapsed_ms, "router shutdown ended");
     }
 }
 

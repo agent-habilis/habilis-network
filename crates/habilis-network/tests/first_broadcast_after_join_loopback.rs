@@ -263,7 +263,7 @@ impl NodeDriver for Chat {
         session: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match session {
             ChatSession::Send(text, reply) => {
                 let frame = app_frame(
@@ -280,11 +280,9 @@ impl NodeDriver for Chat {
                 .expect("a chat frame is built");
                 let sent = send_app(state, context, frame).await.map(|_| ());
                 let _ = reply.send(sent.map_err(|error| error.to_string()));
-                true
             }
             ChatSession::PeerCount(reply) => {
                 let _ = reply.send(state.member_count());
-                false
             }
         }
     }

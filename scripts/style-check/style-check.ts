@@ -624,6 +624,16 @@ function countDynParams(raw: string): number {
   return count;
 }
 
+// The calls of a path hook for an endpoint that is not named as `member.endpoint_id().await`, the application
+// endpoint. An import that hides such a call counts too: of a hook, of all names, or of the crate with a new name.
+const HOOK_CALL = /\bhabilis_network_iroh_(?:webrtc_transport|transport_util)::block_\w+\s*\((?!\s*\w+\s*\.endpoint_id\(\)\s*\.await)/g;
+const HOOK_IMPORT = /\buse (?:::)?habilis_network_iroh_(?:webrtc_transport|transport_util)(?:\s+as\b|::[^;]*(?:\bblock_|\*|\bself\b))/g;
+
+function countUnderlayHookCalls(raw: string): number {
+  const text = stripComments(raw);
+  return [HOOK_CALL, HOOK_IMPORT].reduce((sum, form) => sum + (text.match(form)?.length ?? 0), 0);
+}
+
 const RULES: Rule[] = [
   {
     name: "poison",
@@ -850,6 +860,12 @@ const RULES: Rule[] = [
     skip: /^(?!crates\/)/,
     glob: "crates/**/*.rs",
     why: "An identifier is not a letter-deleted abbreviation: write ctx as context, addr as address, and so on. A name that a crate outside our control fixes has a counted row.",
+  },
+  {
+    name: "underlay_cut",
+    scan: countUnderlayHookCalls,
+    glob: "crates/habilis-network/tests/*.rs",
+    why: "A test cuts a path of an underlay with Blocking::CutUnderlay, not with the hook. iroh selects a path only on a path event, and the hook gives none, so the cut takes effect at a random time.",
   },
 ];
 

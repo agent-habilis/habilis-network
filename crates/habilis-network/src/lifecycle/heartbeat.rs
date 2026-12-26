@@ -12,34 +12,41 @@ use crate::lifecycle::surfacing::{Silence, standing_of};
 use crate::protocol::{AuthorKey, MeshId, Message, Nickname, UnixSecs};
 use crate::util::clock::Instant;
 use iroh::EndpointId;
+use n0_future::time::Instant as TokioInstant;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::util::tuning::{ALIVE_INTERVAL, alive_timeout};
+use crate::util::tuning;
 
 /// How long a quiet peer stays in `quiet` and in the roster snapshot. A peer that has not come back
 /// after this long is gone: it would only take a slot of the bounded `quiet` set from a peer that
 /// can still return.
 pub(crate) const QUIET_TTL: Duration = Duration::from_hours(1);
 
-/// Emit an `Alive` keepalive if we haven't broadcast anything
-/// recently. Chatty daemons pay zero heartbeat cost.
+/// Emit an `Alive` keepalive when no own-signed undirected live broadcast happened within
+/// `ALIVE_INTERVAL`. Active broadcasters pay zero heartbeat cost; `MeshSender::broadcast` stamps
+/// `state.alive_clock` once the send succeeds.
 pub(crate) async fn tick_alive(
     state: &mut EventLoopState,
     sender: &MeshSender,
     mesh: &MeshId,
     author: &Nickname,
 ) {
-    if state.last_sent_at.elapsed() < ALIVE_INTERVAL {
+    if !state.alive_clock.is_due(TokioInstant::now()) {
         return;
     }
     let message = Message::new_alive(mesh, author).sign(&state.identity);
-    if let Ok(bytes) = message.serialize() {
-        let _ = sender.broadcast(bytes).await;
+    let Ok(bytes) = message.serialize() else {
+        return;
+    };
+    if sender.broadcast(bytes).await.is_ok() {
+        state.idle.broadcasts += 1;
+        tracing::trace!(
+            target: "habilis_network::lifecycle",
+            author = %author,
+            "alive keepalive broadcast"
+        );
     }
-    state.idle.broadcasts += 1;
-    state.last_sent_at = Instant::now();
-    tracing::trace!("alive keepalive broadcast");
 }
 
 /// A sweep that comes later than one alive timeout means that this node did not run: the process
@@ -55,7 +62,7 @@ pub(crate) async fn tick_alive(
 /// The roster keeps reporting the real last-heard time of a peer, which `heard`
 /// holds: the forgiveness moves the eviction mark only.
 pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
-    if gap <= alive_timeout() {
+    if gap <= tuning::alive_timeout() {
         return;
     }
     let now = Instant::now();
@@ -73,7 +80,7 @@ pub(crate) fn forgive_stall(state: &mut EventLoopState, gap: Duration) {
 /// stretch (see [`confirm_suspend`]); until then, and for one alive timeout, it waits. A gap of one
 /// alive timeout or less is clock noise and is not noted (the ledger judges it).
 pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
-    let window = alive_timeout();
+    let window = tuning::alive_timeout();
     state
         .clock_evidence
         .suspends
@@ -92,11 +99,12 @@ pub(crate) fn note_suspend(state: &mut EventLoopState, missed: Duration) {
 /// real silence until the monotonic clock has run that hour (at most `QUIET_CAP` stay).
 pub(crate) fn confirm_suspend(state: &mut EventLoopState, stamp: UnixSecs) {
     let ahead: u64 = UnixSecs::now().as_secs().abs_diff(stamp.as_secs());
-    let agrees = ahead <= alive_timeout().as_secs();
-    let confirmed = state
-        .clock_evidence
-        .suspends
-        .confirm(Instant::now(), agrees, alive_timeout());
+    let agrees = ahead <= tuning::alive_timeout().as_secs();
+    let confirmed =
+        state
+            .clock_evidence
+            .suspends
+            .confirm(Instant::now(), agrees, tuning::alive_timeout());
     if let Some(missed) = confirmed {
         age_quiet_peers(state, missed);
     }
@@ -130,7 +138,7 @@ fn age_by_suspends_since(state: &mut EventLoopState, key: AuthorKey, heard: Inst
 /// leaving) — keeps the join-horizon view symmetric.
 pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     let now = Instant::now();
-    let timeout = alive_timeout();
+    let timeout = tuning::alive_timeout();
     for key in state.heard.silent(now, timeout) {
         // The eviction mark may be a stall forgiveness. The roster and the event report when the
         // peer was really heard.
@@ -216,6 +224,7 @@ pub(crate) fn tick_sweep(state: &mut EventLoopState, sink: &dyn NodeSink) {
     prune_per_key_state(state);
     prune_dial_hints(state);
     prune_known_endpoints(state);
+    prune_ended_rounds(state);
     #[cfg(feature = "multihop")]
     state.parked_link_states.expire(now);
 }
@@ -244,6 +253,15 @@ fn prune_known_endpoints(state: &mut EventLoopState) {
     }
 }
 
+/// What the `WebRTC` rounds with a member left goes with the member. The rendezvous is no member, and its rounds count.
+fn prune_ended_rounds(state: &EventLoopState) {
+    let addresses = state.member_addresses().into_iter();
+    let members: HashSet<EndpointId> = addresses.map(|address| address.id).collect();
+    state.webrtc_admission.retain_rounds(|endpoint| {
+        members.contains(endpoint) || state.rendezvous_id == Some(*endpoint)
+    });
+}
+
 /// The per-key state follows the roster: a key that is neither a peer nor quiet drops it.
 fn prune_per_key_state(state: &mut EventLoopState) {
     let (roster, evicted) = (&state.peers, &state.quiet);
@@ -265,6 +283,8 @@ fn prune_per_key_state(state: &mut EventLoopState) {
     let lapsed = &state.clock_evidence.lapsed_quiet;
     let in_roster = |key: &AuthorKey| is_peer(key) || is_quiet(key) || lapsed.contains(key);
     state.names.retain(|key, _| in_roster(key));
+    let unlisted = state.seal_keys.keys().filter(|key| !in_roster(key));
+    let left: Vec<AuthorKey> = unlisted.copied().collect();
     state
         .clock_evidence
         .name_stamp
@@ -278,6 +298,7 @@ fn prune_per_key_state(state: &mut EventLoopState) {
     for key in gone {
         state.release_refused_endpoint(&key);
     }
+    state.hold_seal_keys_of(&left, Instant::now());
 }
 
 /// Prune the dial hints and the state that is keyed by their endpoints.
@@ -784,6 +805,39 @@ mod tests {
         );
     }
 
+    /// The seal keys follow the roster, as the names do. The seal key of a key that left it with no
+    /// goodbye (a peer that crashed, then lapsed, then fell off the lapsed set) leaves the map and
+    /// waits in the bounded queue, so it does not stay for the life of the process.
+    #[test]
+    fn a_key_that_left_the_roster_keeps_no_seal_key() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let (gone, stays) = (test_key("swift-cedar"), test_key("lost-heron"));
+        state.quiet_for_test("lost-heron");
+        state.quiet_since.insert(stays, Instant::now());
+        for key in [gone, stays] {
+            state
+                .seal_keys
+                .insert(key, x25519_dalek::PublicKey::from([1; 32]));
+        }
+
+        tick_sweep(&mut state, &SilentSink);
+
+        assert!(
+            !state.seal_keys.contains_key(&gone),
+            "a key that is not a peer, quiet or lapsed has no seal key in the map"
+        );
+        assert_eq!(
+            state.pending_seal_key_count(),
+            1,
+            "its seal key waits for the return of its signer"
+        );
+        assert!(
+            state.seal_keys.contains_key(&stays),
+            "a quiet key may return, so it keeps its seal key"
+        );
+    }
+
     /// The lapsed set is a bounded FIFO. A key that lapses again is the newest lapse, so the cap
     /// drops an older key before it, and the memory of the recent lapse stays.
     #[test]
@@ -1102,14 +1156,13 @@ mod tests {
             nick("gone-fern"),
             iroh::EndpointAddr::new(endpoint),
         );
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
 
         tick_sweep(&mut state, &SilentSink);
 
         assert!(
-            !state.path_kinds.contains_key(&endpoint)
-                && !state.path_watchers.contains_key(&endpoint),
+            state.path_watches.kind(endpoint).is_none() && !state.path_watches.is_watched(endpoint),
             "the path state of a pruned endpoint stays"
         );
     }
@@ -1163,8 +1216,8 @@ mod tests {
             iroh::EndpointAddr::new(old),
         );
         state.direct.insert(old, DirectState::Direct);
-        state.path_kinds.insert(old, PathKind::WebRtc);
-        state.path_watchers.insert(old, None);
+        state.path_watches.assume_kind(old, PathKind::WebRtc);
+        state.path_watches.assume_watch(old);
         let asked = Instant::now();
         state.graft_backoff.asked(old, asked);
         let settled = asked + Duration::from_secs(600);
@@ -1176,10 +1229,11 @@ mod tests {
             iroh::EndpointAddr::new(new),
         );
 
+        let watch_gone =
+            state.path_watches.kind(old).is_none() && !state.path_watches.is_watched(old);
         assert!(
             !state.direct.contains_key(&old)
-                && !state.path_kinds.contains_key(&old)
-                && !state.path_watchers.contains_key(&old)
+                && watch_gone
                 && !state.graft_backoff.is_blocked(&old, settled),
             "the state of the endpoint that the nickname left stays"
         );
@@ -1206,7 +1260,7 @@ mod tests {
         for endpoint in [shared, linked] {
             state.direct.insert(endpoint, DirectState::Direct);
         }
-        state.path_kinds.insert(linked, PathKind::WebRtc);
+        state.path_watches.assume_kind(linked, PathKind::WebRtc);
 
         for who in ["mover-fern", "linked-fern"] {
             state.bind_peer_endpoint(test_key(who), nick(who), iroh::EndpointAddr::new(new));
@@ -1217,7 +1271,7 @@ mod tests {
             "an endpoint in use lost its direct state"
         );
         assert!(
-            !state.path_kinds.contains_key(&linked),
+            state.path_watches.kind(linked).is_none(),
             "a linked endpoint that no name binds keeps its path kind"
         );
     }
@@ -1241,8 +1295,8 @@ mod tests {
         );
         state.peer_for_test("kept-fern");
         state.heard.insert(test_key("kept-fern"), Instant::now());
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
         state.direct.insert(endpoint, DirectState::Direct);
 
         tick_sweep(&mut state, &SilentSink);
@@ -1253,8 +1307,8 @@ mod tests {
             "only the old name is pruned"
         );
         assert!(
-            state.path_kinds.contains_key(&endpoint)
-                && state.path_watchers.contains_key(&endpoint)
+            state.path_watches.kind(endpoint).is_some()
+                && state.path_watches.is_watched(endpoint)
                 && state.direct.contains_key(&endpoint),
             "the state of an endpoint that a kept nickname binds went with the pruned one"
         );
@@ -1302,8 +1356,8 @@ mod tests {
             iroh::EndpointAddr::new(endpoint),
         );
         state.linked_endpoints.insert(endpoint);
-        state.path_kinds.insert(endpoint, PathKind::WebRtc);
-        state.path_watchers.insert(endpoint, None);
+        state.path_watches.assume_kind(endpoint, PathKind::WebRtc);
+        state.path_watches.assume_watch(endpoint);
         state.direct.insert(endpoint, DirectState::Direct);
 
         tick_sweep(&mut state, &SilentSink);
@@ -1313,8 +1367,7 @@ mod tests {
             "the direct path of a linked endpoint went with the pruned dial hint"
         );
         assert!(
-            !state.path_kinds.contains_key(&endpoint)
-                && !state.path_watchers.contains_key(&endpoint),
+            state.path_watches.kind(endpoint).is_none() && !state.path_watches.is_watched(endpoint),
             "the path watch of a pruned linked endpoint stays and nudges it on each tick"
         );
     }

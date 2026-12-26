@@ -117,8 +117,8 @@ pub const SESSION_REQUEST_CAP: usize = 64;
 pub const RESIDENT_MEMORY_WARN_MB: u64 = 1024;
 
 /// How often an idle daemon broadcasts a `Presence::Alive` keepalive.
-/// Active talkers never emit one — any sent gossip message resets the
-/// timer, so chatty meshes pay zero heartbeat cost.
+/// Active broadcasters never emit one — any own-signed undirected live broadcast resets the
+/// keepalive deadline, so chatty meshes pay zero heartbeat cost.
 pub const ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a link vector waits for the endpoint proof of its signer. The next vector of the
@@ -285,46 +285,32 @@ pub fn relay_return_hold() -> Duration {
     relay_times(&current()).return_hold
 }
 
-/// The live value of how long `Router::shutdown` may run before the leave closes the endpoint by itself, after any override in the process tuning. The floor is 1 ms.
+/// The margin of [`earlier_run_wait`] over the parts of an end that it sums.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_MARGIN: Duration = Duration::from_secs(1);
+
+/// The live value of how long a start waits for an earlier run of its member that ends: the owner watch sees the
+/// exit of the owner, the goodbye leaves, then 1 close budget and the bound of the router, and a margin. A usual end
+/// takes 1 to 5 s, and the wait ends with the run. [`NODE_LEAVE`] is longer: it counts the 3 close budgets of the
+/// worst leave.
 ///
 /// # Examples
 ///
-/// The value is always positive.
+/// It is longer than the watch of the owner and a goodbye.
 ///
 /// ```
-/// use habilis_network_util::tuning::router_shutdown;
-/// use std::time::Duration;
+/// use habilis_network_util::tuning::{LEFT_PROPAGATION, earlier_run_wait, ppid_watch_interval};
 ///
-/// assert!(router_shutdown() > Duration::ZERO);
+/// assert!(earlier_run_wait() > ppid_watch_interval() + LEFT_PROPAGATION);
 /// ```
+#[cfg(all(unix, feature = "host"))]
 #[must_use]
-pub fn router_shutdown() -> Duration {
-    current().router_shutdown.max(Duration::from_millis(1))
-}
-
-/// The live value of how long `Node::leave` waits for the event loop to end: [`NODE_LEAVE`] with
-/// the bound of the router that the process tuning sets. It is never under the bound that the leave
-/// itself needs, or `leave` would abort a close that is still in its bounds.
-///
-/// # Examples
-///
-/// Without an override it is [`NODE_LEAVE`].
-///
-/// ```
-/// use habilis_network_util::tuning::{NODE_LEAVE, node_leave};
-///
-/// assert!(node_leave() >= NODE_LEAVE);
-/// ```
-#[must_use]
-pub fn node_leave() -> Duration {
-    node_leave_for(router_shutdown())
-}
-
-/// [`node_leave`] for a given router bound, so that the rule has no global state to read.
-fn node_leave_for(router: Duration) -> Duration {
-    NODE_LEAVE
-        .saturating_sub(ROUTER_SHUTDOWN)
-        .saturating_add(router.max(ROUTER_SHUTDOWN))
+pub fn earlier_run_wait() -> Duration {
+    ppid_watch_interval()
+        .saturating_add(LEFT_PROPAGATION)
+        .saturating_add(RENDEZVOUS_CLOSE)
+        .saturating_add(ROUTER_SHUTDOWN)
+        .saturating_add(EARLIER_RUN_MARGIN)
 }
 
 /// The live value of the longest wait between two probe rounds that found no lower rung, after any override in the process tuning.
@@ -476,9 +462,6 @@ pub struct Tuning {
     pub relay_reprobe_backoff_max: Duration,
     /// How long a move in place waits for the new relay to become the home.
     pub relay_home_settle: Duration,
-    /// How long `Router::shutdown` may run before the leave closes the endpoint by itself. For tests
-    /// on a loaded host; production keeps [`ROUTER_SHUTDOWN`] (8 s).
-    pub router_shutdown: Duration,
 }
 
 impl Tuning {
@@ -559,14 +542,6 @@ impl Tuning {
         self
     }
 
-    /// Set how long `Router::shutdown` may run before the leave closes the endpoint by itself. For
-    /// tests on a loaded host (they set [`ROUTER_SHUTDOWN_LOADED`]); production keeps 8 s.
-    #[must_use]
-    pub fn router_shutdown(mut self, router_shutdown: Duration) -> Self {
-        self.router_shutdown = router_shutdown;
-        self
-    }
-
     /// Set how long a member waits before it asks for the rendezvous again.
     #[must_use]
     pub fn rendezvous_periodic_return(mut self, rendezvous_periodic_return: Duration) -> Self {
@@ -599,7 +574,6 @@ impl Tuning {
         relay_return_hold: RELAY_RETURN_HOLD,
         relay_reprobe_backoff_max: RELAY_REPROBE_BACKOFF_MAX,
         relay_home_settle: RELAY_HOME_SETTLE,
-        router_shutdown: ROUTER_SHUTDOWN,
     };
 }
 
@@ -890,8 +864,8 @@ pub const QUIET_CAP: usize = 1024;
 /// sender that makes up versions gets neither memory nor a line for each frame.
 pub const UNSUPPORTED_VERSION_CAP: usize = 16;
 
-/// Minimum gap between our own re-dial + `PeerInfo` re-flood of the *same*
-/// peer learned via `PeerInfo` (`gossip::recv::handle_peer_info`). Caps the
+/// Minimum gap between our own re-dials of the *same* peer
+/// learned via `PeerInfo` (`gossip::recv::handle_peer_info`). Caps the
 /// membership amplifier so a flapping/unstable peer is re-linked at most once
 /// per window instead of once per flap — the fix for the mesh-wide CPU
 /// runaway. `10s`: exceeds the QUIC idle timeout (a truly-gone peer isn't
@@ -911,6 +885,19 @@ pub const REGRAFT_AFTER: Duration = Duration::from_secs(1);
 /// gathering budget per round, and at formation a node would start one round per member. The
 /// members left out of a pass are picked by the next one, and by the end of any round.
 pub const LANE_OFFERS_IN_FLIGHT: usize = 4;
+
+/// How long the pass at the end of a round leaves out a member whose last round failed, the first
+/// time. The end of the failed round is what runs that pass, so without a wait a peer that refuses
+/// fast is offered hundreds of rounds each second. The first wait is short, because a peer that
+/// never offers, a browser for example, has no other offer before the alive tick, up to
+/// [`ALIVE_INTERVAL`] away. Each further failure in a row doubles the wait, up to
+/// [`FAILED_ROUND_RETRY_MAX`].
+pub const FAILED_ROUND_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait after failed rounds in a row. No event tells of each fault that ends, so this is
+/// also how long a pair that can connect again waits at most. With 64 members that never connect, 8 s
+/// costs 3 times the rounds of 30 s, and 15 s costs 1.7 times.
+pub const FAILED_ROUND_RETRY_MAX: Duration = Duration::from_secs(15);
 
 /// How many events the mesh topic may queue for the splitter before iroh-gossip reports a lag
 /// and keeps the subscription (the engine counts the lag). It is also the size of the queue of
@@ -1188,17 +1175,6 @@ pub const LEFT_PROPAGATION: Duration = Duration::from_millis(500);
 /// hang, so a slow runner does not cut a normal leave, and a hang does not hold the leave for ever.
 pub const ROUTER_SHUTDOWN: Duration = Duration::from_secs(8);
 
-/// The bound of the router that a test sets when it leaves many members at once on a loaded host
-/// (`Tuning::router_shutdown`). The close of an endpoint waits for the QUIC closing period of every
-/// connection, and the period is a multiple of the probe timeout, which a starved host inflates.
-/// Measured with 20 copies of a ten-member test at once, 1200 closes: 1196 ended in 6 s or less,
-/// and 4 took 17 to 36 s and ended by themselves. With [`ROUTER_SHUTDOWN`] at 8 s, 2 to 6 of 20 runs
-/// failed on the WARN of the bound and the ERROR of the endpoint that was left open; with this
-/// value, 0 of 60. The bound is per leave: the tests leave their members together, so a real hang
-/// ends a teardown in [`node_leave`], about 104 s with this value, and not in 90 s. Leaving one
-/// after the other would add the bounds of the members.
-pub const ROUTER_SHUTDOWN_LOADED: Duration = Duration::from_secs(90);
-
 /// How long `Node::leave` waits for the event loop to end: the whole of `Loop::finish` and the
 /// `Left` propagation before it, plus headroom. A node that is not closed in this time is an
 /// error, and the loop task is aborted: the node is not closed, and `leave` never says `Ok` for
@@ -1213,9 +1189,7 @@ pub const ROUTER_SHUTDOWN_LOADED: Duration = Duration::from_secs(90);
 /// locks folder. A shorter limit let
 /// `leave` return `Ok` while a close was still in flight, and the runtime that dropped next
 /// aborted the close: iroh logs `Endpoint dropped without calling Endpoint::close`. The CLI
-/// confirm wait is derived from this value. This is the production value: the knob is the bound of
-/// the router (`Tuning::router_shutdown`, set by tests only), and [`node_leave`] is this value for
-/// the bound that the process tuning sets. `Node::leave` reads [`node_leave`].
+/// confirm wait is derived from this value.
 pub const NODE_LEAVE: Duration = LEFT_PROPAGATION
     .saturating_add(FINISH_BOUND)
     .saturating_add(Duration::from_secs(2));
@@ -1574,7 +1548,6 @@ mod getter_tests {
             ("alive_timeout", super::alive_timeout()),
             ("sweep_interval", super::sweep_interval()),
             ("cohost_grace", super::cohost_grace()),
-            ("router_shutdown", super::router_shutdown()),
             ("ping_window", super::ping_window()),
             ("ppid_watch_interval", super::ppid_watch_interval()),
             ("heal_interval", super::heal_interval()),

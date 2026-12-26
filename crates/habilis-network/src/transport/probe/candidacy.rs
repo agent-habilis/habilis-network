@@ -9,14 +9,14 @@ pub(crate) enum Hold {
     Rendezvous,
     /// A gossip link to the member is up.
     Linked,
-    /// A direct path to the member is being proved, with no session that carries the proof.
+    /// A probe of the direct path to the member is in flight.
     Pending,
     /// The member is on its relink cooldown.
     Cooldown,
     /// The member refused a graft and its backoff has not ended.
     Blocked,
-    /// The member does not read `Direct`.
-    NotDirect,
+    /// The relay is lookup only, and no probe has shown a direct path to the member.
+    Unproven,
 }
 
 impl Hold {
@@ -26,7 +26,7 @@ impl Hold {
         Self::Pending,
         Self::Cooldown,
         Self::Blocked,
-        Self::NotDirect,
+        Self::Unproven,
     ];
 
     fn bit(self) -> u8 {
@@ -36,7 +36,7 @@ impl Hold {
             Self::Pending => 0b00_0100,
             Self::Cooldown => 0b00_1000,
             Self::Blocked => 0b01_0000,
-            Self::NotDirect => 0b10_0000,
+            Self::Unproven => 0b10_0000,
         }
     }
 
@@ -47,7 +47,7 @@ impl Hold {
             Self::Pending => "pending",
             Self::Cooldown => "cooldown",
             Self::Blocked => "blocked",
-            Self::NotDirect => "not-direct",
+            Self::Unproven => "unproven",
         }
     }
 }
@@ -102,13 +102,16 @@ impl fmt::Display for Holds {
 pub(crate) enum Pass {
     /// The fill tick, and the reclaim tick of a node that lost every link.
     Fill,
-    /// The starved `Join` of a node with no link: a member that reads `Direct`.
+    /// The starved `Join` of a node with no link: a member that the payload can reach.
     Join,
     /// The retry of the alive tick. `distrust_links` keeps the linked members too, after a resume.
     Retry {
         /// The links are not trusted: a linked member is retried.
         distrust_links: bool,
     },
+    /// The offers of `WebRTC` sessions after a round ended. The cooldown limits how often a member is asked for a link.
+    /// A session is no link, and the wait after a failed round limits how often it is offered.
+    Offer,
 }
 
 impl Pass {
@@ -123,13 +126,19 @@ impl Pass {
             Self::Join => Holds::holding([
                 (Hold::Rendezvous, true),
                 (Hold::Linked, true),
-                (Hold::NotDirect, true),
+                (Hold::Unproven, true),
             ]),
             Self::Retry { distrust_links } => Holds::holding([
                 (Hold::Rendezvous, true),
                 (Hold::Linked, !distrust_links),
                 (Hold::Pending, true),
                 (Hold::Cooldown, true),
+                (Hold::Blocked, true),
+            ]),
+            Self::Offer => Holds::holding([
+                (Hold::Rendezvous, true),
+                (Hold::Linked, true),
+                (Hold::Pending, true),
                 (Hold::Blocked, true),
             ]),
         }

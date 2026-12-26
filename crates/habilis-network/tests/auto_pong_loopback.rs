@@ -68,9 +68,10 @@ impl NodeDriver for Pinger {
         response: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
-        ops::start_ping_round(state, context, Some(response)).await;
-        true
+    ) {
+        ops::start_ping_round(state, context, Some(response))
+            .await
+            .expect("a run that no newer run replaced starts a round");
     }
 }
 

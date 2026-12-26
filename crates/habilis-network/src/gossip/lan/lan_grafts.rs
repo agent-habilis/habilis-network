@@ -174,6 +174,11 @@ impl LanGrafts {
             .collect()
     }
 
+    /// The record of the member `id` when it was asked last.
+    pub(crate) fn record_of(&self, id: &EndpointId) -> Option<&EndpointAddr> {
+        self.asked.get(id).map(|asked| &asked.address)
+    }
+
     /// The LAN says the member is gone: a later announcement is news again.
     pub(crate) fn forget(&mut self, id: &EndpointId) {
         self.asked.remove(id);

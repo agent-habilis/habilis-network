@@ -80,7 +80,7 @@ impl NodeDriver for Chat {
         sent: Self::Session,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let mut frame = Message::new_app(
             context.mesh,
             context.author,
@@ -98,7 +98,6 @@ impl NodeDriver for Chat {
             .await
             .expect("a meshed node broadcasts");
         let _ = sent.send(frame.id.clone());
-        false
     }
 }
 

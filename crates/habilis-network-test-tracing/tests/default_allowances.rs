@@ -1,6 +1,7 @@
-//! Two WARNs of the relay actor of iroh are allowed in every test, because the design of the beacon (an eventual single
-//! co-host) makes them possible and no test can avoid them. A test need not allow them, and a required expectation of the
-//! same message still fails when the message does not come. Any other WARN of that target still fails.
+//! Three WARNs of iroh are allowed in every test, because no test can avoid them: two of the relay actor, which the design
+//! of the beacon (an eventual single co-host) makes possible, and one of the router, which another process of the host makes
+//! when it dials a port of the test. A test need not allow them, and a required expectation of the same message still fails
+//! when the message does not come. Any other WARN of these targets still fails.
 
 use std::panic::AssertUnwindSafe;
 
@@ -28,6 +29,29 @@ fn the_relay_actor_that_winds_down_while_reconnecting_is_allowed() {
         target: "iroh::socket::transports::relay::actor",
         "Priority inbox closed, shutdown."
     );
+}
+
+#[test]
+fn a_dial_of_another_process_with_an_unknown_protocol_is_allowed() {
+    let _log = habilis_network_test_tracing::init();
+    tracing::warn!(
+        target: "iroh::protocol",
+        "Ignoring connection: accepting failed: the cryptographic handshake failed: error 120: peer doesn't support any known protocol"
+    );
+}
+
+#[test]
+fn another_warn_of_the_router_still_fails() {
+    let text = panic_text(|| {
+        let _log = habilis_network_test_tracing::init();
+        tracing::warn!(
+            target: "iroh::protocol",
+            "Ignoring connection: unsupported ALPN protocol"
+        );
+    });
+    let text = text.expect("the guard must panic");
+    assert!(text.contains("unexpected WARN"), "{text}");
+    assert!(text.contains("iroh::protocol"), "{text}");
 }
 
 #[test]

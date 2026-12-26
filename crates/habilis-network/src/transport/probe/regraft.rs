@@ -10,18 +10,17 @@ use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::{UdpTransport, webrtc};
 use crate::util::clock::Instant;
 
-use crate::{lookup, transport};
+use crate::transport;
 /// Graft again the proven peers whose link went down about a second ago (see
 /// [`EventLoopState::on_link_loss`]). The reclaim ticker calls this, because
 /// the heal tick would leave the pair apart for 10 to 15 s.
 pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     for peer in state.take_regrafts_due(Instant::now()) {
-        let Some(address) = state.member_address_of(peer) else {
+        if state.member_address_of(peer).is_none() {
             continue;
-        };
+        }
         state.note_relink(peer, Instant::now());
-        lookup::add_peer_addr(&state.address_book, address.clone());
-        state.unicast_pool.note_addr(&address);
+        let address = state.register_addresses(peer);
         tracing::debug!(target: transport::LOG_TARGET, %peer, "the link went down: grafting the proven peer again");
         if grafts::ensure_direct(state, context, peer, &address) {
             grafts::graft_proven(state, context, peer).await;
@@ -70,7 +69,7 @@ fn holds_of(
         .webrtc
         .as_ref()
         .is_some_and(|handle| handle.has_session(&address.id));
-    let pending = direct == Some(&DirectState::Pending)
+    let pending = matches!(direct, Some(DirectState::Pending(_)))
         && !rides_its_session(address, state.local_udp_transport, has_session);
     Holds::holding([
         (Hold::Rendezvous, address.id == rendezvous_id),
@@ -78,7 +77,7 @@ fn holds_of(
         (Hold::Pending, pending),
         (Hold::Cooldown, state.relink_on_cooldown(address.id, now)),
         (Hold::Blocked, state.graft_blocked(address.id, now)),
-        (Hold::NotDirect, direct != Some(&DirectState::Direct)),
+        (Hold::Unproven, transport::send::unproven(address.id, state)),
     ])
 }
 
@@ -122,7 +121,7 @@ pub(crate) async fn fill_active_view(state: &mut EventLoopState, context: &Handl
     ) else {
         return;
     };
-    graft_one(state, context, address, now).await;
+    graft_one(state, context, address.id, now).await;
 }
 
 /// The member that a reclaim tick asks for a link when this node lost every one: the member
@@ -161,8 +160,8 @@ pub(crate) fn isolated_tick(
     isolated_candidate(state, max_connections, rendezvous_id, now, pick)
 }
 
-/// The member that the starved `Join` of a node with no link goes to: a member that reads `Direct`
-/// and is not linked. The `Join` is paced by `STARVED`, so the relink cooldown of the member does
+/// The member that the starved `Join` of a node with no link goes to: a member that the payload
+/// can reach and that is not linked. The `Join` is paced by `STARVED`, so the relink cooldown of the member does
 /// not hold it.
 fn join_pick(
     state: &EventLoopState,
@@ -221,7 +220,7 @@ pub(crate) async fn refill_isolated(state: &mut EventLoopState, context: &Handle
         return;
     };
     tracing::info!(target: transport::LOG_TARGET, peer = %address.id, "no link left: asking another known peer");
-    graft_one(state, context, address, now).await;
+    graft_one(state, context, address.id, now).await;
 }
 
 /// The pass that a reclaim tick of a node with no link runs: the starved `Join` when it is due, else the fill.
@@ -233,19 +232,18 @@ fn isolated_pass(state: &EventLoopState, now: Instant) -> Pass {
     }
 }
 
-/// Ask `addr` for a link now, and start its relink cooldown.
+/// Ask `peer` for a link now, and start its relink cooldown.
 pub(crate) async fn graft_one(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
-    address: iroh::EndpointAddr,
+    peer: EndpointId,
     now: Instant,
 ) {
-    state.note_relink(address.id, now);
-    lookup::add_peer_addr(&state.address_book, address.clone());
-    state.unicast_pool.note_addr(&address);
-    tracing::debug!(target: transport::LOG_TARGET, peer = %address.id, linked = state.linked_endpoints.len(), "filling the active view");
-    if grafts::ensure_direct(state, context, address.id, &address) {
-        grafts::graft_proven(state, context, address.id).await;
+    state.note_relink(peer, now);
+    let address = state.register_addresses(peer);
+    tracing::debug!(target: transport::LOG_TARGET, %peer, linked = state.linked_endpoints.len(), "filling the active view");
+    if grafts::ensure_direct(state, context, peer, &address) {
+        grafts::graft_proven(state, context, peer).await;
     }
 }
 
@@ -282,6 +280,21 @@ pub(crate) fn retry_candidates_at(
     peers
 }
 
+/// The members that the pass at the end of a round can offer a session to, at `now`. None at G, as in
+/// [`retry_candidates_at`]. A member on its relink cooldown is one of them: a first contact starts the cooldown, and a
+/// round that fails during it has no other pass before the alive tick, up to 30 s later.
+pub(crate) fn offer_candidates(
+    state: &EventLoopState,
+    rendezvous_id: EndpointId,
+    max_connections: usize,
+    now: Instant,
+) -> Vec<iroh::EndpointAddr> {
+    if state.linked_endpoints.len() >= max_connections {
+        return Vec::new();
+    }
+    candidates_of(state, rendezvous_id, now, Pass::Offer)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -292,7 +305,10 @@ mod tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto::TopicId;
 
-    use super::{graft_one, isolated_tick, next_fill, retry_candidates_at, rides_its_session};
+    use super::{
+        graft_one, isolated_tick, join_pick, next_fill, offer_candidates, retry_candidates_at,
+        rides_its_session,
+    };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
@@ -301,7 +317,7 @@ mod tests {
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
-    use crate::transport::{MeshSender, UdpTransport};
+    use crate::transport::{MeshSender, PayloadPath, UdpTransport};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
 
@@ -409,7 +425,7 @@ mod tests {
     fn the_line_of_a_fill_names_a_pending_member_that_the_fill_picks_as_a_candidate() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = state_with_a_member_to_fill(3);
-        state.direct.insert(endpoint_id(2), DirectState::Pending);
+        state.start_probe(endpoint_id(2));
         let now = Instant::now();
 
         let picked = next_fill(&state, MAX_CONNECTIONS, rendezvous(), now, 0);
@@ -455,6 +471,25 @@ mod tests {
             "G - 1 peers leave a slot: the member is asked"
         );
         assert!(none.is_empty(), "G peers fill the view: nobody is asked");
+    }
+
+    /// **A member on its relink cooldown is offered a session.** The first contact with a member starts the cooldown.
+    /// When the round of that contact failed, the pass at the end of the wait dropped the member, and the next offer
+    /// came with the alive tick, up to 30 s later. The retry of the tick asks for a link, so it still leaves the member
+    /// out, and neither pass asks one at G peers.
+    #[test]
+    fn a_member_on_its_cooldown_is_offered_a_session_and_not_asked_for_a_link() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let asked = |peers: u8| {
+            let mut state = state_with_a_member_to_fill(peers);
+            state.note_relink(endpoint_id(2), now);
+            let offered = offer_candidates(&state, rendezvous(), MAX_CONNECTIONS, now);
+            let retried = retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now);
+            (offered.len(), retried.len())
+        };
+        assert_eq!(asked(3), (1, 0), "(offered, retried) with a free slot");
+        assert_eq!(asked(4), (0, 0), "(offered, retried) at G peers");
     }
 
     /// A starved node whose fallback is due asks a peer that refused it, which the backoff leaves
@@ -583,7 +618,7 @@ mod tests {
             let socket = SocketAddr::from(([192, 0, 2, 7], 4000));
             let address = iroh::EndpointAddr::new(candidate).with_ip_addr(socket);
 
-            graft_one(&mut state, &context, address, now).await;
+            graft_one(&mut state, &context, address.id, now).await;
 
             let fell_back = state.join_ask != JoinAsk::Never;
             node.endpoint.close().await;
@@ -593,6 +628,27 @@ mod tests {
             );
         });
     }
+
+    /// When the relay carries the payload, no probe writes a verdict again. So an outage leaves the
+    /// starved `Join` the member that read `Direct` before it.
+    #[test]
+    fn an_outage_leaves_the_starved_join_its_members_on_the_relay() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let member = endpoint_id(2);
+        let mut state = state_with_a_member_to_fill(3);
+        state.relay_transport = PayloadPath::RelayAllowed;
+        state.direct.insert(member, DirectState::Direct);
+
+        state.note_outage();
+
+        let asked = join_pick(&state, rendezvous(), Instant::now(), 0);
+        assert_eq!(
+            asked.map(|address| address.id),
+            Some(member),
+            "the outage took the candidate of the `Join`"
+        );
+    }
+
     /// What one run of [`join_delay`] saw.
     struct JoinRun {
         /// From the first `Neighbor` request to the first `Join`, if a `Join` went out.
@@ -637,7 +693,13 @@ mod tests {
             for pick in 0..3 {
                 for reclaim_phase in [0, 100, 200, 300] {
                     for &heal_phase in &heal_phases {
-                        let run = join_delay(reclaim_phase, heal_phase, relay_only, pick);
+                        let run = join_delay(
+                            PayloadPath::DirectOnly,
+                            reclaim_phase,
+                            heal_phase,
+                            relay_only,
+                            pick,
+                        );
                         let case = format!(
                             "{relay_only} relay-only, pick {pick}, reclaim phase {reclaim_phase} ms, heal phase {heal_phase} ms"
                         );
@@ -690,13 +752,43 @@ mod tests {
         }
     }
 
+    /// When the relay carries the payload, a member that no probe reached can take the `Join` too. The `Join`
+    /// goes out one reclaim tick after the refusal is due, however many of the 3 members read `RelayOnly`.
+    #[test]
+    fn the_join_of_a_node_on_the_relay_needs_no_direct_proof() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tick = Duration::from_millis(RECLAIM_MILLIS);
+        for relay_only in 0..=3_usize {
+            let mut longest = Duration::ZERO;
+            for pick in 0..3 {
+                for heal_phase in (0..38).map(|step| step * RECLAIM_MILLIS) {
+                    let run =
+                        join_delay(PayloadPath::RelayAllowed, 0, heal_phase, relay_only, pick);
+                    longest = longest.max(run.delay.unwrap_or(Duration::MAX));
+                }
+            }
+            eprintln!("Join delay on the relay with {relay_only} relay-only of 3: max {longest:?}");
+            assert!(
+                longest <= GRAFT_REFUSED_AFTER + tick,
+                "the Join waits for the heal tick ({relay_only} relay-only): max {longest:?}"
+            );
+        }
+    }
+
     /// One run of 60 s of a node with 3 known members and no link, of which the last `relay_only`
     /// read `RelayOnly` and the others `Direct`. The reclaim tick picks with `pick`, and the
     /// reclaim tick and the heal tick run at the given phases, as the event loop runs them.
-    fn join_delay(reclaim_phase: u64, heal_phase: u64, relay_only: usize, pick: usize) -> JoinRun {
+    fn join_delay(
+        relay: PayloadPath,
+        reclaim_phase: u64,
+        heal_phase: u64,
+        relay_only: usize,
+        pick: usize,
+    ) -> JoinRun {
         const WINDOW: u64 = 60_000;
         let start = Instant::now();
         let mut state = fresh_state();
+        state.relay_transport = relay;
         let members = [(0, "one", 2), (1, "two", 3), (2, "three", 4)];
         for (index, name, seed) in members {
             state.names.insert(test_key(name), nick(name));
@@ -722,11 +814,11 @@ mod tests {
         let mut join_target: Option<EndpointId> = None;
         let mut asks_after_join = 0;
         // What `graft_one` does with a member: it starts the relink cooldown, and asks only a
-        // member that reads `Direct` (`ensure_direct`).
+        // member that reads `Direct`, or any member when the relay carries the payload (`ensure_direct`).
         let mut graft = |node: &mut EventLoopState, peer: EndpointId, now: Instant| {
             node.note_relink(peer, now);
             picks += 1;
-            if node.direct.get(&peer) != Some(&DirectState::Direct) {
+            if !relay.relay_allowed() && node.direct.get(&peer) != Some(&DirectState::Direct) {
                 return;
             }
             let target = GraftTarget {
@@ -760,9 +852,15 @@ mod tests {
             if millis >= heal_phase && (millis - heal_phase).is_multiple_of(15_000) {
                 state.note_link_count(MAX_CONNECTIONS, now);
                 state.settle_graft_backoff(now);
-                let candidates =
-                    retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now);
-                if let Some(address) = candidates.first() {
+                // The two branches of `retry_direct`.
+                let asked = if relay.relay_allowed() {
+                    next_fill(&state, MAX_CONNECTIONS, rendezvous(), now, pick)
+                } else {
+                    retry_candidates_at(&state, rendezvous(), MAX_CONNECTIONS, false, now)
+                        .into_iter()
+                        .next()
+                };
+                if let Some(address) = asked {
                     graft(&mut state, address.id, now);
                 }
             }

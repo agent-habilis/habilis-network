@@ -71,8 +71,11 @@ pub enum MessageKind {
         /// The probe that this pong answers.
         probe: MessageId,
     },
-    /// Sent to `to` alone by a member that holds no proof for the current session of `to`; it asks
-    /// `to` for that proof. Never gossiped, empty body. Addressed by author key, like `Pong`: a
+    /// Sent by a member that holds no proof for the current session of `to`; it asks
+    /// `to` for that proof. When `to` claims a nickname that a member holds, the body is a
+    /// [`NameHeld`](super::NameHeld) and the sender also repeats it for as long as it refuses `to`; else
+    /// the body is empty. It goes to `to` alone, and on the mesh when `to` claims the nickname of the sender and
+    /// no path to it is open. Addressed by author key, like `Pong`: a
     /// nickname is a label that two live sessions can share, and only the asked session answers.
     ProofRequest {
         /// The session whose proof is asked for, by author key.
@@ -183,6 +186,58 @@ impl MessageKind {
     #[must_use]
     pub fn is_app(&self, tag: &str) -> bool {
         self.app_tag().is_some_and(|value| value.as_str() == tag)
+    }
+
+    /// Whether a frame of this kind is only sent while its author runs: an application message, an
+    /// `alive` or `joined` presence, a `ping`, or a `pong`. A `left` presence and durable or
+    /// plumbing kinds (`PeerInfo`, `State`, `Meta`, `LinkState`, `ProofRequest`, and slice
+    /// messages) return `false`.
+    ///
+    /// # Examples
+    ///
+    /// Presence `Alive` and `Ping` are live kinds, while `Left`, `PeerInfo`, and `State` are not.
+    ///
+    /// ```
+    /// use habilis_network_protocol::messages::{MessageKind, PresenceSubtype};
+    ///
+    /// assert!(MessageKind::Ping.is_live_kind());
+    /// assert!(
+    ///     MessageKind::Presence {
+    ///         subtype: PresenceSubtype::Alive
+    ///     }
+    ///     .is_live_kind()
+    /// );
+    /// assert!(
+    ///     !MessageKind::Presence {
+    ///         subtype: PresenceSubtype::Left
+    ///     }
+    ///     .is_live_kind()
+    /// );
+    /// assert!(!MessageKind::PeerInfo.is_live_kind());
+    /// assert!(!MessageKind::State.is_live_kind());
+    /// ```
+    #[must_use]
+    pub fn is_live_kind(&self) -> bool {
+        match self {
+            MessageKind::App { .. }
+            | MessageKind::Presence {
+                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
+            }
+            | MessageKind::Ping
+            | MessageKind::Pong { .. } => true,
+            MessageKind::Presence {
+                subtype: PresenceSubtype::Left,
+            }
+            | MessageKind::PeerInfo
+            | MessageKind::ProofRequest { .. }
+            | MessageKind::State
+            | MessageKind::Meta
+            | MessageKind::LinkState
+            | MessageKind::SliceRoot { .. }
+            | MessageKind::SlicePull { .. }
+            | MessageKind::SlicePageRequest { .. }
+            | MessageKind::SlicePage { .. } => false,
+        }
     }
 
     /// A broadcast [`App`](MessageKind::App) kind (no addressee, no correlation)

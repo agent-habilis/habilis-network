@@ -48,7 +48,7 @@ use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh::endpoint::{RelayStatus, presets};
-use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
+use iroh::{Endpoint, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 pub use default_relay::DefaultRelay;
@@ -102,6 +102,10 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// and their limits are not ours to set. The list is hardcoded, so members on
 /// different iroh versions still agree on the *same* one. Keep rung 0 the same
 /// across releases: a joiner looks for the rendezvous there first.
+///
+/// A member leaves out a relay that is not on its own list. The list is not on
+/// the wire, so all nodes of a mesh must have the same one: a change of it is a
+/// breaking change.
 pub const DEFAULT_RELAY_LIST: &[DefaultRelay] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
     // dotted host, so a browser member could reach none of them.
@@ -1231,6 +1235,15 @@ fn probe_relay_mode(rung: &RelayUrl) -> RelayMode {
     RelayMode::Custom([config].into_iter().collect())
 }
 
+/// The net report of a probe endpoint: without the captive portal check. That check is 1 more request
+/// to the relay, and no caller of the probe reads its result. It has a time limit of its own, below the
+/// one of the probe, and a relay that is silent for that long would put a warning of iroh in the log.
+fn probe_net_report() -> NetReportConfig {
+    let mut config = NetReportConfig::default();
+    config.captive_portal_check = false;
+    config
+}
+
 /// Probe a single relay rung: bind an ephemeral endpoint pinned to just
 /// this relay and wait for `online()` within `timeout`, or until `stop`'s
 /// sender is dropped. Closes the probe endpoint before returning either way.
@@ -1258,6 +1271,7 @@ async fn relay_rung_reachable_at(
     }
     let Ok(endpoint) = Endpoint::builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
+        .net_report_config(probe_net_report())
         .bind()
         .await
     else {
@@ -1523,7 +1537,8 @@ mod tests {
             .collect();
         assert_eq!(
             actual, expected,
-            "each default rung, in order, with its QUIC address discovery port"
+            "each default rung, in order, with its QUIC address discovery port. All nodes of a mesh \
+             must have the same list: a change of it needs a change file with `default: major`"
         );
     }
 
@@ -3808,7 +3823,9 @@ mod tests {
             let bogus: RelayUrl = "https://192.0.2.1./"
                 .parse()
                 .expect("a literal https URL parses");
-            let selected = select_bootstrap_rung(&[bogus], std_Duration::from_secs(2), None).await;
+            // The product gives a rung 10 s, longer than each check of the net report takes. A budget
+            // that ends before them would close the endpoint before a warning of theirs can come.
+            let selected = select_bootstrap_rung(&[bogus], std_Duration::from_secs(4), None).await;
             assert!(
                 selected.is_none(),
                 "an unreachable relay must not be selected as a live rung"

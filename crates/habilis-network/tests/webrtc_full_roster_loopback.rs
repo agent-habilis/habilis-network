@@ -25,6 +25,10 @@ use tokio::{sync, time};
 /// to every other member and still keep one for the rendezvous.
 const MEMBERS: usize = 18;
 const FORMATION_DEADLINE: Duration = Duration::from_mins(2);
+/// The limit of the sessions that the members offer until each one has the full roster, for each pair of the mesh. Both
+/// ends of a pair can offer, and a round that fails is offered again. Fewer offers than members means that the log line
+/// that the test counts has another text.
+const OFFERS_PER_PAIR: usize = 6;
 
 /// The tests share one log buffer, and a test counts lines in it, so a second test that runs at
 /// the same time adds its own lines to the count.
@@ -142,9 +146,13 @@ fn every_member_of_a_webrtc_only_mesh_past_the_ceiling_gets_the_full_roster() {
         let members = start_group(&relay).await;
 
         let rosters = rosters_until(&members, MEMBERS - 1, FORMATION_DEADLINE).await;
+        let text = logs();
+        let offers: usize = text
+            .lines()
+            .filter(|line| line.contains("offer round started"))
+            .count();
 
         leave_all(members).await;
-        let text = logs();
         let lines: Vec<_> = text
             .lines()
             .filter(|line| {
@@ -160,6 +168,11 @@ fn every_member_of_a_webrtc_only_mesh_past_the_ceiling_gets_the_full_roster() {
             "every roster must hold {} peers; roster sizes by member: {rosters:?}\n{trace}",
             MEMBERS - 1
         );
+        let pairs = MEMBERS * (MEMBERS - 1) / 2;
+        assert!(
+            (MEMBERS..=OFFERS_PER_PAIR * pairs).contains(&offers),
+            "{offers} offers for {pairs} pairs: a session at the ceiling must not be offered again and again"
+        );
     });
 }
 
@@ -173,12 +186,6 @@ fn every_member_of_a_webrtc_only_mesh_past_the_ceiling_gets_the_full_roster() {
 fn a_joiner_after_a_crash_still_gets_the_full_roster() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug",
-    );
-    // Iroh drops a transmit to a relay address that its map no longer holds, when a member closes
-    // its endpoint. It is a lost datagram, and this test checks the roster, not iroh.
-    guard.allow_error(
-        "iroh::socket::transports",
-        "unknown RelayMappedAddr, dropped transmit",
     );
     habilis_network_test_tracing::run_multi_thread(guard, 8, async {
         let _serial = serial().lock().await;

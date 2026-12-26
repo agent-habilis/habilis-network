@@ -29,12 +29,15 @@ pub(crate) const NOT_A_NEIGHBOR: u32 = 9;
 /// connections and this one was the least recently used. The dialer backs off
 /// before it dials this peer on its own again: a send still dials at once.
 pub(crate) const EVICTED: u32 = 11;
+/// An offer of ours to the peer runs, and we have the lower id: our offer is the round of the pair, and the peer gets no
+/// answer to its own.
+pub(crate) const SIGNAL_CROSSED: u32 = 12;
 
 #[cfg(test)]
 mod tests {
     use super::{
         CAP_REFUSED, EVICTED, GOSSIP_RELAY_REFUSED, IDLE, NOT_A_NEIGHBOR, SIGNAL_ABORTED,
-        SIGNAL_FAILED, UNICAST_RELAY_REFUSED,
+        SIGNAL_CROSSED, SIGNAL_FAILED, UNICAST_RELAY_REFUSED,
     };
     use std::collections::HashSet;
 
@@ -50,6 +53,7 @@ mod tests {
             IDLE,
             NOT_A_NEIGHBOR,
             EVICTED,
+            SIGNAL_CROSSED,
         ];
         let distinct: HashSet<_> = all.into_iter().collect();
         assert_eq!(

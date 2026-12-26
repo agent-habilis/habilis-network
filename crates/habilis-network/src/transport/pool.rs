@@ -4,11 +4,12 @@
 //! and with a short dial budget so a send to an unreachable peer fails fast
 //! rather than stalling the event loop.
 
+mod asker;
 mod committed;
 mod hold;
 mod in_flight_dial;
 mod outgoing_frame;
-mod plan_release;
+mod probe_place;
 mod registration;
 mod send_fault;
 mod uncommitted_stream;
@@ -17,7 +18,7 @@ mod timeouts;
 pub use timeouts::LONGEST_SEND_CALL;
 #[cfg(test)]
 pub(crate) use timeouts::SEND_ANSWER_TIMEOUT;
-pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT};
+pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT};
 mod unicast_pool;
 pub(crate) use unicast_pool::UnicastPool;
 mod warm_send;
@@ -30,6 +31,7 @@ mod tests {
     use std::time::Duration;
 
     use super::timeouts::DIAL_FAILURE_COOLDOWN;
+    use super::unicast_pool::DialEnd;
     use crate::util::cooldown::Cooldown;
 
     use crate::lookup;
@@ -39,7 +41,7 @@ mod tests {
     use iroh::endpoint::{ConnectionError, presets};
     use iroh::{endpoint, protocol};
     use std::collections::HashSet;
-    use std::{future, mem, net};
+    use std::{future, mem, net, thread};
     use tokio::sync::mpsc;
     use tokio::{runtime, task, time};
     #[test]
@@ -534,7 +536,8 @@ mod tests {
                 "the dial that the cooldown stopped gave its unit back"
             );
 
-            pool.inner.dial_failures.lock().await.forget(&server);
+            let basis = pool.dial_basis(server);
+            pool.inner.dial_failures.lock().await.forget(&basis);
             pool.warm_or_dial(server).await.expect("dial");
             admission.release_dial(server);
             let warm_registration = pool.register_planned_dial(server, || None);
@@ -674,6 +677,61 @@ mod tests {
         });
     }
 
+    /// **A place always goes back.** A place whose task never ran gives its unit and its registration back, and a place
+    /// whose peer has an open connection gives its unit back.
+    #[test]
+    fn a_place_that_starts_no_dial_gives_its_unit_back() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            pool.warm_or_dial(server).await.expect("dial");
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+
+            let unused = pool.probe_place(server).expect("a free unit");
+            assert!(!admission.has_room(other), "the place holds the unit");
+            assert!(pool.probe_place(other).is_none(), "one unit, one place");
+            drop(unused);
+            assert!(admission.has_room(other), "the place that was dropped");
+            assert!(!pool.is_dialing(server), "no later send waits for it");
+
+            let place = pool.probe_place(server).expect("a free unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(admission.has_room(other), "no dial took the unit");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **The end of a place takes no unit from an open connection.** The ledger keeps the place and the connection of a
+    /// peer as 2 records, and the end of the place removes its own.
+    #[test]
+    fn a_place_for_a_connected_peer_leaves_the_unit_of_its_connection() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+            let connection = pool.warm_or_dial(server).await.expect("dial");
+            admission.note_connection(&connection);
+            assert!(!admission.has_room(other), "the connection holds the unit");
+
+            drop(pool.probe_place(server).expect("the peer holds a unit"));
+            assert!(!admission.has_room(other), "a place with no probe ended");
+            let place = pool.probe_place(server).expect("the peer holds a unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(!admission.has_room(other), "a place with a probe ended");
+
+            connection.close(0_u32.into(), b"the test closes it");
+            assert_eq!(admission.room(), 1, "the ledger reads that it closed");
+            assert!(admission.has_room(other), "no place left a reservation");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
     /// The route of a pinned connection is gone, but the peer became a gossip neighbor: it is a
     /// direct peer now, and its connection is not closed for the route.
     #[test]
@@ -710,8 +768,8 @@ mod tests {
             admission.note_success(testing::endpoint_id(7));
             pool.set_admission(admission.clone());
             assert!(
-                !pool.has_room_for_unprompted_dial(server),
-                "a ceiling of 1 with 1 unit has no room"
+                pool.probe_place(server).is_none(),
+                "a ceiling of 1 with 1 unit has no place"
             );
 
             let probe = pool.probe_connection(server).await;
@@ -1012,6 +1070,78 @@ mod tests {
                 errors.iter().all(|error| *error == first),
                 "each caller got the error of the dial: {errors:?}"
             );
+            client.close().await;
+        });
+    }
+
+    /// **A caller that waits on the network of now does not get the failure of a dial of before.** The network changes
+    /// between the end of the dial and its verdict: the dialer waits for the registry then.
+    #[test]
+    fn a_network_change_before_the_verdict_of_a_dial_is_no_failure_for_its_waiter() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let pool = super::UnicastPool::disconnected();
+                let peer = testing::endpoint_id(1);
+                let dialer = pool.register_dial(peer);
+                let super::registration::Registration::Waiter(outcome) = pool.register_dial(peer)
+                else {
+                    panic!("the second caller waits for the first");
+                };
+                let ended = {
+                    let _registry = pool.inner.dialing.lock();
+                    let sending = pool.clone();
+                    let ended = task::spawn(async move {
+                        let frame = bytes::Bytes::from_static(b"a frame");
+                        sending.send_registered(dialer, peer, frame).await
+                    });
+                    while pool.dial_attempts() == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // The dial of a pool with no endpoint fails at once, on the other thread.
+                    thread::sleep(Duration::from_millis(200));
+                    pool.note_network_changed();
+                    ended
+                };
+
+                let failed = ended.await.expect("the send task ends");
+
+                assert!(failed.is_err(), "the dialer itself failed");
+                let end = outcome.borrow().clone();
+                assert!(
+                    matches!(end, Some(DialEnd::DialerLeft)),
+                    "the waiter takes the place of the dialer, and does not fail: {end:?}"
+                );
+            },
+        );
+    }
+
+    /// **A courtesy reply that waited for a dial evicts nobody.** The dialer is dropped, and the courtesy reply takes
+    /// its place. At the ceiling with no route it has no dial, as a courtesy reply that asks first.
+    #[test]
+    fn a_courtesy_reply_in_the_place_of_a_dropped_dialer_dials_nobody_at_the_ceiling() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            admission.note_success(testing::endpoint_id(7));
+            pool.set_admission(admission);
+            let dialer = pool.register_dial(server);
+            let reply = bytes::Bytes::from_static(b"hi");
+            assert!(
+                pool.dial_and_send_in_background(server, reply, || None)
+                    .await,
+                "the reply waits for the dial"
+            );
+            wait_until(|| pool.waiting_callers() == 1).await;
+
+            drop(dialer);
+            wait_until(|| pool.waiting_callers() == 0).await;
+            wait_until(|| !pool.is_dialing(server)).await;
+
+            assert_eq!(pool.dials_to(server), 0, "dials of the courtesy reply");
+            router.shutdown().await.expect("shutdown");
             client.close().await;
         });
     }
@@ -1618,7 +1748,7 @@ mod tests {
             let super::registration::Registration::Dialer(first) = pool.register_dial(bob) else {
                 panic!("the first register of a peer is its dialer");
             };
-            first.publish(Err("an old dial failed".to_owned()));
+            first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             let second = pool.register_dial(bob);
             let is_dialer = matches!(second, super::registration::Registration::Dialer(_));
             drop(second);
@@ -1648,7 +1778,7 @@ mod tests {
 
             let first = pool.register_planned_dial(bob, || None);
             if let super::registration::Registration::Dialer(first) = &first {
-                first.publish(Err("an old dial failed".to_owned()));
+                first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let second = pool.register_planned_dial(bob, || None);
             drop(first);
@@ -1673,7 +1803,7 @@ mod tests {
 
             let old = pool.register_dial(bob);
             if let super::registration::Registration::Dialer(old) = &old {
-                old.publish(Err("an old dial failed".to_owned()));
+                old.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let new = pool.register_dial(bob);
             drop(old);
@@ -1871,11 +2001,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let pool = super::UnicastPool::disconnected();
             let bob = testing::endpoint_id(1);
-            pool.inner
-                .dial_failures
-                .lock()
-                .await
-                .note(bob, Instant::now());
+            pool.note_dial_failure(bob).await;
 
             pool.forget(bob).await;
 

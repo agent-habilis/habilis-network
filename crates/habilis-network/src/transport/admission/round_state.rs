@@ -46,6 +46,11 @@ impl<Abort> RoundState<Abort> {
         matches!(self, Self::Offering(_))
     }
 
+    /// Whether the round that holds the slot answers an offer of the peer.
+    pub(crate) fn is_answering(&self) -> bool {
+        matches!(self, Self::Answering(_))
+    }
+
     /// The handle of the task of the round that holds the slot, once it runs.
     pub(crate) fn running(&self) -> Option<&Abort> {
         match self {

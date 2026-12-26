@@ -257,6 +257,8 @@ mod churn_red {
     use crate::lifecycle::membership_update::STEP_BACK_FRAMES;
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
+    #[cfg(not(target_arch = "wasm32"))]
+    use tokio::time as tokio_time;
 
     use super::{Observed, heartbeat, observe, synthetic_arrival};
     use crate::daemon::handler_ctx::HandlerCtx;
@@ -323,6 +325,7 @@ mod churn_red {
                     self.keys.lock().expect("the recorder lock").push(key);
                     format!("timeout {nickname}")
                 }
+                NodeEvent::NicknameHeld(refusal) => format!("nickname held: {refusal}"),
                 NodeEvent::PeerReturn { nickname, key } => {
                     self.keys.lock().expect("the recorder lock").push(key);
                     format!("return {nickname}")
@@ -337,7 +340,9 @@ mod churn_red {
                 | NodeEvent::Info(_)
                 | NodeEvent::Error(_)
                 | NodeEvent::PingReport { .. }
-                | NodeEvent::StateChanged { .. } => return,
+                | NodeEvent::StateChanged { .. }
+                | NodeEvent::Superseded { .. }
+                | NodeEvent::WaitsForEarlierRun { .. } => return,
             };
             self.lines.lock().expect("the recorder lock").push(line);
         }
@@ -346,6 +351,7 @@ mod churn_red {
     /// What a `HandlerCtx` borrows: one bound endpoint, a sender on a peerless topic, and a sink.
     struct Rig {
         endpoint: iroh::Endpoint,
+        _gossip: Gossip,
         sender: MeshSender,
         mesh: MeshId,
         identity: Identity,
@@ -372,6 +378,7 @@ mod churn_red {
             let (gossip_sender, _receiver) = topic.split();
             Self {
                 endpoint,
+                _gossip: gossip,
                 sender: MeshSender::new(gossip_sender),
                 mesh: MeshId::from("test"),
                 identity: Identity::generate(),
@@ -791,24 +798,19 @@ mod churn_red {
     }
 
     /// The wire cost of 60 s of idle. Nothing arrives and nothing is sent but the keepalive.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn wire_cost_of_60_idle_seconds() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let rig = Rig::new().await;
+            tokio_time::pause();
             let mut state = fresh_state();
-            let mut since_send = 0u64;
+            let sender = rig.sender.clone().alive_clock(state.alive_clock.clone());
             for _ in 0..60 {
-                since_send += 1;
-                state.last_sent_at = Instant::now()
-                    .checked_sub(Duration::from_secs(since_send))
-                    .expect("the monotonic clock has run past 60 s since boot");
-                let before = rig.sender.broadcast_frames().len();
-                tick_alive(&mut state, &rig.sender, &rig.mesh, &rig.us).await;
-                if rig.sender.broadcast_frames().len() > before {
-                    since_send = 0;
-                }
+                tokio_time::advance(Duration::from_secs(1)).await;
+                tick_alive(&mut state, &sender, &rig.mesh, &rig.us).await;
             }
-            let counter = WireCounter::of(&sent_frames(&rig, &state));
+            let counter = WireCounter::of(&sender.broadcast_frames());
             eprintln!("WIRE idle 60 s: {counter}");
             assert_eq!(counter.frames(FrameClass::Data), 0, "idle sends no data");
             assert_eq!(
@@ -3102,12 +3104,7 @@ mod churn_red {
             let mut app = Inert;
             assert!(
                 receive(
-                    &chat(
-                        &rig.mesh,
-                        &who,
-                        &old_run,
-                        UnixSecs::now() - Duration::from_secs(2)
-                    ),
+                    &chat(&rig.mesh, &who, &old_run, state.joined_at),
                     &mut state,
                     &context
                 ),

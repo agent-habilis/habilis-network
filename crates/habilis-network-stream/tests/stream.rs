@@ -484,6 +484,102 @@ fn a_webrtc_only_consumer_reads_over_the_data_channel() {
     });
 }
 
+/// Each open needs a data channel to the same node, and a pair has one: the first open makes it, and the others take it.
+#[test]
+fn opens_to_one_node_at_one_time_all_read() {
+    let guard = habilis_network_test_tracing::init();
+    allow_relay_upgrade_reset();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
+        let url = url.to_string();
+        let producer_node = on_relay(&url, vec![Transport::Udp, Transport::WebRtc]).await;
+        let consumer_node = on_relay(&url, vec![Transport::WebRtc]).await;
+        let mut hashes = Vec::new();
+        let mut writers = Vec::new();
+        for name in ["first", "second", "third"] {
+            let producer = producer_node.create().await;
+            hashes.push(producer.hash().clone());
+            writers.push(tokio::spawn(produce(
+                producer,
+                name.as_bytes().to_vec(),
+                64,
+            )));
+        }
+
+        let opens = async {
+            tokio::join!(
+                consumer_node.open(&hashes[0]),
+                consumer_node.open(&hashes[1]),
+                consumer_node.open(&hashes[2])
+            )
+        };
+        let (first, second, third) = time::timeout(BUDGET, opens).await.expect("within budget");
+        let opened = [first.is_ok(), second.is_ok(), third.is_ok()];
+        assert_eq!(opened, [true; 3], "each open has a data channel");
+        for (name, open) in [("first", first), ("second", second), ("third", third)] {
+            let mut reader = open.expect("open");
+            assert_eq!(
+                read_all(&mut reader).await.expect("read"),
+                name.as_bytes(),
+                "the {name} stream arrives"
+            );
+        }
+        for writer in writers {
+            writer.await.expect("writer");
+        }
+        producer_node.close().await;
+        consumer_node.close().await;
+    });
+}
+
+/// Each node offers the other a data channel, and a pair has one: the node that gives its offer up reads over the
+/// channel of the other offer. A second open of that node waits for the same channel, because an offer that lost to the
+/// one of the peer is not a round that failed.
+#[test]
+fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
+    let guard = habilis_network_test_tracing::init();
+    allow_relay_upgrade_reset();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
+        let url = url.to_string();
+        let left = on_relay(&url, vec![Transport::WebRtc]).await;
+        let right = on_relay(&url, vec![Transport::WebRtc]).await;
+        let (of_left, of_right) = (left.create().await, right.create().await);
+        let (left_hash, right_hash) = (of_left.hash().clone(), of_right.hash().clone());
+        let left_writer = tokio::spawn(produce(of_left, b"of the left".to_vec(), 64));
+        let right_writer = tokio::spawn(produce(of_right, b"of the right".to_vec(), 64));
+
+        let left_opens = async { tokio::join!(left.open(&right_hash), left.open(&right_hash)) };
+        let right_opens = async { tokio::join!(right.open(&left_hash), right.open(&left_hash)) };
+        let opens = async { tokio::join!(left_opens, right_opens) };
+        let in_time = time::timeout(BUDGET, opens).await;
+        let ((by_left, left_again), (by_right, right_again)) = in_time.expect("within budget");
+        let of_nodes = [
+            ("left", [by_left, left_again], b"of the right".as_slice()),
+            ("right", [by_right, right_again], b"of the left"),
+        ];
+        for (node, answers, sent) in of_nodes {
+            let mut arrived = Vec::new();
+            for answer in answers {
+                let mut reader = answer.expect("each open of a node has a data channel");
+                match read_all(&mut reader).await {
+                    Ok(bytes) => arrived.push(bytes),
+                    Err(error) => assert!(refusal(&error).is_some(), "{node}: {error:#}"),
+                }
+            }
+            assert_eq!(
+                arrived,
+                [sent],
+                "a stream has one reader, so one open of the {node} node reads it"
+            );
+        }
+        left_writer.await.expect("the left writer");
+        right_writer.await.expect("the right writer");
+        left.close().await;
+        right.close().await;
+    });
+}
+
 /// The producer has no IP path, the relay may not carry the bytes, and the
 /// consumer has `WebRTC` off: no lane can exist, so the open fails at once
 /// rather than after the direct-path probe.

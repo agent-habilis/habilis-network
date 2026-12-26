@@ -153,7 +153,7 @@ mod tests {
         let (linked, pending, unproven) = (endpoint_id(4), endpoint_id(5), endpoint_id(6));
         state.linked_endpoints.insert(linked);
         state.direct.insert(linked, DirectState::Direct);
-        state.direct.insert(pending, DirectState::Pending);
+        let probe = state.start_probe(pending);
         state.direct.insert(unproven, DirectState::RelayOnly);
 
         assert_eq!(
@@ -173,7 +173,7 @@ mod tests {
         );
         assert_eq!(
             state.direct.get(&pending),
-            Some(&DirectState::Pending),
+            Some(&DirectState::Pending(probe)),
             "a pending peer keeps its mark"
         );
         assert_eq!(

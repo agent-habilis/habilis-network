@@ -46,6 +46,7 @@ fn any_entry() -> Entry {
         session,
         neighbor: kani::any(),
         rendezvous: kani::any(),
+        linked: kani::any(),
         busy: kani::any(),
     }
 }

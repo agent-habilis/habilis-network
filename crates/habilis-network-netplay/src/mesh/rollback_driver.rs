@@ -205,16 +205,16 @@ impl<T: Config> NodeDriver for RollbackDriver<T> {
         request: Outbound,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Outbound::Rollback { to, payload } => {
                 // The engine routes by key and answers a key that is not live with an error, which
                 // `send` swallows: a peer that left mid-match is a lost packet, as on any other loss.
                 let Some(frame) = frame_for(state, context, self, ROLLBACK_TAG, Some(to), &payload)
                 else {
-                    return false;
+                    return;
                 };
-                send(state, context, frame).await
+                send(state, context, frame).await;
             }
             Outbound::Lobby { payload } => {
                 // Addressed to every roster member individually — never a
@@ -222,16 +222,14 @@ impl<T: Config> NodeDriver for RollbackDriver<T> {
                 // A quiet member has a dead endpoint, so it is not a roster member to address.
                 let roster = state.roster_snapshot();
                 let peers: Vec<AuthorKey> = roster.addressee_keys().copied().collect();
-                let mut delivered = false;
                 for peer in peers {
                     let Some(frame) =
                         frame_for(state, context, self, LOBBY_TAG, Some(peer), &payload)
                     else {
                         continue;
                     };
-                    delivered |= send(state, context, frame).await;
+                    send(state, context, frame).await;
                 }
-                delivered
             }
         }
     }
@@ -264,6 +262,6 @@ fn frame_for(
 /// Failure is genuinely uninteresting here: this layer assumes a lossy
 /// transport and recovers by resending, so a caller could not act on the
 /// error even if it had it.
-async fn send(state: &mut EventLoopState, context: &HandlerCtx<'_>, frame: Verified) -> bool {
-    ops::send_app(state, context, frame).await.is_ok()
+async fn send(state: &mut EventLoopState, context: &HandlerCtx<'_>, frame: Verified) {
+    let _ = ops::send_app(state, context, frame).await;
 }

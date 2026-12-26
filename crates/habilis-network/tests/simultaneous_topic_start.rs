@@ -108,8 +108,7 @@ fn round_log_path(topic: &str) -> path::PathBuf {
 fn init_process() -> habilis_network_test_tracing::Guard {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let tuning = Tuning::DEFAULTS.heal_interval(Duration::from_secs(5));
-        init(tuning);
+        init(Tuning::DEFAULTS.heal_interval(Duration::from_secs(5)));
     });
     habilis_network_test_tracing::init_with_writer(
         "habilis_network=info,habilis_network::beacon=info",
@@ -147,8 +146,7 @@ impl NodeDriver for Member {
         _resp: Self::Session,
         _state: &mut EventLoopState,
         _ctx: &HandlerCtx<'_>,
-    ) -> bool {
-        false
+    ) {
     }
 }
 

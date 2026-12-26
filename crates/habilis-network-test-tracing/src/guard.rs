@@ -187,7 +187,11 @@ pub fn allow_warn(target: &str, text: &str) {
 /// The target of the relay actor of iroh, which logs the WARNs of a relay connection that is replaced or wound down.
 const RELAY_ACTOR_TARGET: &str = "iroh::socket::transports::relay::actor";
 
-/// The WARNs that every test may log, and need not: they come from the design of the beacon, and no test can avoid them.
+/// The target of the router of iroh, which logs a WARN for a connection that it did not accept.
+const ROUTER_TARGET: &str = "iroh::protocol";
+
+/// The WARNs that every test may log, and need not: they come from the design of the beacon or from another process of the
+/// host, and no test can avoid them.
 ///
 /// - The relay says "Another endpoint connected with the same endpoint id" to the connection that a second endpoint with the
 ///   same id displaced. The rendezvous of a mesh has one id, and the beacon is an eventual single co-host (see the header of
@@ -195,17 +199,29 @@ const RELAY_ACTOR_TARGET: &str = "iroh::socket::transports::relay::actor";
 ///   it, and binds a second endpoint with that id until the handover settles.
 /// - The relay actor of iroh logs "Priority inbox closed, shutdown." when an endpoint that this node shed, or that was
 ///   displaced as above, winds down while it was reconnecting (the actor of the iroh fork, `actor.rs`).
+/// - The router of iroh logs "error 120: peer doesn't support any known protocol" when a process that is not a node of the
+///   test dials a port of the test. The members of another mesh on the same host can do that: they look for their rendezvous
+///   at a port that its holder left, and a test can get that port. A node of the test that dials another one with a protocol
+///   that it does not serve reads the failure at its own end. The two tests of a stalled beacon, in `cohost_arm.rs` and
+///   `loopback_room_split.rs`, require this WARN with [`expect_warn`].
 ///
 /// A test that expects one of them with [`expect_warn`] still fails when it does not come: a required expectation wins over
 /// these.
 fn default_allowances() -> Vec<Expectation> {
     [
-        "Another endpoint connected with the same endpoint id",
-        "Priority inbox closed, shutdown.",
+        (
+            RELAY_ACTOR_TARGET,
+            "Another endpoint connected with the same endpoint id",
+        ),
+        (RELAY_ACTOR_TARGET, "Priority inbox closed, shutdown."),
+        (
+            ROUTER_TARGET,
+            "error 120: peer doesn't support any known protocol",
+        ),
     ]
     .into_iter()
-    .map(|text| Expectation {
-        target: RELAY_ACTOR_TARGET.to_owned(),
+    .map(|(target, text)| Expectation {
+        target: target.to_owned(),
         text: text.to_owned(),
         level: Level::WARN,
         seen: false,

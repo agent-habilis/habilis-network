@@ -59,8 +59,8 @@ use tokio::sync::oneshot;
 /// dial runs on a task, and the caller awaits the handle off its event loop.
 ///
 /// # Errors
-/// Refuses a body too large for one frame, propagates a serialize/deliver
-/// failure, and errors if the unmeshed buffer is full. A directed frame names its recipient by
+/// Refuses each send of a superseded run ([`transport::SendError::Superseded`]) and a body too large for one
+/// frame, propagates a serialize/deliver failure, and errors if the unmeshed buffer is full. A directed frame names its recipient by
 /// author key, so two live peers that use one nickname are two addressees, and neither send is
 /// refused. A caller that holds only a nickname asks `EventLoopState::key_of` first. A directed
 /// frame does not wait for the gossip overlay: an unmeshed node sends it too. A peer with no
@@ -87,6 +87,7 @@ pub async fn send_app(
     context: &HandlerCtx<'_>,
     frame: Verified,
 ) -> Result<transport::Delivered, transport::SendError> {
+    state.refuse_if_superseded()?;
     if frame.wire_len() > MAX_MESSAGE_SIZE {
         return Err(transport::SendError::Oversize(format!(
             "app frame too large: {} bytes exceeds the {MAX_MESSAGE_SIZE}-byte single-frame limit",
@@ -255,20 +256,7 @@ pub fn sealed_body_len_bound(plain_len: usize) -> usize {
 /// failed serialize must not block the daemon. A failed *broadcast* is
 /// logged — it means the gossip actor refused the send (the wedge the
 /// roster-collapse soak hit silently), not a routine empty gossip.
-///
-/// # Examples
-///
-/// It broadcasts a signed message on the gossip, and a failure to send is only logged. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::ops::{MeshSender, broadcast_msg};
-/// use habilis_network::protocol::Verified;
-///
-/// # async fn demo(sender: &MeshSender, message: &Verified) {
-/// broadcast_msg(sender, message).await;
-/// # }
-/// ```
-pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
+pub(crate) async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
     messages::log_out(message);
     if let Ok(bytes) = message.serialize()
         && let Err(error) = sender.broadcast(bytes).await
@@ -285,6 +273,9 @@ pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
 /// at the middle of the window (`send_second_probe`); the round ends at its deadline and reports
 /// the first pong of each peer. This is the one place that starts a round.
 ///
+/// # Errors
+/// A superseded run ([`transport::SendError::Superseded`]). It starts no round, and `response` closes.
+///
 /// # Examples
 ///
 /// It starts a round of pings to the peers, and an optional channel gets the round trip times. The doc test compiles it but does not run it.
@@ -294,19 +285,21 @@ pub async fn broadcast_msg(sender: &MeshSender, message: &Verified) {
 /// use habilis_network::ops::start_ping_round;
 ///
 /// # async fn demo(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-/// start_ping_round(state, context, None).await;
+/// let _ = start_ping_round(state, context, None).await;
 /// # }
 /// ```
 pub async fn start_ping_round(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     response: Option<oneshot::Sender<Vec<(Nickname, u64)>>>,
-) {
+) -> Result<(), transport::SendError> {
+    state.refuse_if_superseded()?;
     let now = n0future_Instant::now();
     let window = tuning::ping_window();
     let probe = Message::new_ping(context.mesh, context.author).sign(context.identity);
     state.arm_ping_round(PingRound::new(&probe, now, now + window, response));
     broadcast_msg(context.sender, &probe).await;
+    Ok(())
 }
 
 /// Send the second probe of the round in flight, a fresh ping: a repeat of the first one would be
@@ -485,8 +478,8 @@ pub enum Farewell {
 /// "you changed shared state" event (nor race into a `fetch_messages` long-poll).
 ///
 /// # Errors
-/// Unrepresentable merge, a slice too large for one frame, or a write past the rate
-/// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
+/// A superseded run ([`transport::SendError::Superseded`]), unrepresentable merge, a slice too large for one
+/// frame, or a write past the rate limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
 /// when that buffer is full the call answers `Ok` too, because the slice is kept and the digest round carries
 /// it to the peers that missed it.
 ///
@@ -513,6 +506,7 @@ pub async fn broadcast_state_merge(
         surface,
         farewell,
     } = params;
+    state.refuse_if_superseded()?;
 
     // 1. The own slice with the merge patch applied (RFC 7386). A merge that changes nothing is a
     //    silent success.
@@ -707,21 +701,7 @@ pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeC
 /// still holds the dying beacon's link, and the presence-driven fast-reclaim
 /// then re-stands the beacon into a stale connection and stalls
 /// (iroh-gossip#10).
-///
-/// # Examples
-///
-/// It sends a farewell frame to each live peer that owns a dial hint. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::embed::EventLoopState;
-/// use habilis_network::ops::unicast_farewell;
-/// use habilis_network::protocol::messages::WireFrame;
-///
-/// # fn demo(state: &EventLoopState, bytes: &WireFrame) {
-/// unicast_farewell(state, bytes);
-/// # }
-/// ```
-pub fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
+pub(crate) fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
     for endpoint_id in farewell_targets(state) {
         let pool = state.unicast_pool.clone();
         let bytes = bytes.clone();
@@ -751,22 +731,30 @@ fn farewell_targets(state: &EventLoopState) -> Vec<iroh::EndpointId> {
 }
 
 /// The body of our `PeerInfo`: our address, the proof that we own it, the x25519 key that a peer
-/// seals a directed body to (`seal`, Base58), and, while we hold the rendezvous, a flag that lets
-/// another holder in the same overlay order itself against us. The `seal` is required: a receiver
-/// refuses a body that has none.
+/// seals a directed body to (`seal`, Base58), the number of the frame in this session (`number`, from 1),
+/// and, while we hold the rendezvous, a flag that lets another holder in the same overlay order itself
+/// against us. The `seal` and the `number` are required: a receiver refuses a body that has not both.
 pub(crate) fn peer_info_json(
     address: &iroh::EndpointAddr,
     proof: String,
     holds_beacon: bool,
     seal: &x25519_dalek::PublicKey,
+    number: u32,
 ) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     json["proof"] = serde_json::Value::String(proof);
     json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["number"] = serde_json::Value::from(number);
     if holds_beacon {
         json["beacon"] = serde_json::Value::Bool(true);
     }
     json
+}
+
+/// The number of a `PeerInfo` in its session, or `None` when the body has none.
+pub(crate) fn peer_info_number(json: &serde_json::Value) -> Option<u32> {
+    let number = json["number"].as_u64()?;
+    u32::try_from(number).ok()
 }
 
 /// The seal key that a `PeerInfo` body names, or `None` when the body names none or the text is
@@ -789,6 +777,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
     state.latches.remove(&Latch::PeerInfoDeferred);
     let our_addr = context.endpoint.addr();
     state.last_flooded_addr = Some(our_addr.clone());
+    state.peer_infos_sent = state.peer_infos_sent.saturating_add(1);
     let our_ips: Vec<_> = our_addr.ip_addrs().collect();
     let local = context.endpoint.id().fmt_short();
     let relay = our_addr.relay_urls().next();
@@ -815,6 +804,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous),
         &seal,
+        state.peer_infos_sent,
     );
     let addr_data = serde_json::to_string(&addr_json)
         .expect("endpoint_addr_to_json produces a Value that always serializes");
@@ -828,8 +818,8 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
 }
 
 /// Announce our arrival: `joined` presence followed by `PeerInfo`.
-/// Called once at the top of the event loop; the caller bumps
-/// `last_sent_at` afterwards.
+/// Called once on the first gossip link; `MeshSender::broadcast` records the `joined` broadcast on
+/// the keepalive clock.
 ///
 pub(super) async fn announce_arrival(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let joined = state.own_joined(context.mesh, context.author);
@@ -1273,8 +1263,8 @@ mod tests {
         let address = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
 
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
-        let holding = peer_info_json(&address, "proof".to_owned(), true, &seal);
-        let idle = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let holding = peer_info_json(&address, "proof".to_owned(), true, &seal, 1);
+        let idle = peer_info_json(&address, "proof".to_owned(), false, &seal, 1);
 
         assert_eq!(
             holding["beacon"],
@@ -1301,7 +1291,7 @@ mod tests {
         let address = iroh::EndpointAddr::new(id);
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
 
-        let json = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let json = peer_info_json(&address, "proof".to_owned(), false, &seal, 1);
 
         assert_eq!(
             json["seal"], "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
@@ -1349,7 +1339,7 @@ mod tests {
         }
         let proof = "1".repeat(100);
         let seal = x25519_dalek::PublicKey::from([255u8; 32]);
-        let json = peer_info_json(&address, proof, true, &seal);
+        let json = peer_info_json(&address, proof, true, &seal, u32::MAX);
         let body = MessageBody::try_new(&json.to_string()).expect("a body");
 
         let frame = Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate());
@@ -1424,6 +1414,7 @@ mod tests {
             "proof".to_owned(),
             true,
             &seal,
+            1,
         );
 
         let (read, _) = peer_addr_error::endpoint_addr_from_json(&json).expect("the address reads");
@@ -1576,7 +1567,7 @@ mod tests {
                 let mut state = node.state();
                 state.relay_transport = PayloadPath::DirectOnly;
                 state.direct.insert(node.bob, DirectState::RelayOnly);
-                state.path_kinds.insert(node.bob, PathKind::Multihop);
+                state.path_watches.assume_kind(node.bob, PathKind::Multihop);
                 let (started, mut told) = mpsc::unbounded_channel();
                 state.send_started = started;
                 let frame = node.frame_to_bob();

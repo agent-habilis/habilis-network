@@ -187,6 +187,7 @@ fn stand_up_rendezvous(
     endpoint: Endpoint,
     lane: RendezvousLane,
 ) -> Rendezvous {
+    let table = lane.as_ref().map(|(_, admission)| admission.clone());
     let (gossip, router, book) = build_mesh(
         endpoint.clone(),
         tuning::MAX_CONNECTIONS,
@@ -235,8 +236,15 @@ fn stand_up_rendezvous(
         let _gossip = gossip;
         let (_sender, mut receiver) = topic.split();
         while let Some(event) = receiver.next().await {
-            if let Ok(Event::NeighborUp(id)) = event {
-                let _ = arrivals_tx.try_send(id);
+            let Ok(Event::NeighborUp(id) | Event::NeighborDown(id)) = &event else {
+                continue;
+            };
+            // The table evicts no gossip neighbor, so it must know them.
+            if let Some(table) = &table {
+                table.set_neighbors(&receiver.neighbors().collect());
+            }
+            if matches!(event, Ok(Event::NeighborUp(_))) {
+                let _ = arrivals_tx.try_send(*id);
             }
         }
     });

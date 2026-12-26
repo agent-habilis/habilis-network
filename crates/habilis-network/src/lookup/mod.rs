@@ -18,7 +18,7 @@ mod probe_answer;
 
 mod lan;
 mod lan_event;
-mod mdns_handle;
+mod lan_service;
 mod nic;
 mod prefix;
 mod subnet_binds;
@@ -111,9 +111,9 @@ pub use underlay_leg::set_underlay_leg_off;
 pub(crate) use underlay_leg::underlay_cap;
 
 pub(crate) use endpoint::install_transports;
-pub(crate) use lan::{build_endpoint_keeping_mdns, lan_contacts};
+pub(crate) use lan::lan_contacts;
 pub(crate) use lan_event::LanEvent;
-pub use mdns_handle::MdnsHandle;
+pub(crate) use lan_service::LanService;
 
 #[cfg(test)]
 mod tests;

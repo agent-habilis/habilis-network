@@ -16,10 +16,6 @@
 //! `--transport udp,webrtc,relay`), never gossip, and the reader paces the writer.
 
 use std::io::ErrorKind;
-#[cfg(unix)]
-use std::mem;
-#[cfg(unix)]
-use std::ptr;
 use std::{fmt, future, io, process, thread};
 use tokio::signal;
 #[cfg(unix)]
@@ -30,6 +26,8 @@ use std::io::{IsTerminal as _, Write as _};
 
 use anyhow::{Context as _, Result, bail};
 use habilis_network_stream::{Producer, StreamHash, StreamNode};
+#[cfg(unix)]
+use habilis_network_util::process as host_process;
 use tokio::sync::mpsc;
 
 use crate::args::Args;
@@ -106,7 +104,7 @@ async fn stop_signal() -> i32 {
     let others = async {
         use tokio::signal::unix::SignalKind;
         let hangup = async {
-            if hangup_ignored() {
+            if host_process::hangup_ignored() {
                 future::pending().await
             } else {
                 unix_signal(SignalKind::hangup(), 129).await
@@ -123,22 +121,6 @@ async fn stop_signal() -> i32 {
         code = interrupt => code,
         code = others => code,
     }
-}
-
-/// Whether this process started with SIGHUP ignored, as under `nohup`. Then
-/// a closed terminal must not stop it, so no handler is installed: tokio's
-/// would replace the inherited ignore.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "libc::sigaction read; std has no way to query a signal's disposition"
-)]
-fn hangup_ignored() -> bool {
-    // SAFETY: `sigaction` is plain data, and all-zero is a valid value of it.
-    let mut old: libc::sigaction = unsafe { mem::zeroed() };
-    // SAFETY: a null new action only reads the current one into `old`.
-    let read = unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), &raw mut old) } == 0;
-    read && old.sa_sigaction == libc::SIG_IGN
 }
 
 /// Resolves with `code` at the first `kind` signal.

@@ -2,30 +2,34 @@
 use super::TestDrop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use super::TestHold;
+use super::card_addresses::{self, CardAddresses};
 use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
-    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
-    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
-    Syncing, key_of_error, watchdog,
+    BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, HolderReading,
+    IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay,
+    PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
+    Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
+use crate::transport::SendError;
+#[cfg(all(unix, feature = "host"))]
+use std::path::PathBuf;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[cfg(feature = "multihop")]
@@ -34,16 +38,20 @@ use iroh::{EndpointAddr, EndpointId};
 
 use super::own_run_gate::{OwnRunGate, own_run_gate};
 use super::proof_exchange::ProofExchange;
+use super::refusals::{Refusals, Refuser};
 use crate::chunk_fetch::{ChunkServeBudget, Fetches};
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
+use crate::gossip::NameRefusal;
 use crate::gossip::digest_round::DigestRound;
 use crate::gossip::outstanding_pulls::OutstandingPulls;
 use crate::gossip::serve_budget::ServeBudget;
+use crate::lifecycle::AliveClock;
+use crate::lifecycle::heartbeat::QUIET_TTL;
 use crate::lifecycle::suspend_ledger::SuspendLedger;
 use crate::protocol::identity::{Identity, IdentityProof, verify_proof};
 use crate::protocol::meshes::Mesh;
-use crate::protocol::messages::{Authored, Message, Verified, WireFrame};
+use crate::protocol::messages::{Authored, Message, NameHeld, Verified, WireFrame};
 use crate::protocol::{AuthorKey, DedupKey, MeshId, Nickname, ShardGroup, SymmetricKey, UnixSecs};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::bounded_queue::BoundedQueue;
@@ -66,14 +74,17 @@ use crate::protocol::crypto;
 /// How far the re-graft after a link loss moves either way: 30 % of [`REGRAFT_AFTER`].
 const REGRAFT_JITTER: JitterFraction = JitterFraction::new(0.3);
 
+use crate::lookup;
 #[cfg(test)]
 use crate::testing;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::transport::redial;
 #[cfg(feature = "multihop")]
 use crate::transport::underlay_webrtc;
+use crate::transport::webrtc::web_rtc_signal_acceptor;
 use crate::transport::{graft_backoff, probe, proven_endpoints};
 use crate::util::tuning;
+use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
 
@@ -592,6 +603,8 @@ pub struct EventLoopState {
     /// relay is lookup only it is also what the send lanes consult before
     /// carrying payload.
     pub(crate) direct: HashMap<EndpointId, DirectState>,
+    /// The number of the last direct-path probe that started, see [`Self::start_probe`].
+    last_probe: ProbeId,
     /// Mirrors `TransportPolicy::relay`, set once at loop start.
     pub(crate) relay_transport: transport::PayloadPath,
     /// Where a direct-path probe reports its verdict; the loop's receiver
@@ -610,13 +623,9 @@ pub struct EventLoopState {
     /// How many messages of directed sends the loop has handled. A test reads it to show that the
     /// channel is wired in a real node and that the select arm calls the function.
     pub(crate) sends_started_handled: u64,
-    /// The pooled connection each watched peer's watcher follows, by stable
-    /// id (`None` while its dial runs), so a replaced connection gets a fresh
-    /// watcher and a stale one's reports are dropped.
-    pub(crate) path_watchers: HashMap<EndpointId, Option<usize>>,
-    /// The last selected path kind each watcher reported, for the alive
-    /// tick's nudge of peers riding `WebRTC`.
-    pub(crate) path_kinds: HashMap<EndpointId, probe::PathKind>,
+    /// The pooled connection that the path watcher of each watched peer follows, and the selected path
+    /// that it reported last.
+    pub(crate) path_watches: probe::PathWatches,
     /// The multihop route that was last dialed for each pair on the relay, so that a route that
     /// arrives between two alive ticks is dialed once, and a route that was dialed is not dialed
     /// again by a link-state event (the alive tick dials it as the backstop).
@@ -634,7 +643,7 @@ pub struct EventLoopState {
     pub(crate) proven_endpoints: proven_endpoints::ProvenEndpoints,
     /// Our own `PeerInfo` proof, made once: it is the same for the session.
     pub(crate) peer_info_proof: Option<String>,
-    /// Per-endpoint re-link throttle: caps re-dialing + re-flooding a peer
+    /// Per-endpoint re-link throttle: caps re-dialing a peer
     /// learned via `PeerInfo` to once per window. Tracked *across*
     /// `NeighborDown` (unlike `linked_endpoints`), so a flapping/unstable peer
     /// is re-linked at most once per `RELINK_COOLDOWN` — the choke that
@@ -654,6 +663,9 @@ pub struct EventLoopState {
     /// The address our last `PeerInfo` carried. `None` until the first flood.
     /// Stamped by `broadcast_peer_info`; read by `address_flood_due`.
     pub(crate) last_flooded_addr: Option<EndpointAddr>,
+    /// How many `PeerInfo` frames this session sent. The number goes into the frame, so that a receiver knows
+    /// the last one.
+    pub(crate) peer_infos_sent: u32,
     /// Tests only: the closes of direct connections and the reconnects soon after.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) redials: redial::Redials,
@@ -673,9 +685,6 @@ pub struct EventLoopState {
     /// The lane peers that a frame is held for, and since when. Such a peer is offered a
     /// session although nothing was sent over a connection yet.
     lane_wanted: HashMap<EndpointId, Instant>,
-    /// The direct-path probes that run, by peer. Each probe holds the other end and hands it on
-    /// with its verdict, so an entry is dead once the loop has read the verdict.
-    pub(crate) direct_probes: HashMap<EndpointId, Weak<()>>,
     /// The proven peers whose gossip link went down, with the time of their quick re-graft.
     regraft_at: HashMap<EndpointId, Instant>,
     /// Tests only: the one inbound frame to drop before the app reads it, as a full queue between
@@ -711,12 +720,14 @@ pub struct EventLoopState {
     pub(crate) refused_endpoints: HashMap<AuthorKey, EndpointAddr>,
     /// The x25519 key that each known key published in its signed `PeerInfo`. A directed body for
     /// the key is sealed to it. The map holds a key that is a peer, quiet or named, so the roster
-    /// bounds it, and the key leaves with `forget_key`.
+    /// bounds it. The key leaves with `forget_key`. When the sweep takes a key off the roster, its
+    /// seal key moves to `pending_seal_keys`.
     pub(crate) seal_keys: HashMap<AuthorKey, x25519_dalek::PublicKey>,
-    /// The seal key of a `PeerInfo` whose signer is not known yet, with the time that it came, oldest
-    /// first. A `PeerInfo` can come before the `joined` frame of its key, and the next one is a
-    /// refresh period away. The key waits here for the join of its signer, `PENDING_SEAL_KEYS_CAP`
-    /// at most, and a key older than `PENDING_SEAL_KEY_TTL` is dropped when a join looks for its key.
+    /// The seal key of a signer that is not in the roster, with the time that it came here, oldest
+    /// first: a `PeerInfo` came before the `joined` frame of its key, or the sweep took the key off
+    /// the roster. The next `PeerInfo` is a refresh period away. The key waits here for the join of
+    /// its signer, `PENDING_SEAL_KEYS_CAP` at most, and a key older than `PENDING_SEAL_KEY_TTL` is
+    /// dropped when a join looks for its key.
     /// With no join, a stale key stays until the cap pushes it out: the memory is bounded by the cap.
     pending_seal_keys: VecDeque<(AuthorKey, x25519_dalek::PublicKey, Instant)>,
     /// The keys of `refused_endpoints`, oldest first, at most the cap. A key that leaves the map leaves
@@ -785,9 +796,9 @@ pub struct EventLoopState {
     /// `member_count` counts only the shown peers. A peer that came back from quiet with
     /// frames stamped before our join is held back, and shown as returned when a frame shows it.
     pub(crate) exposure: Exposure,
-    /// Last time we broadcast anything. Lets idle daemons suppress
-    /// their `Alive` keepalive when they're already chatty.
-    pub(crate) last_sent_at: Instant,
+    /// Deadline clock for `Alive` keepalives, updated solely by `MeshSender::broadcast` after an
+    /// own-signed undirected live broadcast succeeds.
+    pub(crate) alive_clock: AliveClock,
     /// Wall-clock unix seconds when this daemon started — its join
     /// instant. The node still receives & relays older messages
     /// (the backfill keeps the mesh's set uniform), but messages
@@ -800,6 +811,8 @@ pub struct EventLoopState {
     pub(crate) overlay: Overlay,
     /// The rendezvous facts this node holds, see [`RendezvousFlag`].
     pub(crate) rendezvous_flags: BTreeSet<RendezvousFlag>,
+    /// What the readings of the public rendezvous said about its beacon.
+    pub(crate) holder_reading: HolderReading,
     /// When a node that let go of the rendezvous on purpose wants it again, although it holds
     /// links enough: one period after the release, plus a share from its id. A mesh that split
     /// into islands, each with links enough, has no other reason to visit the rendezvous, which
@@ -882,11 +895,11 @@ pub struct EventLoopState {
     /// The `WebRTC` transport handle, when one is registered on this peer's
     /// endpoint. Portable — it is the browser's only direct path, and an
     /// opportunistic extra one for a native peer. `None` on the beacon.
-    pub(crate) webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
+    pub(crate) webrtc: Option<WebRtcHandle>,
     /// Who may start a JSEP round, and how many may run at once.
     ///
     /// `has_session` only flips at *attach*, so without an in-flight record a
-    /// membership event and a re-flood of the same `PeerInfo` both start a
+    /// membership event and a `PeerInfo` of the same peer both start a
     /// negotiation with the same peer, and the loser fails on duplicate attach
     /// after paying a full gathering budget.
     ///
@@ -894,9 +907,12 @@ pub struct EventLoopState {
     /// so the direct-peer ceiling is one number for this node rather than one
     /// per role. See [`crate::transport::SignalAdmission`].
     pub(crate) webrtc_admission: transport::SignalAdmission,
-    /// The address book of the member endpoint (`lookup::address_book`): where the addresses of the
-    /// peers are registered with `lookup::add_peer_addr`.
+    /// The address book of the member endpoint (`lookup::address_book`): what a dial by id reads.
+    /// [`Self::register_addresses`] writes the entry of a member.
     pub(crate) address_book: memory::MemoryLookup,
+    /// The addresses that each endpoint gave in its `PeerInfo` frames. An entry goes with the entry of
+    /// the address book.
+    pub(crate) card_addresses: HashMap<EndpointId, CardAddresses>,
     /// How far ICE may reach when this peer gathers candidates. Host-only on a
     /// loopback mesh, which promises to make no external network call —
     /// `IceConfig::default()` would query two public STUN servers.
@@ -944,6 +960,9 @@ pub struct EventLoopState {
     #[expect(dead_code, reason = "held for the lock it carries, never read")]
     // shared with the loop state's state file, which holds the same lock
     key_lock: Option<Arc<KeyLock>>,
+    /// The state path of the member key and the run counter of this start.
+    #[cfg(all(unix, feature = "host"))]
+    pub(crate) keys_state: Option<PathBuf>,
     /// When advertising (`create --advertise`), the directory's
     /// re-broadcast task reads the live peer count from here.
     /// Mirrors `peer_count` (`peers.len() + 1`), refreshed
@@ -993,7 +1012,8 @@ pub struct EventLoopState {
     /// Bounded by `QUIET_CAP`: a full book drops its oldest dead session, and refuses a new proof
     /// when every held session is live.
     pub(crate) proofs: ProofExchange,
-    /// The proof answer of this run, signed once: every asker gets this same frame.
+    pub(crate) refusals: Refusals,
+    /// The proof answer of this run that goes by unicast, signed once: each such asker gets this same frame.
     own_answer: Option<Verified>,
     /// The proof requests that this node signed, to show that a path-less ask signs none.
     #[cfg(test)]
@@ -1054,6 +1074,14 @@ fn state_file_holding_the_key_lock(
     key_lock: Option<Arc<KeyLock>>,
 ) -> Option<StateFile> {
     state_file.map(|file| file.key_lock(key_lock))
+}
+
+/// Whether `now`, our own address, says that this node is on another network than at `before`: its IP addresses are
+/// others, or it has a relay and had none. A move from one relay to another says nothing of the network. A dial and a
+/// `WebRTC` round take the relay of the peer, so one that failed does not succeed for that.
+fn is_another_network(before: &EndpointAddr, now: &EndpointAddr) -> bool {
+    let has_relay = |address: &EndpointAddr| address.relay_urls().next().is_some();
+    !before.ip_addrs().eq(now.ip_addrs()) || (!has_relay(before) && has_relay(now))
 }
 
 impl EventLoopState {
@@ -1137,13 +1165,13 @@ impl EventLoopState {
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             zero_links_since: None,
             direct: HashMap::new(),
+            last_probe: ProbeId::default(),
             relay_transport: transport::PayloadPath::DirectOnly,
             direct_proven: mpsc::unbounded_channel().0,
             path_changes: mpsc::unbounded_channel().0,
             send_started: mpsc::unbounded_channel().0,
             sends_started_handled: 0,
-            path_watchers: HashMap::new(),
-            path_kinds: HashMap::new(),
+            path_watches: probe::PathWatches::default(),
             route_dialed: HashMap::new(),
             known_endpoints: BoundedFifoSet::new(KNOWN_ENDPOINTS_CAP),
             proven_endpoints: proven_endpoints::ProvenEndpoints::new(KNOWN_ENDPOINTS_CAP),
@@ -1153,6 +1181,7 @@ impl EventLoopState {
             newcomer_floods: None,
             latches: BTreeSet::new(),
             last_flooded_addr: None,
+            peer_infos_sent: 0,
             below_target_since: None,
             links_short: 0,
             link_cap: None,
@@ -1161,7 +1190,6 @@ impl EventLoopState {
             join_ask: JoinAsk::Never,
             graft_backoff: graft_backoff::GraftBackoff::default(),
             lane_wanted: HashMap::new(),
-            direct_probes: HashMap::new(),
             regraft_at: HashMap::new(),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drop: None,
@@ -1184,11 +1212,12 @@ impl EventLoopState {
             clock_evidence: ClockEvidence::default(),
             left_keys: Goodbyes::default(),
             exposure: Exposure::default(),
-            last_sent_at: now,
+            alive_clock: AliveClock::new(init.keys.session.author_key()),
             joined_at: UnixSecs::now(),
             standing: BTreeSet::from([Standing::GossipOpen]),
             overlay: Overlay::NeverMeshed,
             rendezvous_flags: BTreeSet::from([RendezvousFlag::AnswersJsep]),
+            holder_reading: HolderReading::default(),
             rendezvous_return_due: None,
             rendezvous_comeback_until: None,
             rendezvous_dwell_until: None,
@@ -1217,6 +1246,7 @@ impl EventLoopState {
             webrtc: None,
             webrtc_admission: init.webrtc_admission,
             address_book: init.address_book,
+            card_addresses: HashMap::new(),
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
             next_holder_probe: None,
@@ -1235,6 +1265,8 @@ impl EventLoopState {
             #[cfg(feature = "host")]
             keep_fresh: KeepFresh::default(),
             key_lock: init.keys.key_lock,
+            #[cfg(all(unix, feature = "host"))]
+            keys_state: init.keys.keys_state,
             live_count: None,
             receive_memory: ReceiveMemory::default(),
             reassembly: ReassemblyStore::default(),
@@ -1268,6 +1300,7 @@ impl EventLoopState {
             fetches: Fetches::new(mpsc::unbounded_channel().0),
             teardown_pending: BoundedFifoSet::new(TEARDOWN_PENDING_MAX),
             proofs: ProofExchange::with_cap(QUIET_CAP),
+            refusals: Refusals::default(),
             own_answer: None,
             #[cfg(test)]
             proof_requests_signed: AtomicU64::new(0),
@@ -1310,6 +1343,13 @@ impl EventLoopState {
             .iter()
             .filter(|peer| self.exposure.is_surfaced(peer));
         shown.count() + 1
+    }
+
+    /// The number of peers in the roster: each live key, without this node. [`NameRefusal::peers`] is this
+    /// number, and 1 more when the other node of our nickname refuses too.
+    #[must_use]
+    pub fn roster_peers(&self) -> usize {
+        self.peers.len()
     }
 
     /// Write `member_count` to the state file, if configured, carrying the current
@@ -1432,9 +1472,7 @@ impl EventLoopState {
         if webrtc_active || self.webrtc_admission.negotiating(eid) {
             return false;
         }
-        let untried_webrtc = self.webrtc.is_some()
-            && !self.webrtc_admission.has_failed_round(&eid)
-            && !self.webrtc_admission.on_refusal_cooldown(&eid);
+        let untried_webrtc = self.webrtc.is_some() && !self.webrtc_admission.has_failed_round(&eid);
         if untried_webrtc {
             return false;
         }
@@ -1462,9 +1500,9 @@ impl EventLoopState {
         if linked { Reach::Direct } else { Reach::Gossip }
     }
 
-    /// `true` if we re-dialed + re-flooded `peer` within the last
+    /// `true` if we re-dialed `peer` within the last
     /// `RELINK_COOLDOWN` of `now`, so the caller should skip re-linking
-    /// it again. Breaks the flap → re-dial → re-flood loop that otherwise
+    /// it again. Breaks the flap → re-dial loop that otherwise
     /// turns one unstable peer into a mesh-wide CPU storm.
     pub(crate) fn relink_on_cooldown(&self, peer: EndpointId, now: Instant) -> bool {
         self.relink.on_cooldown(&peer, now)
@@ -1638,7 +1676,7 @@ impl EventLoopState {
                 *verdict = DirectState::RelayOnly;
                 "demoted"
             }
-            Some(DirectState::Pending) => "ignored: pending",
+            Some(DirectState::Pending(_)) => "ignored: pending",
             Some(DirectState::RelayOnly) => "ignored: relay-only",
             None => "ignored: unknown",
         };
@@ -1728,6 +1766,27 @@ impl EventLoopState {
             .is_some_and(|flooded| flooded != current)
     }
 
+    /// The endpoint published `current` as its own address. Whether it is due a flood, see [`Self::address_flood_due`].
+    /// Another network also ends the wait after each failed round, see [`is_another_network`].
+    pub(crate) fn note_own_address(&self, current: &EndpointAddr) -> bool {
+        let flooded = self.last_flooded_addr.as_ref();
+        if flooded.is_some_and(|flooded| is_another_network(flooded, current)) {
+            self.note_network_changed();
+        }
+        self.address_flood_due(current)
+    }
+
+    /// The network of this node changed: no wait after a failed round holds, of a lane or of the underlay.
+    /// No failed dial of before holds either, and no dial that runs now speaks for the peers of later.
+    fn note_network_changed(&self) {
+        self.unicast_pool.note_network_changed();
+        self.webrtc_admission.note_network_changed();
+        #[cfg(feature = "multihop")]
+        if let Some(underlay) = self.underlay_webrtc.as_ref() {
+            underlay.admission.note_network_changed();
+        }
+    }
+
     /// Whether our `PeerInfo` is due for a refresh at `now`. It is due for a meshed node that has
     /// flooded before, when the refresh period has passed since the last flood, whatever caused
     /// that flood. The period is [`tuning::peerinfo_refresh_period`] for the live members,
@@ -1798,8 +1857,7 @@ impl EventLoopState {
     /// the rest.
     pub(crate) fn release_unbound_endpoint(&mut self, endpoint: EndpointId) {
         if self.linked_endpoints.contains(&endpoint) {
-            self.path_kinds.remove(&endpoint);
-            self.path_watchers.remove(&endpoint);
+            self.path_watches.end(endpoint);
             self.insert_orphan(endpoint);
         } else {
             self.forget_endpoint_state(endpoint);
@@ -1878,10 +1936,100 @@ impl EventLoopState {
     /// the dead endpoint, and `heal::rebridge_known` will not re-dial it.
     pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
         self.known_endpoints.remove(&endpoint);
+        self.clear_reconnect_state(endpoint);
+    }
+
+    /// Whatever makes this node dial `endpoint`, offer it a session or graft it: its address in the pool and in the
+    /// book, its direct state, and each step that is planned for it.
+    fn clear_reconnect_state(&mut self, endpoint: EndpointId) {
         self.direct.remove(&endpoint);
         self.regraft_at.remove(&endpoint);
+        self.route_dialed.remove(&endpoint);
+        self.clear_lane_wanted(endpoint);
+        self.card_addresses.remove(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);
+    }
+
+    /// Keep the address that `signer` gave for its endpoint in the `PeerInfo` with this `number`, whose
+    /// proof the caller checked. The relay list knows the rungs of the rendezvous, so nothing is kept for it.
+    pub(crate) fn note_card_address(
+        &mut self,
+        signer: AuthorKey,
+        number: u32,
+        address: EndpointAddr,
+    ) {
+        let endpoint = address.id;
+        if self.rendezvous_id == Some(endpoint) {
+            return;
+        }
+        let holder = self.proven_endpoints.holder_of(endpoint);
+        let cards = self.card_addresses.entry(endpoint).or_default();
+        cards.note(signer, number, address, holder);
+    }
+
+    /// The session `key` ended, so a dial does not try its address any more if another session of the endpoint gave
+    /// one.
+    pub(crate) fn forget_card_addresses_of(&mut self, key: AuthorKey) {
+        let cards = self.card_addresses.iter_mut();
+        let changed = cards.filter_map(|(id, cards)| cards.end_session(key).then_some(*id));
+        let changed: Vec<EndpointId> = changed.collect();
+        for endpoint in changed {
+            self.register_addresses(endpoint);
+        }
+    }
+
+    /// Whether `signer` sent the `PeerInfo` with this `number` before the one whose address is kept for
+    /// `endpoint`.
+    pub(crate) fn peer_info_is_late(
+        &self,
+        signer: AuthorKey,
+        endpoint: EndpointId,
+        number: u32,
+    ) -> bool {
+        let cards = self.card_addresses.get(&endpoint);
+        cards.is_some_and(|cards| cards.is_late(signer, number))
+    }
+
+    /// The address of `endpoint` that its sources give now. The addresses that the endpoint gave go
+    /// first, then its record on the LAN. A dial hint of the app names an endpoint with no proof, so it
+    /// counts only for an endpoint that gave no address.
+    fn address_of_sources(&self, endpoint: EndpointId) -> EndpointAddr {
+        let hint = match self.card_addresses.get(&endpoint) {
+            Some(_) => None,
+            None => self.member_address_of(endpoint),
+        };
+        let given = self.card_addresses.get(&endpoint);
+        let holder = self.proven_endpoints.holder_of(endpoint);
+        let given = given.into_iter().flat_map(|cards| cards.in_order(holder));
+        let on_lan = self.lan_grafts.record_of(&endpoint);
+        card_addresses::joined(endpoint, given.chain(&hint).chain(on_lan))
+    }
+
+    /// Whether the pool holds the address of `endpoint` that its sources give now. The pool can drop its
+    /// address while the sources stay, so a frame that names nothing new can still have work to do.
+    pub(crate) fn address_is_registered(&self, endpoint: EndpointId) -> bool {
+        self.unicast_pool
+            .remembers_address(&self.address_of_sources(endpoint))
+    }
+
+    /// Write the address of `endpoint` into the address book and the pool, in place of what they hold,
+    /// and give it back. The entry of the rendezvous belongs to the relay list, which knows its rungs, so it
+    /// stays.
+    pub(crate) fn register_addresses(&mut self, endpoint: EndpointId) -> EndpointAddr {
+        let address = self.address_of_sources(endpoint);
+        if self.rendezvous_id == Some(endpoint) {
+            return address;
+        }
+        self.unicast_pool.note_addr(&address);
+        lookup::replace_peer_addr(&self.address_book, address.clone());
+        // The task of an offer adds the address of its session to the book after the attach, so a session
+        // that is attached now is added again here: the write above can have taken its address out.
+        let attached = |handle: &WebRtcHandle| handle.has_session(&endpoint);
+        if self.webrtc.as_ref().is_some_and(attached) {
+            web_rtc_signal_acceptor::register_session_addr(&self.address_book, endpoint);
+        }
+        address
     }
 
     /// Drop sync state for an endpoint whose confirmed departure finished on `NeighborDown`,
@@ -1890,17 +2038,16 @@ impl EventLoopState {
         self.drop_endpoint_state(endpoint);
     }
 
-    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, direct path, path
-    /// watch and kind, and its address in the pool. It queues no teardown of the pool.
+    /// The state of `endpoint` that sync code can drop: what makes this node reconnect, its backoff, proof, rival
+    /// flag, path watch and kind, and what its `WebRTC` rounds said. It queues no teardown of the pool. The relink
+    /// cooldown stays: it limits how often an endpoint that comes and goes is dialed, so a release must not end it.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
-        self.address_book.remove_endpoint_info(endpoint);
+        self.clear_reconnect_state(endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
-        self.direct.remove(&endpoint);
-        self.path_watchers.remove(&endpoint);
-        self.path_kinds.remove(&endpoint);
-        self.unicast_pool.forget_addr(endpoint);
+        self.path_watches.end(endpoint);
+        self.webrtc_admission.forget_refusal(endpoint);
         self.departed_endpoints.remove(&endpoint);
     }
 
@@ -1925,6 +2072,7 @@ impl EventLoopState {
         self.clock_evidence.live_run.remove(&key);
         self.clock_evidence.lapsed_quiet.remove(&key);
         self.proven_endpoints.forget_trust(&key);
+        self.forget_card_addresses_of(key);
         self.seal_keys.remove(&key);
         self.pending_seal_keys
             .retain(|(waiting, _, _)| *waiting != key);
@@ -2509,6 +2657,7 @@ impl EventLoopState {
     /// holder's.
     pub(crate) fn forget_rendezvous_verdict(&mut self) {
         self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.holder_reading.note_free();
         self.probe_backoff.reset();
         if let Some(rendezvous) = self.rendezvous_id {
             self.webrtc_admission.forget_refusal(rendezvous);
@@ -2524,31 +2673,39 @@ impl EventLoopState {
         }
     }
 
+    /// [`Self::cancel_rendezvous_round`] for a beacon that is no other one than before: a round that reached the
+    /// rendezvous reached that beacon, and stays.
+    pub(crate) fn cancel_unreached_rendezvous_round(&self) {
+        if let Some(rendezvous) = self.rendezvous_id {
+            self.webrtc_admission.cancel_unreached_round(rendezvous);
+        }
+    }
+
+    /// A direct-path probe of `peer` starts: the one place that writes a `Pending` mark. The mark ends with the result
+    /// of this probe, with a link, with an outage, or with the endpoint.
+    pub(crate) fn start_probe(&mut self, peer: EndpointId) -> ProbeId {
+        self.last_probe = self.last_probe.next();
+        self.direct
+            .insert(peer, DirectState::Pending(self.last_probe));
+        self.last_probe
+    }
+
+    /// Whether a direct-path probe of `peer` runs, or its result waits to be read: the mark of that probe says it.
+    pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
+        matches!(self.direct.get(&peer), Some(DirectState::Pending(_)))
+    }
+
+    /// Whether something is out that can prove a path to `peer`: a probe (its mark) or a session round (the
+    /// admission table). A session round writes no mark, so a reader of the mark alone misses it.
+    pub(crate) fn seeks_path(&self, peer: EndpointId) -> bool {
+        self.probe_in_flight(peer) || self.webrtc_admission.negotiating(peer)
+    }
+
     /// Forget the ask of the later relays, and every `Join` that waits for it. It goes where the
     /// member lets go of its beacon: an answer that comes after is dropped, and a proven path
     /// sends no `Join`.
     pub(crate) fn end_later_rung_asks(&mut self) {
         self.later_rungs = beacon::LaterRungs::default();
-    }
-
-    /// Whether a direct-path probe of `peer` runs, or its verdict waits to be read.
-    pub(crate) fn probe_in_flight(&self, peer: EndpointId) -> bool {
-        self.direct_probes
-            .get(&peer)
-            .is_some_and(|probe| probe.strong_count() > 0)
-    }
-
-    /// A probe reported no direct path to `peer`. A peer that proved itself
-    /// another way while the probe ran (its inbound graft landed), or that
-    /// left meanwhile, keeps what it has.
-    pub(crate) fn demote_unproven(&mut self, peer: EndpointId) -> bool {
-        match self.direct.get_mut(&peer) {
-            Some(verdict @ DirectState::Pending) => {
-                *verdict = DirectState::RelayOnly;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Record `message` as seen and report whether it was *already* seen.
@@ -2612,7 +2769,7 @@ impl EventLoopState {
             match state {
                 DirectState::Direct => counts.direct += 1,
                 DirectState::RelayOnly => counts.relay_only += 1,
-                DirectState::Pending => counts.pending += 1,
+                DirectState::Pending(_) => counts.pending += 1,
             }
         }
         counts
@@ -2641,6 +2798,25 @@ impl EventLoopState {
     /// ([`Self::overlay_reachable`]).
     pub(crate) fn note_degraded(&mut self) {
         self.overlay = self.overlay.faulted();
+    }
+
+    /// An outage was found: the process was frozen (the resume edge), or no traffic came in for long (the starvation
+    /// recovery). What the node measured of its peers before it is void. The overlay is suspect. No proof of a direct
+    /// path holds: a send must not trust it, and the re-bridge that follows proves the path again. No `Pending` mark
+    /// holds: its probe dialed the network of before, and the member is probed again at once. No relink cooldown holds,
+    /// so that the re-bridge can ask each linked member: a later pass asks no linked member. No refusal of a graft
+    /// holds: it is read from the silence of a peer, and in an outage each peer is silent. No wait after a failed round
+    /// holds: the round took the paths of before.
+    ///
+    /// A `RelayOnly` verdict proves no path, so it stays, and `webrtc::retry::held_back` reads it. The heal tick of a
+    /// node with no link is no outage edge: it re-bridges too, and it needs the proofs that are fresh.
+    pub(crate) fn note_outage(&mut self) {
+        self.note_degraded();
+        self.relink.clear();
+        self.graft_backoff.clear();
+        self.note_network_changed();
+        self.direct
+            .retain(|_, verdict| *verdict == DirectState::RelayOnly);
     }
 
     /// Record an admitted inbound gossip message: refresh the starvation
@@ -2800,7 +2976,7 @@ impl EventLoopState {
     /// [`crate::transport::probe::pair_kind`]).
     pub(crate) fn pair_path_kind(&self, peer: EndpointId) -> Option<probe::PathKind> {
         probe::pair_kind(
-            self.path_kinds.get(&peer).copied(),
+            self.path_watches.kind(peer),
             self.webrtc_admission.selected_kind(peer),
         )
     }
@@ -2928,10 +3104,27 @@ impl EventLoopState {
             self.seal_keys.insert(key, seal);
             return;
         }
+        self.hold_seal_key(key, seal, now);
+    }
+
+    /// Put `seal` in the queue of the keys that wait for the join of their signer. The oldest one
+    /// leaves when the queue is full.
+    fn hold_seal_key(&mut self, key: AuthorKey, seal: x25519_dalek::PublicKey, now: Instant) {
         while self.pending_seal_keys.len() >= PENDING_SEAL_KEYS_CAP {
             self.pending_seal_keys.pop_front();
         }
         self.pending_seal_keys.push_back((key, seal, now));
+    }
+
+    /// The seal key of each key in `left`, which left the roster with no goodbye, waits from `now`
+    /// for the return of its signer. A signer can come back with a frame that carries no seal key,
+    /// and its next `PeerInfo` is a refresh period away.
+    pub(crate) fn hold_seal_keys_of(&mut self, left: &[AuthorKey], now: Instant) {
+        for key in left {
+            if let Some(seal) = self.seal_keys.remove(key) {
+                self.hold_seal_key(*key, seal, now);
+            }
+        }
     }
 
     /// Keep the seal key that waited for `key` to join, if it is still fresh at `now`. The admission
@@ -3006,6 +3199,10 @@ impl EventLoopState {
         endpoint: EndpointAddr,
     ) {
         let bound_id = endpoint.id;
+        let held = self.peer_endpoints.get(&nickname);
+        if held.is_some_and(|held| held.id == bound_id && *held != endpoint) {
+            self.webrtc_admission.note_peer_moved(bound_id);
+        }
         match owner {
             Some(key) => self.hint_owner.insert(nickname.clone(), key),
             None => self.hint_owner.remove(&nickname),
@@ -3229,19 +3426,102 @@ impl EventLoopState {
         mesh: &MeshId,
     ) -> Option<Verified> {
         self.asks_for_proof(alive, own)
-            .then(|| self.proof_request_to(&alive.key(), own, mesh))
+            .then(|| self.proof_request_to(&alive.key(), &alive.author, own, mesh))
     }
 
-    /// The signed request for the proof of `session`.
+    /// The signed request for the proof of `session`, which claims `nickname`. When a member holds that
+    /// nickname, the request names it, and so tells the session that this node refuses it.
     pub(crate) fn proof_request_to(
         &self,
         session: &AuthorKey,
+        nickname: &Nickname,
         own: &Nickname,
         mesh: &MeshId,
     ) -> Verified {
         #[cfg(test)]
         self.proof_requests_signed.fetch_add(1, Ordering::Relaxed);
-        Message::new_proof_request(mesh, own, *session).sign(&self.identity)
+        let claims: bool = self.claims_bound_nickname(session, nickname, own);
+        let holder: Option<iroh::PublicKey> =
+            claims.then(|| self.holder_of(nickname, own)).flatten();
+        let held: Option<NameHeld> =
+            holder.map(|by| NameHeld::new(by, self.silence_of(by, Instant::now())));
+        match held {
+            Some(held) => Message::new_held_name_request(mesh, own, *session, &held),
+            None => Message::new_proof_request(mesh, own, *session),
+        }
+        .sign(&self.identity)
+    }
+
+    /// The member that holds `nickname`: our own member for our own nickname.
+    fn holder_of(&self, nickname: &Nickname, own: &Nickname) -> Option<iroh::PublicKey> {
+        if nickname == own {
+            return self.member_identity.as_ref().map(|member| member.public());
+        }
+        self.proofs
+            .bound_to(nickname, |session| self.session_is_held(session))
+    }
+
+    /// How long `member` has been silent, in seconds: `None` when a session of it is in the roster, or
+    /// when this node holds none that is quiet.
+    fn silence_of(&self, member: iroh::PublicKey, now: Instant) -> Option<JsUint> {
+        let sessions = self.proofs.sessions_of(member);
+        if sessions.iter().any(|session| self.peers.contains(session)) {
+            return None;
+        }
+        let silences = sessions
+            .iter()
+            .filter_map(|session| self.quiet_since.silence(session, now));
+        let least = silences.min()?;
+        Some(JsUint::saturating(least.as_secs()))
+    }
+
+    /// Note a request of a peer that says that another member holds our nickname. Gives the refusal when
+    /// it is news ([`Refusals::news`]). A request of a session that is neither in the roster nor a claimant of our
+    /// nickname says nothing, and neither does a request that comes after the goodbye of its session.
+    pub(crate) fn note_name_held(
+        &mut self,
+        request: &Verified,
+        held: NameHeld,
+        own: &Nickname,
+        now: Instant,
+    ) -> Option<NameRefusal> {
+        let key = request.key();
+        let from = if self.peers.contains(&key) {
+            Refuser::Peer(key)
+        } else if request.author == *own && !self.key_said_goodbye(key) {
+            Refuser::Twin
+        } else {
+            return None;
+        };
+        let held_before = self.name_refusal_at(own, now).is_some();
+        let silent_secs: Option<u64> = held
+            .silent_secs
+            .map(|silent| silent.get().min(QUIET_TTL.as_secs()));
+        self.refusals.note(from, silent_secs, now);
+        let after = self.name_refusal_at(own, now)?;
+        self.refusals
+            .news(held_before, after.by_a_peer)
+            .then_some(after)
+    }
+
+    /// The peers that refuse our nickname `own` now: `None` when none does.
+    #[must_use]
+    pub fn name_refusal(&self, own: &Nickname) -> Option<NameRefusal> {
+        self.name_refusal_at(own, Instant::now())
+    }
+
+    fn name_refusal_at(&self, own: &Nickname, now: Instant) -> Option<NameRefusal> {
+        let tally = self
+            .refusals
+            .tally(now, |session| self.peers.contains(session))?;
+        let twin = usize::from(tally.twin_refuses);
+        Some(NameRefusal {
+            nickname: own.clone(),
+            refused_by: tally.peers_that_refuse + twin,
+            peers: self.roster_peers() + twin,
+            by_a_peer: tally.peers_that_refuse > 0,
+            silent_secs: tally.silent_secs,
+        })
     }
 
     /// Whether a frame of a session that this node holds no proof for asks for one now: the session is in
@@ -3260,15 +3540,25 @@ impl EventLoopState {
         own: &Nickname,
     ) -> bool {
         // A session of a bound nickname with no proof is no peer yet, and it is asked as well: the
-        // proof is the way in. So is a session that claims OUR nickname (`own`): its proof is the only way to tell
-        // this node that another member holds the nickname, and the start `joined` of the claimant, which a node that
-        // was not yet its neighbor misses, is sent once.
+        // proof is the way in. So is a session that claims OUR nickname (`own`): only its proof shows that it is another
+        // member, which this node then refuses and tells. The start `joined` of the claimant, which a node that was not
+        // yet its neighbor misses, is sent once.
         let asked_for = self.peers.contains(key)
             || nickname == own
             || self
                 .proofs
                 .is_bound(nickname, |session| self.session_is_held(session));
-        asked_for && self.proofs.wants_proof(key, Instant::now())
+        if !asked_for {
+            return false;
+        }
+        // A session with the proof of another member is asked again while it claims a held name: the
+        // request is how it learns that this node refuses it.
+        let now = Instant::now();
+        let names_another = |holder| self.proofs.proves_another(key, holder);
+        let refused_by_proof: bool = self.claims_bound_nickname(key, nickname, own)
+            && self.holder_of(nickname, own).is_some_and(names_another)
+            && self.proofs.may_retry(key, now);
+        refused_by_proof || self.proofs.wants_proof(key, now)
     }
 
     /// The sessions whose ask waits for a warm path and may be tried now, with their nicknames. With an
@@ -3371,8 +3661,8 @@ impl EventLoopState {
     }
 
     /// Hold the proof in the body of a `joined` frame, if it verifies for the author of the frame.
-    /// A frame with an empty or bad body holds none. True means: this is the first proof that shows
-    /// our own nickname bound to another member, which is the join error of this node.
+    /// A frame with an empty or bad body holds none. A proof of another member under our own
+    /// nickname is not held: the nickname of this node is bound to its member.
     ///
     /// `claimant_enters` says that the sender of the frame is in the roster, or is about to be put there by this
     /// frame. Then the proof is ACTIVE: it binds the nickname, replaces the older sessions of its member, and ends
@@ -3386,15 +3676,14 @@ impl EventLoopState {
         mesh: &MeshId,
         own: &Nickname,
         claimant_enters: bool,
-    ) -> bool {
+    ) {
         let Some(proof) = message.joined_proof() else {
-            return false;
+            return;
         };
         let key = message.key();
         let ours = self.member_identity.as_ref().map(|member| member.public());
         if message.author == *own && ours.is_some_and(|ours| proof.identity != ours) {
-            let proved = verify_proof(&proof, &key, message.author.as_ref(), mesh.as_ref());
-            return proved && self.proofs.tell_once(&key);
+            return;
         }
         // Read before the proof is held: holding it drops the older sessions of the same member from the
         // book (a newer run replaces them, and they end with a `left` line), and they must not read as
@@ -3417,7 +3706,7 @@ impl EventLoopState {
         {
             // Another member holds the name, so this proof, which is signed by its member, is refused for
             // now. The frame is not kept as seen: when the holder leaves and the same frame comes again
-            // (the answer of a member is one frame for its whole run), it must be read again and not
+            // (the unicast answer of a member is one frame for its whole run), it must be read again and not
             // dropped as a duplicate. A proof that is not signed by its member keeps its key, so its
             // copies are dropped as duplicates and cost a lookup. One key leaves a bounded set.
             self.seen.remove(&message.dedup_key());
@@ -3428,7 +3717,6 @@ impl EventLoopState {
             // does not keep the name.
             self.proofs.evict(intruders);
         }
-        false
     }
 
     /// The sessions under `nickname` in the roster (live or quiet) that do not belong to `member`, apart from
@@ -3497,6 +3785,34 @@ impl EventLoopState {
             return Some(run);
         }
         None
+    }
+
+    /// Make this state a later run of the member of `older`.
+    #[cfg(test)]
+    pub(crate) fn follows(&mut self, older: &EventLoopState) {
+        self.member_identity.clone_from(&older.member_identity);
+        self.run = older.run.saturating_add(1);
+    }
+
+    /// The run number of a newer run of our member that is active elsewhere, when one was shown: this run is
+    /// then superseded, and it must send nothing more.
+    #[must_use]
+    pub fn superseded_by(&self) -> Option<u64> {
+        (self.newest_own_run_seen > self.run).then_some(self.newest_own_run_seen)
+    }
+
+    /// The refusal of a send after a newer run of our member replaced this run. The run left the network, so a frame
+    /// that it buffers, or gives to a closed topic, reaches nobody. Each send entry of the engine answers with it,
+    /// and an application asks it before a command that acts as the member. The goodbye of the run does not pass
+    /// here.
+    ///
+    /// # Errors
+    /// [`SendError::Superseded`] on a superseded run.
+    pub fn refuse_if_superseded(&self) -> Result<(), SendError> {
+        match self.superseded_by() {
+            Some(newer_run) => Err(SendError::Superseded { newer_run }),
+            None => Ok(()),
+        }
     }
 
     /// Whether the run of the session `key`, which speaks as our own nickname, passes the gate. The pending proof counts: the

@@ -1,7 +1,7 @@
 //! Gossip **inbound plane**: the gossip-event pump (`Received` /
 //! `NeighborUp` / `NeighborDown` / `Lagged` / stream end), neighbor
 //! up/down bookkeeping, the per-message router (parse → self-echo drop →
-//! rate-check → lifecycle observe → dispatch by kind), and
+//! lifecycle observe → dispatch by kind), and
 //! `PeerInfo` linking. Outbound/send lives in `super::broadcast`; this
 //! layer never touches the peer roster directly — it calls into
 //! `lifecycle::observe` and dispatches by kind.
@@ -13,7 +13,7 @@ use bytes::Bytes;
 use iroh_gossip::api::{ApiError, Event};
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag};
+use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag, card_addresses};
 use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::dial_plan::{DialFacts, DialPlan, LinkRoom};
 use crate::gossip::event::NodeEvent;
@@ -28,7 +28,7 @@ use crate::protocol::{
 };
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
-use crate::{chunk_fetch, lifecycle, lookup};
+use crate::{chunk_fetch, lifecycle};
 use habilis_network_doc::SliceIngest;
 use habilis_network_util::js_number::JsUint;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
@@ -36,7 +36,9 @@ use habilis_network_util::js_number::JsUint;
 use n0_future::time::Instant as TokioInstant;
 
 use super::app::{AppClass, InboundApp, NodeApp};
-use super::merge_ctx::{announce_arrival, broadcast_peer_info, peer_info_seal_key};
+use super::merge_ctx::{
+    announce_arrival, broadcast_peer_info, peer_info_number, peer_info_seal_key,
+};
 use super::{backfill, digest_round};
 use crate::net;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
@@ -107,7 +109,6 @@ pub(crate) async fn handle_gossip_event(
             if state.standing.contains(&Standing::Announced) {
                 if state.neighbor_up_refloods_peerinfo(now) {
                     broadcast_peer_info(state, context).await;
-                    state.last_sent_at = now;
                 } else {
                     state.defer_peerinfo();
                     tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "held back the PeerInfo re-flood (window)");
@@ -115,7 +116,6 @@ pub(crate) async fn handle_gossip_event(
             } else {
                 announce_arrival(state, context).await;
                 state.standing.insert(Standing::Announced);
-                state.last_sent_at = now;
                 tracing::info!(target: "habilis_network::gossip", "announced arrival on first gossip link");
             }
             // The co-hosted rendezvous is overlay plumbing, not a
@@ -1081,10 +1081,13 @@ async fn roster_gate(
         }
     );
     // Read before the proof is held: whether this frame leaves its sender in the roster. A proof that binds a
-    // nickname ends the sessions of other members under it only for a sender that is there.
-    let claimant_enters = joined && membership_update::leaves_sender_in_roster(verified, state);
-    if joined && state.note_joined_proof(verified, context.mesh, context.author, claimant_enters) {
-        report_nickname_held(context);
+    // nickname ends the sessions of other members under it only for a sender that is there, and that is
+    // heard live: else the proof stays pending.
+    let claimant_enters = joined
+        && membership_update::leaves_sender_in_roster(verified, state)
+        && membership_update::heard_live(verified, state);
+    if joined {
+        state.note_joined_proof(verified, context.mesh, context.author, claimant_enters);
     }
     end_displaced_sessions(verified, state, app, context).await;
     let admitted = state.admits_session(verified, context.author);
@@ -1095,16 +1098,17 @@ async fn roster_gate(
         // of our member too: the report reads the active proof.
         if state.proofs.has_pending(&verified.key())
             && membership_update::leaves_sender_in_roster(verified, state)
+            && membership_update::heard_live(verified, state)
         {
             state.activate_pending_proof(verified, context.mesh);
             end_displaced_sessions(verified, state, app, context).await;
         }
         if let Some(run) = state.newer_run_of_our_member(verified, context.author) {
-            let line = format!(
-                "Another, newer run of this member is active (run {run}): this node is superseded: stop it"
-            );
             tracing::warn!(target: "habilis_network::lifecycle", run, "a newer run of our member is active");
-            context.sink.emit(NodeEvent::Error(line));
+            context.sink.emit(NodeEvent::Superseded {
+                nickname: context.author.clone(),
+                run,
+            });
         }
         let observed = lifecycle::observe(verified, state, context);
         if observed.update.enters_roster() {
@@ -1113,19 +1117,21 @@ async fn roster_gate(
         // The check before `observe` is pure. A quiet peer whose clock stepped back returns when `observe` completes
         // its run of rising frames, and that check read the last frame of the run as stale: the peer is in the
         // roster now with its proof still pending, so it is activated here (one frame late).
-        if state.proofs.has_pending(&verified.key()) && state.peers.contains(&verified.key()) {
+        if state.proofs.has_pending(&verified.key())
+            && state.peers.contains(&verified.key())
+            && membership_update::heard_live(verified, state)
+        {
             state.activate_pending_proof(verified, context.mesh);
             end_displaced_sessions(verified, state, app, context).await;
         }
         return Some(observed);
     }
     // A goodbye is signed by the key that leaves, whatever nickname the frame names: the gate refuses the
-    // nickname, not the departure of a key of the roster, so the session of that key ends.
+    // nickname, not the departure, so the session of that key ends.
     let key = verified.key();
     let step = Refused::of(RefusedFacts {
         class: KindClass::of(&verified.kind),
-        key_known: state.peers.contains(&key) || state.quiet.contains(&key),
-        claims_our_nickname: verified.author == *context.author,
+        claims_held_nickname: state.claims_bound_nickname(&key, &verified.author, context.author),
     });
     match step {
         Refused::EndSession => {
@@ -1138,9 +1144,9 @@ async fn roster_gate(
             ask_proof,
         } => {
             if retain_address {
-                retain_refused_peer_info_address(verified, state);
+                retain_refused_peer_info_address(verified, state, context.mesh);
             }
-            // A claimant of OUR nickname that is chatty sends no `Alive` (`tick_alive` stays silent after any broadcast), so
+            // A claimant of OUR nickname that is chatty sends no `Alive` (its own live broadcasts hold the timer back), so
             // its other frames are asked for the proof too, after the address is retained: the same ask path, retry clock
             // and budgets as for its `Alive` frame.
             if ask_proof {
@@ -1155,16 +1161,6 @@ async fn roster_gate(
             None
         }
     }
-}
-
-/// Tell the operator that another member holds our nickname: the line that the app maps to its `nickname_held` event.
-fn report_nickname_held(context: &HandlerCtx<'_>) {
-    let line = format!(
-        "The nickname {} is held by another member with another key. The two nodes do not accept the frames of each other",
-        context.author
-    );
-    tracing::warn!(target: "habilis_network::lifecycle", nickname = %context.author, "our nickname is held by another member");
-    context.sink.emit(NodeEvent::Error(line));
 }
 
 /// End the sessions that a proof displaced: the sessions of other members under a nickname that the proof bound
@@ -1296,8 +1292,10 @@ async fn auto_pong(message: &Verified, state: &EventLoopState, context: &Handler
 /// this session, sent to the asker alone. The answer goes to the endpoint the asker is known by, or
 /// back on the connection of the request when that is an unlinked arrival (a dial back, to that
 /// authenticated arrival only). The path is checked before the answer takes a slot of the per-minute
-/// cap, so an answer that cannot go out costs no slot. No path means no answer, and the asker asks
-/// again by the retry rule of the proof exchange. A send that fails after the slot was taken keeps
+/// cap, so an answer that cannot go out costs no slot. An asker of our own nickname whose request came
+/// from the mesh gets the answer on the mesh when no unicast goes to it: a mesh does not link each 2 members.
+/// Each other asker with no path gets no answer, and it asks again by the retry rule of the proof
+/// exchange. A send that fails after the slot was taken keeps
 /// the slot and the 60 s window of the asker, so the first retry that can work is the one at 90 s:
 /// the one at 30 s is refused.
 async fn answer_proof_request(
@@ -1306,10 +1304,25 @@ async fn answer_proof_request(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    let Some(eid) = return_path(state, &message.key()) else {
+    // A request that names another member as the holder of our nickname says that its sender refuses
+    // us: there is nothing to prove. A request that names our own member is an ask like any other.
+    let our_member = state.member_identity.as_ref().map(|member| member.public());
+    if let Some(held) = message.name_held()
+        && *to == state.identity.author_key()
+        && our_member != Some(held.by)
+    {
+        if let Some(refusal) = state.note_name_held(message, held, context.author, Instant::now()) {
+            tracing::warn!(target: "habilis_network::lifecycle", nickname = %context.author, "{refusal}");
+            context.sink.emit(NodeEvent::NicknameHeld(refusal));
+        }
+        return;
+    }
+    let path = return_path(state, &message.key());
+    let by_mesh = message.author == *context.author && state.unicast_arrival.is_none();
+    if path.is_none() && !by_mesh {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: no path");
         return;
-    };
+    }
     let Some(answer) = state.proof_answer(
         to,
         &message.key(),
@@ -1319,23 +1332,38 @@ async fn answer_proof_request(
     ) else {
         return;
     };
-    messages::log_out(&answer);
     // The connection that the request came on is authenticated by the transport: when the answer goes to that
     // endpoint, a dial back in the background is allowed, as for the ask (an asker that only dialed us has no
     // gossip link and no connection of ours). One answer for each asker and window, and the cap, stay.
-    let came_on_it = state.unicast_arrival == Some(eid);
-    let sent = match answer.serialize() {
-        Ok(bytes) if came_on_it => transport::send_dialing_back(eid, bytes, state).await,
-        Ok(bytes) => transport::send_best_effort(eid, bytes, state).await,
-        Err(_) => false,
+    let came_on_it = path.is_some_and(|eid| state.unicast_arrival == Some(eid));
+    let mut sent = match (answer.serialize(), path) {
+        (Ok(bytes), Some(eid)) => {
+            messages::log_out(&answer);
+            if came_on_it {
+                transport::send_dialing_back(eid, bytes, state).await
+            } else {
+                transport::send_best_effort(eid, bytes, state).await
+            }
+        }
+        _ => false,
     };
+    // The mesh carries a frame once, so the answer that this run holds goes nowhere there a second time.
+    if !sent && by_mesh {
+        let fresh = state.own_joined(context.mesh, context.author);
+        if let Ok(bytes) = fresh.serialize() {
+            messages::log_out(&fresh);
+            sent = context.sender.broadcast(bytes).await.is_ok();
+        }
+    }
     if !sent {
         tracing::debug!(target: "habilis_network::gossip", asker = %message.author, "proof answer skipped: the send failed");
     }
     // The proof exchange opens the path to the asker, so the own slices go out now, not on the tick.
     let asker = message.key();
     backfill::owe(state, asker, Instant::now());
-    if backfill::send_to(state, eid, came_on_it).await {
+    if let Some(eid) = path
+        && backfill::send_to(state, eid, came_on_it).await
+    {
         state.owed_backfill.remove(&asker);
     }
 }
@@ -1789,7 +1817,6 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
         if state.newcomer_may_flood(now) {
             tracing::debug!(target: "habilis_network::gossip", author = %message.author, "flooded our address on a new peer's first frame");
             broadcast_peer_info(state, context).await;
-            state.last_sent_at = Instant::now();
         } else {
             state.defer_peerinfo();
         }
@@ -1821,22 +1848,24 @@ fn peer_info_graft_below(max_connections: usize, members: usize) -> usize {
 /// adds no roster entry (the gate treats it as stale), but the session is asked for its proof over a
 /// warm path, and with no address for it that request is skipped: the address is retained for the key,
 /// as for a second live key of a nickname, and it is no hint.
-fn retain_refused_peer_info_address(message: &Verified, state: &mut EventLoopState) {
+fn retain_refused_peer_info_address(message: &Verified, state: &mut EventLoopState, mesh: &MeshId) {
     let decoded: serde_json::Result<serde_json::Value> =
         serde_json::from_str(message.body.as_str());
     let Ok(parsed) = decoded else {
         return;
     };
-    let Ok((_, peer_addr)) = peer_addr_error::endpoint_addr_from_json(&parsed) else {
+    let Some((number, peer_addr)) = proven_address(message, &parsed, state, mesh) else {
         return;
     };
-    if !state.key_said_goodbye(message.key()) {
-        state.retain_refused_endpoint(message.key(), peer_addr);
+    let signer = message.key();
+    if !state.key_said_goodbye(signer) {
+        state.retain_refused_endpoint(signer, peer_addr.clone());
+        state.note_card_address(signer, number, peer_addr);
     }
 }
 
 /// A copy of a `joined` frame gives back the proof that its session lost, and nothing else. A member signs its
-/// answer to a proof request once for each run, so an asker that dropped the proof of that session (the session left
+/// unicast answer to a proof request once for each run, so an asker that dropped the proof of that session (the session left
 /// the roster and came back, or its pending proof was dropped at a cap) gets the same frame again, and the frame is a
 /// duplicate there. A session that is live gets its proof back as an active proof. Any other session (a quiet one, or
 /// one that the nickname gate refused and so is not in the roster) gets it back as a PENDING proof: valid and
@@ -1862,15 +1891,58 @@ async fn restore_lost_proof(
     if state.proofs.proof_of(&key).is_some() || state.proofs.has_pending(&key) {
         return;
     }
-    let live = state.peers.contains(&key);
-    // The first proof that shows our own nickname bound to another member is the held error: the copy that reads it
-    // first raises it, as the first arrival does, or the signal (`tell_once`) is spent with no line.
-    if state.note_joined_proof(verified, context.mesh, context.author, live) {
-        report_nickname_held(context);
-    }
+    let live = state.peers.contains(&key) && membership_update::heard_live(verified, state);
+    state.note_joined_proof(verified, context.mesh, context.author, live);
     if live {
         end_displaced_sessions(verified, state, app, context).await;
     }
+}
+
+/// The number and the address in the body of the `PeerInfo` `message`. An address counts as the word of an
+/// endpoint only with a proof of the key of that endpoint. A frame with no number or with no valid proof gives
+/// no address and binds nothing, and so does a frame that its session sent before the last one that came. A
+/// `PeerInfo` arrives many times, so a pair that the roster trusts is not checked again. A pair that only the
+/// table holds is checked, so the trust follows the roster.
+fn proven_address(
+    message: &Verified,
+    body: &serde_json::Value,
+    state: &EventLoopState,
+    mesh: &MeshId,
+) -> Option<(u32, iroh::EndpointAddr)> {
+    let (endpoint, address) = peer_addr_error::endpoint_addr_from_json(body).ok()?;
+    let Some(number) = peer_info_number(body) else {
+        tracing::debug!(
+            target: "habilis_network::gossip",
+            author = %message.author,
+            endpoint = %endpoint.fmt_short(),
+            "a PeerInfo with no number is dropped"
+        );
+        return None;
+    };
+    let signer = message.key();
+    let verifies = |proof: &str| proven_endpoints::verifies(endpoint, mesh, &signer, proof);
+    if state.proven_endpoints.trusted(&signer) != Some(endpoint)
+        && !body["proof"].as_str().is_some_and(verifies)
+    {
+        tracing::debug!(
+            target: "habilis_network::gossip",
+            author = %message.author,
+            endpoint = %endpoint.fmt_short(),
+            "a PeerInfo with no valid proof of its endpoint is dropped"
+        );
+        return None;
+    }
+    if state.peer_info_is_late(signer, endpoint, number) {
+        tracing::debug!(
+            target: "habilis_network::gossip",
+            author = %message.author,
+            endpoint = %endpoint.fmt_short(),
+            number,
+            "a PeerInfo that its session sent before the last one is dropped"
+        );
+        return None;
+    }
+    Some((number, card_addresses::joined(endpoint, [&address])))
 }
 
 async fn handle_peer_info(
@@ -1883,9 +1955,10 @@ async fn handle_peer_info(
     let Ok(parsed) = decoded else {
         return;
     };
-    let Ok((peer_id, peer_addr)) = peer_addr_error::endpoint_addr_from_json(&parsed) else {
+    let Some((number, peer_addr)) = proven_address(message, &parsed, state, context.mesh) else {
         return;
     };
+    let peer_id = peer_addr.id;
     // The seal key is part of the body: a `PeerInfo` that names none, or a text that is not a key,
     // is not a `PeerInfo` of this wire version, and it binds nothing.
     let Some(seal) = peer_info_seal_key(&parsed) else {
@@ -1905,11 +1978,6 @@ async fn handle_peer_info(
     // nothing while the key that made the hint is still in the roster: a directed send must not
     // reach a node that only borrowed the label.
     let hinter = message.key();
-    // Whether the address differs from the one registered for this endpoint. A dial hint is no
-    // registration: a hint of another nickname can name the address that nothing put in the book.
-    // It does not depend on `may_bind`: a rival key binds no hint, but its address is still a
-    // path to its node.
-    let changed = !state.unicast_pool.remembers_address(&peer_addr);
     state.place_endpoint(hinter, &message.author, peer_addr.clone());
     // The same signature binds the seal key to the author: a directed body for this key is sealed
     // to it. The key of a signer that is not known yet waits for its join.
@@ -1920,19 +1988,17 @@ async fn handle_peer_info(
     if peer_id == context.rendezvous_id {
         return;
     }
-    // The only binding a backfill answer may follow: this signer proved it
-    // owns `peer_id`. A `PeerInfo` arrives many times, so a pair that the roster trusts is not
-    // checked again. A proof that the table holds for a signer not yet in the roster is checked
-    // again, so the trust follows the roster.
+    // The only binding a backfill answer may follow: this signer proved it owns `peer_id`.
     let signer = message.key();
-    if let Some(proof) = parsed["proof"].as_str()
-        && state.proven_endpoints.trusted(&signer) != Some(peer_id)
-        && proven_endpoints::verifies(peer_id, context.mesh, &signer, proof)
-    {
+    if state.proven_endpoints.trusted(&signer) != Some(peer_id) {
         state.note_proven_endpoint(signer, peer_id, message.timestamp);
     }
-    // A holder of the rendezvous says so in its `PeerInfo`; only a sender that proved its
-    // endpoint is believed.
+    // It does not depend on the dial hint: a rival key binds none, but its address is still a path
+    // to its node.
+    state.note_card_address(signer, number, peer_addr.clone());
+    let changed = !state.address_is_registered(peer_id);
+    // A holder of the rendezvous says so in its `PeerInfo`; only the session that holds its
+    // endpoint in the table is believed.
     let proven = state.proven_endpoints.get(&signer) == Some(peer_id)
         || state.proven_endpoints.trusted(&signer) == Some(peer_id);
     state.note_rival_beacon_flag(
@@ -1965,7 +2031,7 @@ async fn handle_peer_info(
         ip_addrs = ?peer_ips,
         "peerinfo received"
     );
-    // Every address that is new or differs from the last one of this author is handed to
+    // Every address that is new or differs from the last one of this signer is handed to
     // the endpoint, whatever the link state: a home relay that came late, or an interface
     // that changed, is learned by a peer that is already linked. `add_endpoint_addr`
     // makes the address a path of the live connections, so it does not matter whether
@@ -1974,11 +2040,9 @@ async fn handle_peer_info(
     // it. An address with no entry is not given to it: with none known it would start an
     // Address Lookup and wait for it.
     if first_sighting || changed {
-        lookup::add_peer_addr(&state.address_book, peer_addr.clone());
-        state.unicast_pool.note_addr(&peer_addr);
-        if !peer_addr.addrs.is_empty() {
+        let address = state.register_addresses(peer_id);
+        if !address.addrs.is_empty() {
             let endpoint = context.endpoint.clone();
-            let address = peer_addr.clone();
             n0future_task::spawn(async move {
                 if let Err(error) = endpoint.add_endpoint_addr(address).await {
                     tracing::debug!(target: "habilis_network::gossip", peer = %peer_id.fmt_short(), %error, "the endpoint did not take the peer address");
@@ -2042,6 +2106,11 @@ async fn handle_peer_info(
             endpoint_id = %peer_id,
             "deferring first dial to the lower endpoint id (simultaneous-open tie-break)"
         );
+        // The lower end offers no session when it is at its cap, and it does not say so. A node that has no link to a
+        // member cannot wait for the tick: an offer that does not come is as a round that failed, with the same wait.
+        if state.linked_endpoints.is_empty() {
+            state.webrtc_admission.offer_again_soon();
+        }
     }
     // A `PeerInfo` is a dial hint, never a link: `linked_endpoints` is
     // owned by `NeighborUp`/`NeighborDown` (link truth), so an unlinked
@@ -2053,8 +2122,6 @@ async fn handle_peer_info(
     // rendezvous here, which returned above.
     if plan == DialPlan::Dial {
         state.note_relink(peer_id, now);
-        lookup::add_peer_addr(&state.address_book, peer_addr.clone());
-        state.unicast_pool.note_addr(&peer_addr);
         // With the relay lookup only, the graft waits for a proven direct
         // path (`transport::probe`); the loop grafts on the probe's verdict.
         if probe::ensure_direct(state, context, peer_id, &peer_addr) {
@@ -2064,10 +2131,6 @@ async fn handle_peer_info(
         } else {
             tracing::debug!(target: "habilis_network::gossip", endpoint_id = %peer_id, "graft held until a direct path is proven");
         }
-        if let Ok(frame) = message.serialize() {
-            let _ = context.sender.broadcast(frame).await;
-        }
-        state.last_sent_at = Instant::now();
         tracing::debug!(target: "habilis_network::gossip",
             endpoint_id = %peer_id,
             linked = state.linked_endpoints.len(),
@@ -2182,14 +2245,17 @@ mod arms_reclaim_tests {
 
 #[cfg(test)]
 mod first_contact_tests {
+    use std::fmt;
+
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
-    use crate::gossip::merge_ctx;
+    use crate::gossip::{NameRefusal, merge_ctx};
     use crate::lifecycle;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::transport::UdpTransport;
     use habilis_network_util::js_number::JsUint;
     use iroh::EndpointId;
+    use iroh::address_lookup::EndpointInfo;
     use iroh::endpoint::presets;
     use iroh_gossip::api::Event;
     use iroh_gossip::net::Gossip;
@@ -2209,7 +2275,10 @@ mod first_contact_tests {
     use crate::protocol::{
         AuthorKey, Channel, ContentHash, MeshId, Message, MessageKind, Nickname,
     };
-    use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick, test_key};
+    use crate::testing::{
+        address_json_with_seal, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
+        test_key,
+    };
     use crate::transport::MeshSender;
     use bytes::Bytes;
     use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot};
@@ -2254,7 +2323,7 @@ mod first_contact_tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, atomic};
     use std::time::{Duration, Instant as std_Instant};
-    use std::{future, net};
+    use std::{future, iter, mem, net};
     use tokio::sync::{broadcast, mpsc};
     use tokio::{task as tokio_task, time as tokio_time};
     struct Inert;
@@ -2350,6 +2419,380 @@ mod first_contact_tests {
                 sink: &self.sink,
             }
         }
+    }
+
+    /// A node with the nickname `dup` and its own member key, and the 2 frames by which it says that it is
+    /// there: its address card and its beat.
+    async fn twin(seed: u8) -> (Node, EventLoopState, Vec<Bytes>) {
+        let mut node = Node::spawn().await;
+        let state = fresh_state();
+        node.identity = (*state.identity).clone();
+        node.our_pubkey = node.identity.author_key();
+        node.author = nick("dup");
+        let address = iroh::EndpointAddr::new(endpoint_id(seed));
+        let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, &node.identity);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        let card = Message::new_peer_info(&node.mesh, &node.author, body);
+        let beat = Message::new_alive(&node.mesh, &node.author);
+        let said = [card, beat].map(|frame| signed_bytes(frame, &node.identity));
+        (node, state, said.to_vec())
+    }
+
+    fn signed_bytes(frame: Message, by: &Identity) -> Bytes {
+        let text = frame.sign(by).serialize().expect("serialize");
+        text.into_bytes()
+    }
+
+    /// The frames that `node` put on the mesh after the first `read` ones.
+    fn on_the_mesh_after(node: &Node, read: usize) -> Vec<Bytes> {
+        let mut frames = node.sender.broadcast_frames();
+        frames
+            .split_off(read)
+            .into_iter()
+            .map(Bytes::from)
+            .collect()
+    }
+
+    /// The mesh between the nodes of a test: each frame that a node puts on it goes to each other node. As the
+    /// overlay does for a while, it keeps what it carried: a frame with the bytes of one of them goes nowhere.
+    #[derive(Default)]
+    struct TestMesh {
+        carried: HashSet<Bytes>,
+    }
+
+    impl TestMesh {
+        /// Give each node what another one said, then what each put on the mesh after the first `read` frames
+        /// of its own, for 4 rounds. `read` counts those frames up.
+        async fn carry(
+            &mut self,
+            nodes: &mut [(&Node, &mut EventLoopState)],
+            read: &mut [usize],
+            mut said: Vec<(usize, Bytes)>,
+        ) {
+            let mut app = Inert;
+            for _ in 0..4 {
+                for (from, frame) in mem::take(&mut said) {
+                    if !self.carried.insert(frame.clone()) {
+                        continue;
+                    }
+                    let seats = nodes.iter_mut().enumerate();
+                    for (to, (node, state)) in seats {
+                        if to != from {
+                            ingest_from(frame.clone(), state, &mut app, &node.context()).await;
+                        }
+                    }
+                }
+                let seats = nodes.iter().enumerate();
+                for (from, (node, _)) in seats {
+                    let new = on_the_mesh_after(node, read[from]);
+                    read[from] += new.len();
+                    said.extend(new.into_iter().map(|frame| (from, frame)));
+                }
+            }
+        }
+    }
+
+    /// Carry between 2 nodes. Gives the count of frames that each put on the mesh.
+    async fn carry_between(
+        (first, first_state, first_said): (&Node, &mut EventLoopState, Vec<Bytes>),
+        (second, second_state, second_said): (&Node, &mut EventLoopState, Vec<Bytes>),
+    ) -> [usize; 2] {
+        let of_first = first_said.into_iter().map(|frame| (0, frame));
+        let of_second = second_said.into_iter().map(|frame| (1, frame));
+        let mut read = [0; 2];
+        TestMesh::default()
+            .carry(
+                &mut [(first, first_state), (second, second_state)],
+                &mut read,
+                of_first.chain(of_second).collect(),
+            )
+            .await;
+        read
+    }
+
+    /// 2 nodes `dup` with no link to each other. Each hears the frames of the other from `first_heard` on, and
+    /// the only address that it has for the other is the rendezvous when `at_the_rendezvous`.
+    fn each_node_of_dup_is_told(first_heard: usize, at_the_rendezvous: bool) {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "uses your nickname dup",
+            );
+            let (first, mut first_state, first_said) = twin(21).await;
+            let (second, mut second_state, second_said) = twin(22).await;
+            if at_the_rendezvous {
+                first_state.rendezvous_id = Some(endpoint_id(22));
+                second_state.rendezvous_id = Some(endpoint_id(21));
+            }
+
+            let [of_first, of_second] = carry_between(
+                (&first, &mut first_state, first_said[first_heard..].to_vec()),
+                (
+                    &second,
+                    &mut second_state,
+                    second_said[first_heard..].to_vec(),
+                ),
+            )
+            .await;
+            first.endpoint.close().await;
+            second.endpoint.close().await;
+
+            let told = [&first_state, &second_state]
+                .map(|state| state.name_refusal(&nick("dup")).is_some());
+            assert_eq!(
+                told,
+                [true, true],
+                "a node of a shared nickname was not told, with {of_first} and {of_second} frames on the mesh"
+            );
+        });
+    }
+
+    /// **2 nodes of 1 nickname with no link to each other each read that the name is shared.** A mesh does not link
+    /// each 2 members: the frames of the other node of a nickname can come through the members between
+    /// them only, so each frame here is one that its node put on the mesh.
+    #[test]
+    fn two_nodes_of_a_nickname_with_no_link_each_read_that_the_name_is_shared() {
+        each_node_of_dup_is_told(0, false);
+    }
+
+    #[test]
+    fn a_node_of_a_shared_nickname_is_told_when_no_card_of_the_other_came() {
+        each_node_of_dup_is_told(1, false);
+    }
+
+    #[test]
+    fn a_node_of_a_shared_nickname_is_told_when_the_address_of_the_other_is_the_rendezvous() {
+        each_node_of_dup_is_told(0, true);
+    }
+
+    /// The start `joined` of the newer run is sent once: an older run that missed it, with no link to the
+    /// newer, asks, and the proof comes back on the mesh.
+    #[test]
+    fn an_older_run_with_no_link_to_the_newer_reads_that_it_is_superseded() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "a newer run of our member is active",
+            );
+            let (older, mut older_state, older_said) = twin(23).await;
+            let (newer, mut newer_state, newer_said) = twin(24).await;
+            newer_state.follows(&older_state);
+
+            carry_between(
+                (&older, &mut older_state, older_said),
+                (&newer, &mut newer_state, newer_said),
+            )
+            .await;
+            older.endpoint.close().await;
+            newer.endpoint.close().await;
+
+            assert_eq!(
+                (older_state.superseded_by(), newer_state.superseded_by()),
+                (Some(2), None),
+                "the runs that the older and the newer read as newer than their own"
+            );
+        });
+    }
+
+    /// A run that comes after an answer went on the mesh still gets one: the mesh carries a frame once, so
+    /// each answer there is a frame of its own.
+    #[test]
+    fn a_run_that_asks_after_an_answer_went_on_the_mesh_is_told_as_well() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::lifecycle",
+                "a newer run of our member is active",
+            );
+            let (first, mut first_state, first_said) = twin(33).await;
+            let (second, mut second_state, second_said) = twin(34).await;
+            let (newest, mut newest_state, newest_said) = twin(35).await;
+            second_state.follows(&first_state);
+            newest_state.follows(&second_state);
+            let mut mesh = TestMesh::default();
+            let mut read = [0; 3];
+            let of_first = first_said.into_iter().map(|frame| (0, frame));
+            let of_newest = newest_said.into_iter().map(|frame| (1, frame));
+            mesh.carry(
+                &mut [(&first, &mut first_state), (&newest, &mut newest_state)],
+                &mut read[..2],
+                of_first.chain(of_newest).collect(),
+            )
+            .await;
+
+            let beat = Message::new_alive(&newest.mesh, &newest.author);
+            let mut said = vec![(1, signed_bytes(beat, &newest.identity))];
+            said.extend(second_said.into_iter().map(|frame| (2, frame)));
+            mesh.carry(
+                &mut [
+                    (&first, &mut first_state),
+                    (&newest, &mut newest_state),
+                    (&second, &mut second_state),
+                ],
+                &mut read,
+                said,
+            )
+            .await;
+            let frames = newest.sender.broadcast_frames();
+            for node in [first, second, newest] {
+                node.endpoint.close().await;
+            }
+
+            let parsed = frames
+                .iter()
+                .map(|frame| Message::parse(frame).expect("a frame of our own"));
+            let answers: Vec<_> = parsed
+                .filter(|message| {
+                    matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: protocol::PresenceSubtype::Joined
+                        }
+                    )
+                })
+                .map(|message| message.id)
+                .collect();
+            assert_eq!(
+                (
+                    second_state.superseded_by(),
+                    answers.len(),
+                    answers.first() != answers.last()
+                ),
+                (Some(3), 2, true),
+                "the newer run that the second run was told of, the answers of the newest, and whether they differ"
+            );
+        });
+    }
+
+    fn requests_on_the_mesh(node: &Node) -> usize {
+        let frames = node.sender.broadcast_frames();
+        let parsed = frames
+            .iter()
+            .map(|frame| Message::parse(frame).expect("a frame of our own"));
+        parsed
+            .filter(|message| matches!(message.kind, MessageKind::ProofRequest { .. }))
+            .count()
+    }
+
+    /// The mesh carries a request for our own nickname only: a session of another nickname waits for a path.
+    #[test]
+    fn a_session_of_another_nickname_with_no_path_waits_and_puts_no_request_on_the_mesh() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (node, mut state, _) = twin(25).await;
+            let bob = Identity::generate();
+            let mut app = Inert;
+            for _ in 0..2 {
+                let beat = Message::new_alive(&node.mesh, &nick("bob"));
+                ingest_from(
+                    signed_bytes(beat, &bob),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+            }
+            node.endpoint.close().await;
+
+            assert!(state.peers.contains(&bob.author_key()), "bob is a peer");
+            assert_eq!(
+                (requests_on_the_mesh(&node), state.proofs.deferred_len()),
+                (0, 1),
+                "the requests on the mesh and the asks that wait"
+            );
+        });
+    }
+
+    /// Each forged session of our nickname is a beat that its sender put on the mesh. What this node puts
+    /// there for them is under the ask budget of 1 destination, and a beat that comes again adds nothing.
+    #[test]
+    fn forged_sessions_of_our_nickname_cost_a_bounded_count_of_requests_on_the_mesh() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (node, mut state, _) = twin(26).await;
+            let forged: Vec<Bytes> = (0..20)
+                .map(|_| {
+                    let beat = Message::new_alive(&node.mesh, &node.author);
+                    signed_bytes(beat, &Identity::generate())
+                })
+                .collect();
+            let mut app = Inert;
+            let mut counted = Vec::new();
+            for _ in 0..2 {
+                for beat in &forged {
+                    ingest_from(beat.clone(), &mut state, &mut app, &node.context()).await;
+                }
+                counted.push(requests_on_the_mesh(&node));
+            }
+            node.endpoint.close().await;
+
+            assert_eq!(
+                counted,
+                [8, 8],
+                "requests on the mesh after 20 sessions, and after the same beats again"
+            );
+        });
+    }
+
+    /// An answer goes on the mesh to an asker of our own nickname whose request came from the mesh. An
+    /// asker of another nickname with no path gets none, and a request that came by unicast is answered by
+    /// unicast or not at all: here the last such one has the rendezvous as its only address.
+    #[test]
+    fn a_proof_answer_goes_on_the_mesh_to_a_namesake_that_asked_there_only() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut answered = Vec::new();
+            for (asker, by_unicast, at_the_rendezvous) in [
+                ("bob", false, false),
+                ("dup", true, false),
+                ("dup", true, true),
+                ("dup", false, false),
+            ] {
+                let (node, mut state, _) = twin(27).await;
+                let session = Identity::generate();
+                let mut app = Inert;
+                let seed = if at_the_rendezvous { 29 } else { 28 };
+                state.rendezvous_id = at_the_rendezvous.then(|| endpoint_id(seed));
+                let address = iroh::EndpointAddr::new(endpoint_id(seed));
+                let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, &session);
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let card = Message::new_peer_info(&node.mesh, &nick(asker), body);
+                ingest_from(
+                    signed_bytes(card, &session),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+                state.unicast_arrival = by_unicast.then(|| endpoint_id(29));
+                let ask = Message::new_proof_request(&node.mesh, &nick(asker), node.our_pubkey);
+                ingest_from(
+                    signed_bytes(ask, &session),
+                    &mut state,
+                    &mut app,
+                    &node.context(),
+                )
+                .await;
+                node.endpoint.close().await;
+
+                let frames = node.sender.broadcast_frames();
+                let parsed = frames
+                    .iter()
+                    .map(|frame| Message::parse(frame).expect("a frame of our own"));
+                let mut own = parsed.filter(|message| message.author == node.author);
+                answered.push(own.any(|message| {
+                    matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: protocol::PresenceSubtype::Joined
+                        }
+                    )
+                }));
+            }
+
+            assert_eq!(
+                answered,
+                [false, false, false, true],
+                "whether the answer went on the mesh: to bob, to a namesake by unicast with a path and with \
+                 none, to a namesake by the mesh"
+            );
+        });
     }
 
     /// The frame of an app frame test: tag `tag`, to `to`, with the body `text`.
@@ -2720,8 +3163,8 @@ mod first_contact_tests {
             state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
             state.direct.insert(eid, DirectState::RelayOnly);
             state
-                .path_kinds
-                .insert(eid, transport::probe::PathKind::Relay);
+                .path_watches
+                .assume_kind(eid, transport::probe::PathKind::Relay);
             let frame = Message::new_pong(
                 &node.mesh,
                 &node.author,
@@ -2843,8 +3286,8 @@ mod first_contact_tests {
                 state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
                 state.direct.insert(eid, DirectState::RelayOnly);
                 state
-                    .path_kinds
-                    .insert(eid, transport::probe::PathKind::Multihop);
+                    .path_watches
+                    .assume_kind(eid, transport::probe::PathKind::Multihop);
                 let frame = Message::new_pong(
                     &node.mesh,
                     &node.author,
@@ -3508,6 +3951,30 @@ mod first_contact_tests {
         }
     }
 
+    /// A sink that keeps the reports that peers refuse our nickname.
+    #[derive(Default)]
+    pub(super) struct SeenRefusals(Mutex<Vec<NameRefusal>>);
+
+    impl SeenRefusals {
+        pub(super) fn all(&self) -> Vec<NameRefusal> {
+            self.0
+                .lock()
+                .expect("the report lock is not poisoned")
+                .clone()
+        }
+    }
+
+    impl NodeSink for SeenRefusals {
+        fn emit(&self, event: NodeEvent) {
+            if let NodeEvent::NicknameHeld(refusal) = event {
+                self.0
+                    .lock()
+                    .expect("the report lock is not poisoned")
+                    .push(refusal);
+            }
+        }
+    }
+
     /// A sink that keeps the text of each error line.
     #[derive(Default)]
     struct ErrorLines(Mutex<Vec<String>>);
@@ -3576,6 +4043,21 @@ mod first_contact_tests {
         });
     }
 
+    /// A sink that keeps the run of each supersession event.
+    #[derive(Default)]
+    struct SupersededRuns(Mutex<Vec<u64>>);
+
+    impl NodeSink for SupersededRuns {
+        fn emit(&self, event: NodeEvent) {
+            if let NodeEvent::Superseded { run, .. } = event {
+                self.0
+                    .lock()
+                    .expect("the runs lock is not poisoned")
+                    .push(run);
+            }
+        }
+    }
+
     /// A newer run of our own member is admitted, and the newest run wins at the other nodes: this node is
     /// superseded and says so, once for each run number.
     #[test]
@@ -3586,9 +4068,9 @@ mod first_contact_tests {
                 "a newer run of our member is active",
             );
             let node = Node::spawn().await;
-            let lines = ErrorLines::default();
+            let runs = SupersededRuns::default();
             let context = HandlerCtx {
-                sink: &lines,
+                sink: &runs,
                 ..node.context()
             };
             let mut state = fresh_state();
@@ -3614,39 +4096,206 @@ mod first_contact_tests {
                 ingest(bytes, &mut state, &mut app, &context).await;
             }
 
-            let seen = lines
+            let seen = runs
                 .0
                 .lock()
-                .expect("the lines lock is not poisoned")
+                .expect("the runs lock is not poisoned")
                 .clone();
-            let superseded: Vec<&String> = seen
-                .iter()
-                .filter(|line| line.contains("newer run of this member"))
-                .collect();
             assert_eq!(
-                superseded.len(),
-                2,
-                "one line for the run 5 and one for the run 6, none for the second run 5 or the older run: {seen:?}"
+                seen,
+                vec![5, 6],
+                "one event for the run 5 and one for the run 6, none for the second run 5 or the older run"
+            );
+            assert_eq!(
+                state.superseded_by(),
+                Some(6),
+                "the node keeps the newest run that it saw"
             );
             node.endpoint.close().await;
         });
     }
 
-    /// The claimant of OUR nickname (another member with its own key) is asked for its proof, as the claimant of a
-    /// bound nickname is. Else the nickname-held event depends on one frame, the `joined` that the claimant sends at its
-    /// start: a node that is not yet a neighbor of the claimant misses it, and nothing sends it again. Here the start
-    /// `joined` never arrives, the `alive` frames of the claimant do, and the answer to the ask raises the event once.
+    /// What a send answered, with a refusal as its text.
+    fn answer<T: fmt::Debug>(outcome: Result<T, transport::SendError>) -> String {
+        format!("{:?}", outcome.map_err(|error| error.to_string()))
+    }
+
+    /// A superseded run left the network. A send of its app must say so: a frame that the run buffers, or gives to a
+    /// closed topic, reaches nobody.
     #[test]
-    fn the_claimant_of_our_nickname_is_asked_for_its_proof_and_its_answer_raises_the_held_event() {
+    fn a_superseded_run_refuses_each_send_of_its_app() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::lifecycle",
-                "our nickname is held by another member",
+                "a newer run of our member is active",
             );
             let node = Node::spawn().await;
-            let lines = ErrorLines::default();
+            let context = node.context();
+            let mut state = fresh_state();
+            let member = state
+                .member_identity
+                .clone()
+                .expect("a test state has a member key");
+            let session = Identity::generate();
+            let author = session.author_key();
+            let run = JsUint::saturating(5);
+            let proof = member.prove(&author, node.author.as_ref(), node.mesh.as_ref(), run);
+            let joined =
+                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&session);
+            let told = joined.serialize().expect("serialize").into_bytes();
+            ingest(told, &mut state, &mut Inert, &context).await;
+            assert_eq!(
+                state.superseded_by(),
+                Some(5),
+                "the run 5 replaces the run 1"
+            );
+            // A key that the run can reach, so that only the refusal stops a send to it.
+            let peer = test_key("peer");
+            state.names.insert(peer, nick("peer"));
+            state.bind_peer_endpoint(peer, nick("peer"), iroh::EndpointAddr::new(endpoint_id(5)));
+            state.direct.insert(endpoint_id(5), DirectState::Direct);
+
+            let frame = Message::new_app(
+                &node.mesh,
+                &node.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("late"),
+                ),
+            )
+            .sign(&state.identity);
+            let bytes = frame.serialize().expect("serialize");
+            let delivered = ops::deliver(&frame, bytes.clone(), &state, context.sender).await;
+            let delivered_late =
+                ops::deliver_in_background(&frame, bytes, &state, context.sender).await;
+            let delivered_to = ops::deliver_to(&peer, &frame, &state).await;
+            let delivered_to_late = ops::deliver_to_in_background(&peer, &frame, &state).await;
+            let pinged = ops::start_ping_round(&mut state, &context, None).await;
+            let sent = ops::send_app(&mut state, &context, frame).await;
+            let merge = serde_json::json!({ "late": true });
+            let params = merge_ctx::StateMergeParams::new((&context).into(), Channel::State, merge);
+            let merged = merge_ctx::broadcast_state_merge(&mut state, params).await;
+
+            let refusal = transport::SendError::Superseded { newer_run: 5 }.to_string();
+            let refused = format!("Err({refusal:?})");
+            let answers: [(&str, String, &str); 7] = [
+                ("deliver", answer(delivered), &refused),
+                ("deliver_in_background", delivered_late.to_string(), "false"),
+                ("deliver_to", answer(delivered_to), &refused),
+                (
+                    "deliver_to_in_background",
+                    delivered_to_late.to_string(),
+                    "false",
+                ),
+                ("start_ping_round", answer(pinged), &refused),
+                ("send_app", answer(sent), &refused),
+                ("broadcast_state_merge", answer(merged), &refused),
+            ];
+            let wrong: Vec<_> = answers
+                .iter()
+                .filter(|(_, answer, expected)| answer != expected)
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "a superseded run did not refuse: {wrong:#?}"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A joined frame is signed once for each run. A copy of it gives back the proof that its session lost:
+    /// pending while the session is not in the roster, active once it is.
+    #[test]
+    fn a_copy_of_a_joined_frame_gives_back_the_proof_that_its_session_lost() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let member = Identity::generate();
+            let joined_of = |session: &Identity| -> Verified {
+                let proof = member.prove(
+                    &session.author_key(),
+                    "bob",
+                    node.mesh.as_ref(),
+                    JsUint::from(1),
+                );
+                Message::new_joined_with_proof(&node.mesh, &name, &proof).sign(session)
+            };
+            let (away, here) = (Identity::generate(), Identity::generate());
+
+            super::restore_lost_proof(&joined_of(&away), &mut state, &mut app, &context).await;
+            assert!(
+                state.proofs.has_pending(&away.author_key()),
+                "the copy gave no proof back to a session that is not in the roster"
+            );
+
+            state.peers.insert(here.author_key());
+            super::restore_lost_proof(&joined_of(&here), &mut state, &mut app, &context).await;
+            assert!(
+                state.proofs.proof_of(&here.author_key()).is_some(),
+                "the copy gave no active proof back to a session that is in the roster"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A refuser says that it refuses when a refused frame comes, chat too: a node that talks sends no
+    /// `alive`.
+    #[test]
+    fn a_refused_chat_frame_of_a_claimant_has_its_proof_asked_with_the_holder_named() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let (holder, claimant) = (Identity::generate(), Identity::generate());
+            let member = Identity::generate();
+            let proof = member.prove(
+                &holder.author_key(),
+                "bob",
+                node.mesh.as_ref(),
+                JsUint::from(1),
+            );
+            let joined = Message::new_joined_with_proof(&node.mesh, &name, &proof).sign(&holder);
+            let chat = Message::new_app(&node.mesh, &name, frame_params("app_msg", None, "hi"))
+                .sign(&claimant);
+
+            for frame in [joined, chat] {
+                let bytes = frame.serialize().expect("serialize").into_bytes();
+                ingest(bytes, &mut state, &mut app, &context).await;
+            }
+
+            let key = claimant.author_key();
+            assert!(!state.peers.contains(&key), "the gate let the claimant in");
+            assert!(
+                !state.proofs.deferred_is_empty(),
+                "the refused chat frame set off no request for a proof"
+            );
+            let request = state.proof_request_to(&key, &name, &nick("reader"), &node.mesh);
+            assert_eq!(
+                request.name_held().map(|held| held.by),
+                Some(member.public()),
+                "the request does not name the member that holds the nickname"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The claimant of OUR nickname (another member with its own key) is asked for its proof, and the request
+    /// names our member: that is how it learns that this node holds the name. Its proof tells us nothing, so
+    /// an old copy of it cannot raise a report here.
+    #[test]
+    fn the_claimant_of_our_nickname_is_told_who_holds_it_and_its_proof_raises_no_event() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let refusals = SeenRefusals::default();
             let context = HandlerCtx {
-                sink: &lines,
+                sink: &refusals,
                 ..node.context()
             };
             let mut state = fresh_state();
@@ -3667,12 +4316,19 @@ mod first_contact_tests {
                 &context,
             )
             .await;
-
             assert_eq!(
                 state.proof_requests_signed.load(Ordering::Relaxed),
                 1,
-                "the claimant of our nickname was not asked for its proof: the held event waits for one frame"
+                "the claimant of our nickname was not asked for its proof"
             );
+            let ours = state.member_identity.as_ref().map(|member| member.public());
+            let request = state.proof_request_to(&key, &node.author, &node.author, &node.mesh);
+            assert_eq!(
+                request.name_held().map(|held| held.by),
+                ours,
+                "the request does not name our member as the holder"
+            );
+
             let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
             let proof = other_member.prove(&key, name, mesh_text, JsUint::from(1));
             let answer: Verified =
@@ -3684,18 +4340,168 @@ mod first_contact_tests {
                 &context,
             )
             .await;
-            let seen: Vec<String> = lines
-                .0
-                .lock()
-                .expect("the lines lock is not poisoned")
-                .clone();
-            let held: usize = seen
-                .iter()
-                .filter(|line| line.contains("is held by another member"))
-                .count();
             assert_eq!(
-                held, 1,
-                "the answer of the claimant did not raise the held event once"
+                refusals.all(),
+                [],
+                "the proof of a claimant raised a report"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A restart under the same nickname gets the old frames of its predecessor: the `left` and then the `joined` with
+    /// its proof. That member is gone, so it holds no nickname and there is nothing to tell the operator.
+    #[test]
+    fn the_proof_of_a_claimant_that_said_goodbye_does_not_raise_the_held_event() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let refusals = SeenRefusals::default();
+            let context = HandlerCtx {
+                sink: &refusals,
+                ..node.context()
+            };
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let (claimant, other_member) = (Identity::generate(), Identity::generate());
+            let key = claimant.author_key();
+            let goodbye: Verified = Message::new_left(&node.mesh, &node.author).sign(&claimant);
+            ingest(
+                goodbye.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
+            let proof = other_member.prove(&key, name, mesh_text, JsUint::from(1));
+            let old_joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
+            ingest(
+                old_joined.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert_eq!(
+                refusals.all(),
+                [],
+                "a member that said goodbye raised the report"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A node that joins just after a peer died gets the old `joined` of that peer from a neighbor that still caches
+    /// it. The frame is from before this node joined, so it is no evidence that its sender is there: it must not
+    /// take the nickname from the run that is live now.
+    #[test]
+    fn a_joined_from_before_our_join_does_not_take_the_nickname_from_a_live_session() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let mesh_text: &str = node.mesh.as_ref();
+            let (dead, live) = (Identity::generate(), Identity::generate());
+            let (dead_member, live_member) = (Identity::generate(), Identity::generate());
+
+            let alive: Verified = Message::new_alive(&node.mesh, &name).sign(&live);
+            ingest(
+                alive.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "the live session did not enter the roster"
+            );
+
+            let dead_proof =
+                dead_member.prove(&dead.author_key(), "bob", mesh_text, JsUint::from(1));
+            let mut old = Message::new_joined_with_proof(&node.mesh, &name, &dead_proof);
+            old.timestamp = UnixSecs::from(state.joined_at.as_secs() - 30);
+            let old: Verified = old.sign(&dead);
+            ingest(
+                old.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            let live_proof =
+                live_member.prove(&live.author_key(), "bob", mesh_text, JsUint::from(1));
+            let joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &name, &live_proof).sign(&live);
+            ingest(
+                joined.serialize().expect("serialize").into_bytes(),
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "a replayed joined of a dead session removed the live session"
+            );
+            assert!(
+                state.admits_session(&joined, context.author),
+                "the frames of the live session are refused"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The same neighbor can replay more than the `joined`: an `alive` of the dead session is history too, and must
+    /// not count as the live frame that makes its proof bind.
+    #[test]
+    fn a_joined_from_before_our_join_does_not_take_the_nickname_with_its_replayed_alive() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let name = nick("bob");
+            let mesh_text: &str = node.mesh.as_ref();
+            let (dead, live) = (Identity::generate(), Identity::generate());
+            let (dead_member, live_member) = (Identity::generate(), Identity::generate());
+            let before = UnixSecs::from(state.joined_at.as_secs() - 30);
+
+            let dead_proof =
+                dead_member.prove(&dead.author_key(), "bob", mesh_text, JsUint::from(1));
+            let mut old = Message::new_joined_with_proof(&node.mesh, &name, &dead_proof);
+            old.timestamp = before;
+            let old: Verified = old.sign(&dead);
+            let mut old_alive = Message::new_alive(&node.mesh, &name);
+            old_alive.timestamp = before;
+            let old_alive: Verified = old_alive.sign(&dead);
+            let live_proof =
+                live_member.prove(&live.author_key(), "bob", mesh_text, JsUint::from(1));
+            let joined: Verified =
+                Message::new_joined_with_proof(&node.mesh, &name, &live_proof).sign(&live);
+            for frame in [&old, &old_alive, &joined] {
+                ingest(
+                    frame.serialize().expect("serialize").into_bytes(),
+                    &mut state,
+                    &mut app,
+                    &context,
+                )
+                .await;
+            }
+
+            assert!(
+                state.peers.contains(&live.author_key()),
+                "the live session is not in the roster after the replay of a dead one"
+            );
+            assert!(
+                state.admits_session(&joined, context.author),
+                "the frames of the live session are refused"
             );
             node.endpoint.close().await;
         });
@@ -3703,7 +4509,7 @@ mod first_contact_tests {
 
     /// A claimant of OUR nickname that is chatty sends no `Alive` (a node that broadcast something recently sends none):
     /// its frames are a `PeerInfo` and app frames, which the gate refuses as no membership kind. The first of them is
-    /// asked for its proof too, once for each wait of the retry clock, and the answer raises the held event.
+    /// asked for its proof too, once for each wait of the retry clock.
     #[test]
     fn a_chatty_claimant_of_our_nickname_is_asked_for_its_proof_by_its_other_frames() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -3717,8 +4523,8 @@ mod first_contact_tests {
             let address = iroh::EndpointAddr::new(endpoint);
             let info: Verified = {
                 use crate::protocol::messages::MessageBody;
-                let body = MessageBody::try_new(&address_json_with_seal(&address).to_string())
-                    .expect("an address body");
+                let json = peer_info_json(&node.mesh, &endpoint_key(89), &address, &claimant);
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
                 Message::new_peer_info(&node.mesh, &node.author, body).sign(&claimant)
             };
             let chatter: Verified = Message::new_app(
@@ -5691,7 +6497,7 @@ mod first_contact_tests {
             let (bob_key, stranger_key) = (key_of(&bob), key_of(&stranger));
             let peer_info = |seal: Option<x25519_dalek::PublicKey>, signed_by: &Identity| {
                 let address = iroh::EndpointAddr::new(endpoint_id(61));
-                let mut json = address_json_with_seal(&address);
+                let mut json = peer_info_json(&node.mesh, &endpoint_key(61), &address, signed_by);
                 match seal {
                     Some(seal) => {
                         json["seal"] =
@@ -5752,6 +6558,55 @@ mod first_contact_tests {
         });
     }
 
+    /// A `PeerInfo` with an old stamp names its signer and does not seat it, so the next sweep takes
+    /// the signer off the roster. The `alive` that seats it carries no seal key: the one of the
+    /// `PeerInfo` must be there, or each directed body for the signer fails until its next `PeerInfo`.
+    #[test]
+    fn a_signer_that_a_sweep_removed_has_its_seal_key_when_it_is_alive_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+            use iroh_gossip::api::Message as GossipMessage;
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let bob = Identity::generate();
+            let bob_key = bob.author_key();
+            let address = iroh::EndpointAddr::new(endpoint_id(62));
+            let mut json = peer_info_json(&node.mesh, &endpoint_key(62), &address, &bob);
+            json["seal"] =
+                serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let mut info = Message::new_peer_info(&node.mesh, &nick("bob"), body);
+            info.timestamp = UnixSecs::now() - Duration::from_secs(600);
+            let wire_bytes = |signed: Verified| -> Vec<u8> {
+                let line = signed.serialize().expect("serialize");
+                line.into_bytes().to_vec()
+            };
+            let deliver = |bytes: Vec<u8>| {
+                Event::Received(GossipMessage {
+                    content: bytes.into(),
+                    scope: proto::DeliveryScope::Neighbors,
+                    delivered_from: endpoint_id(9),
+                })
+            };
+
+            let mut state = fresh_state();
+            let old = wire_bytes(info.sign(&bob));
+            feed(deliver(old), &mut state, &context).await;
+
+            heartbeat::tick_sweep(&mut state, &node.sink);
+
+            let alive = Message::new_alive(&node.mesh, &nick("bob")).sign(&bob);
+            let alive = wire_bytes(alive);
+            feed(deliver(alive), &mut state, &context).await;
+            assert!(
+                state.seal_key_of(&bob_key).is_some(),
+                "a member that is alive now has its seal key"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// **A `PeerInfo` that comes before the `joined` frame of its signer keeps its seal key for the
     /// join.** The next `PeerInfo` of the signer is a refresh period away, so the key that is
     /// dropped on arrival leaves the first directed sealed send without a key. The key waits, and
@@ -5768,7 +6623,8 @@ mod first_contact_tests {
             let bob = Identity::generate();
             let bob_key = AuthorKey::decode_hex(&identity::encode_pubkey(&bob.public()))
                 .expect("a 32-byte key");
-            let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(62)));
+            let address = iroh::EndpointAddr::new(endpoint_id(62));
+            let mut json = peer_info_json(&node.mesh, &endpoint_key(62), &address, &bob);
             json["seal"] =
                 serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
@@ -5803,29 +6659,25 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
-    /// so the seal key is part of the body. The literal below is the body before the seal key: an
-    /// address and a proof. The frame is signed and its address is good, and the receiver still
-    /// refuses it: no endpoint, no proof, no key.
+    /// **A `PeerInfo` with no seal key binds nothing.** The body below has all the rest: an
+    /// address, a good proof and a number. The receiver still refuses it: no endpoint, no proof, no key.
     #[test]
     fn a_peer_info_with_no_seal_key_binds_nothing() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
-            use crate::protocol::{AuthorKey, identity, peer_addr_error};
+            use crate::protocol::{AuthorKey, identity};
 
             let node = Node::spawn().await;
             let context = node.context();
             let bob = Identity::generate();
             let bob_key = AuthorKey::decode_hex(&identity::encode_pubkey(&bob.public()))
                 .expect("a 32-byte key");
-            let mut old =
-                peer_addr_error::endpoint_addr_to_json(&iroh::EndpointAddr::new(endpoint_id(63)));
-            old["proof"] = serde_json::Value::String("proof".to_owned());
-            assert!(
-                old.get("seal").is_none(),
-                "the premise: the body has no seal"
-            );
-            let body = MessageBody::try_new(&old.to_string()).expect("an address body");
+            let address = iroh::EndpointAddr::new(endpoint_id(63));
+            let mut json = peer_info_json(&node.mesh, &endpoint_key(63), &address, &bob);
+            let keys = json.as_object_mut().expect("the body is an object");
+            let seal = keys.remove("seal");
+            assert!(seal.is_some(), "the premise: only the seal key is gone");
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 
             let mut state = fresh_state();
@@ -5847,6 +6699,71 @@ mod first_contact_tests {
                 state.known_endpoints.is_empty() && state.peer_endpoints.is_empty(),
                 "a body with no seal bound an endpoint"
             );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// **A `PeerInfo` with no number binds nothing**, as one with no seal key: nothing says where it stands
+    /// among the frames of its session. A session that the roster gate refused gets no address from it either.
+    #[test]
+    fn a_peer_info_with_no_number_binds_nothing() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let bob = Identity::generate();
+            let address = iroh::EndpointAddr::new(endpoint_id(63)).with_ip_addr(local(4001));
+            let above_u32 = u64::from(u32::MAX) + 1;
+            // The first body has no `number` key, as an earlier release sends it.
+            let numbers = [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!("1")),
+                Some(serde_json::json!(-1)),
+                Some(serde_json::json!(above_u32)),
+            ];
+            for number in numbers {
+                let mut json = peer_info_json(&node.mesh, &endpoint_key(63), &address, &bob);
+                let keys = json.as_object_mut().expect("the body is an object");
+                let sent = keys.remove("number");
+                assert!(sent.is_some(), "the premise: the body had a number");
+                if let Some(number) = &number {
+                    keys.insert("number".to_owned(), number.clone());
+                }
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
+
+                let mut refusing = fresh_state();
+                super::retain_refused_peer_info_address(&info, &mut refusing, &node.mesh);
+                let retained = [
+                    refusing.refused_endpoints.len(),
+                    refusing.card_addresses.len(),
+                ];
+                assert_eq!(
+                    retained, [0; 2],
+                    "[retained, addresses] after a refused PeerInfo with the number {number:?}"
+                );
+
+                let mut state = fresh_state();
+                state.peers.insert(bob.author_key());
+                state.names.insert(bob.author_key(), nick("bob"));
+                super::handle_peer_info(&info, &mut state, &context).await;
+                let kept = [
+                    state.card_addresses.len(),
+                    state.peer_endpoints.len(),
+                    state.known_endpoints.len(),
+                ];
+                assert_eq!(
+                    kept, [0; 3],
+                    "[addresses, hints, known] after a PeerInfo with the number {number:?}"
+                );
+                assert_eq!(
+                    state.seal_key_of(&bob.author_key()),
+                    None,
+                    "a PeerInfo with the number {number:?} kept a seal key"
+                );
+            }
             node.endpoint.close().await;
         });
     }
@@ -6007,10 +6924,11 @@ mod first_contact_tests {
             let (first_endpoint, second_endpoint) = (endpoint_id(51), endpoint_id(52));
             let (first, second) = (Identity::generate(), Identity::generate());
             let mut state = fresh_state();
-            for (run, endpoint) in [(&first, first_endpoint), (&second, second_endpoint)] {
+            for (run, seed) in [(&first, 51), (&second, 52)] {
                 state.names.insert(run.author_key(), twin.clone());
                 state.peers.insert(run.author_key());
-                let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
+                let address = iroh::EndpointAddr::new(endpoint_id(seed));
+                let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, run);
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
                 let peer_info = Message::new_peer_info(&node.mesh, &twin, body).sign(run);
                 super::handle_peer_info(&peer_info, &mut state, &context).await;
@@ -6046,28 +6964,28 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let twin = nick("twin");
-            let (held, bound) = (endpoint_id(54), endpoint_id(55));
+            let held = endpoint_id(54);
             let (first, second) = (Identity::generate(), Identity::generate());
             let mut state = fresh_state();
             for run in [&first, &second] {
                 state.names.insert(run.author_key(), twin.clone());
                 state.peers.insert(run.author_key());
             }
-            let advertise = |run: &Identity, endpoint| {
-                let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
+            let advertise = |run: &Identity, seed| {
+                let address = iroh::EndpointAddr::new(endpoint_id(seed));
+                let json = peer_info_json(&node.mesh, &endpoint_key(seed), &address, run);
                 let body = MessageBody::try_new(&json.to_string()).expect("an address body");
                 Message::new_peer_info(&node.mesh, &twin, body).sign(run)
             };
-            super::handle_peer_info(&advertise(&first, endpoint_id(53)), &mut state, &context)
-                .await;
-            super::handle_peer_info(&advertise(&second, held), &mut state, &context).await;
+            super::handle_peer_info(&advertise(&first, 53), &mut state, &context).await;
+            super::handle_peer_info(&advertise(&second, 54), &mut state, &context).await;
             assert!(
                 state.refused_endpoints.contains_key(&second.author_key()),
                 "the second key was not refused"
             );
             state.peers.remove(&first.author_key());
 
-            super::handle_peer_info(&advertise(&second, bound), &mut state, &context).await;
+            super::handle_peer_info(&advertise(&second, 55), &mut state, &context).await;
 
             assert!(
                 !state
@@ -6126,7 +7044,6 @@ mod first_contact_tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
             use crate::protocol::{AuthorKey, identity};
-            use crate::transport::proven_endpoints;
 
             let node = Node::spawn().await;
             let context = node.context();
@@ -6135,9 +7052,8 @@ mod first_contact_tests {
             let bob = Identity::generate();
             let bob_signer = AuthorKey::decode_hex(&identity::encode_pubkey(&bob.public()))
                 .expect("a 32-byte key");
-            let proof = proven_endpoints::sign(&bob_endpoint_key, &node.mesh, &bob_signer);
-            let mut json = address_json_with_seal(&iroh::EndpointAddr::new(bob_endpoint));
-            json["proof"] = serde_json::Value::String(proof);
+            let address = iroh::EndpointAddr::new(bob_endpoint);
+            let json = peer_info_json(&node.mesh, &bob_endpoint_key, &address, &bob);
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let peer_info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 
@@ -6174,8 +7090,6 @@ mod first_contact_tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use habilis_network_iroh_multihop_transport::{MultihopHandle, underlay_secret};
             use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
-
-            use crate::transport::proven_endpoints;
 
             async fn handle_for(secret: &SecretKey) -> MultihopHandle {
                 let underlay_builder = Endpoint::builder(presets::Minimal)
@@ -6217,12 +7131,8 @@ mod first_contact_tests {
                 "a node with no peers has no topology edges"
             );
 
-            let mut address = address_json_with_seal(&EndpointAddr::new(author_key.public()));
-            address["proof"] = serde_json::Value::String(proven_endpoints::sign(
-                &author_key,
-                &node.mesh,
-                &signer.author_key(),
-            ));
+            let address = EndpointAddr::new(author_key.public());
+            let address = peer_info_json(&node.mesh, &author_key, &address, &signer);
             let address_body = MessageBody::try_new(&address.to_string()).expect("an address body");
             let peer_info =
                 Message::new_peer_info(&node.mesh, &nick("alice-aa"), address_body).sign(&signer);
@@ -6248,10 +7158,11 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            let peer = iroh::SecretKey::generate().public();
-            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
+            let (key, first) = new_endpoint();
+            let peer = key.public();
 
-            super::handle_peer_info(&peer_info(&node, &first), &mut state, &context).await;
+            let info = peer_info_signed_by(&node, &key, &first, &Identity::generate());
+            super::handle_peer_info(&info, &mut state, &context).await;
 
             assert!(
                 eventually(|| async { node.endpoint.remote_info(peer).await.is_some() }).await,
@@ -6271,7 +7182,8 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            let peer = iroh::SecretKey::generate().public();
+            let (key, first) = new_endpoint();
+            let peer = key.public();
             state.link(peer);
             let relay: iroh::RelayUrl = "https://relay.example".parse().expect("a relay url");
             let knows_relay = || async {
@@ -6280,14 +7192,13 @@ mod first_contact_tests {
                     info.addrs().any(|known| matches!(known.addr(), iroh::TransportAddr::Relay(url) if *url == relay))
                 })
             };
-            let first = iroh::EndpointAddr::new(peer).with_ip_addr(test_ip());
             node.endpoint
                 .add_endpoint_addr(first.clone())
                 .await
                 .expect("the endpoint takes the first address");
             let holder = Identity::generate();
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &first, &holder),
+                &peer_info_signed_by(&node, &key, &first, &holder),
                 &mut state,
                 &context,
             )
@@ -6298,7 +7209,7 @@ mod first_contact_tests {
 
             let later = first.with_relay_url(relay.clone());
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &later, &holder),
+                &peer_info_signed_by(&node, &key, &later, &holder),
                 &mut state,
                 &context,
             )
@@ -6334,40 +7245,38 @@ mod first_contact_tests {
         "192.0.2.10:4000".parse().expect("an address")
     }
 
-    /// A `PeerInfo` of the author `bob` that carries `addr`, signed by a key that is new.
-    fn peer_info(node: &Node, address: &iroh::EndpointAddr) -> Verified {
-        peer_info_signed_by(node, address, &Identity::generate())
+    /// The key and the address of a new endpoint at [`test_ip`].
+    fn new_endpoint() -> (iroh::SecretKey, iroh::EndpointAddr) {
+        let key = iroh::SecretKey::generate();
+        let address = iroh::EndpointAddr::new(key.public()).with_ip_addr(test_ip());
+        (key, address)
     }
 
-    /// A `PeerInfo` of the author `bob` that carries `addr`, signed by `by`.
-    fn peer_info_signed_by(node: &Node, address: &iroh::EndpointAddr, by: &Identity) -> Verified {
-        use crate::protocol::messages::MessageBody;
-
-        let body = MessageBody::try_new(&address_json_with_seal(address).to_string())
-            .expect("an address body");
-        Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(by)
-    }
-
-    /// A `PeerInfo` that carries the proof of `signer` for `endpoint_key`, stamped `at`.
-    fn proving_peer_info(
+    /// The `PeerInfo` of the author `bob` that `by` signs for the endpoint of `key` at `address`.
+    fn peer_info_signed_by(
         node: &Node,
-        endpoint_key: &iroh::SecretKey,
-        signer: &Identity,
+        key: &iroh::SecretKey,
+        address: &iroh::EndpointAddr,
+        by: &Identity,
+    ) -> Verified {
+        peer_info_at(node, key, address, by, UnixSecs::now())
+    }
+
+    /// [`peer_info_signed_by`], stamped `at`.
+    fn peer_info_at(
+        node: &Node,
+        key: &iroh::SecretKey,
+        address: &iroh::EndpointAddr,
+        by: &Identity,
         at: UnixSecs,
     ) -> Verified {
         use crate::protocol::messages::MessageBody;
-        use crate::transport::proven_endpoints;
 
-        let mut address = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_key.public()));
-        address["proof"] = serde_json::Value::String(proven_endpoints::sign(
-            endpoint_key,
-            &node.mesh,
-            &signer.author_key(),
-        ));
-        let body = MessageBody::try_new(&address.to_string()).expect("an address body");
+        let json = peer_info_json(&node.mesh, key, address, by);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
         let mut message = Message::new_peer_info(&node.mesh, &nick("bob"), body);
         message.timestamp = at;
-        message.sign(signer)
+        message.sign(by)
     }
 
     /// A crash restart keeps the key of the endpoint and makes a new signing key. A `PeerInfo` of
@@ -6379,16 +7288,16 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            let endpoint_key = iroh::SecretKey::generate();
+            let (endpoint_key, address) = new_endpoint();
             let (old, new) = (Identity::generate(), Identity::generate());
             state.peers.insert(old.author_key());
             state.peers.insert(new.author_key());
             let now = UnixSecs::now();
             let earlier = now - Duration::from_secs(60);
 
-            let first = proving_peer_info(&node, &endpoint_key, &old, earlier);
+            let first = peer_info_at(&node, &endpoint_key, &address, &old, earlier);
             super::handle_peer_info(&first, &mut state, &context).await;
-            let restarted = proving_peer_info(&node, &endpoint_key, &new, now);
+            let restarted = peer_info_at(&node, &endpoint_key, &address, &new, now);
             super::handle_peer_info(&restarted, &mut state, &context).await;
             super::handle_peer_info(&first, &mut state, &context).await;
 
@@ -6418,15 +7327,12 @@ mod first_contact_tests {
             let mut state = fresh_state();
             let holder = Identity::generate();
             let rival = Identity::generate();
-            let held = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                .with_ip_addr(test_ip());
-            let taken = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                .with_ip_addr(test_ip());
-            let restarted = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                .with_ip_addr(test_ip());
+            let (held_key, held) = new_endpoint();
+            let (taken_key, taken) = new_endpoint();
+            let (restarted_key, restarted) = new_endpoint();
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &held, &holder),
+                &peer_info_signed_by(&node, &held_key, &held, &holder),
                 &mut state,
                 &context,
             )
@@ -6440,7 +7346,7 @@ mod first_contact_tests {
             state.peers.insert(holder.author_key());
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &taken, &rival),
+                &peer_info_signed_by(&node, &taken_key, &taken, &rival),
                 &mut state,
                 &context,
             )
@@ -6452,7 +7358,7 @@ mod first_contact_tests {
             );
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &restarted, &holder),
+                &peer_info_signed_by(&node, &restarted_key, &restarted, &holder),
                 &mut state,
                 &context,
             )
@@ -6478,15 +7384,11 @@ mod first_contact_tests {
             let (live, late) = (Identity::generate(), Identity::generate());
             state.names.insert(live.author_key(), nick("bob"));
             state.peers.insert(live.author_key());
-            let (old_id, current_id) = (
-                iroh::SecretKey::generate().public(),
-                iroh::SecretKey::generate().public(),
-            );
-            let old = iroh::EndpointAddr::new(old_id).with_ip_addr(test_ip());
-            let current = iroh::EndpointAddr::new(current_id).with_ip_addr(test_ip());
+            let (old_key, old) = new_endpoint();
+            let (current_key, current) = new_endpoint();
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &old, &late),
+                &peer_info_signed_by(&node, &old_key, &old, &late),
                 &mut state,
                 &context,
             )
@@ -6497,7 +7399,7 @@ mod first_contact_tests {
             );
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &current, &live),
+                &peer_info_signed_by(&node, &current_key, &current, &live),
                 &mut state,
                 &context,
             )
@@ -6525,17 +7427,17 @@ mod first_contact_tests {
                 state.names.insert(key, nick("bob"));
                 state.peers.insert(key);
             }
-            let held = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                .with_ip_addr(test_ip());
+            let (_, held) = new_endpoint();
             state.bind_peer_endpoint(owner.author_key(), nick("bob"), held);
-            let rival_id = iroh::SecretKey::generate().public();
+            let rival_key = iroh::SecretKey::generate();
+            let rival_id = rival_key.public();
             let first: net::SocketAddr = "127.0.0.1:4101".parse().expect("an address");
             let second: net::SocketAddr = "127.0.0.1:4102".parse().expect("an address");
 
             for address in [first, second] {
                 let moved = iroh::EndpointAddr::new(rival_id).with_ip_addr(address);
                 super::handle_peer_info(
-                    &peer_info_signed_by(&node, &moved, &rival),
+                    &peer_info_signed_by(&node, &rival_key, &moved, &rival),
                     &mut state,
                     &context,
                 )
@@ -6556,6 +7458,333 @@ mod first_contact_tests {
         });
     }
 
+    /// The IP addresses that a dial of `peer` by its id reads from the address book, and the ones that
+    /// the pool dials.
+    fn dialed_ips(state: &EventLoopState, peer: EndpointId) -> [Vec<net::SocketAddr>; 2] {
+        let in_book = state.address_book.get_endpoint_info(peer);
+        let in_book = in_book.map(EndpointInfo::into_endpoint_addr);
+        [in_book, state.unicast_pool.remembered_address(peer)].map(|address| {
+            let address = address.unwrap_or_else(|| iroh::EndpointAddr::new(peer));
+            address.ip_addrs().copied().collect()
+        })
+    }
+
+    /// An address counts as the word of an endpoint only with a proof of the key of that endpoint. A frame with
+    /// no valid proof gives no address, and its nickname is no name of the endpoint.
+    #[test]
+    fn a_peer_info_with_no_proof_of_its_endpoint_gives_no_address() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::messages::MessageBody;
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, address) = new_endpoint();
+            let (bob, claimant) = (Identity::generate(), Identity::generate());
+            for (who, name) in [(&bob, "bob"), (&claimant, "carol")] {
+                state.names.insert(who.author_key(), nick(name));
+                state.peers.insert(who.author_key());
+            }
+            let info = peer_info_signed_by(&node, &key, &address, &bob);
+            super::handle_peer_info(&info, &mut state, &context).await;
+
+            let elsewhere: net::SocketAddr = "198.51.100.9:9".parse().expect("an address");
+            let claimed = iroh::EndpointAddr::new(key.public()).with_ip_addr(elsewhere);
+            let of_bob = peer_info_json(&node.mesh, &key, &claimed, &bob);
+            let with_no_proof = address_json_with_seal(&claimed);
+            let other_key = iroh::SecretKey::generate();
+            let of_another_endpoint = peer_info_json(&node.mesh, &other_key, &claimed, &claimant);
+            for json in [of_bob, with_no_proof, of_another_endpoint] {
+                let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+                let claim =
+                    Message::new_peer_info(&node.mesh, &nick("carol"), body).sign(&claimant);
+                super::handle_peer_info(&claim, &mut state, &context).await;
+
+                assert_eq!(
+                    dialed_ips(&state, key.public()),
+                    [vec![test_ip()], vec![test_ip()]],
+                    "[the book, the pool] hold an address that the endpoint did not give: {json}"
+                );
+                assert!(
+                    !state.peer_endpoints.contains_key("carol"),
+                    "the claim bound a dial hint: {json}"
+                );
+            }
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A peer that moves tells its new address in its next `PeerInfo`. The address that it left is no
+    /// path to it, so a dial goes to the last one only.
+    #[test]
+    fn the_last_peer_info_of_a_session_replaces_its_address() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, bob) = (iroh::SecretKey::generate(), Identity::generate());
+            state.names.insert(bob.author_key(), nick("bob"));
+            state.peers.insert(bob.author_key());
+
+            for (number, port) in (1..).zip(4001..=4040) {
+                let info = numbered_peer_info(&node, (&key, &bob), number, port);
+                super::handle_peer_info(&info, &mut state, &context).await;
+
+                assert_eq!(
+                    dialed_ips(&state, key.public()),
+                    [vec![local(port)], vec![local(port)]],
+                    "[the book, the pool] after the PeerInfo that names port {port}"
+                );
+            }
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The number in a `PeerInfo` goes up by 1 with each one that the session sends.
+    #[test]
+    fn each_peer_info_of_a_session_has_the_next_number() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let mut state = fresh_state();
+            for _ in 0..3 {
+                super::broadcast_peer_info(&mut state, &node.context()).await;
+            }
+
+            let number_of = |frame: &Vec<u8>| {
+                let message = Message::parse(frame).expect("a frame of this node");
+                let body: serde_json::Value =
+                    serde_json::from_str(message.body.as_str()).expect("the body is JSON");
+                super::peer_info_number(&body)
+            };
+            let frames = node.sender.broadcast_frames();
+            let numbers: Vec<Option<u32>> = frames.iter().map(number_of).collect();
+
+            assert_eq!(
+                numbers,
+                [Some(1), Some(2), Some(3)],
+                "the numbers of 3 PeerInfo frames"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The local address with the port `port`.
+    fn local(port: u16) -> net::SocketAddr {
+        net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port))
+    }
+
+    /// The `PeerInfo` of `by` with this `number`, for the endpoint of `key` at the local port `port`.
+    fn numbered_peer_info(
+        node: &Node,
+        (key, by): (&iroh::SecretKey, &Identity),
+        number: u32,
+        port: u16,
+    ) -> Verified {
+        unsigned_peer_info(node, (key, by), number, port).sign(by)
+    }
+
+    /// [`numbered_peer_info`] before its signature.
+    fn unsigned_peer_info(
+        node: &Node,
+        (key, by): (&iroh::SecretKey, &Identity),
+        number: u32,
+        port: u16,
+    ) -> Message {
+        use crate::protocol::messages::MessageBody;
+
+        let address = iroh::EndpointAddr::new(key.public()).with_ip_addr(local(port));
+        let mut json = peer_info_json(&node.mesh, key, &address, by);
+        json["number"] = serde_json::Value::from(number);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        Message::new_peer_info(&node.mesh, &nick("bob"), body)
+    }
+
+    /// A session counts its `PeerInfo` frames. The mesh can bring them in another order, or bring one again,
+    /// and the address of the last one that the session sent stays.
+    #[test]
+    fn a_late_peer_info_does_not_bring_back_an_address_that_the_session_left() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, bob) = (iroh::SecretKey::generate(), Identity::generate());
+            state.names.insert(bob.author_key(), nick("bob"));
+            state.peers.insert(bob.author_key());
+
+            // The number of a frame, the port that it names, and the port of the dials after it.
+            let rows = [
+                (1, 4001, 4001),
+                (3, 4003, 4003),
+                (2, 4002, 4003),
+                (3, 4003, 4003),
+                (1, 4001, 4003),
+                (4, 4004, 4004),
+            ];
+            for (index, (number, port, dialed)) in (0..).zip(rows) {
+                let info = numbered_peer_info(&node, (&key, &bob), number, port);
+                super::handle_peer_info(&info, &mut state, &context).await;
+
+                assert_eq!(
+                    dialed_ips(&state, key.public()),
+                    [vec![local(dialed)], vec![local(dialed)]],
+                    "[the book, the pool] after row {index}, the PeerInfo {number} that names port {port}"
+                );
+            }
+            node.endpoint.close().await;
+        });
+    }
+
+    /// **The address of the session that holds an endpoint stays when another session of it speaks.** A new run
+    /// takes the endpoint, and its proof leaves the table at the cap. The old run, which the roster trusts, holds
+    /// the endpoint again then, with no frame that says so.
+    #[test]
+    fn a_refused_peer_info_keeps_the_address_of_the_session_that_holds_the_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            state.proven_endpoints = ProvenEndpoints::new(1);
+            let (key, of_carol) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+            let (old, new) = (Identity::generate(), Identity::generate());
+            state.names.insert(old.author_key(), nick("bob"));
+            state.peers.insert(old.author_key());
+
+            let first = numbered_peer_info(&node, (&key, &old), 1, 4001);
+            let mut of_new = unsigned_peer_info(&node, (&key, &new), 1, 4002);
+            of_new.timestamp = first.timestamp + Duration::from_secs(1);
+            let of_new = of_new.sign(&new);
+            let last = numbered_peer_info(&node, (&key, &old), 2, 4003);
+            let other = numbered_peer_info(&node, (&of_carol, &Identity::generate()), 1, 4009);
+            for info in [first, of_new, last, other] {
+                super::handle_peer_info(&info, &mut state, &context).await;
+            }
+            assert_eq!(
+                state.proven_endpoints.holder_of(key.public()),
+                Some(old.author_key()),
+                "the old run holds the endpoint"
+            );
+
+            let refused = numbered_peer_info(&node, (&key, &new), 2, 4004);
+            super::retain_refused_peer_info_address(&refused, &mut state, &node.mesh);
+
+            let entry = state.register_addresses(key.public());
+            let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
+            assert_eq!(
+                ips,
+                [local(4003), local(4004)],
+                "the last address of both runs"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The same order holds for a session that the roster gate refused: the address that is retained for it is
+    /// the one of its last `PeerInfo`.
+    #[test]
+    fn a_late_peer_info_of_a_refused_session_does_not_change_its_retained_address() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let mut state = fresh_state();
+            let (key, bob) = (iroh::SecretKey::generate(), Identity::generate());
+            for (number, port) in [(2, 4002), (1, 4001)] {
+                let info = numbered_peer_info(&node, (&key, &bob), number, port);
+                super::retain_refused_peer_info_address(&info, &mut state, &node.mesh);
+            }
+
+            let retained = state.refused_endpoints.get(&bob.author_key());
+            let retained: Option<Vec<net::SocketAddr>> =
+                retained.map(|address| address.ip_addrs().copied().collect());
+
+            assert_eq!(
+                retained,
+                Some(vec![local(4002)]),
+                "the retained address after the PeerInfo 2 and then the PeerInfo 1"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A linked endpoint that no nickname names keeps its state until the next sweep. When its link and its
+    /// session end before that, the pool drops the address and the rest stays. The session can come back
+    /// with the `PeerInfo` that it sent before, and its address goes to the pool again.
+    #[test]
+    fn a_peer_info_that_names_nothing_new_fills_the_pool_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let bob = Identity::generate();
+            let (key, address) = new_endpoint();
+            let info = peer_info_signed_by(&node, &key, &address, &bob);
+            state.names.insert(bob.author_key(), nick("bob"));
+            state.peers.insert(bob.author_key());
+            super::handle_peer_info(&info, &mut state, &context).await;
+
+            state.linked_endpoints.insert(key.public());
+            let (_, of_meta_card) = new_endpoint();
+            state.place_endpoint(bob.author_key(), &nick("bob"), of_meta_card);
+            state.linked_endpoints.remove(&key.public());
+            let (nickname, mut app) = (nick("bob"), meta_app());
+            let goodbye = lifecycle::Goodbye::Refused(&nickname);
+            lifecycle::end_session(bob.author_key(), goodbye, &mut state, &mut app, &context).await;
+            assert_eq!(
+                dialed_ips(&state, key.public()),
+                [vec![test_ip()], vec![]],
+                "[the book, the pool] after the end of the session"
+            );
+
+            state.names.insert(bob.author_key(), nick("bob"));
+            state.peers.insert(bob.author_key());
+            super::handle_peer_info(&info, &mut state, &context).await;
+
+            assert_eq!(
+                dialed_ips(&state, key.public()),
+                [vec![test_ip()], vec![test_ip()]],
+                "[the book, the pool] after the same PeerInfo"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The app can name the endpoint of a nickname with no proof, so its hint counts only for an endpoint
+    /// that gave no address. The last hint of a nickname is the only one.
+    #[test]
+    fn the_hint_of_the_app_gives_way_to_the_address_of_the_endpoint() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, address) = new_endpoint();
+            let bob = Identity::generate();
+            let hint = |port| {
+                let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
+                (iroh::EndpointAddr::new(key.public()).with_ip_addr(at), at)
+            };
+            for port in [4001, 4002] {
+                let (hinted, at) = hint(port);
+                state.note_peer_endpoint(nick("bob"), hinted);
+                state.register_addresses(key.public());
+                assert_eq!(
+                    dialed_ips(&state, key.public()),
+                    [vec![at], vec![at]],
+                    "[the book, the pool] after the hint of port {port}"
+                );
+            }
+
+            let info = peer_info_signed_by(&node, &key, &address, &bob);
+            super::handle_peer_info(&info, &mut state, &context).await;
+            state.note_peer_endpoint(nick("carol"), hint(4003).0);
+            state.register_addresses(key.public());
+
+            assert_eq!(
+                dialed_ips(&state, key.public()),
+                [vec![test_ip()], vec![test_ip()]],
+                "[the book, the pool] hold a hint next to the address that the endpoint gave"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// A dial hint that another nickname holds for the same endpoint is a claim, not a registered
     /// address. When it names the advertised address, the address still has to reach the address
     /// book and the unicast pool, because nothing else put it there.
@@ -6566,8 +7795,8 @@ mod first_contact_tests {
             let context = node.context();
             let mut state = fresh_state();
             let (carol, bob) = (Identity::generate(), Identity::generate());
-            let endpoint_id = iroh::SecretKey::generate().public();
-            let advertised = iroh::EndpointAddr::new(endpoint_id).with_ip_addr(test_ip());
+            let (key, advertised) = new_endpoint();
+            let endpoint_id = key.public();
             state.bind_peer_endpoint(carol.author_key(), nick("carol"), advertised.clone());
             // Not the first sighting, and already linked, so no graft registers the address:
             // only `changed` can.
@@ -6575,7 +7804,7 @@ mod first_contact_tests {
             state.linked_endpoints.insert(endpoint_id);
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &advertised, &bob),
+                &peer_info_signed_by(&node, &key, &advertised, &bob),
                 &mut state,
                 &context,
             )
@@ -6602,12 +7831,11 @@ mod first_contact_tests {
             let context = node.context();
             let mut state = fresh_state();
             let departed = Identity::generate();
-            let address = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
-                .with_ip_addr(test_ip());
+            let (key, address) = new_endpoint();
             state.note_left(departed.author_key());
 
             super::handle_peer_info(
-                &peer_info_signed_by(&node, &address, &departed),
+                &peer_info_signed_by(&node, &key, &address, &departed),
                 &mut state,
                 &context,
             )
@@ -6632,10 +7860,10 @@ mod first_contact_tests {
             // the app and the test share the counter
             let mut app = Counting(Arc::new(atomic::AtomicUsize::new(0)));
             let departed = Identity::generate();
-            let endpoint = iroh::SecretKey::generate().public();
-            let address = iroh::EndpointAddr::new(endpoint).with_ip_addr(test_ip());
+            let (key, address) = new_endpoint();
+            let endpoint = key.public();
             state.note_left(departed.author_key());
-            let frame = peer_info_signed_by(&node, &address, &departed)
+            let frame = peer_info_signed_by(&node, &key, &address, &departed)
                 .serialize()
                 .expect("serialize");
 
@@ -6647,29 +7875,6 @@ mod first_contact_tests {
             );
             node.endpoint.close().await;
         });
-    }
-
-    /// A relayed `PeerInfo` is re-serialized from its verified form, so the bytes that go out are the
-    /// bytes that came in: a `PeerInfo` carries no resend trailer, and the signed form round-trips.
-    #[test]
-    fn a_relayed_peer_info_is_the_inbound_bytes() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let inbound = Message::new_peer_info(
-            &MeshId::from("test"),
-            &nick("alice"),
-            MessageBody::from("{}"),
-        )
-        .sign(&Identity::generate())
-        .serialize()
-        .expect("serialize");
-        let parsed = Message::parse(inbound.as_bytes()).expect("parses");
-        let verified_frame = parsed.verify().expect("verifies");
-        let relayed = verified_frame.serialize().expect("serialize");
-        assert_eq!(
-            relayed.as_bytes(),
-            inbound.as_bytes(),
-            "a relayed peer info keeps the inbound bytes"
-        );
     }
 
     /// The tie-break defers the first dial to the lower endpoint id. A second
@@ -6685,18 +7890,18 @@ mod first_contact_tests {
             let node = Node::spawn().await;
             let context = node.context();
             let mut state = fresh_state();
-            let lower = loop {
-                let id = iroh::SecretKey::generate().public();
-                if id < node.endpoint.id() {
-                    break id;
+            let key = loop {
+                let key = iroh::SecretKey::generate();
+                if key.public() < node.endpoint.id() {
+                    break key;
                 }
             };
-            let body = MessageBody::try_new(
-                &address_json_with_seal(&iroh::EndpointAddr::new(lower)).to_string(),
-            )
-            .expect("an address body");
-            let peer_info = Message::new_peer_info(&node.mesh, &nick("lower"), body)
-                .sign(&Identity::generate());
+            let lower = key.public();
+            let signer = Identity::generate();
+            let address = iroh::EndpointAddr::new(lower);
+            let json = peer_info_json(&node.mesh, &key, &address, &signer);
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let peer_info = Message::new_peer_info(&node.mesh, &nick("lower"), body).sign(&signer);
 
             super::handle_peer_info(&peer_info, &mut state, &context).await;
             assert!(
@@ -6718,6 +7923,185 @@ mod first_contact_tests {
         });
     }
 
+    /// The state of `node` on a mesh that carries no payload on a relay, before it hears a member. `taken` units of the
+    /// ceiling hold the sessions of other peers, and `linked` says whether the node has a link to a member.
+    fn lane_state(node: &Node, taken: u8, linked: bool) -> EventLoopState {
+        let mut state = fresh_state();
+        state.webrtc = Some(lookup::build_webrtc_handle(node.endpoint.id()));
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.local_udp_transport = UdpTransport::Present;
+        state.webrtc_admission = transport::SignalAdmission::new(node.context().max_connections);
+        for unit in 0..taken {
+            state.webrtc_admission.note_success(endpoint_id(100 + unit));
+        }
+        if linked {
+            state.linked_endpoints.insert(endpoint_id(100));
+        }
+        state
+    }
+
+    /// When `node` offers a session to a peer that it hears for the first time.
+    #[derive(Debug, PartialEq, Eq)]
+    enum FirstOffer {
+        AtOnce,
+        AfterAWait,
+        Never,
+    }
+
+    /// What `node` hears of `member`, which is on a relay and has no IP address, so that the pair needs a session for its
+    /// link: its `Joined` if `greeted`, then the frame with its address. Each goes through the whole receive path.
+    async fn hear_on_a_relay(
+        node: &Node,
+        state: &mut EventLoopState,
+        key: &iroh::SecretKey,
+        (name, member): (&str, &Identity),
+        greeted: bool,
+    ) {
+        use crate::protocol::messages::MessageBody;
+
+        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("a relay url");
+        let address = iroh::EndpointAddr::new(key.public()).with_relay_url(relay);
+        let json = peer_info_json(&node.mesh, key, &address, member);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        let card = Message::new_peer_info(&node.mesh, &nick(name), body);
+        let joined = greeted.then(|| Message::new_joined(&node.mesh, &nick(name)));
+        let frames = joined.into_iter().chain([card]);
+        let mut app = Inert;
+        for frame in frames {
+            let signed = frame.sign(member);
+            let bytes = signed.serialize().expect("serialize").into_bytes();
+            ingest_from(bytes, state, &mut app, &node.context()).await;
+        }
+    }
+
+    /// Run the pass that offers when the table wakes the loop, within 2 times the wait.
+    async fn offer_when_woken(node: &Node, state: &mut EventLoopState) {
+        let woken = state.webrtc_admission.slot_freed();
+        let wait = tuning::FAILED_ROUND_RETRY * 2;
+        if tokio_time::timeout(wait, woken.notified()).await.is_ok() {
+            transport::probe::top_up_lane_offers(state, &node.context()).await;
+        }
+    }
+
+    /// The first offer of `node`, in the state of [`lane_state`], to the peer of `key`.
+    async fn first_offer(
+        node: &Node,
+        key: &iroh::SecretKey,
+        taken: u8,
+        linked: bool,
+    ) -> FirstOffer {
+        let bob = Identity::generate();
+        let mut state = lane_state(node, taken, linked);
+        let heard = std_Instant::now();
+        hear_on_a_relay(node, &mut state, key, ("bob", &bob), true).await;
+        let at_once = state.webrtc_admission.negotiating(key.public());
+
+        offer_when_woken(node, &mut state).await;
+        let waited = heard.elapsed() >= tuning::FAILED_ROUND_RETRY;
+        let later = state.webrtc_admission.negotiating(key.public());
+        state.webrtc_admission.close();
+        if !at_once && !later {
+            FirstOffer::Never
+        } else if at_once || !waited {
+            FirstOffer::AtOnce
+        } else {
+            FirstOffer::AfterAWait
+        }
+    }
+
+    /// **A node with no link to a member does not wait for an offer that never comes.** Of a new pair the end with the
+    /// lower id offers first, and at its cap it offers nothing. So the end with the higher id offers too, after a wait
+    /// that gives the lower end its turn, as long as it had no link when it heard the peer.
+    #[test]
+    fn a_newcomer_and_a_member_at_its_cap_do_not_wait_for_each_other() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let own = node.endpoint.id();
+            let mut keys = iter::repeat_with(iroh::SecretKey::generate);
+            let higher = keys.find(|key| key.public() > own).expect("a higher id");
+            let lower = keys.find(|key| key.public() < own).expect("a lower id");
+
+            let (free, full, newcomer, linked) = tokio::join!(
+                first_offer(&node, &higher, 0, true),
+                first_offer(&node, &higher, 16, true),
+                first_offer(&node, &lower, 0, false),
+                first_offer(&node, &lower, 1, true),
+            );
+
+            assert_eq!(free, FirstOffer::AtOnce, "the lower end with a free unit");
+            assert_eq!(full, FirstOffer::Never, "the lower end at its cap");
+            assert_eq!(newcomer, FirstOffer::AfterAWait, "the higher end, no link");
+            assert_eq!(linked, FirstOffer::Never, "the higher end with a link");
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A member that a newcomer hears during its wait gets its offer at the end of that wait: the pass of the 1 wake
+    /// reads each member. The address of a member can come before its `Joined`, and that member gets its offer too.
+    #[test]
+    fn a_member_that_a_newcomer_hears_during_its_wait_is_offered_at_its_end() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let own = node.endpoint.id();
+            let mut lower =
+                iter::repeat_with(iroh::SecretKey::generate).filter(|key| key.public() < own);
+            let members = [("bob", true), ("carol", false)].map(|(name, greeted)| {
+                let key = lower.next().expect("a lower id");
+                (name, greeted, key, Identity::generate())
+            });
+            let mut state = lane_state(&node, 0, false);
+
+            for (name, greeted, key, member) in &members {
+                hear_on_a_relay(&node, &mut state, key, (name, member), *greeted).await;
+                tokio_time::sleep(tuning::FAILED_ROUND_RETRY / 4).await;
+            }
+            offer_when_woken(&node, &mut state).await;
+
+            let offered =
+                members.map(|(_, _, key, _)| state.webrtc_admission.negotiating(key.public()));
+            state.webrtc_admission.close();
+            node.endpoint.close().await;
+            assert_eq!(offered, [true, true], "the offers after 1 wake");
+        });
+    }
+
+    /// The overlay brings each `PeerInfo` to the whole mesh. A node that dials the member of one has nothing to
+    /// add to that, so it sends the frame to nobody.
+    #[test]
+    fn a_peer_info_that_makes_this_node_dial_is_not_broadcast_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            // Higher than ours, so the first-sighting tie-break does not defer the dial.
+            let key = loop {
+                let key = iroh::SecretKey::generate();
+                if key.public() > node.endpoint.id() {
+                    break key;
+                }
+            };
+            let peer = key.public();
+            let address = iroh::EndpointAddr::new(peer);
+            let card = peer_info_signed_by(&node, &key, &address, &Identity::generate());
+
+            super::handle_peer_info(&card, &mut state, &context).await;
+            node.endpoint.close().await;
+
+            assert!(
+                state.direct.contains_key(&peer),
+                "the card makes the node dial"
+            );
+            let came = card.serialize().expect("serialize");
+            let sent = node.sender.broadcast_frames();
+            let again = sent.iter().filter(|frame| *frame == came.as_bytes());
+            assert_eq!(
+                again.count(),
+                0,
+                "the card of the peer went on the mesh again"
+            );
+        });
+    }
+
     /// In a mesh of more than G + 1 members a graft meets a peer that may be full,
     /// and a full peer accepts it by evicting a random neighbor, so the links
     /// move and none is gained. A `PeerInfo` is the unpaced trigger, and it
@@ -6734,18 +8118,19 @@ mod first_contact_tests {
             let context = node.context();
             let max_connections = context.max_connections;
             // Higher than ours, so the first-sighting tie-break does not defer it.
-            let newcomer = loop {
-                let id = iroh::SecretKey::generate().public();
-                if id > node.endpoint.id() {
-                    break id;
+            let key = loop {
+                let key = iroh::SecretKey::generate();
+                if key.public() > node.endpoint.id() {
+                    break key;
                 }
             };
-            let body = MessageBody::try_new(
-                &address_json_with_seal(&iroh::EndpointAddr::new(newcomer)).to_string(),
-            )
-            .expect("an address body");
-            let peer_info = Message::new_peer_info(&node.mesh, &nick("newcomer"), body)
-                .sign(&Identity::generate());
+            let newcomer = key.public();
+            let signer = Identity::generate();
+            let address = iroh::EndpointAddr::new(newcomer);
+            let json = peer_info_json(&node.mesh, &key, &address, &signer);
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let peer_info =
+                Message::new_peer_info(&node.mesh, &nick("newcomer"), body).sign(&signer);
             let crowd = |state: &mut EventLoopState, members: usize| {
                 for index in 0..members {
                     let id = iroh::SecretKey::generate().public();
@@ -6802,7 +8187,8 @@ mod first_contact_tests {
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
 
             let mut peer_info_first = fresh_state();
-            let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(7)));
+            let address = iroh::EndpointAddr::new(endpoint_id(7));
+            let json = peer_info_json(&node.mesh, &endpoint_key(7), &address, &newcomer);
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let first = Message::new_peer_info(&node.mesh, &nick("late"), body).sign(&newcomer);
             ingest(wire(&first), &mut peer_info_first, &mut app, &context).await;
@@ -7290,48 +8676,6 @@ mod first_contact_tests {
             assert!(
                 webrtc::rendezvous::rendezvous_graftable(&state),
                 "the heal tick held the timer graft on a private mesh"
-            );
-            node.endpoint.close().await;
-        });
-    }
-
-    #[test]
-    fn a_copy_that_goes_through_the_restore_still_raises_the_held_event_once() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network::lifecycle",
-                "our nickname is held by another member",
-            );
-            let node = Node::spawn().await;
-            let lines = ErrorLines::default();
-            let context = HandlerCtx {
-                sink: &lines,
-                ..node.context()
-            };
-            let mut state = fresh_state();
-            let mut app = Inert;
-            let (claimant, other_member) = (Identity::generate(), Identity::generate());
-            let (name, mesh_text): (&str, &str) = (node.author.as_ref(), node.mesh.as_ref());
-            let proof =
-                other_member.prove(&claimant.author_key(), name, mesh_text, JsUint::from(1));
-            let joined: Verified =
-                Message::new_joined_with_proof(&node.mesh, &node.author, &proof).sign(&claimant);
-
-            super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
-            super::restore_lost_proof(&joined, &mut state, &mut app, &context).await;
-
-            let seen: Vec<String> = lines
-                .0
-                .lock()
-                .expect("the lines lock is not poisoned")
-                .clone();
-            let held: usize = seen
-                .iter()
-                .filter(|line| line.contains("is held by another member"))
-                .count();
-            assert_eq!(
-                held, 1,
-                "the copy spent the held signal without a line, or raised it twice: {seen:?}"
             );
             node.endpoint.close().await;
         });
@@ -9107,19 +10451,24 @@ mod dedup_counter_tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
 
+    use super::first_contact_tests::SeenRefusals;
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
     use crate::lifecycle;
     use crate::protocol::identity::Identity;
-    use crate::protocol::messages::{Authored, Verified};
-    use crate::protocol::{AuthorKey, MeshId, Message, MessageKind, PresenceSubtype};
-    use crate::testing::{address_json_with_seal, endpoint_id, fresh_state, nick};
+    use crate::protocol::messages::{Authored, NameHeld, Verified};
+    use crate::protocol::{AuthorKey, MeshId, Message, MessageKind, PresenceSubtype, UnixSecs};
+    use crate::testing::{
+        TEST_JOIN_AGE, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
+    };
     use crate::transport::MeshSender;
+    use crate::util::clock::Instant;
     use bytes::Bytes;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     struct Inert;
 
@@ -9328,6 +10677,229 @@ mod dedup_counter_tests {
         frame.serialize().expect("serialize").into_bytes()
     }
 
+    /// The request that `session`, under `nickname`, sends to `to` while `holder` holds the nickname of `to`.
+    fn held_request_of(
+        session: &Identity,
+        nickname: &str,
+        to: AuthorKey,
+        holder: &Identity,
+    ) -> Bytes {
+        let held = NameHeld::new(holder.public(), None);
+        let frame =
+            Message::new_held_name_request(&MeshId::from("test"), &nick(nickname), to, &held)
+                .sign(session);
+        frame.serialize().expect("serialize").into_bytes()
+    }
+
+    #[test]
+    fn a_claimant_counts_the_refusal_of_a_peer_and_of_the_holder_of_its_nickname() {
+        let (peer, holder) = (Identity::generate(), Identity::generate());
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![
+                held_request_of(&holder, "reader", us, &member),
+                held_request_of(&peer, "pat", us, &member),
+            ],
+            &refusals,
+            &[
+                (
+                    "habilis_network::lifecycle",
+                    "Another node uses your nickname",
+                ),
+                (
+                    "habilis_network::lifecycle",
+                    "A peer does not accept your nickname",
+                ),
+            ],
+        );
+
+        let now = reader
+            .name_refusal(&nick("reader"))
+            .expect("the refusals hold");
+        assert_eq!(
+            (now.refused_by, now.peers, now.by_a_peer),
+            (2, 2, true),
+            "the peer and the other node of the nickname"
+        );
+        let reported: Vec<bool> = refusals
+            .all()
+            .iter()
+            .map(|refusal| refusal.by_a_peer)
+            .collect();
+        assert_eq!(
+            reported,
+            [false, true],
+            "one report for the first refusal, and one when a member refuses too"
+        );
+    }
+
+    /// A request can come after the goodbye of its session. A node that left refuses nobody.
+    #[test]
+    fn a_node_of_our_nickname_that_said_goodbye_refuses_nobody() {
+        let (holder, member) = (Identity::generate(), Identity::generate());
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        let goodbye = Message::new_left(&MeshId::from("test"), &nick("reader")).sign(&holder);
+        let goodbye = goodbye.serialize().expect("serialize").into_bytes();
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![goodbye, held_request_of(&holder, "reader", us, &member)],
+            &refusals,
+            &[],
+        );
+
+        assert!(
+            reader.key_said_goodbye(holder.author_key()),
+            "the goodbye was not taken, so the test shows nothing"
+        );
+        assert_eq!(
+            reader.name_refusal(&nick("reader")),
+            None,
+            "a node that left refuses us"
+        );
+    }
+
+    /// A key is the key of 1 run. So a goodbye of an earlier run, which any node can send again, says nothing about
+    /// the next run of the same member: that run stays a peer, and its refusal counts.
+    #[test]
+    fn a_goodbye_of_an_earlier_run_that_comes_again_leaves_the_next_run_as_it_is() {
+        let (earlier, later) = (Identity::generate(), Identity::generate());
+        let (member, holder) = (Identity::generate(), Identity::generate());
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        // 2 frames, so that the second one passes the dedup gate and gets to the roster.
+        let goodbye = || -> Bytes {
+            let left = Message::new_left(&MeshId::from("test"), &nick("pat")).sign(&earlier);
+            left.serialize().expect("serialize").into_bytes()
+        };
+
+        let reader = reader_expecting(
+            reader,
+            vec![
+                joined_of(&earlier, &member, "pat", 3),
+                goodbye(),
+                joined_of(&later, &member, "pat", 4),
+                goodbye(),
+                held_request_of(&later, "pat", us, &holder),
+            ],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert!(
+            reader.key_said_goodbye(earlier.author_key()),
+            "the goodbye was not taken, so the test shows nothing"
+        );
+        assert!(
+            reader.peers.contains(&later.author_key()),
+            "the goodbye of an earlier run ended the next one"
+        );
+        assert!(
+            reader.name_refusal(&nick("reader")).is_some(),
+            "the refusal of the next run does not count"
+        );
+    }
+
+    #[test]
+    fn the_other_node_adds_no_report_after_a_member_refused() {
+        let (peer, holder) = (Identity::generate(), Identity::generate());
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let refusals = SeenRefusals::default();
+
+        reader_expecting(
+            reader,
+            vec![
+                held_request_of(&peer, "pat", us, &member),
+                held_request_of(&holder, "reader", us, &member),
+            ],
+            &refusals,
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert_eq!(
+            refusals.all().len(),
+            1,
+            "a member already said which node must change"
+        );
+    }
+
+    #[test]
+    fn a_request_that_names_our_own_member_or_is_replayed_refuses_nothing() {
+        let (holder, stranger, other) = (
+            Identity::generate(),
+            Identity::generate(),
+            Identity::generate(),
+        );
+        let reader = fresh_state();
+        let us = reader.identity.author_key();
+        let ours = reader
+            .member_identity
+            .as_ref()
+            .expect("the state has a member key")
+            .public();
+        let own_member_named = {
+            let held = NameHeld::new(ours, None);
+            let frame =
+                Message::new_held_name_request(&MeshId::from("test"), &nick("reader"), us, &held)
+                    .sign(&holder);
+            frame.serialize().expect("serialize").into_bytes()
+        };
+        // A request that is older than one alive timeout does not put its sender in the roster: it can be a relay's copy
+        // of a frame of a session that is gone. A fresh one does, and then its sender is a peer that refuses us.
+        let replayed = {
+            let held = NameHeld::new(other.public(), None);
+            let mut frame =
+                Message::new_held_name_request(&MeshId::from("test"), &nick("carol"), us, &held);
+            frame.timestamp = UnixSecs::now() - Duration::from_secs(3600);
+            frame
+                .sign(&stranger)
+                .serialize()
+                .expect("serialize")
+                .into_bytes()
+        };
+        // A copy of a request from an earlier run names the session key of that run. Each run has a new key.
+        let earlier_run = held_request_of(
+            &Identity::generate(),
+            "reader",
+            Identity::generate().author_key(),
+            &other,
+        );
+        let refusals = SeenRefusals::default();
+
+        let reader = reader_expecting(
+            reader,
+            vec![own_member_named, replayed, earlier_run],
+            &refusals,
+            &[],
+        );
+
+        assert_eq!(
+            refusals.all(),
+            [],
+            "a request that refuses nothing made a report"
+        );
+        assert_eq!(
+            reader.name_refusal(&nick("reader")),
+            None,
+            "a request that refuses nothing is counted as a refusal"
+        );
+    }
+
     /// A state that holds the proof of the live session `bound`, which a member key made for
     /// the nickname `nickname`: the nickname is bound to that member key.
     fn state_with_bound_nickname(bound: &Identity, nickname: &str) -> EventLoopState {
@@ -9406,10 +10978,11 @@ mod dedup_counter_tests {
         let bound = Identity::generate();
         let intruder = Identity::generate();
         let initial = state_with_bound_nickname(&bound, "alice");
-        let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(61)));
+        let address = iroh::EndpointAddr::new(endpoint_id(61));
+        let mesh = MeshId::from("test");
+        let json = peer_info_json(&mesh, &endpoint_key(61), &address, &intruder);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body).sign(&intruder);
+        let peer_info = Message::new_peer_info(&mesh, &nick("alice"), body).sign(&intruder);
         let frame = peer_info.serialize().expect("serialize").into_bytes();
 
         let reader = reader_with(initial, vec![frame]);
@@ -9421,9 +10994,33 @@ mod dedup_counter_tests {
         assert_eq!(
             reader
                 .address_of(&intruder.author_key())
-                .map(|address| address.id),
+                .map(|known| known.id),
             Some(endpoint_id(61)),
             "the proof request to the session has no address to go to"
+        );
+    }
+
+    /// A refused session gets no address from a `PeerInfo` with no proof of its endpoint.
+    #[test]
+    fn a_refused_session_with_no_proof_of_its_endpoint_has_no_address() {
+        use crate::protocol::messages::MessageBody;
+
+        let bound = Identity::generate();
+        let intruder = Identity::generate();
+        let initial = state_with_bound_nickname(&bound, "alice");
+        let address = iroh::EndpointAddr::new(endpoint_id(61));
+        let mesh = MeshId::from("test");
+        let json = peer_info_json(&mesh, &endpoint_key(62), &address, &intruder);
+        let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+        let peer_info = Message::new_peer_info(&mesh, &nick("alice"), body).sign(&intruder);
+        let frame = peer_info.serialize().expect("serialize").into_bytes();
+
+        let reader = reader_with(initial, vec![frame]);
+
+        assert_eq!(
+            reader.address_of(&intruder.author_key()),
+            None,
+            "the refused session has the address that it claimed"
         );
     }
 
@@ -9440,10 +11037,10 @@ mod dedup_counter_tests {
         let address = iroh::EndpointAddr::new(endpoint_id(62));
         let mut initial = fresh_state();
         initial.linked_endpoints.insert(endpoint_id(62));
-        let json = address_json_with_seal(&address);
+        let mesh = MeshId::from("test");
+        let json = peer_info_json(&mesh, &endpoint_key(62), &address, &session);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("carol"), body).sign(&session);
+        let peer_info = Message::new_peer_info(&mesh, &nick("carol"), body).sign(&session);
         let info = peer_info.serialize().expect("serialize").into_bytes();
 
         let reader = reader_with(initial, vec![alive_of(&session, "carol"), info]);
@@ -9502,6 +11099,50 @@ mod dedup_counter_tests {
         );
     }
 
+    /// A superseded run says goodbye for its own session. A peer can get that goodbye before or after the proof of
+    /// the newer run: in both orders the member stays, under the session of the newer run.
+    #[test]
+    fn the_goodbye_of_a_superseded_session_leaves_the_newer_run_of_its_member() {
+        for goodbye_first in [false, true] {
+            let member = Identity::generate();
+            let (old, new) = (Identity::generate(), Identity::generate());
+            let mesh = MeshId::from("test");
+            let mut initial = fresh_state();
+            initial.peers.insert(old.author_key());
+            initial.names.insert(old.author_key(), nick("alice"));
+            let first = member.prove(&old.author_key(), "alice", mesh.as_ref(), JsUint::from(1));
+            let held =
+                initial
+                    .proofs
+                    .accept(&old.author_key(), &nick("alice"), &mesh, first, |_| true);
+            assert!(held, "the proof of the old session is held");
+            let left = Message::new_left(&mesh, &nick("alice")).sign(&old);
+            let goodbye = left.serialize().expect("serialize").into_bytes();
+            let newer = joined_of(&new, &member, "alice", 2);
+            let frames = if goodbye_first {
+                vec![goodbye, newer]
+            } else {
+                vec![newer, goodbye]
+            };
+
+            let reader = reader_with(initial, frames);
+
+            assert!(
+                reader.peers.contains(&new.author_key()),
+                "goodbye first {goodbye_first}: the newer run is a peer"
+            );
+            assert_eq!(
+                reader.nickname_of(&new.author_key()),
+                Some(nick("alice")),
+                "goodbye first {goodbye_first}: the newer run holds the name"
+            );
+            assert!(
+                !reader.peers.contains(&old.author_key()),
+                "goodbye first {goodbye_first}: the old session is no peer"
+            );
+        }
+    }
+
     /// The nickname of this node is held by its member key. A session that claims it with no proof
     /// is no peer, and the session of the same member (its old run) is.
     #[test]
@@ -9532,65 +11173,115 @@ mod dedup_counter_tests {
 
     impl NodeSink for SupersededLines {
         fn emit(&self, event: NodeEvent) {
-            if let NodeEvent::Error(text) = event
-                && text.contains("newer run of this member")
-            {
+            if let NodeEvent::Superseded { .. } = event {
                 *self.0.lock().expect("the count lock is not poisoned") += 1;
             }
         }
     }
 
-    /// A sink that counts the lines that say that our nickname is held by another member.
-    #[derive(Default)]
-    struct HeldLines(Mutex<usize>);
+    /// A node answers 1 proof request of a peer in a minute. A refusal is not answered, so it must not use
+    /// that answer up: the next real request of the same peer gets the proof.
+    #[test]
+    fn a_refusal_does_not_use_up_the_answer_of_a_real_request() {
+        let peer = Identity::generate();
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
 
-    impl NodeSink for HeldLines {
-        fn emit(&self, event: NodeEvent) {
-            if let NodeEvent::Error(text) = event
-                && text.contains("is held by another member")
-            {
-                *self.0.lock().expect("the count lock is not poisoned") += 1;
-            }
-        }
+        let mut reader = reader_expecting(
+            reader,
+            vec![held_request_of(&peer, "pat", us, &member)],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert!(
+            reader
+                .proofs
+                .may_answer(&peer.author_key(), Instant::now(), reader.peers.len()),
+            "the refusal used up the answer for the peer"
+        );
+    }
+
+    /// A peer writes the silence of the holder into its frame, so it is never read as more than the quiet limit.
+    #[test]
+    fn a_silence_of_the_holder_beyond_the_quiet_limit_is_read_as_the_limit() {
+        use crate::lifecycle::heartbeat::QUIET_TTL;
+
+        let peer = Identity::generate();
+        let (member, mut reader) = (Identity::generate(), fresh_state());
+        let us = reader.identity.author_key();
+        reader.peers.insert(peer.author_key());
+        let held = NameHeld::new(member.public(), Some(JsUint::from(u32::MAX)));
+        let frame: Bytes =
+            Message::new_held_name_request(&MeshId::from("test"), &nick("pat"), us, &held)
+                .sign(&peer)
+                .serialize()
+                .expect("serialize")
+                .into_bytes();
+
+        let reader = reader_expecting(
+            reader,
+            vec![frame],
+            &SeenRefusals::default(),
+            &[(
+                "habilis_network::lifecycle",
+                "A peer does not accept your nickname",
+            )],
+        );
+
+        assert_eq!(
+            reader
+                .name_refusal(&nick("reader"))
+                .and_then(|refusal| refusal.silent_secs),
+            Some(QUIET_TTL.as_secs()),
+            "no name stays held past the quiet limit, so a longer silence is not possible"
+        );
     }
 
     /// The claimant of a nickname must learn that another member holds it, once, whatever the order of the
-    /// frames of that member: its alive frame (refused under our nickname), its `joined` frame with the proof,
-    /// the same `joined` frame again (a duplicate), and an old copy of a `joined` frame with the same proof
-    /// (stamped 3 days ago, a different frame). Every order of the four gives exactly one line.
+    /// frames of that member: its alive frame and its `joined` frame (both refused under our nickname) and 2
+    /// requests that name it as the holder. Every order of the four gives exactly one report.
     #[test]
     fn the_claimant_of_a_nickname_is_told_once_whatever_the_order_of_the_frames_of_the_other_member()
      {
         let (member, session) = (Identity::generate(), Identity::generate());
-        let alive = alive_of(&session, "reader");
-        let joined = joined_of(&session, &member, "reader", 1);
-        let old = old_joined_of(&session, &member, "reader", 3 * 86_400);
-        let frames = [alive, joined.clone(), joined, old];
         let mut orders = 0_usize;
         for first in 0..4 {
             for second in (0..4).filter(|index| *index != first) {
                 for third in (0..4).filter(|index| *index != first && *index != second) {
                     let fourth = 6 - first - second - third;
+                    let reader = fresh_state();
+                    let us = reader.identity.author_key();
+                    let frames = [
+                        alive_of(&session, "reader"),
+                        joined_of(&session, &member, "reader", 1),
+                        held_request_of(&session, "reader", us, &member),
+                        held_request_of(&session, "reader", us, &member),
+                    ];
                     let arrivals: Vec<Bytes> = [first, second, third, fourth]
                         .iter()
                         .map(|index| frames[*index].clone())
                         .collect();
-                    let lines = HeldLines::default();
+                    let refusals = SeenRefusals::default();
 
                     reader_expecting(
-                        fresh_state(),
+                        reader,
                         arrivals,
-                        &lines,
+                        &refusals,
                         &[(
                             "habilis_network::lifecycle",
-                            "our nickname is held by another member",
+                            "Another node uses your nickname",
                         )],
                     );
 
-                    let told = *lines.0.lock().expect("the count lock is not poisoned");
                     assert_eq!(
-                        told, 1,
-                        "the order {first}, {second}, {third}, {fourth} gave {told} lines that our nickname is held"
+                        refusals.all().len(),
+                        1,
+                        "the order {first}, {second}, {third}, {fourth} did not tell the claimant once"
                     );
                     orders += 1;
                 }
@@ -9619,8 +11310,8 @@ mod dedup_counter_tests {
         );
     }
 
-    /// A `joined` frame with the proof of `member`, stamped `age_secs` seconds ago: a stored copy that a relay
-    /// or a backfill answer hands out long after its author spoke.
+    /// A `joined` frame with the proof of `member`, stamped `age_secs` seconds before the join of a test state: a
+    /// stored copy that a relay or a backfill answer hands out long after its author spoke.
     fn old_joined_of(
         session: &Identity,
         member: &Identity,
@@ -9636,12 +11327,12 @@ mod dedup_counter_tests {
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick(nickname), &proof);
-        message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
+        message.timestamp = UnixSecs::from((UnixSecs::now() - TEST_JOIN_AGE).as_secs() - age_secs);
         let frame = message.sign(session);
         frame.serialize().expect("serialize").into_bytes()
     }
 
-    /// A `joined` frame of `member` for `run`, stamped `age_secs` seconds ago.
+    /// A `joined` frame of `member` for `run`, stamped `age_secs` seconds before the join of a test state.
     fn old_joined_run_of(session: &Identity, member: &Identity, run: u64, age_secs: i64) -> Bytes {
         use crate::protocol::UnixSecs;
         let proof = member.prove(
@@ -9652,7 +11343,7 @@ mod dedup_counter_tests {
         );
         let mut message =
             Message::new_joined_with_proof(&MeshId::from("test"), &nick("alice"), &proof);
-        message.timestamp = UnixSecs::from(UnixSecs::now().as_secs() - age_secs);
+        message.timestamp = UnixSecs::from((UnixSecs::now() - TEST_JOIN_AGE).as_secs() - age_secs);
         let frame = message.sign(session);
         frame.serialize().expect("serialize").into_bytes()
     }
@@ -9932,6 +11623,69 @@ mod dedup_counter_tests {
         );
     }
 
+    /// A member signs its answer to a proof request once for each run, so for a node that joins later the
+    /// frame is old. The session was heard since that join, so its proof binds at once.
+    #[test]
+    fn an_old_proof_answer_of_a_session_heard_since_our_join_binds_at_once() {
+        let (member, session) = (Identity::generate(), Identity::generate());
+        let reader = reader_with(
+            fresh_state(),
+            vec![
+                alive_of(&session, "alice"),
+                old_joined_run_of(&session, &member, 1, 3_600),
+            ],
+        );
+
+        assert!(
+            reader.proofs.proof_of(&session.author_key()).is_some(),
+            "a live member waits for its next frame to bind its nickname"
+        );
+    }
+
+    /// The price of the rule for a sender whose clock is behind ours: its frames are older than our join, so
+    /// it binds only when a run of them arrives at the pace of our clock.
+    #[test]
+    fn a_sender_whose_clock_is_behind_binds_after_a_run_of_paced_frames() {
+        use crate::lifecycle::membership_update::STEP_BACK_FRAMES;
+        use crate::util::clock::Instant;
+        use std::time::Duration;
+        let (member, session) = (Identity::generate(), Identity::generate());
+        let key = session.author_key();
+        let mut state = reader_with(
+            fresh_state(),
+            vec![old_joined_run_of(&session, &member, 1, 60)],
+        );
+        assert!(
+            state.proofs.proof_of(&key).is_none(),
+            "1 frame from before our join binds nothing"
+        );
+
+        // the `joined` above is frame 1 of the run: each `alive` comes 1 alive interval later, on our clock
+        // and on the clock of the sender
+        for index in 1..STEP_BACK_FRAMES {
+            assert!(
+                state.proofs.proof_of(&key).is_none(),
+                "a run of {index} frames binds the nickname"
+            );
+            if let Some(run) = state.clock_evidence.live_run.get_mut(&key) {
+                run.at = Instant::now()
+                    .checked_sub(Duration::from_secs(20))
+                    .expect("the monotonic clock has run past 20 s since boot");
+            }
+            let mut alive = Message::new_alive(&MeshId::from("test"), &nick("alice"));
+            alive.timestamp = state.joined_at - Duration::from_secs(60)
+                + Duration::from_secs(u64::from(index) * 20);
+            let signed: Verified = alive.sign(&session);
+            let frame = signed.serialize().expect("serialize").into_bytes();
+            state = reader_with(state, vec![frame]);
+        }
+
+        assert!(
+            state.proofs.proof_of(&key).is_some(),
+            "a live sender with a slow clock never binds its nickname"
+        );
+    }
+
     /// An old `joined` frame of a QUIET session does not bind the nickname: a quiet session counts as held in the
     /// roster, so a proof that is kept for it would refuse the frames of a live session of another member under
     /// that nickname, whose arrival has not proved anything yet. The kept proof does nothing until its session
@@ -10038,7 +11792,7 @@ mod dedup_counter_tests {
         );
     }
 
-    /// A member signs its answer to a proof request once for each run, so every asker gets the same frame. An
+    /// A member signs its unicast answer to a proof request once for each run, so each asker gets the same frame. An
     /// asker that dropped the proof of that session (the session left the roster and came back) gets the frame
     /// again, and the frame is a duplicate there: dropped before anything reads its proof. The proof must come
     /// back for a session that is in the roster, with none of the other effects of the frame (it is no arrival
@@ -10709,10 +12463,11 @@ mod dedup_counter_tests {
         let bound = Identity::generate();
         let session = Identity::generate();
         let endpoint = endpoint_id(65);
-        let json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint));
+        let address = iroh::EndpointAddr::new(endpoint);
+        let mesh = MeshId::from("test");
+        let json = peer_info_json(&mesh, &endpoint_key(65), &address, &session);
         let body = MessageBody::try_new(&json.to_string()).expect("an address body");
-        let peer_info =
-            Message::new_peer_info(&MeshId::from("test"), &nick("alice"), body).sign(&session);
+        let peer_info = Message::new_peer_info(&mesh, &nick("alice"), body).sign(&session);
         let info = peer_info.serialize().expect("serialize").into_bytes();
         let frames = || vec![info.clone(), alive_of(&session, "alice")];
 

@@ -6,11 +6,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{mem, sync};
+use std::time::Duration;
 #[cfg(all(unix, feature = "host"))]
-use std::{time::Duration, time::Instant};
+use std::time::Instant;
+use std::{mem, sync};
 #[cfg(feature = "host")]
 use tokio::task;
+#[cfg(all(unix, feature = "host"))]
+use tokio::time;
 mod injected_endpoint;
 mod setup_kind;
 mod setup_params;
@@ -24,12 +27,16 @@ use super::DaemonHolder;
 #[cfg(all(unix, feature = "host"))]
 use super::daemon_lock::DaemonLock;
 #[cfg(all(unix, feature = "host"))]
-use super::key_file::{KeyFile, RUN_AT};
+use super::foreign_file::{ForeignFile, check_state_path};
+#[cfg(all(unix, feature = "host"))]
+use super::key_file::{KeyFile, RUN_AT, parse_run};
 use super::key_lock::KeyLock;
 #[cfg(all(unix, feature = "host"))]
 use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
 use super::shutdown::OwnedEndpoints;
+#[cfg(all(unix, feature = "host"))]
+use super::shutdown::Owner;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
@@ -37,6 +44,8 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::gossip::event::{NodeEvent, NodeSink};
+#[cfg(all(unix, feature = "host"))]
+use crate::gossip::held_by_earlier_run::HeldByEarlierRun;
 use crate::lookup;
 use crate::protocol::crypto::Password;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, Transport};
@@ -63,7 +72,7 @@ use crate::protocol::{Seed, SymmetricKey, TransportPolicy as crate_TransportPoli
 #[cfg(any(feature = "host", feature = "multihop"))]
 use crate::transport::underlay_webrtc;
 use crate::transport::webrtc;
-use crate::util::{consts, tuning};
+use crate::util::{clock, consts, tuning};
 use iroh::address_lookup::memory;
 use iroh::protocol::{Router, Router as iroh_Router};
 
@@ -292,6 +301,7 @@ type UnderlaySlot = Option<()>;
 #[cfg(feature = "host")]
 async fn build_member_endpoint(
     build: &SetupBuild<'_>,
+    topic: proto::TopicId,
     injected: Option<InjectedEndpoint>,
 ) -> Result<(
     Endpoint,
@@ -299,7 +309,6 @@ async fn build_member_endpoint(
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
     transport::SignalAdmission,
     Option<underlay_webrtc::UnderlayWebRtc>,
-    Option<lookup::MdnsHandle>,
 )> {
     if let Some(injected) = injected {
         // Shared endpoint: no key to mint, nothing to bind. `InjectedEndpoint::bind`
@@ -307,7 +316,6 @@ async fn build_member_endpoint(
         // decides multi-hop, as it does for an endpoint the engine builds: a handle
         // on a mesh whose list has no `multihop` (or on a node with no UDP) is
         // dropped, so no vector is advertised or taken in and no route resolves.
-        let mdns = injected.mdns_handle();
         let had_multihop = injected.multihop.is_some();
         let multihop = injected.multihop.filter(|_| build.multihop);
         if had_multihop && multihop.is_none() {
@@ -333,7 +341,6 @@ async fn build_member_endpoint(
             injected.webrtc,
             injected.admission,
             None,
-            mdns,
         ));
     }
     // Made before the endpoint, because the endpoint reports its connections
@@ -341,33 +348,28 @@ async fn build_member_endpoint(
     let admission = build.admission.clone();
     if build.multihop {
         // The cap also bounds the sessions of the underlay: it holds one to each known member that needs one.
-        let (endpoint, handle, webrtc, underlay_webrtc, mdns) = lookup::build_peer_multihop_with(
+        let (endpoint, handle, webrtc, underlay_webrtc) = lookup::build_peer_multihop_with(
             build.lookups,
             build.transports,
             Some(&admission),
             lookup::multihop_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
+            Some(topic),
             // The mesh tells its members a new address.
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        Ok((
-            endpoint,
-            Some(handle),
-            webrtc,
-            admission,
-            underlay_webrtc,
-            mdns,
-        ))
+        Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc))
     } else {
-        let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
+        let (endpoint, webrtc) = lookup::build_peer_webrtc_with(
             build.lookups,
             build.transports,
             Some(&admission),
+            lookup::LanService::OfTheMember,
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        Ok((endpoint, None, webrtc, admission, None, mdns))
+        Ok((endpoint, None, webrtc, admission, None))
     }
 }
 
@@ -378,6 +380,7 @@ async fn build_member_endpoint(
 #[cfg(not(feature = "host"))]
 async fn build_member_endpoint(
     build: &SetupBuild<'_>,
+    topic: proto::TopicId,
     injected: Option<InjectedEndpoint>,
 ) -> Result<(
     Endpoint,
@@ -385,7 +388,6 @@ async fn build_member_endpoint(
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
     transport::SignalAdmission,
     UnderlaySlot,
-    Option<lookup::MdnsHandle>,
 )> {
     if let Some(injected) = injected {
         // A browser has no multi-hop underlay, so a multihop handle that the caller
@@ -403,39 +405,35 @@ async fn build_member_endpoint(
             injected.webrtc,
             injected.admission,
             None,
-            injected.mdns,
         ));
     }
+    #[cfg(not(feature = "multihop"))]
+    let _ = topic;
     let admission = build.admission.clone();
     #[cfg(feature = "multihop")]
     if build.multihop {
-        let (endpoint, handle, webrtc, underlay_webrtc, mdns) = lookup::build_peer_multihop_with(
+        let (endpoint, handle, webrtc, underlay_webrtc) = lookup::build_peer_multihop_with(
             build.lookups,
             build.transports,
             Some(&admission),
             lookup::browser_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
+            Some(topic),
             // The mesh tells its members a new address.
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        return Ok((
-            endpoint,
-            Some(handle),
-            webrtc,
-            admission,
-            underlay_webrtc,
-            mdns,
-        ));
+        return Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc));
     }
-    let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
+    let (endpoint, webrtc) = lookup::build_peer_webrtc_with(
         build.lookups,
         build.transports,
         Some(&admission),
+        lookup::LanService::OfTheMember,
         lookup::HomePolicy::FollowFastest,
     )
     .await?;
-    Ok((endpoint, None, webrtc, admission, None, mdns))
+    Ok((endpoint, None, webrtc, admission, None))
 }
 
 /// The endpoint and its `WebRTC` transport must share one key: the transport
@@ -700,14 +698,169 @@ pub async fn setup_mesh(
     params: SetupParams,
 ) -> Result<EventLoopConfig, SetupError> {
     check_max_connections(params.max_connections)?;
-    #[cfg(feature = "host")]
-    refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
-    // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
-    // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
-    // boxing the one await is more robust than shaving fields.
-    Box::pin(setup_mesh_inner(kind, params))
+    #[cfg(all(unix, feature = "host"))]
+    let waited = wait_for_earlier_run(&kind, &params)
         .await
-        .map_err(SetupError::of_setup)
+        .map_err(SetupError::of_setup)?;
+    #[cfg(not(all(unix, feature = "host")))]
+    let waited: Option<Duration> = None;
+    // Read before the setup, which takes the kind and the params.
+    #[cfg(all(unix, feature = "host"))]
+    let path = StartPath::of(&kind, &params).map_err(SetupError::of_setup)?;
+    // Before the first write of the start.
+    #[cfg(all(unix, feature = "host"))]
+    path.check().map_err(SetupError::ForeignFile)?;
+    let set_up = async move {
+        #[cfg(feature = "host")]
+        refuse_twin(&kind, params.runtime_base.as_deref(), &params.author).await?;
+        // `Box::pin` keeps the assembly future off the frame of every caller that awaits it, so those
+        // callers stay under clippy's `large_futures` threshold. The size depends on the target, so
+        // boxing the one await is more robust than shaving fields.
+        Box::pin(setup_mesh_inner(kind, params))
+            .await
+            .map_err(SetupError::of_setup)
+    };
+    match set_up.await {
+        Ok(config) => Ok(config),
+        Err(refusal) => {
+            #[cfg(all(unix, feature = "host"))]
+            let refusal = path.name_replaced_holder(refusal).await;
+            Err(match waited {
+                Some(waited) => refusal.after_wait(waited),
+                None => refusal,
+            })
+        }
+    }
+}
+
+/// The log line of a start that waits for an earlier run of its member.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_WAIT: &str = "waits for the earlier daemon on this state file to end";
+
+/// The pause between 2 looks for an earlier run.
+#[cfg(all(unix, feature = "host"))]
+const EARLIER_RUN_CHECK: Duration = Duration::from_millis(100);
+
+/// Waits while an earlier run of this member ends, [`tuning::earlier_run_wait`] at the most: an agent that exits
+/// and starts again at once meets the daemon of its old run while that daemon ends. The wait refuses nothing: the
+/// step that meets a run that is still there refuses it.
+#[cfg(all(unix, feature = "host"))]
+async fn wait_for_earlier_run(kind: &SetupKind, params: &SetupParams) -> Result<Option<Duration>> {
+    let path = StartPath::of(kind, params)?;
+    let gone = async {
+        let mut said = false;
+        while let Some(held) = path.earlier_run_that_ends().await {
+            if !said {
+                said = true;
+                tracing::warn!(target: "habilis_network::lifecycle", ?held, "{EARLIER_RUN_WAIT}");
+                params.sink.emit(NodeEvent::WaitsForEarlierRun { held });
+            }
+            time::sleep(EARLIER_RUN_CHECK).await;
+        }
+    };
+    let bound = tuning::earlier_run_wait();
+    let stays = time::timeout(bound, gone).await.is_err();
+    Ok(stays.then_some(bound))
+}
+
+/// What a start looks at to find the run that holds its path.
+#[cfg(all(unix, feature = "host"))]
+struct StartPath {
+    base: Option<PathBuf>,
+    mesh: Option<MeshId>,
+    author: Nickname,
+    state: Option<PathBuf>,
+}
+
+#[cfg(all(unix, feature = "host"))]
+impl StartPath {
+    fn of(kind: &SetupKind, params: &SetupParams) -> Result<Self> {
+        let state = early_keys_state_path(
+            kind,
+            params.state_file.as_deref(),
+            params.runtime_base.as_deref(),
+            params.keys_in_default_state,
+            &params.author,
+        )?;
+        Ok(Self {
+            base: params.runtime_base.clone(),
+            mesh: known_mesh_id(kind),
+            author: params.author.clone(),
+            state,
+        })
+    }
+
+    /// The check of each file that the run writes or removes at its state path. A run with no path of its keys can
+    /// still write a readiness file at the default state path of its mesh, and remove the files beside it.
+    fn check(&self) -> Result<(), ForeignFile> {
+        let default_path = || {
+            let (base, mesh) = self.base.as_deref().zip(self.mesh.as_ref())?;
+            Some(default_state_path(base, mesh, &self.author))
+        };
+        let state = self.state.clone().or_else(default_path);
+        state.map_or(Ok(()), |state| check_state_path(&state))
+    }
+
+    /// What holds the path, with the line of the key lock of the holder: the key lock of the state path of the start,
+    /// or else of the state path that the daemon of its nickname names. The lock can be free again when this reads it:
+    /// a run lets go of the key lock and of the daemon lock one after the other.
+    async fn holder(&self) -> Option<(HeldByEarlierRun, Option<KeyLine>)> {
+        use super::registry;
+        use crate::transport::ipc;
+        let state = self.state.as_deref();
+        if let Some(state) = state
+            && held_by(&key_lock_path(state), key_holder).is_some()
+        {
+            return Some((HeldByEarlierRun::StateFile, line_of_state(state)));
+        }
+        let (base, mesh) = self.base.as_deref().zip(self.mesh.as_ref())?;
+        let lock = registry::daemon_lock_path(base, mesh, &self.author);
+        let record = held_by(&lock, live_record);
+        if record.is_none() && !ipc::daemon_answers(base, mesh, &self.author).await {
+            return None;
+        }
+        let of_holder = record.map(|record| record.state_file);
+        let state = of_holder.as_deref().or(state);
+        Some((HeldByEarlierRun::Nickname, state.and_then(line_of_state)))
+    }
+
+    /// What an earlier run of the member holds, when that run ends: it said so in its key lock, or the owner that the
+    /// line names does not run. Each other run stays, and the setup refuses a twin of it at once.
+    async fn earlier_run_that_ends(&self) -> Option<HeldByEarlierRun> {
+        let (held, line) = self.holder().await?;
+        line.is_some_and(|holder| holder.ends || holder.owner.is_some_and(Owner::lost))
+            .then_some(held)
+    }
+
+    /// `refusal`, or that a replaced run holds the path, when the refusal is about the holder and its line says so.
+    async fn name_replaced_holder(&self, refusal: SetupError) -> SetupError {
+        if !refusal.names_a_holder() {
+            return refusal;
+        }
+        let line = self.holder().await.and_then(|(_, line)| line);
+        match line.filter(|holder| holder.replaced) {
+            Some(holder) => SetupError::HolderReplaced { holder: holder.pid },
+            None => refusal,
+        }
+    }
+}
+
+/// The line of the key lock of `state`.
+#[cfg(all(unix, feature = "host"))]
+fn line_of_state(state: &Path) -> Option<KeyLine> {
+    use super::registry;
+    let lock = registry::open_existing(&key_lock_path(state)).ok()?;
+    key_line(&lock)
+}
+
+/// The holder that the record of the lock file at `lock_path` names, while the lock is held.
+#[cfg(all(unix, feature = "host"))]
+fn held_by<Holder>(lock_path: &Path, holder: fn(&File) -> Option<Holder>) -> Option<Holder> {
+    use super::registry;
+    use std::fs::TryLockError;
+    let file = registry::open_existing(lock_path).ok()?;
+    let holder = holder(&file)?;
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock)).then_some(holder)
 }
 
 /// Refuses a start of a nickname on a mesh while a daemon of that pair answers on its control socket in the runtime
@@ -744,7 +897,8 @@ fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
 }
 
 /// The identity of this member, kept across restarts. Its seed lives in `<state>.key`, mode 0600.
-/// A key file of the wrong length is replaced, with a warning. No state file means a new key.
+/// A key file that is empty or all zeros is replaced, with a warning. A file that holds anything else that no run
+/// wrote is an error. No state file means a new key.
 #[cfg(all(unix, feature = "host"))]
 fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
     use std::io::Read as _;
@@ -761,14 +915,16 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
             // process.
             let mut bytes: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
             file.read_to_end(&mut bytes)?;
-            let seed: Option<Zeroizing<[u8; 32]>> = bytes
-                .get(..32)
-                .and_then(|seed| <[u8; 32]>::try_from(seed).ok())
+            let seed: Option<Zeroizing<[u8; 32]>> = KeyFile::parse(&bytes)
+                .and_then(|parsed| <[u8; 32]>::try_from(parsed.seed).ok())
                 .map(Zeroizing::new);
             if let Some(seed) = seed {
                 return Ok(identity::Identity::from_seed(&seed));
             }
-            tracing::warn!(target: "habilis_network::lifecycle", "identity key file has the wrong length; a new key replaces it");
+            if bytes.iter().any(|byte| *byte != 0) {
+                return Err(SetupError::ForeignFile(ForeignFile::unrecognized(&key_path)).into());
+            }
+            tracing::warn!(target: "habilis_network::lifecycle", "identity key file holds no key; a new key replaces it");
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => anyhow::bail!(
@@ -777,7 +933,7 @@ fn load_or_create_identity(state: Option<&Path>) -> Result<identity::Identity> {
         ),
     }
     let identity = identity::Identity::generate();
-    write_key_file(&key_path, identity.seed().as_slice(), 0)?;
+    write_key_file(&key_path, identity.seed().as_slice())?;
     Ok(identity)
 }
 
@@ -831,35 +987,33 @@ pub(crate) fn no_link_flags() -> i32 {
     i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).unwrap_or(0)
 }
 
-/// Write the member key file: the 32 bytes of the seed, then the start time of the process that owns
-/// the daemon (0 until the owner is known), as 8 bytes. The file is private to the user.
+/// Write the member key file ([`KeyFile`]) for `seed`. The file is private to the user.
 #[cfg(all(unix, feature = "host"))]
-fn write_key_file(key_path: &Path, seed: &[u8], owner_start: u64) -> Result<()> {
+fn write_key_file(key_path: &Path, seed: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    // The last run that the file names stays: the owner of the file changes, the count does not.
+    // The last run that the file names stays: a new key does not take the count back.
     let last_run = last_recorded_run_in(key_path);
     // No truncate at the open: a file that fails the checks is not touched, and one that passes is cut after.
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false).mode(0o600);
     let mut file = open_trusted_key_file(key_path, &mut options)?;
     file.set_len(0)?;
-    let contents = KeyFile {
-        seed,
-        owner_start,
-        last_run,
-    };
+    let contents = KeyFile { seed, last_run };
     file.write_all(&contents.encode())?;
     Ok(())
 }
 
-/// The run number of this start, kept in `<state>.run`. It counts up by 1 at each start and never
-/// reads the clock, so a clock that went back cannot make a newer run look older. The one exception
-/// is a lost file: then the count restarts from the clock (see `counter_lost`). A missing file is a
-/// lost file when a member key exists, since peers hold runs above 1 for that member. No state file
-/// means run 1.
+/// The run number of this start, kept in `<state>.run`: see [`run_after`]. A counter file that is lost or
+/// unreadable counts from the last run that the key file names. No state file means run 1. A release that
+/// counts by 1 has lower numbers, so a copy on it loses against a copy that reads the clock.
 #[cfg(all(unix, feature = "host"))]
-fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Result<u64> {
+fn next_run(
+    state: Option<&Path>,
+    member_known: bool,
+    cancel: &AtomicBool,
+    clock: Option<u64>,
+) -> Result<u64> {
     use std::io::ErrorKind;
     let Some(state) = state else {
         return Ok(1);
@@ -869,21 +1023,34 @@ fn next_run(state: Option<&Path>, member_known: bool, cancel: &AtomicBool) -> Re
     // would otherwise read one count and publish one run. The lock is on a file of its own, because the
     // counter file is replaced by a rename; it is held until `run_lock` drops at the end of the call.
     let run_lock = lock_run_counter(state, cancel)?;
-    let run = match read_run_file(&run_path) {
-        Ok(bytes) => match <[u8; 8]>::try_from(bytes.as_slice()) {
-            Ok(last) => JsUint::saturating(u64::from_le_bytes(last).saturating_add(1)).get(),
-            Err(_) => counter_lost(state),
+    let last = match read_run_file(&run_path) {
+        Ok(bytes) => match parse_run(&bytes) {
+            Some(last) => last,
+            None => run_without_counter(state),
         },
-        // No counter, but a member key from an earlier start: the counter was deleted. Peers hold
-        // runs above 1 for this member, so the count restarts from the clock, as for a bad file.
-        Err(error) if error.kind() == ErrorKind::NotFound && member_known => counter_lost(state),
-        Err(error) if error.kind() == ErrorKind::NotFound => 1,
-        Err(_) => counter_lost(state),
+        // No counter, but a member key from an earlier start: the counter was deleted.
+        Err(error) if error.kind() == ErrorKind::NotFound && member_known => {
+            run_without_counter(state)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => 0,
+        Err(_) => run_without_counter(state),
     };
+    let run = run_after(last, clock);
     write_run(state, run)?;
     record_last_run(state, run);
     drop(run_lock);
     Ok(run)
+}
+
+/// The run of a start whose last known run is `last`: the microseconds of the wall clock, or `last + 1` when the
+/// clock is not past it. So the later start has the higher number, also when 2 computers start from 1 copy of the
+/// state files, and a clock that went back does not make a newer run look older. A clock that a run cannot hold
+/// counts as no clock.
+#[cfg(all(unix, feature = "host"))]
+fn run_after(last: u64, clock: Option<u64>) -> u64 {
+    let next = JsUint::saturating(last.saturating_add(1)).get();
+    let clock = clock.and_then(JsUint::new);
+    clock.map_or(next, |clock| next.max(clock.get()))
 }
 
 /// The bytes of the run counter file, read like the key file: no link is followed, a file that is not a regular
@@ -907,7 +1074,7 @@ fn read_run_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Keep `run` in the member key file too, at bytes 40 to 48 (after the seed and the owner start), as the second
+/// Keep `run` in the member key file too, at bytes 40 to 48 (see [`KeyFile`]), as the second
 /// record of the counter. A start that loses the counter file a second time, after the clock went back, reads it
 /// there. A key file that is too short to hold it is left as it is.
 #[cfg(all(unix, feature = "host"))]
@@ -931,6 +1098,23 @@ fn record_last_run(state: &Path, run: u64) {
     }
 }
 
+/// Keep `seen`, the run of a newer session of our member, as the count of `state`: the next start on this state
+/// path counts from it, so it is the newest run and it takes the member back. A count that is higher stays.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn keep_seen_run(state: &Path, seen: u64) -> Result<()> {
+    let run_lock = lock_run_counter(state, &AtomicBool::new(false))?;
+    let kept = read_run_file(&run_path(state))
+        .ok()
+        .and_then(|bytes| parse_run(&bytes))
+        .unwrap_or(0);
+    if seen > kept {
+        write_run(state, seen)?;
+        record_last_run(state, seen);
+    }
+    drop(run_lock);
+    Ok(())
+}
+
 /// The last run that the member key file of `state` names, if it names one.
 #[cfg(all(unix, feature = "host"))]
 fn last_recorded_run(state: &Path) -> Option<u64> {
@@ -949,7 +1133,7 @@ pub(crate) fn last_recorded_run_in(key_path: &Path) -> Option<u64> {
     let mut counter = [0u8; 8];
     file.read_exact_at(&mut counter, u64::try_from(RUN_AT).ok()?)
         .ok()?;
-    Some(u64::from_le_bytes(counter))
+    parse_run(&counter)
 }
 
 /// Take the exclusive lock on `<state>.key.lock` and keep it as long as the returned file lives, so two
@@ -992,39 +1176,189 @@ fn hold_member_key(state: Option<&Path>) -> Result<Option<sync::Arc<KeyLock>>> {
 /// empty, and the refusal then says `unknown`.
 #[cfg(all(unix, feature = "host"))]
 fn record_key_holder(lock: &mut File) -> Result<()> {
-    use crate::util::process;
-    use crate::util::process_start::ProcessStart;
     use std::io::Write as _;
-    use std::process as std_process;
     lock.set_len(0)?;
-    let pid = std_process::id();
-    if let ProcessStart::Live(start) = process::start_of(pid) {
-        lock.write_all(format!("{pid} {start}\n").as_bytes())?;
+    if let Some(line) = own_line() {
+        lock.write_all(line.text().as_bytes())?;
     }
     Ok(())
 }
 
-/// The pid of the live process that holds the key lock `lock`, if the lock file names one. It is read from the checked handle of
-/// the lock file, so no second open goes round the checks of [`open_lock`]. The file keeps the line of an
-/// earlier holder until the next holder writes its own, so the pid counts only when a process with that pid
-/// runs with the recorded start.
+/// The pid of the live process that holds the key lock `lock`, if the lock file names one.
 #[cfg(all(unix, feature = "host"))]
 fn key_holder(lock: &File) -> Option<u32> {
+    key_line(lock).map(|holder| holder.pid)
+}
+
+/// What the line of a key lock says of its holder. It is the 1 record of the holder that a start reads.
+#[cfg(all(unix, feature = "host"))]
+#[derive(Debug, Clone, Copy)]
+struct KeyLine {
+    pid: u32,
+    start: u64,
+    /// The process that the run lives for, see [`say_holder_owner`].
+    owner: Option<Owner>,
+    /// A newer run of the member replaced the run, see [`say_holder_replaced`].
+    replaced: bool,
+    /// The run said that it ends, see [`say_holder_ends`].
+    ends: bool,
+}
+
+/// The most bytes of a key lock that a start reads.
+#[cfg(all(unix, feature = "host"))]
+pub(super) const KEY_LINE_BOUND: usize = 128;
+
+/// Whether `bytes` are what a run keeps in a key lock: the line of its holder.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn is_key_lock(bytes: &[u8]) -> bool {
+    str::from_utf8(bytes)
+        .ok()
+        .and_then(KeyLine::parse)
+        .is_some()
+}
+
+/// The word before the pid and the start of the owner of a holder.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_OWNER: &str = "owner";
+
+/// The word of the line of a holder that a newer run of its member replaced.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_REPLACED: &str = "replaced";
+
+/// The word of the line of a holder that ends.
+#[cfg(all(unix, feature = "host"))]
+const HOLDER_ENDS: &str = "ends";
+
+#[cfg(all(unix, feature = "host"))]
+impl KeyLine {
+    /// The line `<pid> <start>[ owner <pid> <start>][ replaced][ ends]`. An older release writes and reads the first 2 words
+    /// only, so a word that this reader does not know says nothing.
+    fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        let pid: u32 = words.next()?.parse().ok()?;
+        let start: u64 = words.next()?.parse().ok()?;
+        let mut line = Self {
+            pid,
+            start,
+            owner: None,
+            replaced: false,
+            ends: false,
+        };
+        while let Some(word) = words.next() {
+            match word {
+                HOLDER_OWNER => {
+                    let owner_pid: u32 = words.next()?.parse().ok()?;
+                    let owner_start: u64 = words.next()?.parse().ok()?;
+                    line.owner = Some(Owner::recorded(owner_pid, owner_start));
+                }
+                HOLDER_REPLACED => line.replaced = true,
+                HOLDER_ENDS => line.ends = true,
+                _ => {}
+            }
+        }
+        Some(line)
+    }
+
+    fn text(self) -> String {
+        let Self {
+            pid,
+            start,
+            owner,
+            replaced,
+            ends,
+        } = self;
+        let owner = owner.map_or_else(String::new, |owner| {
+            format!(" {HOLDER_OWNER} {} {}", owner.pid(), owner.start())
+        });
+        let replaced = if replaced {
+            format!(" {HOLDER_REPLACED}")
+        } else {
+            String::new()
+        };
+        let ends = if ends {
+            format!(" {HOLDER_ENDS}")
+        } else {
+            String::new()
+        };
+        format!("{pid} {start}{owner}{replaced}{ends}\n")
+    }
+}
+
+/// The line of this process with nothing said yet, or none where the system cannot read its own start.
+#[cfg(all(unix, feature = "host"))]
+fn own_line() -> Option<KeyLine> {
+    use crate::util::process;
+    use crate::util::process_start::ProcessStart;
+    use std::process as std_process;
+    let pid = std_process::id();
+    match process::start_of(pid) {
+        ProcessStart::Live(start) => Some(KeyLine {
+            pid,
+            start,
+            owner: None,
+            replaced: false,
+            ends: false,
+        }),
+        ProcessStart::Gone | ProcessStart::Unknown(_) => None,
+    }
+}
+
+/// Add to the line of the key lock `lock`, which this process holds. The new line only adds to the old one and no
+/// cut comes first, so a reader never finds the file empty.
+#[cfg(all(unix, feature = "host"))]
+fn say_of_holder(lock: &File, say: impl FnOnce(&mut KeyLine)) -> io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let Some(mut line) = key_line(lock).or_else(own_line) else {
+        return Ok(());
+    };
+    say(&mut line);
+    lock.write_all_at(line.text().as_bytes(), 0)
+}
+
+/// Say in the key lock `lock`, which this process holds, that its run ends, so that a start that meets the run waits
+/// for it and is not refused.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_ends(lock: &File) -> io::Result<()> {
+    say_of_holder(lock, |line| line.ends = true)
+}
+
+/// Say in the key lock `lock`, which this process holds, that a newer run of the member replaced its run, so that a
+/// start that meets the run does not tell its user to use it.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_replaced(lock: &File) -> io::Result<()> {
+    say_of_holder(lock, |line| line.replaced = true)
+}
+
+/// Name in the key lock `lock`, which this process holds, the process that its run lives for, so that a start that
+/// meets the run after that process went waits for it.
+///
+/// # Errors
+/// The line cannot be written.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn say_holder_owner(lock: &File, owner: Owner) -> io::Result<()> {
+    say_of_holder(lock, |line| line.owner = Some(owner))
+}
+
+/// The line of the key lock `lock`. It is read from the checked handle of the lock file, so no second open goes
+/// round the checks of [`open_lock`]. The file keeps the line of an earlier holder until the next holder writes its
+/// own, so the line counts only when a process with its pid runs with the recorded start.
+#[cfg(all(unix, feature = "host"))]
+fn key_line(lock: &File) -> Option<KeyLine> {
     use crate::util::process;
     use crate::util::process_start::ProcessStart;
     use std::os::unix::fs::FileExt as _;
-    let mut line = [0u8; 64];
-    let count = lock.read_at(&mut line, 0).unwrap_or(0);
-    let bytes: &[u8] = line.get(..count).unwrap_or_default();
-    let text: &str = str::from_utf8(bytes).unwrap_or_default();
-    let mut fields = text.split_whitespace();
-    let recorded_pid: Option<u32> = fields.next().and_then(|field| field.parse().ok());
-    let recorded_start: Option<u64> = fields.next().and_then(|field| field.parse().ok());
-    let (Some(holder), Some(start)) = (recorded_pid, recorded_start) else {
-        return None;
-    };
-    match process::start_of(holder) {
-        ProcessStart::Live(running) if running == start => Some(holder),
+    let mut bytes = [0u8; KEY_LINE_BOUND];
+    let count = lock.read_at(&mut bytes, 0).unwrap_or(0);
+    let read: &[u8] = bytes.get(..count).unwrap_or_default();
+    let line = KeyLine::parse(str::from_utf8(read).unwrap_or_default())?;
+    match process::start_of(line.pid) {
+        ProcessStart::Live(running) if running == line.start => Some(line),
         ProcessStart::Live(_) | ProcessStart::Gone | ProcessStart::Unknown(_) => None,
     }
 }
@@ -1118,7 +1452,7 @@ pub(crate) fn key_lock_path(state: &Path) -> PathBuf {
     state.with_extension("key.lock")
 }
 
-/// The member key of the state file `state`: the seed, the start of the owner and the last run.
+/// The member key file of the state file `state`: the seed and the last run.
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn key_path(state: &Path) -> PathBuf {
     state.with_extension("key")
@@ -1128,6 +1462,12 @@ pub(crate) fn key_path(state: &Path) -> PathBuf {
 #[cfg(all(unix, feature = "host"))]
 pub(crate) fn run_path(state: &Path) -> PathBuf {
     state.with_extension("run")
+}
+
+/// The file that a write of the run counter of `state` is made in, before it takes the place of the counter.
+#[cfg(all(unix, feature = "host"))]
+pub(crate) fn run_tmp_path(state: &Path) -> PathBuf {
+    state.with_extension("run.tmp")
 }
 
 /// The lock of the run counter of the state file `state`, held for the one step that allocates a run.
@@ -1221,6 +1561,7 @@ async fn refuse_answering_socket(
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: DaemonHolder::Socket,
+            waited: None,
         });
     }
     Ok(())
@@ -1293,6 +1634,7 @@ fn lock_of_start(
     match take_daemon_lock_in(&claim, held)? {
         LockTry::Taken(file) => Ok(Some(DaemonLock::new(file, claim))),
         LockTry::Held { holder } => Err(anyhow::Error::from(SetupError::DaemonRuns {
+            waited: None,
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: holder.map_or(DaemonHolder::Lock(claim.lock_path), DaemonHolder::Process),
@@ -1344,17 +1686,21 @@ fn daemon_claim(
     }))
 }
 
+/// The record of the daemon lock, when it names a process that runs.
+#[cfg(all(unix, feature = "host"))]
+fn live_record(lock: &File) -> Option<super::registry::DaemonRecord> {
+    use super::registry::{self, DaemonRecord};
+    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
+    written.filter(|line| matches!(line.state(), registry::DaemonState::Live))
+}
+
 /// The pid of the live daemon that the record in the held lock file `lock` names, read from the handle that was
 /// checked, with no second open of the path. The first start takes the lock
 /// before it writes its record, so for a moment the file holds the record of an earlier daemon: a pid that does not
 /// run now with the recorded start is not the holder, and the system may have given it to another process.
 #[cfg(all(unix, feature = "host"))]
 fn daemon_holder(lock: &File) -> Option<u32> {
-    use super::registry::{self, DaemonRecord};
-    let written: Option<DaemonRecord> = registry::record_in(lock).ok().flatten();
-    let holder: Option<DaemonRecord> =
-        written.filter(|line| matches!(line.state(), registry::DaemonState::Live));
-    holder.map(|line| line.pid)
+    live_record(lock).map(|line| line.pid)
 }
 
 /// Why a run whose lock file is no longer at its path does not start: the daemon that holds the file at the path, or
@@ -1373,6 +1719,7 @@ fn lost_lock(mesh: &MeshId, author: &Nickname, lock_path: &Path) -> SetupError {
     };
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => SetupError::DaemonRuns {
+            waited: None,
             mesh: mesh.clone(),
             nickname: author.clone(),
             holder: daemon_holder(&file).map_or_else(
@@ -1500,12 +1847,11 @@ compile_error!(
 /// The error of a start that finds the member key held.
 #[cfg(all(unix, feature = "host"))]
 fn key_held_error(state: &Path, holder: Option<u32>) -> anyhow::Error {
-    let holder_pid: String = holder.map_or_else(|| "unknown".to_owned(), |pid| pid.to_string());
-    anyhow::anyhow!(
-        "another daemon still runs on this state file and holds the member key {} (pid {}): wait for it to exit and retry, or use another nickname or --state-file",
-        key_path(state).display(),
-        holder_pid
-    )
+    anyhow::Error::from(SetupError::KeyHeld {
+        key_file: key_path(state),
+        holder,
+        waited: None,
+    })
 }
 
 /// The longest that a start waits for the run lock in all, whatever the counter does: a holder that keeps
@@ -1623,7 +1969,7 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let run_path = run_path(state);
     // A crash after the write and before the rename leaves the old counter, never a cut short one.
-    let tmp_path = state.with_extension("run.tmp");
+    let tmp_path = run_tmp_path(state);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true).mode(0o600);
     options.custom_flags(no_link_flags());
@@ -1641,18 +1987,13 @@ fn write_run(state: &Path, run: u64) -> Result<()> {
     Ok(())
 }
 
-/// The counter file is unreadable, so the count restarts from the unix seconds: the counter grows by
-/// 1 per start and the seconds grow faster, so the number is above any count that peers kept. A clock that went
-/// back since an earlier loss could still give a lower number, so the run is never below the last run that the
-/// key file names, plus one.
+/// The last known run of `state` when its counter file is unreadable or deleted: the one that the key file
+/// names, or 0.
 #[cfg(all(unix, feature = "host"))]
-fn counter_lost(state: &Path) -> u64 {
-    use crate::protocol::UnixSecs;
-    let clock = u64::try_from(UnixSecs::now().as_secs()).unwrap_or(1).max(1);
-    let run = last_recorded_run(state).map_or(clock, |last| clock.max(last.saturating_add(1)));
-    let run = JsUint::saturating(run).get();
-    tracing::warn!(target: "habilis_network::lifecycle", new_run = run, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
-    run
+fn run_without_counter(state: &Path) -> u64 {
+    let last = last_recorded_run(state).unwrap_or(0);
+    tracing::warn!(target: "habilis_network::lifecycle", last_known_run = last, "run counter file is unreadable, so its old run is unknown; the count restarts from the clock");
+    last
 }
 
 /// A target with no files has no state to count in, so each start is run 1.
@@ -1661,7 +2002,12 @@ fn counter_lost(state: &Path) -> u64 {
     clippy::unnecessary_wraps,
     reason = "the same signature as the file-backed version, so the caller is one call"
 )]
-fn next_run(_state: Option<&Path>, _member_known: bool, _cancel: &AtomicBool) -> Result<u64> {
+fn next_run(
+    _state: Option<&Path>,
+    _member_known: bool,
+    _cancel: &AtomicBool,
+    _clock: Option<u64>,
+) -> Result<u64> {
     Ok(1)
 }
 
@@ -1683,80 +2029,6 @@ fn member_key(state: Option<&Path>) -> Result<Option<sync::Arc<identity::Identit
 // the key is shared with the loop and its handlers, which hold clones
 fn member_key(_state: Option<&Path>) -> Result<Option<sync::Arc<identity::Identity>>> {
     Ok(None)
-}
-
-/// [`bind_to_owner`] for the keys of a start, under the path that they came from. The explicit state
-/// file is not that path: a start with no state file of its own keeps its pair under the default
-/// path of the mesh, and a caller that read the explicit file alone would bind nothing.
-#[cfg(feature = "host")]
-pub(crate) fn bind_keys_to_owner(keys: RunKeys, owner_start: Option<u64>) -> RunKeys {
-    let state = keys.keys_state.clone();
-    bind_to_owner(keys, state.as_deref(), owner_start)
-}
-
-/// Bind the member key and the run counter to the process that owns the daemon. The pair is kept in
-/// files so that a restart of the same agent keeps its identity, and the files are named for the pid
-/// of the agent. After a crash a later agent can get the same pid, and it must not take the identity
-/// of the one that crashed. The key file holds the start time of the owner, which differs for two
-/// processes of one pid: they start in different seconds, unless the pid wrapped within one second of
-/// the first. A pair made by this very start is stamped. A pair of another owner, with no stamp, or
-/// with no start time to check against, is not reused: a new member, at run 1.
-#[cfg(all(unix, feature = "host"))]
-pub(crate) fn bind_to_owner(
-    keys: RunKeys,
-    state: Option<&Path>,
-    owner_start: Option<u64>,
-) -> RunKeys {
-    use std::fs;
-    let (Some(state), Some(member)) = (state, keys.member.as_ref()) else {
-        return keys;
-    };
-    let key_path = key_path(state);
-    // The read takes the seed as well as the owner start, so the buffer wipes itself.
-    let bytes: Zeroizing<Vec<u8>> = Zeroizing::new(fs::read(&key_path).unwrap_or_default());
-    let held = KeyFile::parse(&bytes).map(|file| file.owner_start);
-    match (owner_start, held) {
-        (Some(start), Some(held)) if held == start => keys,
-        (Some(start), _) if keys.member_new => {
-            if let Err(error) = write_key_file(&key_path, member.seed().as_slice(), start) {
-                tracing::warn!(target: "habilis_network::lifecycle", %error, "the owner of the member key could not be kept");
-            }
-            keys
-        }
-        (None, _) if keys.member_new => keys,
-        _ => replace_member(keys, state, owner_start.unwrap_or(0)),
-    }
-}
-
-/// A target with no files has no pair of files to bind to an owner.
-#[cfg(all(not(all(unix, feature = "host")), feature = "host"))]
-pub(crate) fn bind_to_owner(
-    keys: RunKeys,
-    _state: Option<&Path>,
-    _owner_start: Option<u64>,
-) -> RunKeys {
-    keys
-}
-
-/// A new member key and run 1, kept in the files, for a pair that another owner left behind.
-#[cfg(all(unix, feature = "host"))]
-fn replace_member(keys: RunKeys, state: &Path, owner_start: u64) -> RunKeys {
-    let member = identity::Identity::generate();
-    let key_path = key_path(state);
-    let seed = member.seed();
-    let key_written = write_key_file(&key_path, seed.as_slice(), owner_start);
-    let written = key_written.and_then(|()| write_run(state, 1));
-    if let Err(error) = written {
-        tracing::warn!(target: "habilis_network::lifecycle", %error, "the new member key could not be kept");
-    }
-    tracing::warn!(target: "habilis_network::lifecycle", "the member key and the run counter are from another owner, so a new member key replaces them and the run starts at 1");
-    RunKeys {
-        // shared with the loop and its handlers, which hold clones
-        member: Some(sync::Arc::new(member)),
-        run: 1,
-        member_new: true,
-        ..keys
-    }
 }
 
 /// The state path that the member key and the run counter live under: the state file when there is one, and
@@ -1939,8 +2211,7 @@ fn run_keys_holding(
         // shared with the loop and its handlers, which hold clones
         session: sync::Arc::new(identity::Identity::generate()),
         member: member_key(state)?,
-        run: next_run(state, member_known, cancel)?,
-        member_new: !member_known,
+        run: next_run(state, member_known, cancel, clock::unix_micros())?,
     })
 }
 
@@ -2307,16 +2578,6 @@ async fn setup_create(
     let mut seed = [0u8; 32];
     rand::rng().fill_bytes(&mut seed);
 
-    #[cfg_attr(
-        not(feature = "multihop"),
-        expect(
-            unused_variables,
-            reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
-        )
-    )]
-    let (endpoint, multihop, webrtc, admission, underlay_webrtc, mdns) =
-        build_member_endpoint(build, injected).await?;
-
     let mut mesh = Mesh::try_new(Seed::new(seed), name.clone(), config)?;
     // Invite-only: mint the invite root + issuer keypair and bake the issuer
     // pubkey into the id BEFORE it is rendered. Cheap (random keys, no Argon2).
@@ -2356,6 +2617,21 @@ async fn setup_create(
     let id_str = mesh.to_string();
     let mesh_id = MeshId::try_new(&id_str).expect("Mesh::to_string always produces a valid MeshId");
 
+    // The one place the protocol's byte-shaped TopicId becomes iroh-gossip's.
+    // Keeping the conversion here is what lets habilis-network-protocol build
+    // without iroh-gossip at all (see habilis_network_protocol::topic).
+    let topic_id = proto::TopicId::from_bytes(mesh.topic_id().to_bytes());
+
+    #[cfg_attr(
+        not(feature = "multihop"),
+        expect(
+            unused_variables,
+            reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
+        )
+    )]
+    let (endpoint, multihop, webrtc, admission, underlay_webrtc) =
+        build_member_endpoint(build, topic_id, injected).await?;
+
     sink.emit(NodeEvent::Info(format!(
         "created #{name} and joined as <{author}>"
     )));
@@ -2373,11 +2649,7 @@ async fn setup_create(
         sink.emit(NodeEvent::Info(format!("advertising on #{directory}")));
     }
     // `ready` is emitted by `run`, once the IPC socket accepts — not here.
-    // The one place the protocol's byte-shaped TopicId becomes iroh-gossip's.
-    // Keeping the conversion here is what lets habilis-network-protocol build
-    // without iroh-gossip at all (see habilis_network_protocol::topic).
-    let topic_id = proto::TopicId::from_bytes(mesh.topic_id().to_bytes());
-    let lan_contacts = lookup::lan_contacts(&endpoint, mdns, &topic_id).await?;
+    let lan_contacts = lookup::lan_contacts(&endpoint, build.lookups, topic_id).await?;
     lifecycle::log_ready(
         topic_id,
         name.as_str(),
@@ -2465,10 +2737,10 @@ async fn setup_join(
             reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
         )
     )]
-    let (endpoint, multihop, webrtc, admission, underlay_webrtc, mdns) =
-        build_member_endpoint(build, injected).await?;
+    let (endpoint, multihop, webrtc, admission, underlay_webrtc) =
+        build_member_endpoint(build, topic_id, injected).await?;
 
-    let lan_contacts = lookup::lan_contacts(&endpoint, mdns, &topic_id).await?;
+    let lan_contacts = lookup::lan_contacts(&endpoint, build.lookups, topic_id).await?;
     let rdv = rendezvous_params(
         &mesh,
         topic_id,
@@ -2860,7 +3132,13 @@ mod tests {
         let (run_state, run_target) = planted("run-lock");
         symlink(&run_target, run_state.with_extension("run.lock")).expect("a link at the run lock");
         assert!(
-            super::next_run(Some(&run_state), false, &super::NEVER_CANCELLED).is_err(),
+            super::next_run(
+                Some(&run_state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .is_err(),
             "the run lock was opened through a link"
         );
 
@@ -2868,7 +3146,13 @@ mod tests {
         symlink(&tmp_target, tmp_state.with_extension("run.tmp"))
             .expect("a link at the temporary file");
         assert!(
-            super::next_run(Some(&tmp_state), false, &super::NEVER_CANCELLED).is_err(),
+            super::next_run(
+                Some(&tmp_state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .is_err(),
             "the temporary run file was opened through a link"
         );
         assert_eq!(
@@ -3061,7 +3345,13 @@ mod tests {
         holder.lock().expect("the holder takes the lock");
         let (done, outcome) = mpsc::channel();
         thread::spawn(move || {
-            let refused = super::next_run(Some(&state), false, &super::NEVER_CANCELLED).is_err();
+            let refused = super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros(),
+            )
+            .is_err();
             // the test has stopped waiting when this fails, and then nothing needs the answer
             done.send(refused).expect("the test waits for the answer");
         });
@@ -3124,12 +3414,24 @@ mod tests {
         let dir = TempDir::new("habilis-no-files");
         let state = dir.path().join("session.json");
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("run"),
+            super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .expect("run"),
             1,
             "the first start is run 1"
         );
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("run"),
+            super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros()
+            )
+            .expect("run"),
             1,
             "with no counter file the second start is run 1 as well"
         );
@@ -3166,48 +3468,167 @@ mod tests {
         );
     }
 
-    /// The run number rises at each start, and a clock that went back cannot lower it: the counter
-    /// never reads the clock.
+    /// The run of a start is the clock, or 1 more than the last run when the clock is not past it: it rises at
+    /// each start, and a clock that went back cannot lower it.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn the_run_number_rises_at_each_start() {
         let dir = TempDir::new("habilis-run-number");
         let state = dir.path().join("session.json");
-        let runs: Vec<u64> = (0..3)
-            .map(|_| {
-                super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number")
-            })
-            .collect();
-        assert_eq!(runs, [1, 2, 3], "each start counts one more");
-        let ahead: u64 = 4_000_000_000_000;
-        fs::write(state.with_extension("run"), ahead.to_le_bytes()).expect("a counter ahead");
+        let start = |clock: u64| {
+            super::next_run(Some(&state), false, &super::NEVER_CANCELLED, Some(clock))
+                .expect("a run number")
+        };
+        let now: u64 = 1_800_000_000_000_000;
+        assert_eq!(start(now), now, "a first start takes the clock");
+        assert_eq!(start(now), now + 1, "2 starts at 1 clock value have 2 runs");
         assert_eq!(
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number"),
-            ahead + 1,
-            "a counter ahead of any clock still rises"
+            start(now - 5_000_000),
+            now + 2,
+            "a clock that went back does not lower the run"
         );
         assert_eq!(
-            super::next_run(None, false, &super::NEVER_CANCELLED).expect("no state file"),
+            start(now + 5_000_000),
+            now + 5_000_000,
+            "a later clock is the run"
+        );
+        assert_eq!(
+            super::next_run(None, false, &super::NEVER_CANCELLED, Some(now))
+                .expect("no state file"),
             1,
             "no file means run 1"
         );
     }
 
-    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound, or past it (a file
-    /// that holds the end of a `u64`), gives the bound again, never a run that a reader refuses.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_clock_that_a_run_cannot_hold_counts_as_no_clock() {
+        assert_eq!(super::run_after(7, None), 8, "a clock before 1970");
+        assert_eq!(
+            super::run_after(7, Some(u64::MAX)),
+            8,
+            "a clock past the largest run"
+        );
+    }
+
+    /// A copy of the state on a computer whose clock is far ahead has a run that a right clock does not pass for
+    /// a long time. A restart of that copy still counts up, and a start with a right clock has the older run.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_run_from_a_clock_far_ahead_still_counts_up_and_beats_a_right_clock() {
+        let now: u64 = 1_800_000_000_000_000;
+        let far_ahead = now + 1_000_000_000_000;
+        assert_eq!(
+            super::run_after(far_ahead, Some(now)),
+            far_ahead + 1,
+            "it counts up"
+        );
+        assert!(
+            super::run_after(now - 1_000_000, Some(now)) < far_ahead,
+            "a right clock is behind it"
+        );
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    fn a_second_ago() -> u64 {
+        use crate::util::clock;
+        let millis = clock::unix_millis();
+        millis.saturating_sub(1000).saturating_mul(1000)
+    }
+
+    /// Peers hold the run of an earlier start, and both records of it are gone: the next start is still above
+    /// it, because the count restarts from the clock in the unit of the runs.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_with_no_record_of_its_run_is_above_an_earlier_start() {
+        let _guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::expect_warn(
+            "habilis_network::lifecycle",
+            "run counter file is unreadable",
+        );
+        let dir = TempDir::new("habilis-run-no-record");
+        let state = dir.path().join("session.json");
+        drop(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"));
+        fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
+        let key_file: fs::File = fs::OpenOptions::new()
+            .write(true)
+            .open(state.with_extension("key"))
+            .expect("the key file opens");
+        key_file
+            .set_len(40)
+            .expect("the key file loses its last run");
+        let held_by_peers = a_second_ago();
+
+        let next = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the next start");
+
+        assert!(
+            next.run > held_by_peers,
+            "the run {} is below the run {held_by_peers} that peers hold",
+            next.run
+        );
+    }
+
+    /// The run number is a JSON integer in `JavaScript` too, so the counter stops at 2^53 - 1: a counter at the bound gives the
+    /// bound again, never a run that a reader refuses. No run writes a larger counter, so a file that holds one (the end of a
+    /// `u64`) is not read as a counter.
     #[cfg(all(unix, feature = "host"))]
     #[test]
     fn the_run_number_stops_at_the_bound_of_a_json_integer() {
+        let guard = ::habilis_network_test_tracing::init();
         let dir = TempDir::new("habilis-run-bound");
         let state = dir.path().join("session.json");
-        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER, u64::MAX] {
+        for held in [MAX_SAFE_INTEGER - 1, MAX_SAFE_INTEGER] {
             fs::write(state.with_extension("run"), held.to_le_bytes()).expect("a counter file");
 
-            let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
-                .expect("a run number");
+            let run = super::next_run(
+                Some(&state),
+                false,
+                &super::NEVER_CANCELLED,
+                super::clock::unix_micros(),
+            )
+            .expect("a run number");
 
             assert_eq!(run, MAX_SAFE_INTEGER, "a counter at {held} gives the bound");
         }
+        guard.expect_warn(
+            "habilis_network::lifecycle",
+            "run counter file is unreadable",
+        );
+        fs::write(state.with_extension("run"), u64::MAX.to_le_bytes()).expect("a counter file");
+
+        let run = super::next_run(Some(&state), false, &super::NEVER_CANCELLED, Some(42))
+            .expect("a run number");
+
+        assert_eq!(run, 42, "the count restarts from the clock");
+    }
+
+    // The check of the start refuses such a file first. A file that came there after the check gets no new key either.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_key_file_that_no_run_wrote_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-foreign-key");
+        let state = dir.path().join("session.json");
+        let key = state.with_extension("key");
+        fs::write(&key, "keep me\n").expect("a file that no run wrote");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private file");
+
+        let loaded = super::load_or_create_identity(Some(&state));
+
+        let Err(error) = loaded else {
+            panic!("a file that no run wrote is taken as a key");
+        };
+        assert!(
+            error.to_string().contains("a start replaces only a file"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read(&key).expect("the file is there"),
+            b"keep me\n",
+            "the file changed"
+        );
     }
 
     /// A key file that another user could have planted or read is not loaded: its seed would become the
@@ -3219,7 +3640,9 @@ mod tests {
         let dir = TempDir::new("habilis-key-trust");
         let state = dir.path().join("session.json");
         let key = state.with_extension("key");
-        fs::write(&key, [7u8; 40]).expect("a key file");
+        let mut written = [0u8; 40];
+        written[..32].fill(7);
+        fs::write(&key, written).expect("a key file");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a loose mode");
         let loose = super::load_or_create_identity(Some(&state));
         assert!(
@@ -3323,7 +3746,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("a private mode");
         symlink(&target, &key).expect("a link in place of the key file");
 
-        let written = super::write_key_file(&key, &[1u8; 32], 5);
+        let written = super::write_key_file(&key, &[1u8; 32]);
         super::record_last_run(&key.with_extension("json"), 9);
 
         assert!(
@@ -3339,7 +3762,7 @@ mod tests {
         fs::remove_file(&key).expect("remove the link");
         fs::write(&key, b"old").expect("a wide file");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).expect("a loose mode");
-        let over_wide = super::write_key_file(&key, &[2u8; 32], 5);
+        let over_wide = super::write_key_file(&key, &[2u8; 32]);
         assert!(
             over_wide.is_err(),
             "a key file that others can read was written over"
@@ -3367,8 +3790,13 @@ mod tests {
                     scope.spawn(|| {
                         let own: Vec<u64> = (0..rounds)
                             .map(|_| {
-                                super::next_run(Some(&state), false, &super::NEVER_CANCELLED)
-                                    .expect("a run number")
+                                super::next_run(
+                                    Some(&state),
+                                    false,
+                                    &super::NEVER_CANCELLED,
+                                    super::clock::unix_micros(),
+                                )
+                                .expect("a run number")
                             })
                             .collect();
                         own
@@ -3404,15 +3832,20 @@ mod tests {
         let dir = TempDir::new("habilis-run-twice-lost");
         let state = dir.path().join("session.json");
         let key = state.with_extension("key");
-        let ahead_of_the_clock: u64 = 4_000_000_000_000;
+        let ahead_of_the_clock: u64 = 8_000_000_000_000_000;
         let mut bytes = vec![7u8; 32];
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(&ahead_of_the_clock.to_le_bytes());
         fs::write(&key, bytes).expect("a key file that names a last run");
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("a private mode");
 
-        let run =
-            super::next_run(Some(&state), true, &super::NEVER_CANCELLED).expect("a run number");
+        let run = super::next_run(
+            Some(&state),
+            true,
+            &super::NEVER_CANCELLED,
+            super::clock::unix_micros(),
+        )
+        .expect("a run number");
 
         assert!(
             run > ahead_of_the_clock,
@@ -3440,52 +3873,6 @@ mod tests {
         super::run_keys_holding(Some(state), key_lock, &super::NEVER_CANCELLED)
     }
 
-    /// The owner binding reads the path that the keys came from. A start with no state file of its
-    /// own keeps its pair under the default path of the mesh, and the explicit state file is `None`
-    /// there: a binding that read that field alone stamped nothing, and a later owner of the same
-    /// pid kept the key and the run of this one.
-    #[cfg(all(unix, feature = "host"))]
-    #[test]
-    fn the_owner_binding_reads_the_path_that_the_keys_came_from() {
-        let dir = TempDir::new("habilis-owner-default-path");
-        // The path of the keys of a start that named no state file: the default path of its mesh.
-        let state = dir.path().join("in-the-default-folder.state.json");
-        let start = 1_700_000_123;
-        let keys = super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the keys");
-        assert!(keys.member_new, "the premise: this start made the pair");
-
-        // What the caller of this binding passed before: the explicit state file, which such a
-        // start does not have.
-        let unbound = super::bind_to_owner(keys.clone(), None, Some(start));
-        assert_eq!(
-            owner_in_key_file(&state),
-            Some(0),
-            "a binding without the path of the keys stamps no owner"
-        );
-        assert!(
-            unbound.member.is_some(),
-            "and it keeps the member key as it was"
-        );
-
-        let bound = super::bind_keys_to_owner(keys, Some(start));
-
-        assert_eq!(
-            owner_in_key_file(&state),
-            Some(start),
-            "the binding that reads the path of the keys stamps the owner of this start"
-        );
-        assert!(bound.member.is_some(), "the member key stays");
-    }
-
-    /// The start time of the owner that the key file of `state` names.
-    #[cfg(all(unix, feature = "host"))]
-    fn owner_in_key_file(state: &Path) -> Option<u64> {
-        let bytes = fs::read(state.with_extension("key")).ok()?;
-        let tail = bytes.get(32..40)?;
-        let eight = <[u8; 8]>::try_from(tail).ok()?;
-        Some(u64::from_le_bytes(eight))
-    }
-
     /// Each start records its run in the key file, beside the counter file.
     #[cfg(all(unix, feature = "host"))]
     #[test]
@@ -3496,6 +3883,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
+            let stored = store_a_run_ahead(&state, first.run);
             let second = start_again(&state).expect("the second start");
 
             let bytes = fs::read(state.with_extension("key")).expect("the key file");
@@ -3504,8 +3892,11 @@ mod tests {
                 .and_then(|tail| <[u8; 8]>::try_from(tail).ok())
                 .map(u64::from_le_bytes);
 
-            assert_eq!(first.run, 1, "the first start is run 1");
-            assert_eq!(second.run, 2, "the second start is run 2");
+            assert_eq!(
+                second.run,
+                stored + 1,
+                "the second start takes the next run"
+            );
             assert_eq!(named, Some(second.run), "the key file names the last run");
         });
     }
@@ -3607,7 +3998,7 @@ mod tests {
         let state = dir.path().join("session.json");
         let cancelled = AtomicBool::new(true);
 
-        let run = super::next_run(Some(&state), false, &cancelled);
+        let run = super::next_run(Some(&state), false, &cancelled, super::clock::unix_micros());
 
         assert!(
             run.is_err(),
@@ -3639,6 +4030,7 @@ mod tests {
             let first = ended(
                 super::run_keys(Some(&default), &super::NEVER_CANCELLED).expect("the first start"),
             );
+            let stored = store_a_run_ahead(&default, first.run);
             let second = start_again(&default).expect("the restart");
 
             assert!(
@@ -3650,7 +4042,7 @@ mod tests {
                 member_of(&second),
                 "the restart made a new member key"
             );
-            assert_eq!(second.run, first.run + 1, "the run counts on");
+            assert_eq!(second.run, stored + 1, "the run counts on");
             assert!(path(None, false).is_none(), "no flag keeps ephemeral keys");
             assert_eq!(
                 path(Some(&explicit), true).as_deref(),
@@ -3733,8 +4125,13 @@ mod tests {
         let dir = TempDir::new("habilis-run-cut");
         let state = dir.path().join("session.json");
         fs::write(state.with_extension("run"), b"").expect("a cut short file");
-        let run =
-            super::next_run(Some(&state), false, &super::NEVER_CANCELLED).expect("a run number");
+        let run = super::next_run(
+            Some(&state),
+            false,
+            &super::NEVER_CANCELLED,
+            super::clock::unix_micros(),
+        )
+        .expect("a run number");
         assert!(
             run > 1_000_000_000,
             "the run after a cut short file is {run}"
@@ -3773,109 +4170,57 @@ mod tests {
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start"),
             );
             let second = ended(start_again(&state).expect("the second start"));
-            assert_eq!(
-                (first.run, second.run),
-                (1, 2),
-                "the first starts count 1, 2"
-            );
+            assert!(second.run > first.run, "each start has a later run");
             fs::remove_file(state.with_extension("run")).expect("the run file is deleted");
 
+            let before = super::clock::unix_micros().expect("a clock after 1970");
             let third = start_again(&state).expect("the start after the deletion");
 
             assert!(
-                third.run > 1_000_000_000,
+                third.run >= before && third.run > second.run,
                 "the run after a deleted file is {}, below the runs that peers hold",
                 third.run
             );
         });
     }
 
-    /// A first start has no run file and no member key: the count starts at 1, with no warning.
+    /// A first start has no run file and no member key: its run is the clock, with no warning.
+    #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn a_first_start_with_no_files_counts_from_1() {
+    fn a_first_start_with_no_files_takes_the_clock() {
         let dir = TempDir::new("habilis-run-first");
         let state = dir.path().join("session.json");
         let first =
             super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start");
-        assert_eq!(first.run, 1, "a new member starts at run 1");
+        assert!(
+            first.run >= a_second_ago(),
+            "a new member starts at the clock"
+        );
     }
 
-    /// The pair of files (the member key and the run counter) is bound to the start time of the process
-    /// that owns the daemon. A restart of the same owner keeps it. Another process that got the same
-    /// pid has another start time, and starts as a new member, at run 1.
-    #[cfg(all(unix, feature = "host"))]
+    /// An agent is updated while its key file is on disk: the file of a release up to 0.9.5 holds the start time of an
+    /// owner process between the seed and the last run, and the start after the update is the same member.
     #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn a_pair_of_files_from_another_owner_is_not_reused() {
-        let guard = ::habilis_network_test_tracing::init();
-        guard.expect_warn("habilis_network::lifecycle", "from another owner");
-        ::habilis_network_test_tracing::run(guard, async {
-            let dir = TempDir::new("habilis-owner");
-            let state = dir.path().join("session.json");
-            let first = ended(super::bind_to_owner(
-                super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
-                Some(&state),
-                Some(100),
-            ));
-            let restart = ended(super::bind_to_owner(
-                start_again(&state).expect("restart"),
-                Some(&state),
-                Some(100),
-            ));
-            assert_eq!(
-                member_of(&first),
-                member_of(&restart),
-                "the same owner keeps the member key"
-            );
-            assert_eq!(restart.run, 2, "and the run counter goes on");
+    fn a_key_file_with_an_owner_time_gives_the_same_member() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = TempDir::new("habilis-old-key-file");
+        let state = dir.path().join("session.json");
+        let made =
+            ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
+        let mut old_layout = fs::read(state.with_extension("key")).expect("the key file");
+        old_layout[32..40].copy_from_slice(&1_700_000_123_u64.to_le_bytes());
+        fs::write(state.with_extension("key"), &old_layout).expect("the old layout");
 
-            let reused_pid = ended(super::bind_to_owner(
-                start_again(&state).expect("a start of another process"),
-                Some(&state),
-                Some(200),
-            ));
+        let stored = store_a_run_ahead(&state, made.run);
+        let next = ended(start_again(&state).expect("the start after the update"));
 
-            assert_ne!(
-                member_of(&first),
-                member_of(&reused_pid),
-                "another owner start time is a new member"
-            );
-            assert_eq!(reused_pid.run, 1, "and its run counter starts again");
-            let next = start_again(&state).expect("the start after");
-            assert_eq!(
-                member_of(&reused_pid),
-                member_of(&next),
-                "the new member key is kept, for the restarts of the new owner"
-            );
-        });
-    }
-
-    /// An owner whose start time cannot be read gets no reuse of an old pair: the safe side. A pair
-    /// that this start made is kept.
-    #[cfg(all(unix, feature = "host"))]
-    #[cfg(all(unix, feature = "host"))]
-    #[test]
-    fn with_no_start_time_an_old_pair_is_not_reused_and_a_new_one_is_kept() {
-        let guard = ::habilis_network_test_tracing::init();
-        guard.expect_warn("habilis_network::lifecycle", "from another owner");
-        ::habilis_network_test_tracing::run(guard, async {
-            let dir = TempDir::new("habilis-owner-none");
-            let state = dir.path().join("session.json");
-            let made = ended(super::bind_to_owner(
-                super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"),
-                Some(&state),
-                None,
-            ));
-            let old = start_again(&state).expect("a start with the pair of the first");
-            let checked = super::bind_to_owner(old.clone(), Some(&state), None);
-
-            assert_eq!(made.run, 1, "a pair made by this start is kept");
-            assert_ne!(
-                member_of(&old),
-                member_of(&checked),
-                "an old pair is not reused with no start time to check"
-            );
-        });
+        assert_eq!(
+            member_of(&made),
+            member_of(&next),
+            "an old key file is another member"
+        );
+        assert_eq!(next.run, stored + 1, "and the run goes on");
     }
 
     /// The member key survives a restart and the session key does not: the session key signs the
@@ -3888,6 +4233,7 @@ mod tests {
             let state = dir.path().join("session.json");
             let first =
                 ended(super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start"));
+            let stored = store_a_run_ahead(&state, first.run);
             let second = start_again(&state).expect("restart");
             assert_eq!(
                 member_of(&first),
@@ -3904,11 +4250,7 @@ mod tests {
                 member_of(&first),
                 "the session key is not the member key"
             );
-            assert_eq!(
-                (first.run, second.run),
-                (1, 2),
-                "the run number counts the starts"
-            );
+            assert_eq!(second.run, stored + 1, "each start takes the next run");
         });
     }
 
@@ -3926,10 +4268,12 @@ mod tests {
         let text = format!("{error:#}");
         let key_file = state.with_extension("key").display().to_string();
         assert!(
-            text.contains(&key_file)
-                && text.contains("another nickname")
-                && text.contains("--state-file"),
+            text.contains(&key_file) && text.contains("use another --state-file"),
             "the error names the key file and the way out: {text}"
+        );
+        assert!(
+            !text.contains("another nickname"),
+            "a named state file is the same file under another nickname: {text}"
         );
         drop(first);
     }
@@ -4063,6 +4407,15 @@ mod tests {
         drop(copy);
     }
 
+    /// Stores a run that is far ahead of the clock as the last run of `state`, and gives it. The next start takes
+    /// this number plus 1, so a test knows the run of that start.
+    #[cfg(all(unix, feature = "host"))]
+    fn store_a_run_ahead(state: &Path, first_run: u64) -> u64 {
+        let stored = first_run + 1_000_000_000_000;
+        fs::write(state.with_extension("run"), stored.to_le_bytes()).expect("a counter file");
+        stored
+    }
+
     /// The lock goes with the daemon: when the holder is dropped (or dies, since the lock is an OS
     /// lock on a descriptor) the next start of the path works and keeps the member key. A child that
     /// the daemon spawned must not keep the lock after the daemon is gone, so the lock file is
@@ -4078,6 +4431,7 @@ mod tests {
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("first start");
             let first_member = member_of(&first);
+            let stored = store_a_run_ahead(&state, first.run);
             // The child says that it runs: before its exec it still holds a copy of every descriptor of this
             // process, the lock file too, and a holder that is dropped in that gap leaves the lock held for it.
             let mut child: process::Child = process::Command::new("sh")
@@ -4096,7 +4450,7 @@ mod tests {
             let second = second.expect("the child does not keep the lock");
             assert_eq!(
                 (member_of(&second), second.run),
-                (first_member, 2),
+                (first_member, stored + 1),
                 "the restart keeps the member key and takes the next run"
             );
         });
@@ -4147,6 +4501,7 @@ mod tests {
             let first =
                 super::run_keys(Some(&state), &super::NEVER_CANCELLED).expect("the first start");
             let first_member = member_of(&first);
+            let stored = store_a_run_ahead(&state, first.run);
             let (mut forked, mut forked_tx) = io::pipe().expect("a pipe");
             let mut command = process::Command::new("true");
             // SAFETY: the hook makes 1 write and 1 sleep, and touches no lock or allocator of the parent.
@@ -4174,7 +4529,7 @@ mod tests {
             let second = second.expect("the restart takes the key while the child is in the gap");
             assert_eq!(
                 (member_of(&second), second.run),
-                (first_member, 2),
+                (first_member, stored + 1),
                 "the restart keeps the member key and takes the next run"
             );
         });
@@ -4394,18 +4749,393 @@ mod tests {
         }
     }
 
-    /// The owner of the daemon, set through `set_owner_pid`, binds the pair of files: the same owner
-    /// restarts with its member key and the run goes on, and another process with another start time
-    /// that names the same state file starts as a new member at run 1.
+    /// The key lock of an earlier run of `state`, held by this process.
+    #[cfg(all(unix, feature = "host"))]
+    fn earlier_run_of(state: &Path) -> fs::File {
+        let taken = super::take_key_lock(&super::key_lock_path(state)).expect("the lock file");
+        let super::LockTry::Taken(lock) = taken else {
+            panic!("the lock of a new folder is free");
+        };
+        lock
+    }
+
+    /// An agent that restarts at once meets the key lock of its old run while that run ends: the start waits
+    /// for it, and it is not refused.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_an_earlier_run_that_ends() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-served");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let ending = tokio::spawn(async move {
+                time::sleep(Duration::from_millis(700)).await;
+                drop(earlier);
+            });
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .state_file(state);
+            let config = super::setup_mesh(kind, params)
+                .await
+                .expect("the start waits for the earlier run");
+            ending.await.expect("the earlier run ends");
+            config
+                .endpoints
+                .router
+                .shutdown()
+                .await
+                .expect("the router stops");
+            if let Some(handle) = config.transports.multihop.as_ref() {
+                handle.close().await;
+            }
+        });
+    }
+
+    /// Names `owner`, a live process, in the key lock of an earlier run.
+    #[cfg(all(unix, feature = "host"))]
+    fn name_owner(earlier: &fs::File, owner: &Sleeper) {
+        let owner = super::Owner::try_new(owner.0.id()).expect("a live owner");
+        super::say_holder_owner(earlier, owner).expect("the line of the holder");
+    }
+
+    /// A second start beside a daemon that stays is a twin: it gets its refusal at once, with no wait.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_with_a_live_owner_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-live-owner");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let began = time::Instant::now();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(stayed, None, "the start waited for a run that stays");
+            assert_eq!(began.elapsed(), Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// A daemon whose owner is gone ends, so a start waits for it.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_whose_owner_is_gone() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-gone-owner");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            // the drop ends the owner and reaps it
+            drop(owner);
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(
+                stayed,
+                Some(tuning::earlier_run_wait()),
+                "the start did not wait for a run that ends"
+            );
+        });
+    }
+
+    /// A mesh that a start can join, and its id.
+    #[cfg(all(unix, feature = "host"))]
+    fn loopback_mesh() -> (Mesh, MeshId) {
+        use crate::protocol::{MeshConfig, MeshName, Seed};
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([7u8; 32]), name, config).expect("a mesh");
+        let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
+        (mesh, id)
+    }
+
+    /// What a new start on `state` waits for on a paused clock, and how long it slept.
+    #[cfg(all(unix, feature = "host"))]
+    async fn wait_of_a_start_on(state: PathBuf) -> (Option<Duration>, Duration) {
+        let options = membership::JoinOptions::default();
+        let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+        let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+        time::pause();
+        let began = time::Instant::now();
+        let waited = super::wait_for_earlier_run(&kind, &params)
+            .await
+            .expect("the wait refuses nothing");
+        (waited, began.elapsed())
+    }
+
+    /// A signal ends a daemon and not its owner, so the word of the run counts beside an owner that runs.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_that_says_it_ends_beside_a_live_owner() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-ends-live");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let (waited, _) = wait_of_a_start_on(state).await;
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run says that it ends, so its key lock is free soon"
+            );
+        });
+    }
+
+    /// The end of an agent: its daemon sees the owner go and says that it ends.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_a_run_that_says_it_ends_and_whose_owner_is_gone() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-ends-gone");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            drop(owner);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let (waited, _) = wait_of_a_start_on(state).await;
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run says that it ends, and its owner is gone too"
+            );
+        });
+    }
+
+    /// A run that says nothing and names no owner stays: it can be a run with no owner, or one of an older release.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_that_says_nothing_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-silent");
+            let state = dir.path().join("session.json");
+            let _earlier = earlier_run_of(&state);
+            let (waited, slept) = wait_of_a_start_on(state).await;
+            assert_eq!(waited, None, "the start waited for a run that stays");
+            assert_eq!(slept, Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// The line grows by words, so a later word keeps an earlier one. An older release reads the first 2 words only.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_line_of_a_holder_keeps_its_owner_when_it_says_that_it_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-line");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+
+            let line = super::key_line(&earlier).expect("the line of this process");
+            assert!(line.ends, "the line does not say that the run ends");
+            assert_eq!(
+                line.owner.map(super::Owner::pid),
+                Some(owner.0.id()),
+                "the line lost the owner"
+            );
+            let text = fs::read_to_string(super::key_lock_path(&state)).expect("the lock file");
+            let first: Vec<&str> = text.split_whitespace().take(2).collect();
+            assert_eq!(
+                first,
+                [process::id().to_string(), line.start.to_string()],
+                "an older release does not find the holder: {text:?}"
+            );
+        });
+    }
+
+    /// An older release reads the first 2 words of the line only, also of the line with each word.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_line_of_a_replaced_holder_keeps_each_word() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-replaced-line");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            let owner = Sleeper::spawn();
+            name_owner(&earlier, &owner);
+            super::say_holder_replaced(&earlier).expect("the line of the holder");
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+
+            let line = super::key_line(&earlier).expect("the line of this process");
+            assert!(
+                line.replaced && line.ends,
+                "a later word dropped an earlier one"
+            );
+            assert_eq!(
+                line.owner.map(super::Owner::pid),
+                Some(owner.0.id()),
+                "the line lost the owner"
+            );
+            let text = fs::read_to_string(super::key_lock_path(&state)).expect("the lock file");
+            let first: Vec<&str> = text.split_whitespace().take(2).collect();
+            assert_eq!(
+                first,
+                [process::id().to_string(), line.start.to_string()],
+                "an older release does not find the holder: {text:?}"
+            );
+        });
+    }
+
+    /// A member in this process with a runtime base and no state file holds the daemon lock, and its record names a
+    /// state file that no run writes. A twin of it is refused at once.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_beside_a_run_that_writes_no_state_file_does_not_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let dir = TempDir::new("habilis-wait-no-file");
+            let base = dir.path();
+            let (mesh, mesh_id) = loopback_mesh();
+            let author = Nickname::try_new("twin").expect("a nickname");
+            let _earlier = super::hold_daemon_lock_now(Some(base), &mesh_id, &author, None)
+                .expect("the daemon lock of the first member")
+                .expect("a runtime base has a daemon lock");
+            let params =
+                super::SetupParams::new(author, embed::SilentSink).runtime_base(base.to_path_buf());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+            time::pause();
+            let began = time::Instant::now();
+            let waited = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            let slept = began.elapsed();
+            assert_eq!(waited, None, "the start waited for a run that stays");
+            assert_eq!(slept, Duration::ZERO, "the start slept");
+        });
+    }
+
+    /// A start with another state file meets the daemon lock of the run. The record names the state file of that run,
+    /// and the run says in its key lock that it ends, also after it gave that lock back.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_waits_for_the_daemon_lock_of_a_run_that_says_it_ends() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-record");
+            let base = dir.path();
+            let state = base.join("old.json");
+            let (mesh, mesh_id) = loopback_mesh();
+            let author = Nickname::try_new("twin").expect("a nickname");
+            let _daemon = super::hold_daemon_lock_now(Some(base), &mesh_id, &author, Some(&state))
+                .expect("the daemon lock of the first run")
+                .expect("a runtime base has a daemon lock");
+            let key_lock = earlier_run_of(&state);
+            super::say_holder_ends(&key_lock).expect("the line of the holder");
+            key_lock.unlock().expect("the run gives the key lock back");
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .runtime_base(base.to_path_buf())
+                .state_file(base.join("new.json"));
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+            time::pause();
+            let waited = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            assert_eq!(
+                waited,
+                Some(tuning::earlier_run_wait()),
+                "the run that ends still holds the daemon lock of the member"
+            );
+        });
+    }
+
+    /// A run that says that it ends and does not end holds a start for the bound only: the step that meets it
+    /// refuses it then.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn the_wait_for_an_earlier_run_ends_at_its_bound() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-bound");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let began = time::Instant::now();
+            let stayed = super::wait_for_earlier_run(&kind, &params)
+                .await
+                .expect("the wait refuses nothing");
+            let (waited, bound) = (began.elapsed(), tuning::earlier_run_wait());
+            assert_eq!(stayed, Some(bound), "the run is still there at the bound");
+            assert!(waited >= bound, "waited {waited:?}, the bound is {bound:?}");
+            assert!(
+                waited < bound + Duration::from_secs(1),
+                "waited {waited:?}, the bound is {bound:?}"
+            );
+        });
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_start_that_waited_for_a_run_that_stays_is_refused_and_says_so() {
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", super::EARLIER_RUN_WAIT);
+        ::habilis_network_test_tracing::run(guard, async {
+            let dir = TempDir::new("habilis-wait-refused");
+            let state = dir.path().join("session.json");
+            let earlier = earlier_run_of(&state);
+            super::say_holder_ends(&earlier).expect("the line of the holder");
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = super::SetupParams::new(author, embed::SilentSink).state_file(state);
+            time::pause();
+            let Err(refused) = super::setup_mesh(kind, params).await else {
+                panic!("the run that stays holds the member key");
+            };
+            let bound = tuning::earlier_run_wait();
+            assert!(
+                matches!(&refused, super::SetupError::KeyHeld { waited: Some(waited), .. } if *waited == bound),
+                "{refused:?}"
+            );
+            let text = refused.to_string();
+            assert!(
+                text.starts_with("an earlier daemon did not end in 15 s: "),
+                "{text}"
+            );
+        });
+    }
+
+    /// The member of a state file does not depend on the process that owns the daemon: an agent that restarts
+    /// is a new owner, and its peers must see the same member, 1 run later.
     #[cfg(all(unix, feature = "host"))]
     #[cfg(all(unix, feature = "host"))]
     #[test]
-    fn set_owner_pid_binds_the_member_key_to_its_owner() {
+    fn a_new_owner_of_a_state_file_is_the_same_member_and_a_later_run() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network::lifecycle",
-                "from another owner",
-            );
             let dir = TempDir::new("habilis-owner-wiring");
             let state = dir.path().join("session.json");
             let (first_owner, second_owner) = (Sleeper::spawn(), Sleeper::spawn());
@@ -4436,21 +5166,15 @@ mod tests {
             };
 
             let first = start(first_owner.0.id()).await;
-            let restart = start(first_owner.0.id()).await;
-            let reused_pid = start(second_owner.0.id()).await;
+            let stored = store_a_run_ahead(&state, first.run);
+            let next = start(second_owner.0.id()).await;
 
             assert_eq!(
                 member_key(&first),
-                member_key(&restart),
-                "the same owner keeps the member key"
+                member_key(&next),
+                "a new owner of the state file is another member"
             );
-            assert_eq!((first.run, restart.run), (1, 2), "and the run goes on");
-            assert_ne!(
-                member_key(&first),
-                member_key(&reused_pid),
-                "another owner that names the same state file is a new member"
-            );
-            assert_eq!(reused_pid.run, 1, "at run 1");
+            assert_eq!(next.run, stored + 1, "and the run goes on");
         });
     }
 
@@ -4497,6 +5221,7 @@ mod tests {
             let left_state_file = state.exists();
             let key_stays = state.with_extension("key").exists();
             let run_stays = state.with_extension("run").exists();
+            let stored = store_a_run_ahead(&state, first_run);
             let ((second_key, second_run), _) = stay(Some(mesh)).await;
 
             assert!(!left_state_file, "the state file goes at a clean leave");
@@ -4504,11 +5229,7 @@ mod tests {
             assert!(run_stays, "and the run counter");
             assert!(first_key.is_some(), "a member key is shown");
             assert_eq!(first_key, second_key, "the same node is the same member");
-            assert_eq!(
-                (first_run, second_run),
-                (1, 2),
-                "one run later, as a restart goes on"
-            );
+            assert_eq!(second_run, stored + 1, "a later run, as a restart goes on");
         });
     }
 
@@ -4908,6 +5629,8 @@ mod tests {
                 role: lookup::EndpointRole::Peer,
                 home: lookup::HomePolicy::default(),
                 options: lookup::TransportOpts::default(),
+                mesh_relays: None,
+                lan_service: lookup::LanService::default(),
             },
             tuning::MAX_CONNECTIONS,
         )
@@ -4935,6 +5658,8 @@ mod tests {
                         role: lookup::EndpointRole::Peer,
                         home: lookup::HomePolicy::default(),
                         options: lookup::TransportOpts::default(),
+                        mesh_relays: None,
+                        lan_service: lookup::LanService::default(),
                     },
                     tuning::MAX_CONNECTIONS,
                 )
@@ -5500,6 +6225,7 @@ mod tests {
                     mesh: refused_mesh,
                     nickname,
                     holder: super::DaemonHolder::Process(pid),
+                    waited: None,
                 })) if *refused_mesh == id && nickname.as_str() == "twin" && *pid == process::id()
             );
             if let Ok(Ok(set_up)) = started {
@@ -5593,6 +6319,217 @@ mod tests {
                 failed,
                 "a setup whose daemon lock cannot be taken did not fail"
             );
+        });
+    }
+
+    // A start reads the files at its state path before its first write, so a refused start makes no file there.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_on_a_file_that_no_run_made_is_refused_and_writes_nothing() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::SetupError;
+            use crate::protocol::{MeshConfig, MeshName};
+            let (base, _mesh, _id, author) = held_lock_start("foreign-state-path");
+            let folder = base.path().join("state");
+            fs::create_dir(&folder).expect("a folder for the state path");
+            let notes = folder.join("s.run");
+            fs::write(&notes, "keep me\n").expect("a file that no run wrote");
+            let runtime_base: PathBuf = base.path().to_path_buf();
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(runtime_base)
+                .state_file(folder.join("s.json"));
+            let kind = super::SetupKind::Create {
+                name: MeshName::try_new("chat").expect("a name"),
+                config: MeshConfig::resolve(&[], None, &[]).expect("a loopback config"),
+                advertise: None,
+                password: None,
+                invite_only: false,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            match started {
+                Ok(Err(SetupError::ForeignFile(refused))) => {
+                    assert_eq!(refused.path(), notes, "{refused}");
+                }
+                other => panic!("no refusal of the file: {:?}", other.map(Result::err)),
+            }
+            let entries = fs::read_dir(&folder).expect("the folder is there");
+            let names: Vec<_> = entries
+                .map(|entry| entry.expect("a readable entry").file_name())
+                .collect();
+            assert_eq!(names, ["s.run"], "the start made a file at the state path");
+            assert_eq!(
+                fs::read_to_string(&notes).expect("the file is there"),
+                "keep me\n",
+                "the file that no run wrote changed"
+            );
+        });
+    }
+
+    /// A run with no path of its keys writes a readiness file at the default state path of its mesh, and with no owner
+    /// it removes the files beside it at its end.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_with_no_keys_path_checks_the_default_state_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let words = "keep me: a file that no run wrote\n";
+            let mut taken = Vec::new();
+            for extension in ["json", "key", "run", "run.tmp"] {
+                let (base, mesh, id, author) = held_lock_start("default-readiness");
+                util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                    .expect("the folder of the mesh");
+                let state = super::default_state_path(base.path(), &id, &author);
+                let file = state.with_extension(extension);
+                fs::write(&file, words).expect("a file that no run wrote");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+                let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(base.path().to_path_buf());
+                let kind = super::SetupKind::Join {
+                    mesh,
+                    password: None,
+                };
+
+                let started =
+                    time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+                let said = match started {
+                    Ok(Err(error)) => error.to_string(),
+                    Ok(Ok(set_up)) => {
+                        drop(leave_and_keep_handles(set_up).await);
+                        "a start".to_owned()
+                    }
+                    Err(_) => "a timeout".to_owned(),
+                };
+                let kept = fs::read_to_string(&file).expect("the file is there");
+                assert_eq!(kept, words, "{extension}: a setup writes nothing there");
+                if !said.contains("a start replaces only a file") {
+                    taken.push(format!("{extension}: {said}"));
+                }
+            }
+            assert!(taken.is_empty(), "a file at a default path: {taken:?}");
+        });
+    }
+
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_with_no_keys_path_starts_over_the_files_of_an_earlier_run() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let (base, mesh, id, author) = held_lock_start("default-earlier-run");
+            util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                .expect("the folder of the mesh");
+            let state = super::default_state_path(base.path(), &id, &author);
+            // the snapshot that a killed run leaves, and the key and the counter of a run that had them
+            let key = [[7_u8; 32].as_slice(), [0; 8].as_slice()].concat();
+            let run = 1_u64.to_le_bytes();
+            let files: [(&str, &[u8]); 3] = [
+                ("json", br#"{"ready":true,"last_updated":1}"#),
+                ("key", &key),
+                ("run", &run),
+            ];
+            for (extension, contents) in files {
+                let file = state.with_extension(extension);
+                fs::write(&file, contents).expect("a file of a run");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+            }
+            let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                .max_connections(8)
+                .runtime_base(base.path().to_path_buf());
+            let kind = super::SetupKind::Join {
+                mesh,
+                password: None,
+            };
+
+            let started =
+                time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+            match started {
+                Ok(Ok(set_up)) => drop(leave_and_keep_handles(set_up).await),
+                other => panic!("no start: {:?}", other.map(Result::err)),
+            }
+        });
+    }
+
+    // The check reads each file of a state path by what a run writes there, also a file with the length of a counter
+    // or of a key, and it reads the default path of a mesh too.
+    #[cfg(all(unix, feature = "host"))]
+    #[test]
+    fn a_setup_on_a_counter_or_a_key_that_no_run_wrote_is_refused_and_keeps_the_file() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util;
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut key = [0u8; 48];
+            key[..32].fill(7);
+            key[40..].fill(0xff);
+            let counter = vec![0xff_u8; 8];
+            for (case, extension, contents, in_default_state) in [
+                ("number-run", "run", counter.clone(), false),
+                ("number-key", "key", key.to_vec(), false),
+                ("number-default", "run", counter, true),
+            ] {
+                let (base, mesh, id, author) = held_lock_start(case);
+                let state = if in_default_state {
+                    util::ensure_mesh_runtime_dir(base.path(), id.as_str())
+                        .expect("the folder of the mesh");
+                    super::default_state_path(base.path(), &id, &author)
+                } else {
+                    base.path().join("s.json")
+                };
+                let file = state.with_extension(extension);
+                fs::write(&file, &contents).expect("a file that no run wrote");
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))
+                    .expect("a private file");
+                let runtime_base: PathBuf = base.path().to_path_buf();
+                let params: super::SetupParams = super::SetupParams::new(author, embed::SilentSink)
+                    .max_connections(8)
+                    .runtime_base(runtime_base);
+                let params = if in_default_state {
+                    params.keys_in_default_state(true)
+                } else {
+                    params.state_file(state)
+                };
+                let kind = super::SetupKind::Join {
+                    mesh,
+                    password: None,
+                };
+
+                let started =
+                    time::timeout(Duration::from_secs(20), super::setup_mesh(kind, params)).await;
+
+                let said = match started {
+                    Ok(Err(error)) => error.to_string(),
+                    Ok(Ok(set_up)) => {
+                        drop(leave_and_keep_handles(set_up).await);
+                        "a start".to_owned()
+                    }
+                    Err(_) => "a timeout".to_owned(),
+                };
+                assert!(
+                    said.contains("a start replaces only a file"),
+                    "{case}: {said}"
+                );
+                assert_eq!(
+                    fs::read(&file).expect("the file is there"),
+                    contents,
+                    "{case}"
+                );
+                if !in_default_state {
+                    let folder = util::mesh_runtime_dir(base.path(), id.as_str());
+                    assert!(
+                        !folder.exists(),
+                        "{case}: a refused start made the folder of the mesh"
+                    );
+                }
+            }
         });
     }
 

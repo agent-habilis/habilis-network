@@ -27,7 +27,7 @@ use crate::daemon::setup;
 use crate::lookup;
 #[cfg(feature = "host")]
 use crate::testing;
-use crate::transport::{PathGate, PayloadPath};
+use crate::transport::{PathGate, PayloadPath, SignalAdmission};
 use crate::util::tuning;
 use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
@@ -43,10 +43,10 @@ use tokio::{task as tokio_task, time as tokio_time};
 fn ladder_of_two() -> (net::UdpSocket, Vec<u16>) {
     let first = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
         .expect("a loopback socket for the first rung");
-    let bound =
-        net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-    let second = bound.expect("a free loopback port").port();
-    let ports = vec![first.local_addr().expect("its address").port(), second];
+    let ports = vec![
+        first.local_addr().expect("its address").port(),
+        testing::free_rung_port(),
+    ];
     (first, ports)
 }
 
@@ -164,9 +164,7 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
             answer
         }
 
-        let bound =
-            net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
         let holder = loopback_endpoint().await;
@@ -846,9 +844,7 @@ fn a_walk_that_reads_a_holder_of_our_mesh_says_so() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use super::{Held, claim};
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -2739,6 +2735,69 @@ fn a_joiner_whose_rung_is_not_the_home_of_the_beacon_still_dials_the_beacon() {
     });
 }
 
+/// **The endpoints of a beacon reach a member whose home is another rung.** Each of them homes on 1
+/// rung of the list, and the address of a member names the rung of the member.
+#[test]
+fn the_endpoints_of_a_beacon_reach_a_member_on_another_rung() {
+    use super::rendezvous_bind;
+    use crate::lookup::{TransportHandles, build_endpoint, test_relay};
+    use iroh::EndpointAddr;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        const ALPN: &[u8] = b"habilis-network/test-other-rung";
+        let (relay_a, _server_a) = test_relay::spawn_plain().await.expect("relay A");
+        let (relay_b, _server_b) = test_relay::spawn_plain().await.expect("relay B");
+        let options = TransportOpts {
+            udp: false,
+            ..TransportOpts::default()
+        };
+        let handles = TransportHandles {
+            options,
+            ..TransportHandles::default()
+        };
+        let home_on_b = LookupOpts::new(RelayChoice::Custom(vec![relay_b.clone()]));
+        let member = build_endpoint(&home_on_b, None, None, vec![ALPN.to_vec()], handles)
+            .await
+            .expect("bind the member");
+        member.online().await;
+        let accepting = member.clone();
+        let accept = n0future_task::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                if let Ok(connection) = incoming.await {
+                    connection.closed().await;
+                }
+            }
+        });
+        let mut params = public_params();
+        let list = vec![relay_a.clone(), relay_b.clone()];
+        params.lookups = LookupOpts::new(RelayChoice::Custom(list));
+        params.bootstrap_relay = Some(relay_a);
+        params.bind_options = options;
+
+        let node = SecretKey::generate().public();
+        let beacon = rendezvous_bind::build_public_rendezvous_endpoint(&params, node).await;
+        let (beacon, _lane) = beacon.expect("bind the beacon");
+        let of_holder = super::build_prober(&params, ProbePurpose::OfHolder).await;
+        let before_claim = super::build_prober(&params, ProbePurpose::BeforeClaim).await;
+        let address = EndpointAddr::new(member.id()).with_relay_url(relay_b);
+        for (name, endpoint) in [
+            ("the beacon", beacon),
+            ("the prober of a holder", of_holder.expect("bind")),
+            ("the prober before a claim", before_claim.expect("bind")),
+        ] {
+            let dial = endpoint.connect(address.clone(), ALPN);
+            let dialed = n0future_time::timeout(std_Duration::from_secs(10), dial).await;
+            endpoint.close().await;
+            assert!(
+                matches!(dialed, Ok(Ok(_))),
+                "{name} does not reach a member on another rung: {dialed:?}"
+            );
+        }
+        member.close().await;
+        accept.abort();
+    });
+}
+
 /// **A rival probe from another rung finds the beacon, so the two beacons yield.**
 ///
 /// The probe dials the same address as the registration. With one rung, a member whose walk read
@@ -2836,7 +2895,7 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
 ///
 /// Two holders of one rendezvous id are the same endpoint id, so a dial that connects does not say
 /// which of them answered. The beacon answers the question "who serves you?" with the endpoint id
-/// of its own member, 32 bytes on a unidirectional stream.
+/// of its own member and the number of the beacon, 40 bytes on a unidirectional stream.
 #[test]
 fn a_beacon_names_the_member_that_serves_it() {
     use super::BEACON_WHO_ALPN;
@@ -2875,19 +2934,21 @@ fn a_beacon_names_the_member_that_serves_it() {
         }
         prober.close().await;
         peer.close().await;
+        let frame = frame.ok().flatten().expect("the beacon answers");
         assert_eq!(
-            frame.ok().flatten(),
-            Some(member.as_bytes().to_vec()),
+            frame.first_chunk(),
+            Some(member.as_bytes()),
             "the beacon did not name the member that serves it"
         );
+        assert_eq!(frame.len(), 40, "the number of the beacon follows the id");
     });
 }
 
 /// **An asker with a relay path only gets the answer inside the probe budget.**
 ///
 /// A holder behind a NAT can reach the rendezvous by the relay alone. The beacon-who handler has no
-/// path gate of its own (the gate of the rendezvous applies to its gossip accepts), so the 32 bytes
-/// come at once: the asker is neither held for the path deadline nor closed as relay-only.
+/// path gate of its own (the gate of the rendezvous applies to its gossip accepts), so the frame
+/// comes at once: the asker is neither held for the path deadline nor closed as relay-only.
 #[test]
 fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
     use super::BEACON_WHO_ALPN;
@@ -2929,12 +2990,70 @@ fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
         }
         prober.close().await;
         peer.close().await;
-        assert_eq!(
-            frame.ok().flatten(),
-            Some(member.as_bytes().to_vec()),
-            "an asker with a relay path only did not get the member inside the probe budget"
+        let frame = frame.ok().flatten().unwrap_or_default();
+        assert!(
+            frame.starts_with(member.as_bytes()),
+            "an asker with a relay path only did not get the member inside the probe budget: {frame:?}"
         );
         eprintln!("relay-only ask took {took:?}");
+    });
+}
+
+/// **A beacon that a member binds again is another beacon.** Both ids stay the same, and the answer names the beacon by
+/// a number that is drawn at each bind.
+#[test]
+fn a_member_that_binds_its_beacon_again_serves_another_beacon() {
+    use super::beacon_who;
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayMode;
+    use iroh::endpoint::presets;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let budget = std_Duration::from_secs(5);
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.bootstrap_relay = Some(relay.clone());
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let address = rendezvous_addr(&params).expect("an address");
+        let stranger = SecretKey::generate().public();
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut beacon = None;
+            let claimed = claim::claim(&params, &peer, &book, &mut beacon).await;
+            assert!(claimed, "the beacon stands up");
+            let prober: Endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::custom([relay.clone()]))
+                .bind()
+                .await
+                .expect("a prober");
+            answers.push(beacon_who::ask_who(&prober, address.clone(), stranger, budget).await);
+            prober.close().await;
+            if let Some(held) = beacon.take() {
+                held.shed_and_wait().await;
+            }
+        }
+        peer.close().await;
+
+        let [
+            WhoAnswer::Rival(holder, first),
+            WhoAnswer::Rival(holder_again, second),
+        ] = answers[..]
+        else {
+            panic!("the 2 beacons of the member answer: {answers:?}");
+        };
+        assert_eq!(
+            [holder, holder_again],
+            [peer.id(); 2],
+            "both beacons are of the member"
+        );
+        assert_ne!(
+            first, second,
+            "the second beacon has the number of the first"
+        );
     });
 }
 
@@ -3053,10 +3172,9 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
         unaware.close().await;
         prober.close().await;
         peer.close().await;
-        assert_eq!(
-            by_stranger,
-            WhoAnswer::Rival(member),
-            "a stranger reads the member as a rival"
+        assert!(
+            matches!(by_stranger, WhoAnswer::Rival(rival, _) if rival == member),
+            "a stranger reads the member as a rival: {by_stranger:?}"
         );
         assert_eq!(
             by_member,
@@ -3433,9 +3551,7 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
         use futures_util::StreamExt as _;
         use iroh_gossip::api::Event;
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -3631,6 +3747,128 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
         assert!(
             arrivals.contains(&peer.id()),
             "the beacon did not report the member that linked to it"
+        );
+    });
+}
+
+/// Whether `done` became true within 5 s.
+async fn becomes_true(mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < std_Duration::from_secs(5) {
+        if done() {
+            return true;
+        }
+        tokio_time::sleep(std_Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Fill `table` with the sessions of other peers, up to the most that it holds: 2 for each place.
+fn fill_the_table(table: &SignalAdmission) {
+    for other in 0..2 * table.cap() {
+        let seed = u8::try_from(100 + other).expect("a seed of 1 byte");
+        table.note_success(testing::endpoint_id(seed));
+    }
+}
+
+/// **The rendezvous gives up no live link for a newcomer.** A member can have no other link. When the table is full, a
+/// member that left gives its place.
+#[test]
+fn a_full_rendezvous_keeps_its_links_and_takes_the_place_of_a_member_that_left() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{RungWatch, rendezvous_bind};
+
+        let params = public_params();
+        let peer = loopback_endpoint().await;
+        let (gossip, router, _book) = lookup::build_mesh(
+            peer.clone(),
+            tuning::MAX_CONNECTIONS,
+            None,
+            None,
+            PathGate::SelectedOnly,
+            habilis_network_iroh_transport_util::ProtocolSet::default(),
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
+        );
+        let topic = gossip
+            .subscribe(params.topic_id, Vec::new())
+            .await
+            .expect("subscribe without a bootstrap");
+        let (sender, _receiver) = topic.split();
+
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&params, testing::endpoint_id(9))
+                .await
+                .expect("bind a public rendezvous");
+        let table = lane
+            .as_ref()
+            .expect("a public rendezvous has a lane")
+            .1
+            .clone();
+        let book = lookup::address_book(&peer);
+        let rungs = RungWatch::new(mpsc::unbounded_channel().0);
+        let mut held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+
+        sender
+            .join_peers(vec![params.id])
+            .await
+            .expect("ask the gossip to join the rendezvous");
+        let linked = becomes_true(|| held.take_arrivals().contains(&peer.id())).await;
+        table.note_success(peer.id());
+        fill_the_table(&table);
+        let kept = table.lock().ceiling.holds(peer.id());
+
+        sender
+            .leave_peers(vec![params.id])
+            .await
+            .expect("ask the gossip to leave the rendezvous");
+        let gone = becomes_true(|| !table.has_live_connection(peer.id())).await;
+        fill_the_table(&table);
+        let kept_after_the_leave = table.lock().ceiling.holds(peer.id());
+
+        held.shed_and_wait().await;
+        let _ = router.shutdown().await;
+        assert!(linked, "the member never linked to the rendezvous");
+        assert!(kept, "the rendezvous evicted a member that is linked to it");
+        assert!(gone, "the link of the member never closed");
+        assert!(
+            !kept_after_the_leave,
+            "a member that left holds its place in a full table"
+        );
+    });
+}
+
+/// **The rendezvous keeps the session of its holder from the attach on.** The link of the holder joins the rendezvous
+/// to the mesh, and it comes up a moment after the session. Newcomers that fill the table in that moment evict each
+/// other.
+#[test]
+fn the_rendezvous_keeps_the_session_of_its_holder_before_the_link_is_up() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::rendezvous_bind;
+
+        let holder = testing::endpoint_id(9);
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&public_params(), holder)
+                .await
+                .expect("bind a public rendezvous");
+        let table = lane.expect("a public rendezvous has a lane").1;
+        let newcomer = testing::endpoint_id(10);
+
+        table.note_success(holder);
+        table.note_success(newcomer);
+        fill_the_table(&table);
+
+        let held = table.lock().ceiling.session_peers();
+        endpoint.close().await;
+        assert!(
+            held.contains(&holder),
+            "the rendezvous evicted the session of its holder, whose link was not up yet"
+        );
+        assert!(
+            !held.contains(&newcomer),
+            "the table is over its cap: a newcomer with no link keeps its session"
         );
     });
 }
@@ -3864,10 +4102,9 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
             peer_a.close().await;
             peer_b.close().await;
 
-            assert_eq!(
-                answer_2,
-                WhoAnswer::Rival(peer_b.id()),
-                "reused holder prober must see the rival on the relay, not our own cached local UDP"
+            assert!(
+                matches!(answer_2, WhoAnswer::Rival(rival, _) if rival == peer_b.id()),
+                "reused holder prober must see the rival on the relay, not our own cached local UDP: {answer_2:?}"
             );
         },
     );

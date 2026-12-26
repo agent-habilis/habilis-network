@@ -146,6 +146,12 @@ impl GraftBackoff {
     pub(crate) fn reset(&mut self, peer: EndpointId) {
         self.by_peer.remove(&peer);
     }
+
+    /// An outage was found. In an outage each peer is silent, so the silence was no refusal: no wait and no open ask
+    /// of before counts.
+    pub(crate) fn clear(&mut self) {
+        self.by_peer.clear();
+    }
 }
 
 #[cfg(test)]

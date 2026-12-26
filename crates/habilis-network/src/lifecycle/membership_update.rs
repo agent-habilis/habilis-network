@@ -89,26 +89,18 @@ impl FreshnessBounds {
         if self.is_far_ahead(timestamp) {
             return false;
         }
-        match kind {
+        if matches!(
+            kind,
             MessageKind::Presence {
                 subtype: PresenceSubtype::Left,
-            } => false,
-            MessageKind::App { .. }
-            | MessageKind::Presence {
-                subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
             }
-            | MessageKind::Ping
-            | MessageKind::Pong { .. } => timestamp > self.now - heartbeat::QUIET_TTL,
-            MessageKind::PeerInfo
-            | MessageKind::ProofRequest { .. }
-            | MessageKind::State
-            | MessageKind::Meta
-            | MessageKind::LinkState
-            | MessageKind::SliceRoot { .. }
-            | MessageKind::SlicePull { .. }
-            | MessageKind::SlicePageRequest { .. }
-            | MessageKind::SlicePage { .. }
-            | _ => timestamp > self.now - self.alive_timeout,
+        ) {
+            return false;
+        }
+        if kind.is_live_kind() {
+            timestamp > self.now - heartbeat::QUIET_TTL
+        } else {
+            timestamp > self.now - self.alive_timeout
         }
     }
 }
@@ -116,27 +108,7 @@ impl FreshnessBounds {
 /// Whether a frame is of a kind that a peer sends only while it runs: an app message, an
 /// `alive`, a `joined`, a ping or a pong. A `left` is not.
 pub(crate) fn is_live_kind(kind: &MessageKind) -> bool {
-    match kind {
-        MessageKind::App { .. }
-        | MessageKind::Presence {
-            subtype: PresenceSubtype::Alive | PresenceSubtype::Joined,
-        }
-        | MessageKind::Ping
-        | MessageKind::Pong { .. } => true,
-        MessageKind::Presence {
-            subtype: PresenceSubtype::Left,
-        }
-        | MessageKind::PeerInfo
-        | MessageKind::ProofRequest { .. }
-        | MessageKind::State
-        | MessageKind::Meta
-        | MessageKind::LinkState
-        | MessageKind::SliceRoot { .. }
-        | MessageKind::SlicePull { .. }
-        | MessageKind::SlicePageRequest { .. }
-        | MessageKind::SlicePage { .. }
-        | _ => false,
-    }
+    kind.is_live_kind()
 }
 
 /// Whether a frame stamped `timestamp` is stamped after the newest frame that we heard from the
@@ -370,6 +342,20 @@ pub(crate) fn note_live_run(message: &Verified, proves: bool, state: &mut EventL
         message.key(),
         message.timestamp,
     )
+}
+
+/// Whether the session of `message` is heard live: the only state in which its proof can bind a nickname.
+/// A session gets there with a frame stamped at or after our join, this one or an earlier one, or with a run
+/// of live frames at the pace of our clock (a sender whose clock is behind ours). Before that, its frames can
+/// be the replay of a session that is gone.
+pub(crate) fn heard_live(message: &Verified, state: &EventLoopState) -> bool {
+    let key = message.key();
+    let since_join = |stamp: UnixSecs| state.is_surfaceable(stamp);
+    let stamped_since = state.peer_stamp.get(&key).copied().is_some_and(since_join);
+    let run = state.clock_evidence.live_run.get(&key);
+    since_join(message.timestamp)
+        || stamped_since
+        || run.is_some_and(|run| run.count >= STEP_BACK_FRAMES)
 }
 
 /// Count the live frame of `key` stamped `timestamp` in `runs`, and say whether the run has

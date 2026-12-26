@@ -76,32 +76,30 @@ mod tests {
 
     use super as address_book;
 
-    /// An address that a `PeerInfo` names for an endpoint, before its proof is checked, is added to the addresses that the
-    /// book holds for it, and replaces none: the address of the endpoint is still there, and the claim costs a dial at
-    /// most.
+    /// An address that is added to the entry of an endpoint replaces none: the first address is still there.
     #[test]
-    fn an_address_that_a_peer_info_names_is_merged_with_the_victims_and_replaces_none() {
+    fn an_address_that_is_added_replaces_none() {
         let _guard = ::habilis_network_test_tracing::init();
-        let victim = SecretKey::from_bytes(&[5; 32]).public();
-        let real: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
-        let claimed: SocketAddr = "198.51.100.9:9".parse().expect("an address");
+        let peer = SecretKey::from_bytes(&[5; 32]).public();
+        let first: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+        let second: SocketAddr = "198.51.100.9:9".parse().expect("an address");
         let book = MemoryLookup::new();
-        address_book::add_peer_addr(&book, EndpointAddr::new(victim).with_ip_addr(real));
+        address_book::add_peer_addr(&book, EndpointAddr::new(peer).with_ip_addr(first));
 
-        address_book::add_peer_addr(&book, EndpointAddr::new(victim).with_ip_addr(claimed));
+        address_book::add_peer_addr(&book, EndpointAddr::new(peer).with_ip_addr(second));
 
         let known = book
-            .get_endpoint_info(victim)
+            .get_endpoint_info(peer)
             .expect("the book holds the endpoint")
             .into_endpoint_addr();
         let held: Vec<SocketAddr> = known.ip_addrs().copied().collect();
         assert!(
-            held.contains(&real),
-            "a claimed address replaced the real one: {held:?}"
+            held.contains(&first),
+            "the second address replaced the first one: {held:?}"
         );
         assert!(
-            held.contains(&claimed),
-            "the claimed address is a dial path: {held:?}"
+            held.contains(&second),
+            "the second address is not in the book: {held:?}"
         );
     }
 }
