@@ -130,11 +130,12 @@ pub(super) async fn run_heal(
         state.forget_rendezvous_verdict();
         // A probe before a claim that was dialing through the freeze ends over a dead
         // connection and reads "free": nothing may read it.
-        if probe
-            .as_ref()
-            .is_some_and(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim)
+        // It stays in its slot until it ends, where the shutdown waits for the close of its
+        // endpoint.
+        if let Some(probe) = probe
+            && probe.purpose == beacon::ProbePurpose::BeforeClaim
         {
-            *probe = None;
+            probe.void();
         }
         // An ask of who serves the rendezvous that came due while the process was frozen would read
         // a mesh that is still re-forming; push it out a period so the re-bootstrap settles first.
@@ -434,9 +435,15 @@ mod tests {
     #[cfg(feature = "host")]
     use std::process;
     #[cfg(feature = "host")]
+    use std::sync::Arc;
+    #[cfg(feature = "host")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "host")]
     use tokio::sync::mpsc;
     #[cfg(feature = "host")]
     use tokio::sync::oneshot;
+    #[cfg(feature = "host")]
+    use tokio::time;
     #[cfg(feature = "host")]
     /// The test binary runs the test below again, in a process of its own, with this variable set.
     #[cfg(feature = "host")]
@@ -683,30 +690,61 @@ mod tests {
     }
 
     /// A probe that was dialing when the process froze ends after the wake, over a connection that
-    /// is dead, and reads "free". Its answer is from before the freeze.
+    /// is dead, and reads "free". Its answer is from before the freeze. The probe keeps its
+    /// endpoint, so it stays where the shutdown waits for it.
     #[cfg(feature = "host")]
     #[test]
-    fn a_wake_drops_the_probe_that_was_in_flight() {
+    fn a_wake_voids_the_probe_that_was_in_flight() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             Box::pin(woken_member(async |state, context, params| {
-                let (verdict, rx) = oneshot::channel();
-                let mut probe = Some(beacon::RivalProbe {
-                    rx,
-                    task: tokio::spawn(async {}),
-                    endpoints: Vec::new(),
-                    cancel: None,
-                    purpose: beacon::ProbePurpose::BeforeClaim,
-                });
+                let closed = Arc::new(AtomicBool::new(false));
+                let mut probe = Some(slow_to_close(Arc::clone(&closed)));
                 let tick = tick_after(Duration::from_secs(15));
                 super::run_heal(tick, state, context, params, &mut probe).await;
-                assert!(probe.is_some(), "a plain heal tick keeps the probe");
                 let woke = tick_after(Duration::from_hours(1));
                 super::run_heal(woke, state, context, params, &mut probe).await;
-                assert!(probe.is_none(), "the probe from before the freeze is gone");
-                assert!(verdict.is_closed(), "nothing reads its verdict");
+                // A leave right after the wake takes the probe and waits for its close.
+                probe
+                    .take()
+                    .expect("the shutdown still finds the probe")
+                    .abort_and_close()
+                    .await;
+                assert!(closed.load(Ordering::Acquire), "the close was waited for");
+
+                let mut probe = Some(slow_to_close(Arc::new(AtomicBool::new(false))));
+                super::run_heal(woke, state, context, params, &mut probe).await;
+                let read = time::timeout(
+                    Duration::from_millis(500),
+                    beacon::probe_outcome(&mut probe),
+                )
+                .await;
+                assert!(read.is_err(), "nothing reads its verdict");
+                assert!(probe.is_none(), "the slot is free again");
             }))
             .await;
         });
+    }
+
+    /// A probe before a claim that dials until it is cancelled, then closes for a while, and then
+    /// answers, as the task of a real one does.
+    #[cfg(feature = "host")]
+    fn slow_to_close(closed: Arc<AtomicBool>) -> beacon::RivalProbe {
+        let (verdict, rx) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = cancelled.await;
+            time::sleep(Duration::from_millis(50)).await;
+            closed.store(true, Ordering::Release);
+            let _ = verdict.send(beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection));
+        });
+        beacon::RivalProbe {
+            rx,
+            task,
+            endpoints: Vec::new(),
+            cancel: Some(cancel),
+            purpose: beacon::ProbePurpose::BeforeClaim,
+            void: false,
+        }
     }
 
     /// The tries end at the first link, also when it is the one to the rendezvous.
