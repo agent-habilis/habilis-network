@@ -219,6 +219,24 @@ pub(crate) enum DialPlan {
     Multihop,
 }
 
+/// What a dial in flight holds in the ledger, until its connection opens or it ends.
+#[derive(Debug, Clone, Copy)]
+enum Dial {
+    /// A direct dial. It holds a unit that no connection holds yet.
+    Direct,
+    /// A dial through multihop: the peer is pinned before it has a connection. When the connection opens, the
+    /// entry of the peer is [`Quic::Pinned`] and the dial goes. An inbound connection of such a peer that
+    /// closes does not take the pin, because the dial still needs it. `unit`: a later proactive dial took a
+    /// unit for the peer.
+    Pinned { unit: bool },
+}
+
+impl Dial {
+    fn holds_unit(self) -> bool {
+        matches!(self, Self::Direct | Self::Pinned { unit: true })
+    }
+}
+
 /// What an admission did to the ceiling.
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub(crate) struct Admission {
@@ -242,17 +260,12 @@ pub(crate) struct Ceiling {
     evicts: bool,
     entries: HashMap<EndpointId, Entry>,
     neighbors: HashSet<EndpointId>,
-    /// The peers whose direct dial holds a unit that no connection holds yet.
-    reserved: HashSet<EndpointId>,
+    /// The dials in flight, at most 1 for a peer.
+    dials: HashMap<EndpointId, Dial>,
     /// The rendezvous of the mesh. A member at its ceiling may still return to it and hold it: the
     /// link takes no unit, and no admission evicts it. In the table of a beacon it is the member that
     /// holds the rendezvous, the other end of that link.
     rendezvous: Option<EndpointId>,
-    /// The peers that a dial reaches through multihop, from the plan of the dial to the opening of
-    /// its connection: the pin before it has a connection. When the connection opens, the entry of
-    /// the peer is [`Quic::Pinned`] and the peer leaves this set. An inbound connection of such a
-    /// peer that closes does not take the pin, because the dial still needs it.
-    awaiting: HashSet<EndpointId>,
     last_batch: Option<Instant>,
 }
 
@@ -295,9 +308,8 @@ impl Ceiling {
             evicts: true,
             entries: HashMap::new(),
             neighbors: HashSet::new(),
-            reserved: HashSet::new(),
+            dials: HashMap::new(),
             rendezvous: None,
-            awaiting: HashSet::new(),
             last_batch: None,
         }
     }
@@ -408,9 +420,10 @@ impl Ceiling {
     /// A unicast QUIC connection to `peer` is open. Returns the admission of a peer that
     /// was not a unit before.
     pub(crate) fn register_quic(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        if !self.awaiting.remove(&peer) {
+        if !self.awaited(peer) {
             return self.register_quic_as(peer, now, Quic::Unit);
         }
+        self.dials.remove(&peer);
         // The connection of our dial rides multihop alone and the sends of the node use it, so it
         // decides the entry, whatever the peer opened before: the unit of an inbound connection
         // goes back, and an extra can take it.
@@ -445,17 +458,16 @@ impl Ceiling {
         {
             return DialPlan::Multihop;
         }
-        self.awaiting.remove(&peer);
-        self.reserved.remove(&peer);
+        self.dials.remove(&peer);
         if self.holds(peer) || !self.evicts || self.rendezvous == Some(peer) {
             return DialPlan::Direct;
         }
         if self.claims(0).leave_room_under(self.cap) {
-            self.reserved.insert(peer);
+            self.dials.insert(peer, Dial::Direct);
             return DialPlan::Direct;
         }
         if route {
-            self.awaiting.insert(peer);
+            self.dials.insert(peer, Dial::Pinned { unit: false });
             return DialPlan::Multihop;
         }
         DialPlan::Direct
@@ -486,15 +498,17 @@ impl Ceiling {
             return false;
         }
         if !self.holds(peer) && self.evicts && self.rendezvous != Some(peer) {
-            self.reserved.insert(peer);
+            let dial = self.dials.entry(peer).or_insert(Dial::Direct);
+            if let Dial::Pinned { unit } = dial {
+                *unit = true;
+            }
         }
         true
     }
 
     /// The dial that [`Self::plan_dial`] planned ended without a connection.
     pub(crate) fn release_dial(&mut self, peer: EndpointId) {
-        self.reserved.remove(&peer);
-        self.awaiting.remove(&peer);
+        self.dials.remove(&peer);
     }
 
     /// Every pinned peer, planned or connected, in no order.
@@ -504,12 +518,23 @@ impl Ceiling {
             .iter()
             .filter(|(_, entry)| entry.quic == Quic::Pinned)
             .map(|(peer, _)| *peer);
-        self.awaiting.iter().copied().chain(open).collect()
+        let planned = self
+            .dials
+            .iter()
+            .filter(|(_, dial)| matches!(dial, Dial::Pinned { .. }))
+            .map(|(peer, _)| *peer);
+        planned.chain(open).collect()
     }
 
     /// Forget every pin: the table closed.
     pub(crate) fn clear_pins(&mut self) {
-        self.awaiting.clear();
+        self.dials.retain(|_, dial| {
+            let holds_unit = dial.holds_unit();
+            if holds_unit {
+                *dial = Dial::Direct;
+            }
+            holds_unit
+        });
         for entry in self.entries.values_mut() {
             if entry.quic == Quic::Pinned {
                 entry.quic = Quic::Extra;
@@ -520,7 +545,7 @@ impl Ceiling {
     /// Whether `peer` is pinned to multihop: its dial is in flight, or the connection of that dial
     /// is open.
     pub(crate) fn pinned(&self, peer: EndpointId) -> bool {
-        self.awaiting.contains(&peer)
+        self.awaited(peer)
             || self
                 .entries
                 .get(&peer)
@@ -531,8 +556,11 @@ impl Ceiling {
     /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
     pub(crate) fn register_inbound(&mut self, peer: EndpointId, now: Instant) -> Admission {
         let already = self.holds(peer);
-        let reserved_by_others: usize =
-            self.reserved.iter().filter(|other| **other != peer).count();
+        let reserved_by_others: usize = self
+            .dials
+            .iter()
+            .filter(|(other, dial)| **other != peer && dial.holds_unit())
+            .count();
         let full = self.units() + reserved_by_others >= self.cap;
         let quic = if !already && full && self.evicts {
             Quic::Extra
@@ -555,8 +583,40 @@ impl Ceiling {
     fn claims(&self, spoken_for: usize) -> UnitClaims {
         UnitClaims {
             units: self.units(),
-            reserved: self.reserved.len(),
+            reserved: self.reserved_units(),
             spoken_for,
+        }
+    }
+
+    /// The units that dials in flight hold.
+    fn reserved_units(&self) -> usize {
+        self.dials.values().filter(|dial| dial.holds_unit()).count()
+    }
+
+    /// Whether a multihop dial of `peer` is in flight.
+    fn awaited(&self, peer: EndpointId) -> bool {
+        matches!(self.dials.get(&peer), Some(Dial::Pinned { .. }))
+    }
+
+    /// The dial of `peer` holds no unit any more: a connection or a session of the peer registers. A pin stays.
+    fn give_back_unit(&mut self, peer: EndpointId) {
+        match self.dials.get_mut(&peer) {
+            Some(Dial::Direct) => {
+                self.dials.remove(&peer);
+            }
+            Some(Dial::Pinned { unit }) => *unit = false,
+            None => {}
+        }
+    }
+
+    /// The multihop dial of `peer` pins nothing any more. A unit that a proactive dial took stays.
+    fn drop_pin(&mut self, peer: EndpointId) {
+        match self.dials.get_mut(&peer) {
+            Some(dial @ Dial::Pinned { unit: true }) => *dial = Dial::Direct,
+            Some(Dial::Pinned { unit: false }) => {
+                self.dials.remove(&peer);
+            }
+            Some(Dial::Direct) | None => {}
         }
     }
 
@@ -615,7 +675,7 @@ impl Ceiling {
     ) -> Admission {
         let was_counted = self.entries.get(&peer).is_some_and(Entry::counted);
         set(self.entry(peer, now));
-        self.reserved.remove(&peer);
+        self.give_back_unit(peer);
         if !was_counted && self.entries[&peer].counted() {
             self.demote_without_room(peer, now);
         }
@@ -670,14 +730,13 @@ impl Ceiling {
         if !self.evicts {
             return;
         }
-        while self.units() + self.reserved.len() < self.cap {
-            let awaiting = &self.awaiting;
+        while self.units() + self.reserved_units() < self.cap {
             let entries = self.entries.iter();
             let extras = entries.filter(|(peer, entry)| {
                 entry.extra()
                     && !entry.rendezvous
                     && entry.quic != Quic::Pinned
-                    && !awaiting.contains(*peer)
+                    && !self.awaited(**peer)
             });
             let hottest: Option<(&EndpointId, &Entry)> =
                 extras.max_by_key(|(_, entry)| entry.last_use);
@@ -737,7 +796,7 @@ impl Ceiling {
         });
         self.promote_extras();
         for peer in neighbors {
-            self.awaiting.remove(peer);
+            self.drop_pin(*peer);
             if let Some(entry) = self.entries.get_mut(peer)
                 && entry.quic == Quic::Pinned
             {
@@ -1567,8 +1626,9 @@ mod tests {
         );
         assert!(ceiling.pinned(peer), "the pin stays");
         assert!(ceiling.is_extra(peer), "the connection takes no unit");
-        assert!(
-            !ceiling.reserved.contains(&peer),
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
             "no unit is reserved for the peer"
         );
     }
@@ -1605,8 +1665,9 @@ mod tests {
             vec![peer],
             "the watcher still finds the pinned connection, and closes it if no route comes back"
         );
-        assert!(
-            !ceiling.reserved.contains(&peer),
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
             "no unit is reserved for the peer"
         );
     }
