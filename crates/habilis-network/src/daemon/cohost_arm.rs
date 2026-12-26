@@ -683,8 +683,8 @@ pub(super) fn verdict_after_known_holders(
 /// Arm the probe of the holder after a claim, and end the round of this member that was started
 /// while nobody held the rendezvous: that round cannot find the beacon just claimed. The one funnel
 /// that every claim passes. A claim again passes it too, so it does not reset the contest: the
-/// count of claims against a rival must survive a claim. A contest starts clean where a holder
-/// starts or ends (the first claim, [`release_to_rival`], a rehome).
+/// count of claims against a rival must survive a claim. A contest starts clean with each beacon that
+/// is not claimed again.
 pub(super) fn arm_holder_probe(
     state: &mut EventLoopState,
     policy: CoHostPolicy,
@@ -884,12 +884,12 @@ async fn apply_holder_answer_inner(
     answer: beacon::WhoAnswer,
     pending_bind: Option<&mut Option<beacon::RendezvousBind>>,
 ) -> CoHostPolicy {
-    if rendezvous.is_none() {
+    let Some(held) = rendezvous.as_mut() else {
         return arm.policy;
-    }
+    };
     let mut policy = arm.policy;
     let node = context.endpoint.id();
-    let action = state.holder_contest.on_answer(node, answer);
+    let action = held.contest.on_answer(node, answer);
     beacon::log_holder_probe(node, answer, action);
     match action {
         beacon::ContestAction::Stay => {}
@@ -962,7 +962,7 @@ pub(super) fn apply_bind_outcome(
         prober_closes.push(beacon::spawn_bounded_endpoint_close(endpoint));
         return;
     }
-    let built = beacon::claim::finish_public_claim(
+    let mut built = beacon::claim::finish_public_claim(
         arm.params,
         context.endpoint,
         &state.address_book,
@@ -975,11 +975,13 @@ pub(super) fn apply_bind_outcome(
             *rendezvous = Some(built);
         }
         beacon::BindKind::Rebind => {
-            if let Some(old) = rendezvous.replace(built)
-                && let Some(previous) = state.beacon_closing.replace(old.shed_then())
-            {
-                prober_closes.push(previous);
+            if let Some(mut old) = rendezvous.take() {
+                built.contest = mem::take(&mut old.contest);
+                if let Some(previous) = state.beacon_closing.replace(old.shed_then()) {
+                    prober_closes.push(previous);
+                }
             }
+            *rendezvous = Some(built);
         }
     }
     arm_holder_probe(state, arm.policy, arm.params);
@@ -1061,7 +1063,6 @@ fn release_to_rival(
     }
     state.end_later_rung_asks();
     state.next_holder_probe = None;
-    state.holder_contest = beacon::HolderContest::default();
     // A round that was running against our own beacon now has nothing to find.
     state.cancel_rendezvous_round();
     // The book still names the beacon just shed; the next holder writes its own address.
@@ -1448,6 +1449,75 @@ mod tests {
                 .await;
         }
 
+        /// [`Self::apply`] as the loop runs it: a claim again binds off the loop, and its end comes later. With `ends`,
+        /// the old beacon ends by itself before that.
+        async fn apply_off_loop(
+            &mut self,
+            params: &beacon::RendezvousParams,
+            answer: beacon::WhoAnswer,
+            ends: bool,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            let arm = super::CohostArm {
+                policy: CoHostPolicy::EagerProbed,
+                params,
+                started: clock::Instant::now(),
+            };
+            let (state, held) = (&mut self.state, &mut self.rendezvous);
+            let mut bind = None;
+            let answered = super::apply_holder_answer_with_bind(
+                state, &context, &arm, held, &mut bind, answer,
+            );
+            let _policy = Box::pin(answered).await;
+            if bind.is_some() {
+                if ends {
+                    end_by_itself(held.as_ref().expect("the old beacon")).await;
+                }
+                let bound = beacon::bind_outcome(&mut bind).await;
+                super::apply_bind_outcome(state, &context, &arm, held, &mut Vec::new(), bound);
+            }
+        }
+
+        /// The beacon ends by itself, and the same walk of the ladder binds the next one.
+        async fn end_and_bind_the_next(&mut self, params: &beacon::RendezvousParams) {
+            let ended = self.rendezvous.as_ref().expect("the beacon that ends");
+            let endpoint = ended.endpoint.clone();
+            end_by_itself(ended).await;
+            let walked = beacon::walk_ladder(
+                params,
+                &self.endpoint,
+                &self.state.address_book,
+                &mut self.rendezvous,
+                false,
+                &mut None,
+                &mut self.state.rungs,
+            )
+            .await;
+            assert_eq!(walked, beacon::Held::Claimed, "the next beacon is bound");
+            while !endpoint.is_closed() {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn close(&mut self) {
+            if let Some(held) = self.rendezvous.take() {
+                held.shed_and_wait().await;
+            }
+            super::wait_for_shed_close(&mut self.state).await;
+            self.endpoint.close().await;
+        }
+
         /// [`Self::apply`] for a node of the policy `policy`; it gives the policy that the node has
         /// after the answer.
         async fn apply_as(
@@ -1658,6 +1728,114 @@ mod tests {
             held.shed_and_wait().await;
             holder.endpoint.close().await;
         });
+    }
+
+    /// **The next beacon after one that ended by itself starts a new contest.**
+    ///
+    /// A holder claims the rendezvous again 2 times against a rival with a higher id, and its beacon ends.
+    /// The count was about that beacon, so the next one claims again and does not yield.
+    #[test]
+    fn the_beacon_after_one_that_ended_starts_a_new_contest() {
+        use crate::lookup::test_relay;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            let custom = meshes::RelayChoice::Custom(vec![relay.clone()]);
+            params.lookups = meshes::LookupOpts::new(custom);
+            params.bootstrap_relay = Some(relay);
+            let mut holder = Member::new(&params).await;
+            holder.claim(&params).await;
+            let rival = an_id_above(holder.endpoint.id());
+            let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
+            holder.apply(&params, answer).await;
+            holder.apply(&params, answer).await;
+            assert!(holder.rendezvous.is_some(), "the holder claims 2 times");
+
+            Box::pin(holder.end_and_bind_the_next(&params)).await;
+            holder.apply(&params, answer).await;
+
+            let holds = holder.rendezvous.is_some();
+            holder.close().await;
+            assert!(
+                holds,
+                "the next beacon yields for the answers to the one before"
+            );
+        });
+    }
+
+    /// **A claim again gives the contest to the new beacon.**
+    ///
+    /// A holder reads the same rival with a higher id each time. It binds a new beacon 2 times and then
+    /// yields, whether the bind runs in the turn of the answer or off the loop. It is the same when the old beacon ends
+    /// by itself during the bind: the claim again is the next claim of the same contest.
+    #[test]
+    fn a_claim_again_gives_the_contest_to_the_new_beacon() {
+        use crate::lookup::test_relay;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            for (off_loop, ends) in [(false, false), (true, false), (true, true)] {
+                let mut params = public_params();
+                let custom = meshes::RelayChoice::Custom(vec![relay.clone()]);
+                params.lookups = meshes::LookupOpts::new(custom);
+                params.bootstrap_relay = Some(relay.clone());
+                let mut holder = Member::new(&params).await;
+                holder.claim(&params).await;
+                let rival = an_id_above(holder.endpoint.id());
+                let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
+
+                let mut beacons = Vec::new();
+                while let Some(held) = holder.rendezvous.as_ref()
+                    && beacons.len() < 6
+                {
+                    assert_ne!(
+                        beacons.last(),
+                        Some(&held.generation),
+                        "a new beacon is bound"
+                    );
+                    beacons.push(held.generation);
+                    if off_loop {
+                        Box::pin(holder.apply_off_loop(&params, answer, ends)).await;
+                    } else {
+                        holder.apply(&params, answer).await;
+                    }
+                }
+
+                holder.close().await;
+                assert_eq!(
+                    beacons.len(),
+                    3,
+                    "the holder yields after 2 new beacons, off the loop: {off_loop}, ended: {ends}"
+                );
+            }
+        });
+    }
+
+    /// The task of `held` ends, and no path of the member let go of it.
+    async fn end_by_itself(held: &beacon::Rendezvous) {
+        held.task.abort();
+        while !held.task.is_finished() {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// An id that loses the rendezvous against `own`.
+    fn an_id_above(own: iroh::EndpointId) -> iroh::EndpointId {
+        loop {
+            let id = iroh::SecretKey::generate().public();
+            if id > own {
+                return id;
+            }
+        }
     }
 
     /// **Two holders of one rendezvous id end with one, and the lower id keeps it.**

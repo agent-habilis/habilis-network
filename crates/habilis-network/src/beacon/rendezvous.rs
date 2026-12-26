@@ -9,7 +9,7 @@ use crate::lookup::await_close;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use super::rung_ladder;
+use super::{HolderContest, rung_ladder};
 
 use crate::{lookup, transport};
 use n0_future::task;
@@ -62,6 +62,9 @@ pub(crate) struct Rendezvous {
     pub(crate) generation: lookup::Generation,
     /// How many times this beacon published its record again from the same endpoint.
     pub(crate) republished: u32,
+    /// What the holder remembers between two answers about who serves the rendezvous. It ends with
+    /// the beacon, and only a claim again gives it to the next one.
+    pub(crate) contest: HolderContest,
 }
 
 /// A beacon's `WebRTC` answerer and the table that admits its sessions.
@@ -130,6 +133,7 @@ impl Rendezvous {
             arrivals: mpsc::channel(1).1,
             released: false,
             republished: 0,
+            contest: HolderContest::default(),
             generation: lookup::Generation::next(),
         }
     }

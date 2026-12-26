@@ -342,13 +342,6 @@ pub(crate) fn apply_rung_change(
             old.shed();
         }
         state.end_later_rung_asks();
-        // A rehome starts a fresh arbitration epoch, so the re-check backoff
-        // starts over with it. Without this the next claim reads the round
-        // count the *previous* epoch reached and backs off as though it were
-        // still contending, which defeats `next_recheck_delay`'s round-0
-        // branch — the deterministic tie-break that exists precisely so two
-        // simultaneous claimants shed in a decidable order.
-        state.holder_contest = beacon::HolderContest::default();
         // The rendezvous now answers at a different rung, so a free reading
         // taken against the old one is not about this identity at all.
         state.forget_rendezvous_verdict();

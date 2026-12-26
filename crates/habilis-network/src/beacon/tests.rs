@@ -963,6 +963,7 @@ async fn dead_beacon(endpoint: Endpoint) -> Rendezvous {
         arrivals: mpsc::channel(1).1,
         released: false,
         republished: 0,
+        contest: super::HolderContest::default(),
         generation: lookup::Generation::next(),
     }
 }
@@ -1557,6 +1558,7 @@ fn shed_and_wait_mid_rewalk_closes_the_monitor_probe_endpoint() {
             arrivals: mpsc::channel(1).1,
             released: false,
             republished: 0,
+            contest: super::HolderContest::default(),
             generation: lookup::Generation::next(),
         };
 
@@ -3528,6 +3530,7 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             arrivals: mpsc::channel(1).1,
             released: false,
             republished: 0,
+            contest: super::HolderContest::default(),
             generation: lookup::Generation::next(),
         });
 

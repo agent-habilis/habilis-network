@@ -7,8 +7,8 @@ use crate::util::tuning;
 
 use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
 use super::{
-    BEACON_WHO_ALPN, BeaconWho, Held, Rendezvous, RendezvousLane, RendezvousParams, RungWatch,
-    Walk, rendezvous_bind,
+    BEACON_WHO_ALPN, BeaconWho, Held, HolderContest, Rendezvous, RendezvousLane, RendezvousParams,
+    RungWatch, Walk, rendezvous_bind,
 };
 #[cfg(test)]
 use super::{RivalProbe, walk_ladder};
@@ -18,6 +18,7 @@ use iroh_gossip::api::Event;
 use n0_future::task;
 #[cfg(test)]
 use n0_future::time;
+use std::mem;
 #[cfg(test)]
 use std::time::Duration;
 /// [`walk_ladder`] for a test that has no loop: it waits for the probe tasks that the walk
@@ -107,9 +108,12 @@ pub(crate) async fn claim_again(
     rungs: &mut RungWatch,
     closing: &mut Option<oneshot::Receiver<()>>,
 ) -> Held {
-    let old = current.take();
+    let mut old = current.take();
     let held = claim_holder(params, peer, peer_book, current, rungs).await;
     let claimed = held == Held::Claimed;
+    if let (Some(new), Some(old)) = (current.as_mut(), old.as_mut()) {
+        new.contest = mem::take(&mut old.contest);
+    }
     match old {
         Some(old) if claimed => {
             // The slot holds one close. A close that is still pending ends first: it is bounded, and
@@ -267,6 +271,7 @@ fn stand_up_rendezvous(
         arrivals,
         released: false,
         republished: 0,
+        contest: HolderContest::default(),
         generation,
     }
 }

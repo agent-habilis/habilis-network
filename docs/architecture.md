@@ -400,6 +400,7 @@ A rival with a higher id loses it, so the holder claims again: it binds a new be
 After two claims against the same rival, the holder yields to it, so a relay that keeps the older claim cannot hold two groups apart for ever.
 Three answers of `Reached` or `Unknown` in a row also make it claim again.
 Two answers of `Ours` in a row end a contest.
+A contest belongs to one beacon and ends with it. Only a claim again gives it to the next beacon.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
 

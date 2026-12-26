@@ -927,8 +927,6 @@ pub struct EventLoopState {
     /// When the holder of the beacon next asks who serves the rendezvous on its own rung (`None`
     /// while it holds nothing, or when the probe does not apply to it).
     pub(crate) next_holder_probe: Option<Instant>,
-    /// What the holder remembers between two answers of that probe.
-    pub(crate) holder_contest: beacon::HolderContest,
     /// The asks of the holder on the later rungs of the relay ladder.
     pub(crate) later_rungs: beacon::LaterRungs,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
@@ -1251,7 +1249,6 @@ impl EventLoopState {
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
             next_holder_probe: None,
-            holder_contest: beacon::HolderContest::default(),
             later_rungs: beacon::LaterRungs::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
