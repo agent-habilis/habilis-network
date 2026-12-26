@@ -882,3 +882,62 @@ fn a_config_that_no_id_can_carry_is_refused_when_the_mesh_is_built() {
         "for_topic built a mesh whose id does not parse"
     );
 }
+
+/// The id of the door of `mesh` on the relay that `url` names.
+fn door_id(mesh: &Mesh, url: &str) -> iroh_base::EndpointId {
+    let relay: RelayUrl = url.parse().expect("the literal is a valid relay URL");
+    mesh.door_secret(&relay).public()
+}
+
+fn open_mesh(seed: [u8; SEED_LEN]) -> Mesh {
+    Mesh::try_new(Seed::new(seed), dummy_name(), MeshConfig::public_preset())
+        .expect("the fixture seed, name and public config form a valid mesh")
+}
+
+#[test]
+fn a_door_id_follows_the_relay_and_the_seed() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mesh = open_mesh([7; SEED_LEN]);
+    let door = door_id(&mesh, "https://a.example/");
+
+    assert_ne!(door, mesh.rendezvous_id(), "a door is not the rendezvous");
+    assert_ne!(door, door_id(&mesh, "https://b.example/"), "another relay");
+    assert_ne!(
+        door,
+        door_id(&open_mesh([9; SEED_LEN]), "https://a.example/"),
+        "another seed"
+    );
+}
+
+#[test]
+fn a_door_id_follows_the_password_and_the_invite_root() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let url = "https://a.example/";
+    let open = door_id(&open_mesh([7; SEED_LEN]), url);
+    let mut passworded = open_mesh([7; SEED_LEN]);
+    passworded.set_password(Password::new("hunter2".to_owned()));
+    let mut invited = open_mesh([7; SEED_LEN]);
+    invited.set_invite();
+
+    assert_ne!(door_id(&passworded, url), open, "the password key");
+    assert_ne!(door_id(&invited, url), open, "the invite root");
+}
+
+#[test]
+fn two_spellings_of_1_relay_url_name_1_door() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mesh = open_mesh([7; SEED_LEN]);
+    let door = door_id(&mesh, "https://relay.example/");
+    for spelling in [
+        "https://relay.example",
+        "HTTPS://Relay.Example/",
+        "https://relay.example.:443/",
+    ] {
+        assert_eq!(door_id(&mesh, spelling), door, "{spelling}");
+    }
+    assert_ne!(
+        door_id(&mesh, "https://relay.example:444/"),
+        door,
+        "another port is another relay"
+    );
+}
