@@ -100,6 +100,9 @@ pub(super) async fn run_heal(
         // one return to it.
         state.rendezvous_flags.remove(&RendezvousFlag::Linked);
         state.owe_rendezvous_return(Instant::now());
+        // The links are dead and the network may be seconds away: repair fast, not at the next
+        // tick. It comes before the forgetting below, so that no old reading counts here.
+        state.arm_reclaim(Instant::now());
         // A free reading taken before the freeze is stale for the same
         // reason, across the widest gap any of these deadlines can span.
         state.forget_rendezvous_verdict();
@@ -485,6 +488,81 @@ mod tests {
                 stdout.contains("FATAL_RETURNED err=true"),
                 "the process exited inside the resubscribe, before the loop released its endpoints: {stdout}"
             );
+        });
+    }
+
+    /// A process that wakes holds links that are dead, and its network may be seconds away: the
+    /// fast window repairs that, where the next heal tick is 15 s later.
+    #[cfg(feature = "host")]
+    #[test]
+    fn only_a_resume_edge_opens_the_reclaim_window() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::daemon::event_loop::ctx_parts::CtxParts;
+            use crate::daemon::event_loop::tick_gap::TickGap;
+            use crate::testing::LaneNode;
+
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::gossip",
+                "heal: hard re-bootstrap edge",
+            );
+            // The endpoint closes while the re-graft still dials the rendezvous that nobody holds.
+            ::habilis_network_test_tracing::allow_warn("iroh_gossip::net", "dial failed");
+            let node = LaneNode::start().await;
+            let topic_id = proto::TopicId::from_bytes([9u8; 32]);
+            let topic = split::subscribe_mesh(
+                &node.gossip,
+                topic_id,
+                iroh::SecretKey::generate().public(),
+                [],
+            )
+            .await
+            .expect("subscribe on a live actor");
+            let (gossip_sender, _gossip_receiver) = topic.split();
+            let sender = transport::MeshSender::new(gossip_sender);
+            let secret = iroh::SecretKey::generate();
+            let params = beacon::RendezvousParams {
+                topic_id,
+                id: secret.public(),
+                secret,
+                bind_ports: Vec::new(),
+                lookups: meshes::LookupOpts::loopback(),
+                relay_transport: PayloadPath::DirectOnly,
+                bootstrap_relay: None,
+                rung_tx: mpsc::unbounded_channel().0,
+                bind_options: TransportOpts::default(),
+            };
+            let parts = CtxParts {
+                endpoint: &node.endpoint,
+                mesh: &node.mesh,
+                author: &node.author,
+                identity: &node.identity,
+                our_pubkey: node.our_pubkey,
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &node.sink,
+            };
+            let context = parts.handler_ctx(&sender);
+            let tick = Duration::from_secs(15);
+            let asleep = Duration::from_secs(3_600);
+
+            let mut state = node.state();
+            let steady = TickGap {
+                mono: tick,
+                wall: tick,
+            };
+            super::run_heal(steady, &mut state, &context, &params).await;
+            let after_a_tick = state.reclaim_until;
+            let woke = TickGap {
+                mono: tick,
+                wall: asleep,
+            };
+            super::run_heal(woke, &mut state, &context, &params).await;
+            let after_a_wake = state.reclaim_until;
+            node.endpoint.close().await;
+
+            assert!(after_a_tick.is_none(), "a plain heal tick opens no window");
+            assert!(after_a_wake.is_some(), "a wake opens the window");
         });
     }
 
