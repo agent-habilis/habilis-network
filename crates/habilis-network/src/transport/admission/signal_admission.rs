@@ -20,6 +20,11 @@ use super::{
 };
 use tokio::sync::mpsc;
 
+/// How long an answer counts. Longer than one retry round of an offer or a probe, which the
+/// heal and alive ticks drive, so a member that is still there counts again in time, and one
+/// that left stops counting.
+const ANSWER_HOLDS: Duration = Duration::from_secs(60);
+
 use crate::transport;
 use iroh::endpoint::ConnectionError;
 use n0_future::task;
@@ -91,7 +96,9 @@ impl SignalAdmission {
                 slots: HashMap::new(),
                 refused: RefusalBackoff::default(),
                 failed_rounds: HashSet::new(),
-                no_path: false,
+                answered_at: None,
+                rendezvous: None,
+                hosts_rendezvous: false,
                 hub: None,
                 sampler_running: false,
                 closed: false,
@@ -419,19 +426,19 @@ impl SignalAdmission {
         inner.failed_rounds.remove(&peer);
     }
 
+    /// Whether this process hosts the beacon now. Its own beacon is no remote endpoint.
+    pub(crate) fn set_hosting_rendezvous(&self, hosts: bool) {
+        self.lock().hosts_rendezvous = hosts;
+    }
+
+    /// Whether a remote endpoint answered in the last [`ANSWER_HOLDS`] before `now`.
+    pub(crate) fn saw_answer(&self, now: Instant) -> bool {
+        self.lock()
+            .answered_at
+            .is_some_and(|noted| now.saturating_duration_since(noted) < ANSWER_HOLDS)
+    }
+
     /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
-    /// Note that a member or the beacon answered and no path to it came up: it refused a
-    /// relayed link, or a `WebRTC` round got an answer and no data channel. Kept for the life
-    /// of the table, and read only while the node has no link at all.
-    pub(crate) fn note_no_path(&self) {
-        self.lock().no_path = true;
-    }
-
-    /// Whether [`Self::note_no_path`] was called.
-    pub(crate) fn saw_no_path(&self) -> bool {
-        self.lock().no_path
-    }
-
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
         self.lock().failed_rounds.insert(peer);
     }
@@ -509,6 +516,10 @@ impl SignalAdmission {
             return;
         }
         inner.slot(peer).conns.push(handle);
+        let own_beacon = inner.hosts_rendezvous && inner.rendezvous == Some(peer);
+        if !own_beacon {
+            inner.answered_at = Some(Instant::now());
+        }
         let evictions: ceiling::Admission = if connection.alpn() != transport::UNICAST_ALPN {
             ceiling::Admission::default()
         } else if connection.side().is_client() {
@@ -582,7 +593,9 @@ impl SignalAdmission {
     /// it. The link takes no unit, no admission evicts it, and a visit is never refused for the
     /// ceiling (see [`ceiling::Ceiling::set_rendezvous`]).
     pub(crate) fn set_rendezvous(&self, peer: EndpointId) {
-        self.lock().ceiling.set_rendezvous(peer);
+        let mut inner = self.lock();
+        inner.rendezvous = Some(peer);
+        inner.ceiling.set_rendezvous(peer);
     }
 
     /// The endpoint that this table serves, once `set_local` named it.

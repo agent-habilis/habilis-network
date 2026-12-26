@@ -3801,6 +3801,39 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_with_an_unproven_path_has_not_answered_by_that() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        state.direct.insert(endpoint_id(1), DirectState::Pending);
+        state.direct.insert(endpoint_id(2), DirectState::RelayOnly);
+        assert!(
+            !state.member_answered(Instant::now()),
+            "both states are set for a member that never answered"
+        );
+    }
+
+    #[test]
+    fn a_link_to_the_beacon_of_another_holder_is_an_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        state.rendezvous_flags.insert(RendezvousFlag::Linked);
+        state
+            .rendezvous_flags
+            .insert(RendezvousFlag::HostsRendezvous);
+        assert!(
+            !state.member_answered(Instant::now()),
+            "a link to our own beacon is no answer"
+        );
+        state
+            .rendezvous_flags
+            .remove(&RendezvousFlag::HostsRendezvous);
+        assert!(
+            state.member_answered(Instant::now()),
+            "another process holds the beacon that we are linked to"
+        );
+    }
+
+    #[test]
     fn a_late_unproven_verdict_only_demotes_a_pending_peer() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();

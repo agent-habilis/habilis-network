@@ -1213,6 +1213,119 @@ mod tests {
     /// A node with an admission table at ceiling `cap`, and servers that report how
     /// each of its connections ended.
     #[cfg(feature = "iroh-test-utils")]
+    #[tokio::test]
+    async fn a_completed_dial_is_an_answer_for_a_minute_however_it_is_closed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut fixture = Fixture::new(4).await;
+        let second = Duration::from_secs(1);
+        assert!(
+            !fixture.admission.saw_answer(Instant::now()),
+            "nobody answered yet"
+        );
+        let (_, connection) = fixture.dial().await;
+        let answered = Instant::now();
+        connection.close(
+            crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE.into(),
+            b"relay",
+        );
+        assert!(
+            fixture.admission.saw_answer(answered + 59 * second),
+            "it still counts inside the minute, after a relay-only close"
+        );
+        assert!(
+            !fixture.admission.saw_answer(answered + 61 * second),
+            "it stops counting after the minute"
+        );
+        fixture.close().await;
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    #[tokio::test]
+    async fn a_dial_that_nobody_answers_is_no_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let fixture = Fixture::new(4).await;
+        let nobody = iroh::EndpointAddr::new(peer(9)).with_relay_url(fixture.relay_url.clone());
+        let dial = fixture.node.connect(nobody, crate::transport::UNICAST_ALPN);
+        let outcome = time::timeout(Duration::from_secs(2), dial).await;
+        assert!(
+            !matches!(outcome, Ok(Ok(_))),
+            "nothing is there to answer the dial"
+        );
+        assert!(
+            !fixture.admission.saw_answer(Instant::now()),
+            "a failed dial proves nothing"
+        );
+        fixture.close().await;
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    #[tokio::test]
+    async fn a_dial_that_comes_in_is_an_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+
+        #[derive(Debug, Clone)]
+        struct Hold;
+        impl ProtocolHandler for Hold {
+            async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+                connection.closed().await;
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new(4).await;
+        let router = Router::builder(fixture.node.clone())
+            .accept(crate::transport::UNICAST_ALPN, Hold)
+            .spawn();
+        let remote = Fixture::bind(&fixture.relay_url, None).await;
+        let node =
+            iroh::EndpointAddr::new(fixture.node.id()).with_relay_url(fixture.relay_url.clone());
+        let connection = remote
+            .connect(node, crate::transport::UNICAST_ALPN)
+            .await
+            .expect("dial the node");
+        time::timeout(Duration::from_secs(10), async {
+            while !fixture.admission.saw_answer(Instant::now()) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the handshake of an incoming dial is an answer");
+        connection.close(0u32.into(), b"done");
+        remote.close().await;
+        router.shutdown().await.expect("the router shuts down");
+        fixture.close().await;
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    #[tokio::test]
+    async fn our_own_beacon_is_no_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut fixture = Fixture::new(4).await;
+        let server = Fixture::bind(&fixture.relay_url, None).await;
+        fixture.admission.set_rendezvous(server.id());
+        fixture.admission.set_hosting_rendezvous(true);
+        let beacon = server.id();
+        fixture.dial_server(server.clone()).await;
+        assert!(
+            !fixture.admission.saw_answer(Instant::now()),
+            "the beacon of this process is not a remote endpoint"
+        );
+        fixture.admission.set_hosting_rendezvous(false);
+        let relayed = iroh::EndpointAddr::new(beacon).with_relay_url(fixture.relay_url.clone());
+        let again = fixture
+            .node
+            .connect(relayed, crate::transport::UNICAST_ALPN)
+            .await
+            .expect("dial the beacon again");
+        assert!(
+            fixture.admission.saw_answer(Instant::now()),
+            "the beacon of another holder is one"
+        );
+        again.close(0u32.into(), b"done");
+        fixture.close().await;
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
     struct Fixture {
         admission: SignalAdmission,
         node: iroh::Endpoint,
@@ -1252,6 +1365,14 @@ mod tests {
             builder.bind().await.expect("bind an endpoint on the relay")
         }
 
+        async fn close(self) {
+            self.node.close().await;
+            for (server, router) in self.servers {
+                server.close().await;
+                drop(router);
+            }
+        }
+
         /// The node dials a new server on the unicast protocol.
         async fn dial(&mut self) -> (EndpointId, Connection) {
             self.dial_with(None).await
@@ -1259,6 +1380,11 @@ mod tests {
 
         /// As [`Self::dial`], and the server binds with `hook`.
         async fn dial_with(&mut self, hook: Option<ConnectionHook>) -> (EndpointId, Connection) {
+            let server = Self::bind(&self.relay_url, hook).await;
+            self.dial_server(server).await
+        }
+
+        async fn dial_server(&mut self, server: iroh::Endpoint) -> (EndpointId, Connection) {
             use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 
             #[derive(Debug, Clone)]
@@ -1273,7 +1399,6 @@ mod tests {
                     Ok(())
                 }
             }
-            let server = Self::bind(&self.relay_url, hook).await;
             let id = server.id();
             let reports = self.reports.clone();
             let router = Router::builder(server.clone())

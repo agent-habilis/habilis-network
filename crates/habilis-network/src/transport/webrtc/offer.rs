@@ -72,9 +72,6 @@ pub(crate) fn spawn_offer_round(
                 admission.note_refused(peer);
             }
             admission.note_round_failed(peer);
-            if dial_signal::answered_without_channel(&error) {
-                admission.note_no_path();
-            }
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }

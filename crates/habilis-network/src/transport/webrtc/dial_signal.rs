@@ -5,8 +5,6 @@ use super::ice_profile::IceProfile;
 use super::signal_deadlines::SignalDeadlines;
 use super::web_rtc_signal_acceptor;
 
-use std::{error, fmt};
-
 use anyhow::Result;
 use habilis_network_iroh_webrtc_transport::{SignalEnvelope, WebRtcHandle};
 use iroh::address_lookup::memory::MemoryLookup;
@@ -94,31 +92,6 @@ pub(crate) async fn dial_signal_with(
     }
 }
 
-/// The peer answered our offer, and no data channel came up.
-#[derive(Debug)]
-struct NoChannel(anyhow::Error);
-
-impl fmt::Display for NoChannel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl error::Error for NoChannel {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        self.0.source()
-    }
-}
-
-/// Whether the round failed after the peer answered: the peer is there, and no path to it came up.
-pub(crate) fn answered_without_channel(error: &EndpointError) -> bool {
-    let EndpointError::Internal(cause) = error else {
-        return false;
-    };
-    let no_channel: Option<&NoChannel> = cause.downcast_ref();
-    no_channel.is_some()
-}
-
 pub(crate) async fn dial_signal_round(
     endpoint: &Endpoint,
     book: &MemoryLookup,
@@ -191,7 +164,7 @@ pub(crate) async fn dial_signal_round(
         .answer(answer)
         .complete(remote, handle)
         .await
-        .map_err(|error| EndpointError::Internal(Box::new(NoChannel(error))))?;
+        .map_err(EndpointError::internal)?;
     web_rtc_signal_acceptor::register_session_addr(book, remote);
     // Signalling is done the moment the session is attached; the data rides its
     // own connections from here.
