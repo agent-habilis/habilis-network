@@ -19,6 +19,7 @@ use habilis_network::protocol::{
 use habilis_network::runtime::{
     CoHostPolicy, Node, SetupKind, SetupParams, SignalHandling, setup_mesh,
 };
+use habilis_network::util::tuning::{self, Tuning};
 use tokio::sync::Notify;
 use tokio::time;
 
@@ -140,17 +141,21 @@ async fn spawn(mesh: &Mesh, name: &str, cohost: CoHostPolicy) -> (Node<Inert>, A
     )
 }
 
-/// The creator starts this long after the joiner: past `RECLAIM_WINDOW`, short of the first heal tick.
-const CREATOR_LATE: Duration = Duration::from_millis(7_500);
+/// The creator starts this long after the joiner: past the window and the first 3 tries.
+const CREATOR_LATE: Duration = Duration::from_millis(13_500);
 
-/// From the start of the creator to the link. The next try is at most 2.1 s after it; without one,
-/// the link came 5.6 s after it in 3 runs.
-const LINK_WITHIN: Duration = Duration::from_millis(3_500);
+/// From the start of the creator to the link. With the tries it was about 1.1 s; with none, about
+/// 7.6 s, on a dial that the joiner had started before.
+const LINK_WITHIN: Duration = Duration::from_millis(5_500);
+
+/// Past the end of this test, so that no heal tick takes part.
+const NO_HEAL_TICK: Duration = Duration::from_mins(10);
 
 #[test]
 fn a_joiner_that_never_linked_tries_again_before_the_heal_tick() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        tuning::init(Tuning::DEFAULTS.heal_interval(NO_HEAL_TICK));
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let relays: RelayList = relay.to_string().parse().expect("a relay list");
         let config =
