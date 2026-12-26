@@ -12,7 +12,7 @@
 use super::setup;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{BeaconNote, DirectState, Overlay, RendezvousFlag, Standing};
+use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
@@ -1390,6 +1390,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // Whether this process hosts the beacon is read here, once per turn,
         // from the one place that owns it, so that no path that claims or sheds
         // the beacon has to remember to say so.
+        self.state
+            .webrtc_admission
+            .set_hosting_rendezvous(self.rendezvous.is_some());
         if self.rendezvous.is_some() {
             self.state
                 .rendezvous_flags
@@ -1585,7 +1588,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             stamp_cleared,
             "a peer closed our gossip dial as relay-only"
         );
-        self.state.webrtc_admission.note_no_path();
     }
 
     /// Says why this joiner has no link to a member yet, when the cause is new.
@@ -2478,24 +2480,16 @@ fn join_watch(
     name: &MeshName,
 ) -> JoinWatch {
     let joiner = cohost != CoHostPolicy::Eager && !is_directory(mesh, name, &params.lookups);
-    JoinWatch::new(
-        TokioInstant::now(),
-        joiner,
-        params.lookups.is_loopback(),
-    )
+    JoinWatch::new(TokioInstant::now(), joiner, params.lookups.is_loopback())
 }
 
 /// What the cause of a stalled join is read from.
 fn stall_facts(lookups: &LookupOpts, endpoint: &Endpoint, state: &EventLoopState) -> StallFacts {
     let relays = endpoint.home_relay_status().get();
-    let unproven = state
-        .direct
-        .values()
-        .any(|path| *path != DirectState::Direct);
     StallFacts {
         uses_relay: lookups.relay_lookup != RelayChoice::Disabled,
         has_relay: relays.iter().any(RelayStatus::is_connected),
-        found: unproven || state.webrtc_admission.saw_no_path(),
+        found: state.member_answered(Instant::now()),
     }
 }
 
