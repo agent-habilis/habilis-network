@@ -393,7 +393,7 @@ A flag from a proven holder with a lower id brings the next ask to now.
 **A holder keeps a door on every relay of the list.**
 A door is a small endpoint with an identity of its own for each relay, derived from the seed of the mesh and the relay URL, so only a holder of the seed can compute it (`beacon/doors.rs`).
 It has 1 relay, no IP transport, no lookup, and small limits: 1 stream, windows of 1 KiB, 16 open connections and 32 attempts at once.
-A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round a minute, and a new loss of its links starts at the short one, never sooner than 3 s after the last round.
+A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round a minute, and a new loss of its links starts at the short one, never sooner than 3 s after the last round. While the answer of a door holds its claim, at most 30 s, the rounds stay 3 s apart, so a holder that has no room yet takes it soon after.
 The knock is 1 byte on `habilis-mesh/door/1`, which says whether the joiner needs a `WebRTC` lane, and the answer is the endpoint id of the holder.
 The holder then dials the joiner over every relay of the list, so a relay that refuses or cannot be reached by the joiner does not stop the link: the direction is from the holder to the home of the joiner.
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
@@ -401,7 +401,7 @@ A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at onc
 An answer that names a holder outside the mesh of the joiner holds its claim of the rendezvous back for 30 s, once for each holder, so that no second group forms.
 The hold ends at a link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the claim window opens at once.
 What a knock made, its address and its dial, is taken back when no link comes in 30 s.
-A knock keeps to the limits of the `WebRTC` lanes of the members and never evicts a connection; a knock that leads to no dial costs the joiner nothing.
+A knock keeps to the limits of the `WebRTC` lanes of the members and never evicts a connection; a knock that leads to no dial costs the joiner nothing: no cooldown, and no place in the budget of the node.
 **Known limit:** a holder on a lookup-only mesh at its direct ceiling makes no probe for a knock, so the door does not link that joiner. It joins as it did before the doors.
 A holder keeps in its address book the address of the last 32 joiners that knocked and were new to it.
 With no answer the joiner claims as it did before, so a holder with no doors, as one of 0.10.2, is joined as before.

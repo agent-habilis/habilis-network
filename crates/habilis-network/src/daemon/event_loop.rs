@@ -1717,7 +1717,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             beacon::Lane::AsItIs
         };
         let sites = self.rendezvous_params.doors.sites();
-        self.knocker.knock(self.parts.endpoint, sites, lane);
+        let held = self.state.door_links.holds_claim(Instant::now());
+        self.knocker.knock(self.parts.endpoint, sites, lane, held);
     }
 
     /// A door answered our knock, or gave up.
@@ -2058,10 +2059,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn reclaim(&mut self) {
         self.state.idle.reclaim += 1;
         door_links::expire(&mut self.state, Instant::now());
-        if self
-            .state
-            .reclaim_until
-            .is_some_and(|until| Instant::now() < until)
+        let now = Instant::now();
+        // A held claim outlasts the window, and the holder may take us only at a later round.
+        if self.state.reclaim_until.is_some_and(|until| now < until)
+            || self.state.door_links.holds_claim(now)
         {
             self.knock_doors();
         }

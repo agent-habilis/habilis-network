@@ -26,9 +26,17 @@ pub(crate) struct Knocker {
 
 impl Knocker {
     /// Knock on every door of `sites` from `endpoint`, if a round is due: none runs, and the last
-    /// one is old enough. A member that stays alone knocks less and less often.
-    pub(crate) fn knock(&mut self, endpoint: &Endpoint, sites: &[DoorSite], lane: Lane) {
-        if !self.round.is_empty() || sites.is_empty() || !self.start_round(Instant::now()) {
+    /// one is old enough. A member that stays alone knocks less and less often, but while the
+    /// answer of a door holds its claim (`held`) the rounds stay [`DOOR_KNOCK_SPACING`] apart: the
+    /// holder may have no room for it yet.
+    pub(crate) fn knock(
+        &mut self,
+        endpoint: &Endpoint,
+        sites: &[DoorSite],
+        lane: Lane,
+        held: bool,
+    ) {
+        if !self.round.is_empty() || sites.is_empty() || !self.start_round(Instant::now(), held) {
             return;
         }
         for site in sites {
@@ -41,15 +49,25 @@ impl Knocker {
     }
 
     /// Whether a round may start at `now`. If so, it counts from `now`.
-    fn start_round(&mut self, now: Instant) -> bool {
+    fn start_round(&mut self, now: Instant, held: bool) -> bool {
+        let wait = if held {
+            self.spacing.min(DOOR_KNOCK_SPACING)
+        } else {
+            self.spacing
+        };
         let spaced = self
             .last
-            .is_none_or(|at| now.saturating_duration_since(at) >= self.spacing);
+            .is_none_or(|at| now.saturating_duration_since(at) >= wait);
         if !spaced {
             return false;
         }
-        self.spacing = next_spacing(self.backoff);
-        self.backoff = Some(self.spacing);
+        if held {
+            // The backoff stands still, and goes on from here after the hold.
+            self.spacing = DOOR_KNOCK_SPACING;
+        } else {
+            self.spacing = next_spacing(self.backoff);
+            self.backoff = Some(self.spacing);
+        }
         self.last = Some(now);
         true
     }
@@ -115,15 +133,21 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut knocker = Knocker::default();
-        assert!(knocker.start_round(at(0)), "the first round");
-        assert!(knocker.start_round(at(3)), "3 s later");
-        assert!(knocker.start_round(at(9)), "6 s later");
+        assert!(knocker.start_round(at(0), false), "the first round");
+        assert!(knocker.start_round(at(3), false), "3 s later");
+        assert!(knocker.start_round(at(9), false), "6 s later");
 
         knocker.stop();
 
-        assert!(!knocker.start_round(at(10)), "1 s after the last round");
-        assert!(knocker.start_round(at(12)), "3 s after it");
-        assert!(knocker.start_round(at(15)), "the waits start short again");
+        assert!(
+            !knocker.start_round(at(10), false),
+            "1 s after the last round"
+        );
+        assert!(knocker.start_round(at(12), false), "3 s after it");
+        assert!(
+            knocker.start_round(at(15), false),
+            "the waits start short again"
+        );
     }
 
     #[test]
@@ -144,5 +168,25 @@ mod tests {
             Duration::from_secs(3),
             "a new loss starts short"
         );
+    }
+
+    #[test]
+    fn a_held_claim_gets_a_round_each_3_s() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut knocker = Knocker::default();
+        assert!(knocker.start_round(at(0), false), "the first round");
+
+        for second in [3, 6, 9, 12, 15] {
+            assert!(
+                knocker.start_round(at(second), true),
+                "no round at {second} s of the hold"
+            );
+        }
+
+        assert!(knocker.start_round(at(18), false), "3 s after the hold");
+        assert!(!knocker.start_round(at(21), false), "the waits grow again");
+        assert!(knocker.start_round(at(24), false), "from where they were");
     }
 }
