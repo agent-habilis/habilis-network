@@ -280,8 +280,8 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
         let queued = queue.recv().await.expect("the first knock of the joiner");
         plan.take(queued.joiner);
         for url in &urls {
-            let answer = knock(&first, door_of(&mesh, url), ANSWERS).await;
-            assert_eq!(answer, Some(holder), "answered on {url}");
+            let again = knock(&first, door_of(&mesh, url), ANSWERS).await;
+            assert_eq!(again, Some(holder), "answered on {url}");
         }
         assert!(queue.try_recv().is_err(), "1 knock in its cooldown");
 
@@ -293,11 +293,11 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
         let started = time::Instant::now();
         let mut admitted = 0;
         for joiner in &joiners {
-            let answer = knock(joiner, door_of(&mesh, &urls[0]), ANSWERS).await;
-            assert_eq!(answer, Some(holder), "answered past the budget too");
+            let named = knock(joiner, door_of(&mesh, &urls[0]), ANSWERS).await;
+            assert_eq!(named, Some(holder), "answered past the budget too");
             // A knock is queued before its answer is written.
-            if let Ok(queued) = queue.try_recv() {
-                plan.take(queued.joiner);
+            if let Ok(passed) = queue.try_recv() {
+                plan.take(passed.joiner);
                 admitted += 1;
             }
         }
