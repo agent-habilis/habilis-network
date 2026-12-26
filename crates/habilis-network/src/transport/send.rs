@@ -404,8 +404,9 @@ mod tests {
     }
 
     /// A loopback endpoint with no relay, and a gossip sender on a peerless
-    /// topic: the real pieces a directed send needs, and nothing reachable.
-    async fn loopback_node() -> (iroh::Endpoint, transport::MeshSender) {
+    /// topic: the real pieces a directed send needs, and nothing reachable. The
+    /// caller keeps the gossip, because the sender sends to its actor.
+    async fn loopback_node() -> (iroh::Endpoint, transport::MeshSender, Gossip) {
         let alpns = vec![transport::UNICAST_ALPN.to_vec()];
         let endpoint: iroh::Endpoint = iroh::Endpoint::builder(presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
@@ -419,7 +420,8 @@ mod tests {
             .await
             .expect("subscribe to a peerless topic");
         let (gossip_sender, _receiver) = topic.split();
-        (endpoint, transport::MeshSender::new(gossip_sender))
+        let sender = transport::MeshSender::new(gossip_sender);
+        (endpoint, sender, gossip)
     }
 
     /// A state that knows `bob` at `bob_addr`, with a proven direct path and a
@@ -441,9 +443,10 @@ mod tests {
         EventLoopState,
         iroh::Endpoint,
         transport::MeshSender,
+        Gossip,
         std_UdpSocket,
     ) {
-        let (endpoint, sender) = loopback_node().await;
+        let (endpoint, sender, gossip) = loopback_node().await;
         let silent = UdpSocket::bind("127.0.0.1:0").expect("bind a silent socket");
         let bob = iroh::SecretKey::generate().public();
         let bob_addr = iroh::EndpointAddr::from_parts(
@@ -453,7 +456,7 @@ mod tests {
             )],
         );
         let state = state_with_pool(&endpoint, bob_addr);
-        (state, endpoint, sender, silent)
+        (state, endpoint, sender, gossip, silent)
     }
 
     /// **A background send to a cold peer returns at once.**
@@ -466,7 +469,7 @@ mod tests {
     #[test]
     fn a_background_send_to_a_cold_peer_returns_at_once() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (state, endpoint, sender, _silent) = state_with_silent_bob().await;
+            let (state, endpoint, sender, _gossip, _silent) = state_with_silent_bob().await;
             let message = directed_msg();
             let bytes = message.serialize().expect("serialize");
 
@@ -501,7 +504,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (state, bob) = state_knowing_bob();
             state.unicast_pool.note_dial_failure(bob).await;
-            let (endpoint, sender) = loopback_node().await;
+            let (endpoint, sender, _gossip) = loopback_node().await;
             let message = directed_msg();
             let bytes = message.serialize().expect("serialize");
 
@@ -527,7 +530,7 @@ mod tests {
     #[test]
     fn two_background_sends_to_one_cold_peer_share_one_dial() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (state, endpoint, sender, _silent) = state_with_silent_bob().await;
+            let (state, endpoint, sender, _gossip, _silent) = state_with_silent_bob().await;
             let message = directed_msg();
             let bytes = message.serialize().expect("serialize");
 
@@ -555,7 +558,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (mut state, bob) = state_knowing_bob();
             state.linked_endpoints.insert(bob);
-            let (endpoint, sender) = loopback_node().await;
+            let (endpoint, sender, _gossip) = loopback_node().await;
             let message = directed_msg();
             let bytes = message.serialize().expect("serialize");
 
@@ -580,7 +583,7 @@ mod tests {
     fn a_background_send_to_an_unknown_peer_is_not_sent() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let state = fresh_state();
-            let (endpoint, sender) = loopback_node().await;
+            let (endpoint, sender, _gossip) = loopback_node().await;
             let message = directed_msg();
             let bytes = message.serialize().expect("serialize");
 
@@ -601,8 +604,8 @@ mod tests {
     #[test]
     fn a_background_send_to_a_warm_peer_delivers() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (bob_endpoint, _bob_sender) = loopback_node().await;
-            let (endpoint, sender) = loopback_node().await;
+            let (bob_endpoint, _bob_sender, _bob_gossip) = loopback_node().await;
+            let (endpoint, sender, _gossip) = loopback_node().await;
             let state = state_with_pool(&endpoint, bob_endpoint.addr());
             let received = tokio::spawn(async move {
                 let connection = bob_endpoint
@@ -736,7 +739,7 @@ mod tests {
                         port,
                     )))],
                 );
-                let (client, sender) = loopback_node().await;
+                let (client, sender, _gossip) = loopback_node().await;
                 let mut state = state_with_pool(&client, server_addr);
                 state.relay_transport = PayloadPath::DirectOnly;
                 state.direct.insert(server.id(), DirectState::RelayOnly);
@@ -939,7 +942,7 @@ mod tests {
                         port,
                     )))],
                 );
-                let (client, _sender) = loopback_node().await;
+                let (client, _sender, _gossip) = loopback_node().await;
                 let state = state_with_pool(&client, server_addr);
                 let pool = state.unicast_pool;
                 let admission = SignalAdmission::new(1);
@@ -1422,7 +1425,7 @@ mod tests {
     #[test]
     fn a_broadcast_tells_the_loop_nothing() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = loopback_node().await;
+            let (endpoint, sender, _gossip) = loopback_node().await;
             let (mut state, _bob) = state_knowing_bob();
             let (started, mut told) = mpsc::unbounded_channel();
             state.send_started = started;
