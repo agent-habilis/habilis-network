@@ -25,6 +25,8 @@ struct Waiting {
     deadline: Instant,
     /// The link is a `Join` past the ceiling, and the graft has not taken it.
     join: bool,
+    /// The node knew nothing of the joiner before the knock: all that it holds of it goes.
+    fresh: bool,
 }
 
 /// The state of both sides of the doors.
@@ -90,15 +92,22 @@ impl DoorLinks {
     }
 
     /// A knock dials `peer` from `now`.
-    fn wait_for(&mut self, peer: EndpointId, now: Instant, join: bool) {
+    fn wait_for(&mut self, peer: EndpointId, now: Instant, join: bool, fresh: bool) {
         let deadline = now + DOOR_LINK_DEADLINE;
-        self.waiting.insert(peer, Waiting { deadline, join });
+        // What an earlier knock of it made is still the knock's.
+        let fresh = fresh || self.waiting.get(&peer).is_some_and(|waiting| waiting.fresh);
+        let waiting = Waiting {
+            deadline,
+            join,
+            fresh,
+        };
+        self.waiting.insert(peer, waiting);
     }
 
     /// The link to `peer` is a `Join` from `now`, and the next one waits.
-    fn start_join(&mut self, peer: EndpointId, now: Instant) {
+    fn start_join(&mut self, peer: EndpointId, now: Instant, fresh: bool) {
         self.last_join = Some(now);
-        self.wait_for(peer, now, true);
+        self.wait_for(peer, now, true, fresh);
     }
 
     /// Whether the link to `peer` is a `Join` that still waits.
@@ -126,15 +135,16 @@ impl DoorLinks {
         self.booked.remove(&peer);
     }
 
-    /// The joiners whose link did not come in time, out of the record.
-    fn take_late(&mut self, now: Instant) -> Vec<EndpointId> {
-        let late: Vec<EndpointId> = self
+    /// The joiners whose link did not come in time, out of the record, each with whether the
+    /// node knew nothing of it before its knock.
+    fn take_late(&mut self, now: Instant) -> Vec<(EndpointId, bool)> {
+        let late: Vec<(EndpointId, bool)> = self
             .waiting
             .iter()
             .filter(|(_, waiting)| now >= waiting.deadline)
-            .map(|(peer, _)| *peer)
+            .map(|(peer, waiting)| (*peer, waiting.fresh))
             .collect();
-        for peer in &late {
+        for (peer, _) in &late {
             self.waiting.remove(peer);
         }
         late
@@ -147,11 +157,11 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         // The claim that waited goes on now, not at a heal tick.
         state.arm_reclaim(now);
     }
-    for peer in state.door_links.take_late(now) {
+    for (peer, fresh) in state.door_links.take_late(now) {
         if is_more_than_a_joiner(state, peer) {
             continue;
         }
-        if state.direct.get(&peer) == Some(&DirectState::Pending) {
+        if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
             state.direct.remove(&peer);
         }
         state.webrtc_admission.cancel_round(peer);
@@ -159,7 +169,13 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
             // No session is one answer too.
             let _ = handle.detach(&peer);
         }
-        forget_address(state, peer);
+        if fresh {
+            // Ids are free: nothing of it may stay.
+            state.door_links.booked.remove(&peer);
+            state.forget_endpoint_state(peer);
+        } else {
+            forget_address(state, peer);
+        }
     }
 }
 
@@ -239,6 +255,8 @@ pub(super) async fn answer_knock(
         at_ceiling,
         "a joiner knocked on a door: linking to it"
     );
+    let fresh = !state.direct.contains_key(&joiner)
+        && state.address_book.get_endpoint_info(joiner).is_none();
     // Every relay of the list of the mesh: the home of the joiner can be another than the one of
     // the door that it knocked on.
     let relays = lookup::relay_list(&params.lookups.relay_lookup);
@@ -290,9 +308,9 @@ pub(super) async fn answer_knock(
     }
     params.doors.take(joiner);
     if at_ceiling {
-        state.door_links.start_join(joiner, now);
+        state.door_links.start_join(joiner, now, fresh);
     } else {
-        state.door_links.wait_for(joiner, now, false);
+        state.door_links.wait_for(joiner, now, false, fresh);
     }
     if ensured == probe::Ensured::Graft {
         probe::graft_proven(state, context, joiner).await;
@@ -356,7 +374,7 @@ mod tests {
         let mut links = DoorLinks::default();
 
         assert!(links.join_allowed(start), "the first");
-        links.start_join(endpoint_id(2), start);
+        links.start_join(endpoint_id(2), start, true);
         let early = start + DOOR_JOIN_INTERVAL.saturating_sub(Duration::from_millis(1));
         assert!(!links.join_allowed(early), "inside the interval");
         assert!(links.join_allowed(start + DOOR_JOIN_INTERVAL), "after it");
@@ -780,6 +798,35 @@ mod tests {
             assert!(
                 state.address_book.get_endpoint_info(joiner).is_some(),
                 "its address was taken back"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free: a joiner that never links leaves no state behind, whatever its dial found.
+    #[test]
+    fn a_joiner_that_never_links_leaves_no_state() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            // The probe answered, and the graft that it asked for got no answer.
+            state.direct.insert(joiner, DirectState::Direct);
+            state.graft_backoff.asked(joiner, Instant::now());
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                !state.direct.contains_key(&joiner),
+                "its direct state stays"
+            );
+            assert_eq!(state.graft_backoff.len(), 0, "its graft backoff stays");
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_none(),
+                "its address stays"
             );
             holder.endpoint.close().await;
         });
