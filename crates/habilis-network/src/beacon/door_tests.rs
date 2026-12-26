@@ -12,7 +12,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use iroh_gossip::proto::TopicId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time;
+use tokio::{runtime, time};
 
 use super::claim::{claim, claim_again};
 use super::knock::{DOOR_ALPN, Knock, Lane};
@@ -649,5 +649,151 @@ fn the_new_doors_answer_after_a_rehome() {
         joiner.close().await;
         slot.expect("the new beacon").shed_and_wait().await;
         peer.close().await;
+    });
+}
+
+/// **A client that sends more than a knock cannot push it.** A door takes 1 stream, a window of
+/// about 1 `KiB` and no datagram.
+#[test]
+fn a_door_takes_no_more_than_a_knock() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, member(), knocks).await;
+        let joiner = client(&urls[0]).await;
+        let up = knock(&joiner, door_of(&mesh, &urls[0]), OPENS).await;
+        assert!(up.is_some(), "the door is up");
+        let connection = connect(&joiner, door_of(&mesh, &urls[0]), ANSWERS)
+            .await
+            .expect("a connection");
+
+        assert_eq!(connection.max_datagram_size(), None, "no datagram");
+        // Short: the door closes the connection when the time of a knock is over.
+        let soon = Duration::from_millis(500);
+        let (mut send, _recv) = connection.open_bi().await.expect("the 1 stream");
+        let another = time::timeout(soon, connection.open_bi()).await;
+        assert!(another.is_err(), "no second stream: {another:?}");
+        let uni = time::timeout(soon, connection.open_uni()).await;
+        assert!(uni.is_err(), "no unidirectional stream: {uni:?}");
+        let flood = vec![0u8; 1 << 20];
+        let flooded = time::timeout(ANSWERS, send.write_all(&flood)).await;
+        assert!(!matches!(flooded, Ok(Ok(()))), "the door took 1 MiB");
+
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+/// **The cap of attempts refuses before the handshake**, and a place comes back when its
+/// connection ends.
+#[test]
+fn a_door_refuses_an_attempt_above_its_cap() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(32);
+        let mut params = params(&mesh, knocks);
+        params.doors = params.doors.with_pending(1);
+        let peer = client(&urls[0]).await;
+        let book = memory::MemoryLookup::new();
+        let mut slot = None;
+        assert!(claim(&params, &peer, &book, &mut slot).await, "the claim");
+        let joiner = client(&urls[0]).await;
+        let other = client(&urls[0]).await;
+        let door = door_of(&mesh, &urls[0]);
+        assert!(knock(&joiner, door.clone(), OPENS).await.is_some(), "up");
+        time::sleep(SILENT).await;
+
+        let held = connect(&joiner, door.clone(), ANSWERS)
+            .await
+            .expect("the 1 place");
+        let refused = connect(&other, door.clone(), ANSWERS).await;
+        assert!(refused.is_none(), "an attempt above the cap");
+        held.close(0u32.into(), b"done");
+        time::sleep(SILENT).await;
+        let answer = knock(&other, door, ANSWERS).await;
+
+        assert_eq!(answer, Some(peer.id()), "the place came back");
+        joiner.close().await;
+        other.close().await;
+        slot.expect("the beacon").shed_and_wait().await;
+        peer.close().await;
+    });
+}
+
+/// **After the answer the door waits about 1 s for the close of the joiner**, not the rest of the
+/// time of a knock.
+#[test]
+fn a_door_does_not_wait_long_for_the_close_of_the_joiner() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(32);
+        let beacon = holder_of_doors(&mesh, member(), knocks).await;
+        let joiner = client(&urls[0]).await;
+        let up = knock(&joiner, door_of(&mesh, &urls[0]), OPENS).await;
+        assert!(up.is_some(), "the door is up");
+        let connection = connect(&joiner, door_of(&mesh, &urls[0]), ANSWERS)
+            .await
+            .expect("a connection");
+        let started = time::Instant::now();
+
+        let answer = ask(&connection, &Lane::AsItIs.frame()).await;
+        assert!(answer.is_some(), "the door answers");
+        connection.closed().await;
+
+        assert!(
+            started.elapsed() < DOOR_KNOCK.saturating_sub(Duration::from_millis(500)),
+            "the door held the connection: {:?}",
+            started.elapsed()
+        );
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+/// **An endpoint with no UDP makes no captive portal check**, which is an HTTP request of its own.
+#[cfg(feature = "multihop")]
+#[test]
+fn an_endpoint_with_no_udp_makes_no_portal_check() {
+    let _guard = habilis_network_test_tracing::init();
+    // 1 thread, so that the capture of this thread sees the tasks of the endpoint.
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let (capture, _capturing) = testing::LogCapture::start(tracing::Level::TRACE);
+    runtime.block_on(async {
+        let (urls, _servers) = relays(1).await;
+        let endpoint = client(&urls[0]).await;
+        time::timeout(OPENS, endpoint.online())
+            .await
+            .expect("the endpoint reaches its relay");
+        // The check starts a moment after the report does.
+        time::sleep(Duration::from_secs(2)).await;
+
+        let logs = capture.text();
+        assert!(logs.contains("reportgen"), "a report was made");
+        assert!(!logs.contains("check started after"), "a portal check ran");
+        endpoint.close().await;
+    });
+}
+
+/// **2 spellings of 1 relay give 1 door.**
+#[test]
+fn two_spellings_of_1_relay_give_1_door() {
+    run(async {
+        let url = |text: &str| -> RelayUrl { text.parse().expect("a literal URL") };
+        let list = [
+            url("https://a.example/"),
+            url("https://a.example.:443/"),
+            url("https://b.example/"),
+        ];
+        let (knocks, _queue) = mpsc::channel(1);
+
+        let plan = DoorPlan::of(&mesh_with(&list), knocks);
+
+        assert_eq!(plan.sites().len(), 2, "{:?}", plan.sites());
     });
 }
