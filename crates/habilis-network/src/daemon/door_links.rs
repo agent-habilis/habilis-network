@@ -112,9 +112,11 @@ impl DoorLinks {
             .is_some_and(|waiting| mem::take(&mut waiting.join))
     }
 
-    /// The link to `peer` is up: nothing waits for it.
+    /// The link to `peer` is up: nothing waits for it, and as a holder it may hold our claim
+    /// again after a new loss.
     pub(crate) fn linked(&mut self, peer: EndpointId) {
         self.waiting.remove(&peer);
+        self.held_for.remove(&peer);
     }
 
     /// The joiners whose link did not come in time, out of the record.
@@ -139,7 +141,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         state.arm_reclaim(now);
     }
     for peer in state.door_links.take_late(now) {
-        if state.holder_is_in_mesh(peer) {
+        // A member of the roster that knocked after it lost its links: directed messages can ride
+        // its session with us, and none of it is the knock's alone to take back.
+        if state.holder_is_in_mesh(peer) || state.member_address_of(peer).is_some() {
             continue;
         }
         if state.direct.get(&peer) == Some(&DirectState::Pending) {
@@ -269,7 +273,7 @@ pub(super) async fn answer_knock(
 mod tests {
     use std::time::Duration;
 
-    use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey};
+    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto::TopicId;
     use tokio::sync::mpsc;
@@ -615,6 +619,54 @@ mod tests {
         assert!(
             note_door_answer(&mut state, us, false, endpoint_id(2)),
             "a member with no link holds nothing"
+        );
+    }
+
+    /// A member that lost its links can knock while directed messages still ride its session.
+    #[test]
+    fn a_knock_of_a_member_of_the_roster_takes_nothing_back() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            state
+                .peer_endpoints
+                .insert(testing::nick("member"), EndpointAddr::new(joiner));
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
+                .await;
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(!state.door_links.join_waits(joiner), "the Join still waits");
+            assert!(
+                state.direct.contains_key(&joiner),
+                "the dial of a member was taken back"
+            );
+            assert!(
+                state.address_book.get_endpoint_info(joiner).is_some(),
+                "the address of a member was taken back"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_holder_that_was_linked_can_hold_the_claim_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state.rendezvous_id = Some(endpoint_id(1));
+        let us = endpoint_id(9);
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the first answer"
+        );
+        state.link(endpoint_id(2));
+        state.linked_endpoints.remove(&endpoint_id(2));
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "after a new loss the same holder holds nothing"
         );
     }
 }
