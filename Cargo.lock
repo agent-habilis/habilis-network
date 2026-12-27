@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1539,13 +1539,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "async-trait",
  "bs58",
  "bytes",
  "futures-util",
+ "habilis-network-browser-tokio",
  "habilis-network-chunks",
  "habilis-network-doc",
  "habilis-network-iroh-multihop-transport",
@@ -1584,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-bench-wasm"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network-iroh-webrtc-transport",
@@ -1595,8 +1596,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "habilis-network-browser-tokio"
+version = "0.10.7"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "habilis-network-chunks"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "blake3",
  "habilis-network-test-tracing",
@@ -1610,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1624,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-ffi"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1637,11 +1645,12 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "blake3",
  "bytes",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "habilis-network-iroh-webrtc-transport",
  "habilis-network-test-tracing",
@@ -1661,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "habilis-network-test-tracing",
  "iroh",
@@ -1670,11 +1679,12 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
  "futures",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "habilis-network-test-tracing",
  "habilis-network-util",
@@ -1702,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-test-tracing",
@@ -1713,10 +1723,11 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "habilis-network",
+ "habilis-network-browser-tokio",
  "habilis-network-test-tracing",
  "proptest",
  "serde",
@@ -1728,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1754,10 +1765,11 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "bytes",
  "habilis-network",
+ "habilis-network-browser-tokio",
  "habilis-network-test-tracing",
  "n0-future",
  "rand 0.9.4",
@@ -1769,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream-cli"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -1784,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1795,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "habilis-network-test-tracing",
  "libc",
@@ -1810,10 +1822,11 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-wasm"
-version = "0.10.2"
+version = "0.10.7"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network",
+ "habilis-network-browser-tokio",
  "habilis-network-stream",
  "n0-future",
  "serde_json",

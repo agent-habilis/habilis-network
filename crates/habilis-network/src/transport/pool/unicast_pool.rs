@@ -30,13 +30,16 @@ use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
 use crate::transport::PendingSend;
+use crate::transport::probe::NO_PATH_GRACE;
 use crate::transport::unicast_acceptor::NOT_TAKEN;
 use crate::transport::webrtc::close_code::IDLE;
 use crate::transport::{
     LOG_TARGET, PathGate, RELAY_REFUSED, SendVerdict, UNICAST_ALPN, payload_allowed_on,
 };
+#[cfg(test)]
+use std::collections::HashSet;
 
-use crate::util::clock::Instant;
+use crate::util::clock::{Instant, SystemTime};
 use crate::util::cooldown::Cooldown;
 use crate::util::tuning::{DIRECT_IDLE_BACKSTOP, PROBE_HOLD};
 
@@ -64,6 +67,20 @@ impl fmt::Debug for UnicastPool {
 /// that lets it go on.
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 type OutcomeHold = (EndpointId, oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// Tests only: how the connections of a pool read, whatever their real paths say.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::transport::pool) struct LostPaths {
+    /// Connections that read as having no path, each with how many more reads say so.
+    pub(in crate::transport::pool) pathless: HashMap<usize, u32>,
+    /// Connections whose paths are not allowed for a payload.
+    pub(in crate::transport::pool) refused: HashSet<usize>,
+    /// Every connection, also the ones that are not dialed yet.
+    pub(in crate::transport::pool) every: bool,
+    /// How long the wait for an allowed path takes to fail.
+    pub(in crate::transport::pool) wait: Duration,
+}
 
 /// A pooled connection and when a send last used it.
 #[derive(Debug, Clone)]
@@ -97,6 +114,9 @@ pub(in crate::transport::pool) struct PoolInner {
     /// [`DIAL_FAILURE_COOLDOWN`] gate. An entry clears on a successful dial or
     /// a graceful `Left`; expired ones are pruned on the next `note`.
     pub(in crate::transport::pool) dial_failures: Mutex<Cooldown<EndpointId>>,
+    /// When a connection that replaced one with no allowed path had none either: the pair is relay
+    /// only for now, and a new dial for each send would buy nothing.
+    pub(in crate::transport::pool) vain_replacements: Mutex<Cooldown<EndpointId>>,
     /// The answer batches in flight: a peer cannot draw more of them than its share, however many
     /// Times the inline-dial path was entered. Counted on entry rather than at
     /// the dial itself, because the question a caller on the event loop needs
@@ -127,6 +147,12 @@ pub(in crate::transport::pool) struct PoolInner {
     #[cfg(test)]
     // the gate is shared by the dial and the test that holds it
     pub(in crate::transport::pool) dial_gate: std_Mutex<Option<Arc<Notify>>>,
+    /// Tests only: the connections that read as having no allowed path.
+    #[cfg(test)]
+    pub(in crate::transport::pool) lost: std_Mutex<LostPaths>,
+    /// Tests only: what the wall clock reads as jumped while a dial ran.
+    #[cfg(test)]
+    pub(in crate::transport::pool) clock_jump: std_Mutex<Duration>,
     /// Tests only: the dialer of this peer holds its outcome here, after its dial and its path
     /// wait and before it publishes, so a test can line up a second send with a dial in flight.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -201,6 +227,7 @@ impl UnicastPool {
                 probe_hold,
                 sweeping: AtomicBool::new(false),
                 dial_failures: Mutex::new(Cooldown::new(DIAL_FAILURE_COOLDOWN)),
+                vain_replacements: Mutex::new(Cooldown::new(DIAL_FAILURE_COOLDOWN)),
                 dial_attempts: AtomicU64::new(0),
                 #[cfg(test)]
                 waiting: AtomicU64::new(0),
@@ -214,6 +241,10 @@ impl UnicastPool {
                 pinned_idle: PINNED_IDLE,
                 #[cfg(test)]
                 dial_gate: std_Mutex::new(None),
+                #[cfg(test)]
+                lost: std_Mutex::default(),
+                #[cfg(test)]
+                clock_jump: std_Mutex::default(),
                 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                 outcome_hold: std_Mutex::new(None),
                 relay_transport,
@@ -382,6 +413,7 @@ impl UnicastPool {
                 probe_hold: PROBE_HOLD,
                 sweeping: AtomicBool::new(false),
                 dial_failures: Mutex::new(Cooldown::new(DIAL_FAILURE_COOLDOWN)),
+                vain_replacements: Mutex::new(Cooldown::new(DIAL_FAILURE_COOLDOWN)),
                 dial_attempts: AtomicU64::new(0),
                 #[cfg(test)]
                 waiting: AtomicU64::new(0),
@@ -395,6 +427,10 @@ impl UnicastPool {
                 pinned_idle: PINNED_IDLE,
                 #[cfg(test)]
                 dial_gate: std_Mutex::new(None),
+                #[cfg(test)]
+                lost: std_Mutex::default(),
+                #[cfg(test)]
+                clock_jump: std_Mutex::default(),
                 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                 outcome_hold: std_Mutex::new(None),
                 relay_transport: false,
@@ -415,6 +451,11 @@ impl UnicastPool {
         let Some(connection) = self.warm(eid).await else {
             return WarmSend::Cold;
         };
+        // A frame written with no path would only run out its deadline. The cold send replaces
+        // the connection.
+        if self.is_pathless(&connection) {
+            return WarmSend::Cold;
+        }
         if !payload_allowed_on(&connection, self.inner.relay_transport, &self.gate()) {
             return WarmSend::Refused;
         }
@@ -817,9 +858,20 @@ impl UnicastPool {
         if matches!(registration, Registration::Dialer(_)) {
             self.inner.dial_attempts.fetch_add(1, Ordering::Relaxed);
         }
+        let pooled_before = self.open_pooled(eid, Hold::Used).await;
         let connection = self
             .connection_through(registration, eid, Hold::Used)
             .await?;
+        // Only a connection that was pooled before this call is replaced: one that it dialed, or
+        // waited for, is new, and a second dial would read no better.
+        let reused =
+            pooled_before.is_some_and(|pooled| pooled.stable_id() == connection.stable_id());
+        let replaceable = reused && self.may_replace(eid).await;
+        // With no path at all there is nothing to wait for. Asked again after the grace, as after
+        // the wait below.
+        if replaceable && self.stays_pathless(&connection).await && self.may_replace(eid).await {
+            return self.replace(eid, &connection).await;
+        }
         // A connection this call just dialed is milliseconds old: its
         // non-relay path (the punch, or a WebRTC path opened right after
         // `AddConnection`) is still forming, and the synchronous check read
@@ -827,12 +879,114 @@ impl UnicastPool {
         // frame to every peer without a warm connection. Wait like the
         // accept side does, on a dial-sized budget. Each caller waits for itself: a
         // connection that a probe dialed has no path wait behind it.
-        if !self.inner.relay_transport
-            && !payload_path::wait_direct_in(&connection, PATH_SELECT_TIMEOUT, &self.gate()).await
-        {
-            bail!("{RELAY_REFUSED}");
+        if self.allows_payload(&connection).await {
+            return Ok(connection);
         }
-        Ok(connection)
+        // Asked again after the wait: another send may have replaced it in vain meanwhile.
+        if replaceable && self.may_replace(eid).await {
+            return self.replace(eid, &connection).await;
+        }
+        bail!("{RELAY_REFUSED}");
+    }
+
+    /// Whether a pooled connection of `eid` may be given up for a new dial. Not while the peer is
+    /// pinned, whose route only the loop holds. Not while it is on the dial-failure cooldown,
+    /// since the dial would be refused and the connection lost for nothing. Not soon after a
+    /// replacement that was relay only too.
+    async fn may_replace(&self, eid: EndpointId) -> bool {
+        let mut table = self.inner.admission.get().into_iter();
+        if table.any(|table| table.is_pinned(eid)) {
+            return false;
+        }
+        let now = Instant::now();
+        if self.inner.dial_failures.lock().await.on_cooldown(&eid, now) {
+            return false;
+        }
+        !self
+            .inner
+            .vain_replacements
+            .lock()
+            .await
+            .on_cooldown(&eid, now)
+    }
+
+    /// A new connection to `eid` in the place of `stale`, on which no payload may be written. A
+    /// path that idled out is not opened again on its connection, so the connection stays refused
+    /// for as long as it lives. The close ends the sends that are in flight on it as a lost
+    /// connection does, and they send again.
+    async fn replace(&self, eid: EndpointId, stale: &Connection) -> Result<Connection> {
+        tracing::debug!(target: LOG_TARGET, %eid, "no allowed path on the pooled connection; redialing");
+        self.evict_if_same(eid, stale).await;
+        stale.close(IDLE.into(), b"no allowed path");
+        let Some(registration) = self.redial_registration(eid) else {
+            bail!("{PINNED_REDIAL}");
+        };
+        let connection = self
+            .connection_through(registration, eid, Hold::Used)
+            .await?;
+        if self.allows_payload(&connection).await {
+            self.inner.vain_replacements.lock().await.forget(&eid);
+            return Ok(connection);
+        }
+        self.inner
+            .vain_replacements
+            .lock()
+            .await
+            .note(eid, Instant::now());
+        bail!("{RELAY_REFUSED}");
+    }
+
+    /// [`Self::is_pathless`], and still so after [`NO_PATH_GRACE`]: between 2 path events the list
+    /// can read empty for a moment.
+    async fn stays_pathless(&self, connection: &Connection) -> bool {
+        if !self.is_pathless(connection) {
+            return false;
+        }
+        time::sleep(NO_PATH_GRACE).await;
+        self.is_pathless(connection)
+    }
+
+    /// Whether `connection` has no path left at all. A new connection always has 1: iroh records it
+    /// before it hands the connection out.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "the test switch is in the pool")
+    )]
+    fn is_pathless(&self, connection: &Connection) -> bool {
+        #[cfg(test)]
+        if self.inner.lost.lock().is_ok_and(|mut lost| {
+            match lost.pathless.get_mut(&connection.stable_id()) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
+        }) {
+            return true;
+        }
+        connection.paths().is_empty()
+    }
+
+    /// Whether a payload may be written on `connection`, after a wait for an allowed path.
+    async fn allows_payload(&self, connection: &Connection) -> bool {
+        #[cfg(test)]
+        if self.reads_as_refused(connection) {
+            let wait = self.inner.lost.lock().map(|lost| lost.wait);
+            time::sleep(wait.unwrap_or_default()).await;
+            return false;
+        }
+        self.inner.relay_transport
+            || payload_path::wait_direct_in(connection, PATH_SELECT_TIMEOUT, &self.gate()).await
+    }
+
+    #[cfg(test)]
+    fn reads_as_refused(&self, connection: &Connection) -> bool {
+        self.inner.lost.lock().is_ok_and(|lost| {
+            let id = connection.stable_id();
+            let pathless = lost.pathless.get(&id).is_some_and(|left| *left > 0);
+            lost.every || pathless || lost.refused.contains(&id)
+        })
     }
 
     /// The pooled connection to `eid` for a caller that reads it with `hold`, through its place in
@@ -1148,6 +1302,7 @@ impl UnicastPool {
         if let Ok(mut made) = self.inner.dials_made.lock() {
             *made.entry(eid).or_insert(0) += 1;
         }
+        let started = SystemTime::now();
         match dial(&endpoint, address).await {
             Ok(connection) => {
                 self.inner.dial_failures.lock().await.forget(&eid);
@@ -1172,11 +1327,25 @@ impl UnicastPool {
             }
             Err(error) => {
                 self.release_plan(eid);
-                self.inner
-                    .dial_failures
-                    .lock()
-                    .await
-                    .note(eid, Instant::now());
+                let took = SystemTime::now()
+                    .duration_since(started)
+                    .unwrap_or_default();
+                #[cfg(test)]
+                let took = took
+                    + self
+                        .inner
+                        .clock_jump
+                        .lock()
+                        .map(|jump| *jump)
+                        .unwrap_or_default();
+                // A dial that stood still in a freeze says nothing of the peer.
+                if took <= DIAL_TIMEOUT.saturating_mul(2) {
+                    self.inner
+                        .dial_failures
+                        .lock()
+                        .await
+                        .note(eid, Instant::now());
+                }
                 Err(error)
             }
         }
@@ -1279,6 +1448,7 @@ impl UnicastPool {
             pooled.connection.close(0u32.into(), b"peer left");
         }
         self.inner.dial_failures.lock().await.forget(&eid);
+        self.inner.vain_replacements.lock().await.forget(&eid);
         self.inner.routes.lock().remove(&eid);
         self.release_plan(eid);
         // A rejoin may come back at another address; its `PeerInfo` notes it.

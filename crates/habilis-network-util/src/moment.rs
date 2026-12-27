@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-#[cfg(feature = "async-io")]
+#[cfg(all(feature = "async-io", not(target_arch = "wasm32")))]
 use tokio::time::Instant as RuntimeInstant;
 
 /// A point of time on some clock. The engine runs on `Instant`, and a proof runs on a count of seconds, because
@@ -37,7 +37,7 @@ impl Moment for web_time::Instant {
 }
 
 /// The clock of the runtime, which is the clock of `n0_future::time` on a host.
-#[cfg(feature = "async-io")]
+#[cfg(all(feature = "async-io", not(target_arch = "wasm32")))]
 impl Moment for RuntimeInstant {
     fn since(self, earlier: Self) -> Duration {
         self.saturating_duration_since(earlier)

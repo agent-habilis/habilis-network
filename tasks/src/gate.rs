@@ -246,6 +246,11 @@ pub(crate) const STEPS: &[Step] = &[
         args: &[],
     },
     Step {
+        kind: Kind::WasmClippy,
+        scope: Scope::Crate("habilis-network-browser-tokio"),
+        args: &[],
+    },
+    Step {
         kind: Kind::Test,
         scope: Scope::Workspace,
         args: &[],

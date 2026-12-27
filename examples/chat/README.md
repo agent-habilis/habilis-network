@@ -30,6 +30,9 @@ cargo build --release -p habilis-network-ffi                # once
 cd examples/chat/bun-ffi && bun run start --topic room --nick bun
 ```
 
+The C ABI has no event channel, so the Bun half never emits `join_stalled`,
+the report of why a joiner has no link yet. The Rust half prints it.
+
 Open the printed URL with `?topic=room&nick=browser` and chat. Type to
 broadcast; `/msg <nick> <text>` sends a direct message (`relay-only` peers
 refuse it by design — payload never rides the relay unless the mesh says

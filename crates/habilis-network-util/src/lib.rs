@@ -18,7 +18,7 @@ pub mod cooldown;
 pub mod folder_walk;
 pub mod jitter;
 pub mod js_number;
-#[cfg(feature = "async-io")]
+#[cfg(all(feature = "async-io", not(target_arch = "wasm32")))]
 pub mod line_read;
 pub mod log_config;
 pub mod moment;

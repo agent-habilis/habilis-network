@@ -1,0 +1,20 @@
+[package]
+name = "habilis-network-browser-tokio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors = ["Caio Gondim <me@caiogondim.com>"]
+description = "The part of Tokio that works in a browser, under which name the crates of habilis-network see Tokio on wasm32"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "habilis_network_browser_tokio"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { workspace = true, features = ["sync", "macros"] }

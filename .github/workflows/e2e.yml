@@ -53,3 +53,35 @@ jobs:
 
       - name: Stream suite
         run: cargo task e2e --suite stream --only cft
+
+  # The engine in a tab against a native peer over a local relay: broadcasts,
+  # directed messages and state, both ways. A wasm32 check cannot see a call
+  # that panics in a browser; a cell fails when its page panicked. `--quick` is
+  # the four cells that cover every mechanism once. `nightly.yml` runs all of
+  # them. A browser that does not start fails its cell, so this cannot pass
+  # without Chrome.
+  mesh:
+    name: e2e (mesh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      # The CLI's version is read out of Cargo.lock, as in the stream job.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
+          echo "wasm-bindgen resolved to $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - uses: oven-sh/setup-bun@v2
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Mesh suite (quick)
+        run: cargo task e2e --suite mesh --quick --only cft
