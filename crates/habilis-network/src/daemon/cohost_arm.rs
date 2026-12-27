@@ -8,7 +8,7 @@
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{DirectState, HolderNews, RendezvousFlag};
+use crate::daemon::state::{DirectState, HealAnchor, HolderNews, RendezvousFlag};
 use tokio::sync::oneshot;
 
 use std::mem;
@@ -271,8 +271,11 @@ async fn maybe_cohost_inner(
     }
     if arm.may_host(state) {
         // A member that keeps finding the rival probes less often; the reclaim window is not held back.
+        // A probe in the window of a wake can read a network that is not back yet.
         let would_probe = arm.params.bind_ports.is_empty() && probes_before_claim(arm.policy);
-        if would_probe && probe.is_none() && !state.probe_backoff.due(Instant::now()) {
+        let now = Instant::now();
+        let waits = !state.probe_backoff.due(now) || state.just_woke(now);
+        if would_probe && probe.is_none() && waits {
             return;
         }
         let held = if may_probe_to_claim(state, Instant::now()) {
@@ -494,7 +497,7 @@ pub(super) async fn maybe_reclaim(
             beacon::Held::Idle => {}
         }
     }
-    if (claims || state.wake_until.is_some_and(|deadline| now < deadline))
+    if (claims || state.just_woke(now))
         && regrafts_rendezvous(
             state.rendezvous_flags.contains(&RendezvousFlag::Linked),
             state.rendezvous_wanted(),
@@ -748,8 +751,9 @@ fn is_awaited(
     of_now == Some(ask)
 }
 
-/// The answer of an ask that ended, if it [`is_awaited`]. The endpoint that the probe of the holder
-/// keeps between its asks goes with an answer that is dropped, as with each one that is not `Ours`.
+/// The answer of an ask that ended, if it [`is_awaited`]. The heal tick of a wake ends the state that the asks of the
+/// rendezvous started for, so between a sleep and that tick nothing awaits their answers either. The endpoint that the
+/// probe of the holder keeps between its asks goes with an answer that is dropped, as with each one that is not `Ours`.
 pub(super) fn awaited_answer(
     outcome: beacon::AskOutcome,
     state: &EventLoopState,
@@ -757,7 +761,11 @@ pub(super) fn awaited_answer(
     holder_prober: &mut beacon::HolderProber,
     prober_closes: &mut Vec<oneshot::Receiver<()>>,
 ) -> Option<(beacon::ProbePurpose, beacon::WhoAnswer)> {
-    let read = outcome.read(|ask| is_awaited(ask, state, rendezvous));
+    let slept = state.heal_anchor.slept_before(&HealAnchor::now());
+    let read = outcome.read(|ask| {
+        let of_the_wake = slept && ask.purpose != beacon::ProbePurpose::OfLaterRung;
+        !of_the_wake && is_awaited(ask, state, rendezvous)
+    });
     if read.is_none() {
         holder_prober.retire(prober_closes);
     }
@@ -1149,13 +1157,13 @@ mod tests {
     use crate::beacon::claim;
     use crate::daemon::cohost_arm::{LadderFacts, StartupWait};
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::DirectState;
+    use crate::daemon::state::{DirectState, HealAnchor};
     use crate::daemon::{cohost_arm, config, state};
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::Authored;
-    use crate::protocol::{MeshId, Nickname, meshes};
+    use crate::protocol::{MeshId, Nickname, UnixSecs, meshes};
     use crate::transport::probe::{GraftRequest, GraftTarget, graft_request};
     use crate::transport::{MeshSender, PayloadPath, probe};
     use crate::util::jitter::Spread;
@@ -1795,6 +1803,8 @@ mod tests {
         Rehome,
         /// The beacon moves to another rung in place, and serves on.
         Moved,
+        /// The process slept, and no heal tick has run since.
+        Sleep,
         /// The process was frozen.
         Freeze,
         /// The link to the rendezvous comes up.
@@ -1812,9 +1822,10 @@ mod tests {
     }
 
     impl Anew {
-        const EACH: [Self; 9] = [
+        const EACH: [Self; 10] = [
             Self::Rehome,
             Self::Moved,
+            Self::Sleep,
             Self::Freeze,
             Self::LinkUp,
             Self::LinkDown,
@@ -1832,7 +1843,7 @@ mod tests {
                 // A member that holds a beacon asks nothing before a claim, so the first ask of these 2
                 // cannot run. The holder that was found on a later relay is still there.
                 Self::Moved | Self::NextClaim => &[BeforeClaim, OfLaterRung],
-                Self::Freeze => &[OfLaterRung],
+                Self::Sleep | Self::Freeze => &[OfLaterRung],
                 // A holder links to its own rendezvous too, so the link says nothing about its beacon.
                 Self::LinkUp | Self::LinkDown | Self::LastWord => &[OfHolder, OfLaterRung],
             }
@@ -1894,6 +1905,9 @@ mod tests {
                 Anew::Moved => {
                     let decision = rung(lookup::RungChange::Moved);
                     heal::apply_rung_change(state, params, held, decision);
+                }
+                Anew::Sleep => {
+                    state.heal_anchor.wall = state.heal_anchor.wall - Duration::from_hours(1);
                 }
                 Anew::Freeze => {
                     let gap = TickGap {
@@ -2527,6 +2541,9 @@ mod tests {
         /// How long the close of the endpoint of an ask takes.
         close: Duration,
         asks: u32,
+        /// How long the process slept. Only the wall clock moved.
+        slept: Duration,
+        wall_at_start: UnixSecs,
     }
 
     /// The key that signs for the holder of [`FreeAsker`].
@@ -2551,7 +2568,7 @@ mod tests {
         }
 
         fn with_state(state: state::EventLoopState, grace: Duration, to_heal: Duration) -> Self {
-            let now = clock::Instant::now();
+            let HealAnchor { mono: now, wall } = state.heal_anchor;
             Self {
                 state,
                 grace,
@@ -2561,6 +2578,8 @@ mod tests {
                 asking: None,
                 close: Duration::from_secs(1),
                 asks: 0,
+                slept: Duration::ZERO,
+                wall_at_start: wall,
             }
         }
 
@@ -2601,12 +2620,14 @@ mod tests {
                     super::gate_of_verdict(&mut self.state, nobody, self.now, spread, may_host);
                 return Some(gate);
             }
+            let heals = self.heals();
             self.state.note_known_holder(self.now);
             let window = self.state.reclaim_until;
             let mut asks = window.is_some_and(|deadline| self.now < deadline);
-            if self.now >= self.next_heal {
-                self.next_heal += tuning::heal_interval();
-                asks |= may_host && self.state.probe_backoff.due(self.now);
+            if heals {
+                let waits =
+                    !self.state.probe_backoff.due(self.now) || self.state.just_woke(self.now);
+                asks |= may_host && !waits;
             }
             if asks && self.asking.is_none() && super::may_probe_to_claim(&self.state, self.now) {
                 self.asks += 1;
@@ -2614,6 +2635,35 @@ mod tests {
                 self.asking = Some((ask, self.now + tuning::HEAL_PROBE + self.close));
             }
             None
+        }
+
+        /// Whether the heal tick runs in this step: in its phase, and at once after a sleep.
+        fn heals(&mut self) -> bool {
+            let ran = self.now - self.started;
+            let clocks = HealAnchor {
+                mono: self.now,
+                wall: self.wall_at_start + ran + self.slept,
+            };
+            let slept = self.state.heal_anchor.slept_before(&clocks);
+            if slept {
+                self.state.arm_after_wake(self.now);
+            }
+            let due = self.now >= self.next_heal;
+            if due {
+                self.next_heal += tuning::heal_interval();
+            }
+            if slept || due {
+                self.state.heal_anchor = clocks;
+            }
+            slept || due
+        }
+
+        /// Runs the loop to its last tick in the window of a wake.
+        fn sits_out_the_wake(&mut self) {
+            let end = self.state.wake_until.expect("the window of a wake");
+            while self.now + tuning::RECLAIM_INTERVAL < end {
+                assert_eq!(self.step(), None, "an ask ends in the window of a wake");
+            }
         }
 
         /// Runs the loop until the member claims, for `bound` at most. Gives the asks that the claim took, and nothing
@@ -2809,15 +2859,7 @@ mod tests {
         member.next_heal = member.now + tuning::heal_interval();
         member.state.arm_after_wake(member.now);
 
-        // The tick at the end of the window is after it.
-        let in_the_window = tuning::RECLAIM_WINDOW
-            .checked_sub(tuning::RECLAIM_INTERVAL)
-            .expect("the window holds 1 tick or more");
-        assert_eq!(
-            member.asks_before_a_claim_within(in_the_window),
-            None,
-            "a claim in the window of a wake"
-        );
+        member.sits_out_the_wake();
         assert_eq!(member.asks, 0, "asks in the window of a wake");
         member.step();
         assert_eq!(member.asks, 1, "asks at the first tick after the window");
@@ -2826,6 +2868,34 @@ mod tests {
             Some(1),
             "the asks that the claim still takes"
         );
+    }
+
+    /// The process sleeps, and the word of the holder is old when it wakes. The monotonic clock stood still, so the heal
+    /// tick comes in its phase. The first tick of any kind opens the window of the wake, and nothing asks before its end.
+    #[test]
+    fn the_first_tick_after_a_wake_opens_the_window_of_the_wake() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for to_heal in heal_phases() {
+            let mut member = FreeAsker::new(to_heal);
+            member.hears_the_holder();
+            member.now += Duration::from_secs(44);
+            member.next_heal = member.now + to_heal;
+            member.slept = Duration::from_hours(1);
+            let woke = member.now;
+
+            member.step();
+            assert!(
+                member.state.just_woke(woke + tuning::heal_interval()),
+                "the first tick does not open the window, with a heal tick in {to_heal:?}"
+            );
+            member.sits_out_the_wake();
+            assert_eq!(member.asks, 0, "asks in the window of the wake");
+            assert_eq!(
+                member.asks_before_a_claim_within(CLAIM_BOUND + tuning::RECLAIM_INTERVAL),
+                Some(2),
+                "the asks from the end of the window to the claim, with a heal tick in {to_heal:?}"
+            );
+        }
     }
 
     /// The word of a holder counts from one of its frames to the next, and while we have a link to it.

@@ -7,10 +7,10 @@ use super::key_of_error::KeysNamed;
 use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
-    BeaconNote, ClaimReadings, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook,
-    HolderReading, IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets,
-    Overlay, PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry,
-    RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
+    BeaconNote, ClaimReadings, DirectCounts, DirectState, Exposure, FrameOverheads, HealAnchor,
+    HeardBook, HolderReading, IdleCounters, JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks,
+    MeshSecrets, Overlay, PingRound, ProbeId, QuietBook, Reach, RendezvousFlag, RivalFlag,
+    RosterEntry, RosterSnapshot, Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -68,7 +68,7 @@ use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 use crate::util::tuning::{
     HOLDER_END_WINDOW, HOLDER_WORD, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP,
     QUIET_CAP, REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN,
-    SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP, heal_interval,
 };
 
 use crate::gossip::lan;
@@ -938,6 +938,8 @@ pub struct EventLoopState {
     /// Until this instant the reclaim ticker re-grafts the rendezvous and walks no claim: the
     /// window of a wake, see [`Self::arm_after_wake`].
     pub(crate) wake_until: Option<Instant>,
+    /// When the heal tick last ran. An older one than the wake of the process says that the wake is not handled yet.
+    pub(crate) heal_anchor: HealAnchor,
     /// The tries of a member that never linked, see [`JoinRetry`].
     pub(crate) join_retry: JoinRetry,
     /// When the holder of the beacon next asks who serves the rendezvous on its own rung (`None`
@@ -1272,6 +1274,7 @@ impl EventLoopState {
             webrtc_ice: init.webrtc_ice,
             reclaim_until: None,
             wake_until: None,
+            heal_anchor: HealAnchor::now(),
             join_retry: JoinRetry::default(),
             next_holder_probe: None,
             claim_readings: ClaimReadings::default(),
@@ -2467,9 +2470,9 @@ impl EventLoopState {
     }
 
     /// Whether a reclaim tick asks with the starved `Join` of a node that lost every link: the
-    /// fallback is ready (see [`Self::starved_join_ready`]). The fast reclaim window of
-    /// [`Self::isolated_refill_due`] is 6 s long, and the fallback comes 20 s after the first ask,
-    /// so the window does not hold it.
+    /// fallback is ready (see [`Self::starved_join_ready`]). The fast window of
+    /// [`Self::isolated_refill_due`] is 1 heal period long at most, and the fallback comes 20 s after the
+    /// first ask, so the window does not hold it.
     pub(crate) fn isolated_join_due(&self, now: Instant) -> bool {
         self.linked_endpoints.is_empty()
             && self.zero_links_since.is_some()
@@ -2545,7 +2548,7 @@ impl EventLoopState {
         if due <= now
             || self
                 .ask_hurried_at
-                .is_some_and(|at| now.saturating_duration_since(at) < tuning::heal_interval())
+                .is_some_and(|at| now.saturating_duration_since(at) < heal_interval())
         {
             return;
         }
@@ -2574,8 +2577,7 @@ impl EventLoopState {
     pub(crate) fn note_known_holder(&mut self, now: Instant) {
         if self.rival_holder_known(now) {
             self.rendezvous_flags.insert(RendezvousFlag::HolderKnown);
-        } else if self.wake_until.is_none_or(|until| now >= until)
-            && self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown)
+        } else if !self.just_woke(now) && self.rendezvous_flags.remove(&RendezvousFlag::HolderKnown)
         {
             self.claim_readings = ClaimReadings::default();
             self.open_reclaim_until(now + HOLDER_END_WINDOW);
@@ -2613,19 +2615,22 @@ impl EventLoopState {
     /// The process woke: the same, with a window that walks no claim. The network may still be
     /// down, and a probe then reads the rendezvous as free: at the pace of the fast window, a
     /// second reading would claim it in seconds. A claim window that is open, or that a lost link
-    /// opens later, claims as ever.
+    /// opens later, claims as ever. The window lasts for a heal period, because a network can take
+    /// longer than [`RECLAIM_WINDOW`] to come back.
     pub(crate) fn arm_after_wake(&mut self, now: Instant) {
-        self.wake_until = Some(now + RECLAIM_WINDOW);
+        self.wake_until = Some(now + heal_interval());
         self.join_retry.start(now, join_retry_spread());
+    }
+
+    /// Whether `now` is in the window of a wake ([`Self::arm_after_wake`]).
+    pub(crate) fn just_woke(&self, now: Instant) -> bool {
+        self.wake_until.is_some_and(|until| now < until)
     }
 
     /// Whether the reclaim ticker works fast at `now`: in a claim window or in the window of a
     /// wake.
     pub(crate) fn fast_window_open(&self, now: Instant) -> bool {
-        [self.reclaim_until, self.wake_until]
-            .into_iter()
-            .flatten()
-            .any(|until| now < until)
+        self.just_woke(now) || self.reclaim_until.is_some_and(|until| now < until)
     }
 
     /// Whether a member that never linked has a try due at `now`.

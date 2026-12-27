@@ -97,7 +97,7 @@ use super::shutdown;
 use super::shutdown::{
     OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit, say_goodbye,
 };
-use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
+use super::state::{EventLoopState, FrameOverheads, HealAnchor, MeshChunks, MeshSecrets};
 use super::timers;
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
@@ -1348,6 +1348,7 @@ struct Loop<'node, Driver: NodeDriver> {
 impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The app's startup hook, and the first offer of the rendezvous.
     async fn start(&mut self) {
+        self.state.heal_anchor = HealAnchor::now();
         let context = self.parts.handler_ctx(&self.sender);
         self.app.on_startup(&mut self.state, &context).await;
         webrtc::rendezvous::offer_rendezvous_off_tick(&mut self.state, &context);
@@ -1815,8 +1816,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         self.state.idle.heal += 1;
         let (mono_gap, wall_gap) = timers::note_tick_gap(
             "heal",
-            &mut self.anchors.heal,
-            &mut self.anchors.heal_wall,
+            &mut self.state.heal_anchor.mono,
+            &mut self.state.heal_anchor.wall,
             heal_interval(),
         );
         if self.state.standing.contains(&Standing::GossipOpen) {
@@ -2096,8 +2097,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         .await;
     }
 
-    async fn reclaim(&mut self) {
+    async fn reclaim(&mut self) -> Result<()> {
         self.state.idle.reclaim += 1;
+        // Only the heal tick handles a wake, and its ticker can be 15 s away. It comes before the asks of this tick,
+        // which can read a network that is not back yet.
+        if self.state.heal_anchor.slept_before(&HealAnchor::now()) {
+            self.heal().await?;
+        }
         let context = self.parts.handler_ctx(&self.sender);
         let arm = CohostArm {
             policy: self.cohost,
@@ -2148,6 +2154,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         probe::regraft_due(&mut self.state, &context).await;
         probe::refill_isolated(&mut self.state, &context).await;
         webrtc::session_policy::detach_sessions_under_udp(&mut self.state, &context);
+        Ok(())
     }
 
     async fn backfill(&mut self) {
@@ -2455,7 +2462,7 @@ async fn run_loop<Driver: NodeDriver>(
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },
-            _ = lp.intervals.reclaim.tick() => { lp.reclaim().await; },
+            _ = lp.intervals.reclaim.tick() => { lp.reclaim().await?; },
             _ = lp.intervals.backfill.tick() => { lp.backfill().await; },
             _ = lp.intervals.state_refresh.tick() => { lp.state_refresh().await; },
             _ = lp.intervals.linkstate.tick(), if multihop_on(&lp.state) => { lp.linkstate().await; },
@@ -2704,20 +2711,17 @@ fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
     sink.emit(NodeEvent::PingReport { peers, known });
 }
 
-/// Per-timer gap anchors; the heal gap also drives the resume-edge hard
-/// re-bootstrap. Each timer carries a monotonic anchor AND a wall-clock
+/// Per-timer gap anchors. Each timer carries a monotonic anchor AND a wall-clock
 /// anchor: on macOS the monotonic clock pauses in lockstep with a
 /// sleeping process, so only the wall gap reveals a suspend (see
-/// `note_tick_gap` / `run_heal`).
+/// `note_tick_gap`). The anchor of the heal tick is in the state ([`HealAnchor`]).
 #[derive(Clone, Copy)]
 struct TickAnchors {
     alive: Instant,
     sweep: Instant,
-    heal: Instant,
     backfill: Instant,
     alive_wall: UnixSecs,
     sweep_wall: UnixSecs,
-    heal_wall: UnixSecs,
     backfill_wall: UnixSecs,
 }
 
@@ -2728,11 +2732,9 @@ impl TickAnchors {
         Self {
             alive: mono,
             sweep: mono,
-            heal: mono,
             backfill: mono,
             alive_wall: wall,
             sweep_wall: wall,
-            heal_wall: wall,
             backfill_wall: wall,
         }
     }
@@ -4494,6 +4496,83 @@ mod alive_clock_tests {
             assert_eq!(
                 max_in_window, 2,
                 "test schedule must exercise the tight 2-fire bound: max={max_in_window} times={fire_times:?}"
+            );
+        });
+    }
+
+    /// The process sleeps for an hour before the first turn of a real loop, so only the wall clock moves. The next heal
+    /// tick is 15 s away. The reclaim ticker runs it at once, 1 time, and the window of the wake is open.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_loop_that_wakes_runs_its_heal_tick_at_once() {
+        use crate::daemon::app::NodeDriver;
+        use crate::daemon::node::Node;
+        use crate::daemon::setup;
+        use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+        use crate::membership;
+        use crate::protocol::messages::Authored;
+
+        /// It moves the wall clock at the start, and says at the end what the loop did.
+        struct Sleeper(Option<oneshot::Sender<(bool, u64)>>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for Sleeper {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::VALID
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NodeDriver for Sleeper {
+            type Session = ();
+            type Http = ();
+            type Ipc = ();
+
+            async fn on_startup(&mut self, state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
+                state.heal_anchor.wall = state.heal_anchor.wall - Duration::from_hours(1);
+            }
+
+            async fn on_shutdown(&mut self, state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
+                if let Some(seen) = self.0.take() {
+                    let open = state.just_woke(Instant::now());
+                    let _ = seen.send((open, state.idle.heal));
+                }
+            }
+        }
+
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", "maintenance timer stalled");
+        guard.expect_warn("habilis_network::gossip", "hard re-bootstrap edge");
+        ::habilis_network_test_tracing::run(guard, async {
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = setup::SetupParams::new(author, SilentSink).max_connections(8);
+            let config = setup::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let (seen_tx, seen) = oneshot::channel();
+            let node = Node::spawn(
+                config,
+                Sleeper(Some(seen_tx)),
+                None,
+                super::SignalHandling::Leave,
+            );
+            time::sleep(Duration::from_secs(3)).await;
+            node.leave().await.expect("the node leaves");
+
+            assert_eq!(
+                seen.await,
+                Ok((true, 1)),
+                "whether the window of the wake is open, and the heal ticks of the first 3 s"
             );
         });
     }

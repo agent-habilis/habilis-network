@@ -601,10 +601,11 @@ Gossip frames and unicast frames funnel into the same ingest path, so validation
 Each loop iteration ends with a drain of surfaced app events.
 **Repair between heal ticks.**
 The heal tick runs every 15 s.
-A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`).
+A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`), and of 1 heal period after a wake.
 The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
+A suspend stops the ticker of the heal tick too, so the reclaim ticker reads the wall clock against the last heal tick (`daemon/state/heal_anchor.rs`), and runs the heal tick at once after a suspend.
 The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
-Claims after a wake stay on the heal tick, and the verdict of a probe before a claim that was in flight through the freeze is not read.
+Claims after a wake stay on the heal tick, which walks none in the window either, and the verdict of a probe before a claim that was in flight through the freeze is not read.
 A link that is lost after the wake opens a claim window, as at any other time.
 The end of the word of a holder opens one too, but not before the window of the wake is over.
 A member that never linked has no link to lose, so after that first window of a start or a wake it tries the rendezvous again after about 1, 2, 4 and 8 s, each wait with a random spread of a fifth either way (`daemon/join_retry.rs`).

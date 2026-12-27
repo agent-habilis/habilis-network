@@ -413,7 +413,7 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::beacon;
     #[cfg(feature = "host")]
-    use crate::daemon::cohost_arm::{CohostArm, maybe_reclaim};
+    use crate::daemon::cohost_arm::{CohostArm, maybe_cohost_with_bind, maybe_reclaim};
     #[cfg(feature = "host")]
     use crate::daemon::config::CoHostPolicy;
     #[cfg(feature = "host")]
@@ -866,6 +866,50 @@ mod tests {
                     "a wake starts no probe before a claim"
                 );
                 assert!(walked_after_a_lost_link, "a lost link starts one");
+            }))
+            .await;
+        });
+    }
+
+    /// A probe at the heal tick of the wake would read that network too, so the claim walk of the heal tick waits for the
+    /// end of the window.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_heal_tick_in_the_wake_window_walks_no_claim() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            Box::pin(woken_member(async |state, context, params| {
+                let arm = CohostArm {
+                    policy: CoHostPolicy::Deferred,
+                    params,
+                    started: Instant::now()
+                        .checked_sub(Duration::from_hours(1))
+                        .expect("a clock"),
+                };
+                let (mut rendezvous, mut probe, mut pending_bind) = (None, None, None);
+                let woke = tick_after(Duration::from_hours(1));
+                run_heal(woke, state, context, params, None, &mut probe).await;
+                let mut walked = Vec::new();
+                for wake_until in [state.wake_until, None] {
+                    state.wake_until = wake_until;
+                    maybe_cohost_with_bind(
+                        state,
+                        context,
+                        &arm,
+                        &mut rendezvous,
+                        &mut probe,
+                        &mut pending_bind,
+                    )
+                    .await;
+                    walked.push(probe.is_some());
+                }
+                if let Some(probe) = probe.take() {
+                    probe.abort_and_close().await;
+                }
+                assert_eq!(
+                    walked,
+                    [false, true],
+                    "whether the heal tick asks in the window of the wake, and after it"
+                );
             }))
             .await;
         });
