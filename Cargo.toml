@@ -147,8 +147,8 @@ iroh-relay = { version = "=1.0.3", git = "https://github.com/agent-habilis/iroh"
 # of the lookups fork). The repoint has no upstream path — n0 will not point their
 # crates at ours — so delete the fork the moment the iroh pins become unnecessary
 # and the releases hold these changes.
-iroh-mdns-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "3c2619265f9025af0de866e7d7bbffa9fa33f82d" }
-iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "3c2619265f9025af0de866e7d7bbffa9fa33f82d" }
+iroh-mdns-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "ed585d1ada1f779870a7b59d95d737f0ea6caa07" }
+iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "ed585d1ada1f779870a7b59d95d737f0ea6caa07" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
@@ -174,7 +174,7 @@ iroh-mainline-address-lookup = { version = "=0.4.0", git = "https://github.com/a
 # default; the engine does not set it. PR #15 and #17 are repoints of iroh and iroh-base to the rev above.
 # Then PR #18 of agent-habilis/iroh-gossip, merged as one squash commit: the events that follow missed events bring a subscriber to
 # the current links.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "81063eab572d5834b8666df1a2afbc1cb109f2c6", default-features = false, features = ["net"] }
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "07e738b146ea1fa450784263be84354f05ce07e0", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
