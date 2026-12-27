@@ -153,9 +153,13 @@ impl Inner {
         }
     }
 
-    /// The rounds in flight that are not with `peer`: what an admission of `peer` finds taken.
-    pub(crate) fn rounds_with_others(&self, peer: EndpointId) -> usize {
-        self.rounds_in_flight() - usize::from(self.negotiating(peer))
+    /// The rounds in flight that take a place at the cap for themselves. A peer that holds a unit keeps that place
+    /// through its round.
+    pub(crate) fn places_of_rounds(&self) -> usize {
+        let rounds = self.slots.iter().filter(|(_, slot)| slot.state.is_held());
+        rounds
+            .filter(|(peer, _)| !self.ceiling.holds(**peer))
+            .count()
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {

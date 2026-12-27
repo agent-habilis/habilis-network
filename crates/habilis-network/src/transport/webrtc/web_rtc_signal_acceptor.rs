@@ -212,18 +212,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // a wasted negotiation.
         let remote = connection.remote_id();
 
-        // An offer from a peer we already hold a session with is itself the
-        // proof that *their* half is gone: a peer with a working session
-        // never re-offers (admission's `HaveSession` refuses its dialer).
-        // Without this, the recovery from a half-attached session cost the
-        // offerer two stale ticks plus our session's idle-out per round —
-        // observed as ~2 minutes of "InFlight"/refused re-offers to a
-        // browser-held rendezvous. The identity is TLS-proven, so only the
-        // peer itself can trigger the detach.
-        if self.handle.has_session(&remote) && self.handle.detach(&remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session on a fresh offer");
-        }
-
         // Admit *before* spawning, in the synchronous prefix of `accept`. Two
         // things fall out of that ordering:
         //
@@ -383,6 +371,18 @@ pub(crate) async fn answer_one(
         .await
         .context("send signal answer")?;
     send.finish().context("finish signal stream")?;
+    // A peer that runs a round has no session of its own (`Refusal::HaveSession`), so the one that this node still holds
+    // with it is half-dead, and it would keep the new one out. Only the acknowledgment of the answer says that the round
+    // still runs: the offer can be one that its sender gave up before the session came.
+    if handle.has_session(&remote) {
+        time::timeout(deadlines.exchange, send.stopped())
+            .await
+            .context("timed out waiting for the peer to take the answer")?
+            .context("the peer took no answer")?;
+        if handle.detach(&remote) {
+            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session for a new offer");
+        }
+    }
     tokio::select! {
         attached = answer.complete(remote, handle) => attached,
         () = round_connection::given_up(connection) => anyhow::bail!("the peer gave its offer up"),

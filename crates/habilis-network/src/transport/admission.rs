@@ -548,6 +548,31 @@ mod tests {
         );
     }
 
+    /// A peer that lost its half of a session offers again, and the answer replaces the session. The pair holds one place
+    /// all the time, not one for the session and one for the round.
+    #[test]
+    fn an_answer_beside_a_session_takes_no_second_place() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let hub = FakeHub::default();
+        for admission in [SignalAdmission::new_route_table(2), SignalAdmission::new(2)] {
+            hub.attach(peer(1));
+            admission.note_success(peer(1));
+            let answer = admission
+                .try_admit_answer(peer(1), &hub, peer(9))
+                .expect("a peer with a session that offers is answered");
+            assert_eq!(admission.room(), 1, "the pair holds one of the two places");
+            assert!(
+                admission.session_fits_without_eviction(peer(2)),
+                "the second place is free for a session"
+            );
+            let _other = admission
+                .try_admit(peer(2), &hub)
+                .expect("the second place is free for a round");
+            assert_eq!(admission.room(), 0, "each of the two pairs holds a place");
+            drop(answer);
+        }
+    }
+
     /// The table of the underlay is a route table: at its cap it refuses and evicts nobody.
     #[test]
     fn a_route_table_refuses_at_its_cap_and_evicts_nobody() {

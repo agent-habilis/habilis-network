@@ -60,8 +60,11 @@ impl AdmissionGuard {
     }
 
     /// This round failed for no reason that lasts (ICE, signaling, or timeout): the peer rests, see
-    /// [`SignalAdmission::is_resting`].
+    /// [`SignalAdmission::is_resting`]. A round that fails beside a session of the pair says nothing about the pair.
     pub(crate) fn note_failed(&self) {
+        if self.admission.has_session(&self.peer) {
+            return;
+        }
         let rest = self.while_held(|refused, now| refused.note_failed(self.peer, now));
         if let Some(rest) = rest.flatten() {
             self.admission.end_rest_later(self.peer, rest);

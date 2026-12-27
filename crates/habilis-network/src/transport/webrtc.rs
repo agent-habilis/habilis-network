@@ -96,7 +96,7 @@ mod tests {
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
-    use crate::transport::admission::SignalAdmission;
+    use crate::transport::admission::{Refusal, SignalAdmission};
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{
@@ -121,11 +121,11 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
-    use std::sync::{Mutex as std_Mutex, mpsc as std_mpsc};
+    use std::sync::{Arc, Mutex as std_Mutex, mpsc as std_mpsc};
     use std::time::Instant as std_Instant;
     use std::{future, thread};
-    use tokio::sync::{mpsc, oneshot};
-    use tokio::time;
+    use tokio::sync::{Notify, mpsc, oneshot, watch};
+    use tokio::{runtime, time};
     fn relay_addr() -> iroh::TransportAddr {
         iroh::TransportAddr::Relay("https://relay.example".parse().expect("a relay url"))
     }
@@ -445,7 +445,7 @@ mod tests {
     }
 
     /// [`serve`], and a protocol that only holds a connection. A test that dials over the session uses
-    /// that one: the signal acceptor reads a new connection as a new offer and ends the session.
+    /// that one: the signal acceptor takes a new connection for a new offer.
     fn serve_and_hold(
         endpoint: &Endpoint,
         handle: &WebRtcHandle,
@@ -5251,6 +5251,397 @@ mod tests {
                         .expect_err("the offer is cancelled")
                         .is_cancelled(),
                     "the higher id gave its offer up"
+                );
+
+                higher_router.shutdown().await.expect("shutdown");
+                lower_router.shutdown().await.expect("shutdown");
+                higher.close().await;
+                lower.close().await;
+            },
+        );
+    }
+
+    /// The signal acceptor behind a gate: a connection that comes before the gate opens waits there, as one that the
+    /// network delays.
+    #[derive(Debug, Clone)]
+    struct GatedAcceptor {
+        signal: WebRtcSignalAcceptor,
+        gate: watch::Receiver<bool>,
+        seen: mpsc::UnboundedSender<AtGate>,
+    }
+
+    /// What a connection did at the gate of a [`GatedAcceptor`].
+    #[derive(Debug, PartialEq, Eq)]
+    enum AtGate {
+        Waits,
+        Passed,
+    }
+
+    impl ProtocolHandler for GatedAcceptor {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let _ = self.seen.send(AtGate::Waits);
+            let mut gate = self.gate.clone();
+            let _ = gate.wait_for(|open| *open).await;
+            let accepted = self.signal.accept(connection).await;
+            let _ = self.seen.send(AtGate::Passed);
+            accepted
+        }
+    }
+
+    /// Gives `server_hub` a session with `peer` whose far half is in the hub of an earlier process of the peer. So nothing
+    /// tells the server that the peer has none. The far half lives as long as the hub that comes back.
+    async fn half_dead_session(
+        peer: EndpointId,
+        server: EndpointId,
+        server_hub: &WebRtcHandle,
+    ) -> WebRtcHandle {
+        let ice = IceProfile { host_only: true };
+        let earlier_hub = WebRtcHandle::new(WebRtcTransport::new(peer));
+        let offer = backend_native::build_offer(peer, &earlier_hub, ice)
+            .await
+            .expect("an offer");
+        let answer = backend_native::build_answer(server, offer.envelope(), ice)
+            .await
+            .expect("an answer");
+        let offer = offer.answer(answer.envelope().clone());
+        let (offered, answered) = tokio::join!(
+            offer.complete(server, &earlier_hub),
+            answer.complete(peer, server_hub),
+        );
+        offered.expect("the far half attaches");
+        answered.expect("the half of the server attaches");
+        earlier_hub
+    }
+
+    /// An offer whose peer goes silent once the server has it. The peer runs on a thread of its own, which stops before
+    /// the server answers. So the peer takes no answer in, and its connection does not close either.
+    struct SilentOffer {
+        /// The thread goes on when this drops.
+        stopped: std_mpsc::Sender<()>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    impl SilentOffer {
+        /// Gives the offer when each byte of it is at `server`, and the thread of the peer stops.
+        async fn new(key: SecretKey, server: EndpointAddr) -> Self {
+            let (stopped, goes_on): (std_mpsc::Sender<()>, _) = std_mpsc::channel();
+            let (tells, told) = oneshot::channel();
+            let thread = thread::spawn(move || {
+                let runtime = runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                runtime.block_on(async move {
+                    let (peer, hub) = endpoint_with(key).await;
+                    let connection = peer
+                        .connect(server, MESH_WEBRTC_SIGNAL_ALPN)
+                        .await
+                        .expect("the server accepts the connection");
+                    let (mut send, _recv) = connection.open_bi().await.expect("a stream");
+                    let ice = IceProfile { host_only: true };
+                    let offer = backend_native::build_offer(peer.id(), &hub, ice)
+                        .await
+                        .expect("an offer");
+                    let bytes =
+                        serde_json::to_vec(offer.envelope()).expect("the bytes of the offer");
+                    send.write_all(&bytes).await.expect("the offer is sent");
+                    send.finish().expect("the stream ends");
+                    send.stopped().await.expect("the server has the offer");
+                    tells.send(()).expect("the test waits for it");
+                    let _ = goes_on.recv();
+                    peer.close().await;
+                });
+            });
+            told.await.expect("the peer offers");
+            Self { stopped, thread }
+        }
+
+        fn goes_on(self) {
+            drop(self.stopped);
+            self.thread.join().expect("the peer ends");
+        }
+    }
+
+    /// A server behind a gate that holds a half-dead session with `peer`, and the silent offer of `peer` in front of it.
+    struct SilentPair {
+        server: Endpoint,
+        hub: WebRtcHandle,
+        admission: SignalAdmission,
+        router: Router,
+        earlier_hub: WebRtcHandle,
+        offer: SilentOffer,
+    }
+
+    /// The server took the connection of the silent offer in, and its answer waits for the peer.
+    async fn silent_pair(key: SecretKey, deadlines: SignalDeadlines) -> SilentPair {
+        let (server, hub) = endpoint().await;
+        let admission = SignalAdmission::new(8);
+        let (open, gate) = watch::channel(false);
+        let (seen, _at_gate) = mpsc::unbounded_channel();
+        let gated = GatedAcceptor {
+            signal: acceptor(&server, &hub, &admission, deadlines),
+            gate,
+            seen,
+        };
+        let router: Router = Router::builder(server.clone())
+            .accept(NUDGE_ALPN, NudgeAcceptor)
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
+            .spawn();
+        let earlier_hub = Box::pin(half_dead_session(key.public(), server.id(), &hub)).await;
+        let offer = SilentOffer::new(key, server.addr()).await;
+        open.send(true).expect("the acceptor waits at the gate");
+        assert!(
+            until(|| admission.in_flight() == 1).await,
+            "the server answers the silent offer"
+        );
+        SilentPair {
+            server,
+            hub,
+            admission,
+            router,
+            earlier_hub,
+            offer,
+        }
+    }
+
+    /// A peer that acknowledges no answer does not prove that it runs the round. The wait for it ends at the exchange
+    /// deadline, and the session stays.
+    #[test]
+    fn a_peer_that_acknowledges_no_answer_ends_no_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let key = SecretKey::generate();
+                let peer = key.public();
+                let deadlines = SignalDeadlines {
+                    exchange: Duration::from_millis(400),
+                    round: Duration::from_secs(60),
+                };
+                let pair = silent_pair(key, deadlines).await;
+
+                assert_eq!(
+                    pair.admission.try_admit_offer(peer, &pair.hub).err(),
+                    Some(Refusal::HaveSession),
+                    "our own offer needs no round while the pair has a session"
+                );
+                assert!(
+                    until(|| pair.admission.in_flight() == 0).await,
+                    "the wait for the peer ends at the exchange deadline"
+                );
+                assert!(
+                    pair.hub.has_session(&peer) && pair.earlier_hub.has_session(&pair.server.id()),
+                    "both halves of the session stay"
+                );
+
+                pair.offer.goes_on();
+                pair.router.shutdown().await.expect("shutdown");
+                pair.server.close().await;
+            },
+        );
+    }
+
+    /// The peer comes back with a new offer while the answer to its last one still waits. The new round takes the place of
+    /// that answer and of the session, and the end of the last offer changes nothing.
+    #[test]
+    fn a_new_offer_takes_the_place_of_an_answer_that_waits() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let key = SecretKey::generate();
+                let long = SignalDeadlines {
+                    exchange: Duration::from_secs(20),
+                    round: Duration::from_secs(40),
+                };
+                let pair = silent_pair(key.clone(), long).await;
+                time::sleep(Duration::from_millis(300)).await;
+                let (peer, peer_hub) = endpoint_with(key).await;
+                assert!(
+                    pair.admission.in_flight() == 1 && pair.hub.has_session(&peer.id()),
+                    "the first answer still waits beside the session"
+                );
+
+                let ice = IceProfile { host_only: true };
+                let book = lookup::address_book(&peer);
+                dial_signal::dial_signal_with(
+                    &peer,
+                    &book,
+                    pair.server.addr(),
+                    &peer_hub,
+                    long,
+                    ice,
+                )
+                .await
+                .expect("the new offer is answered");
+                assert!(
+                    until(|| pair.admission.in_flight() == 0).await,
+                    "no round of the pair is left"
+                );
+                assert!(
+                    until(|| !pair.earlier_hub.has_session(&pair.server.id())).await,
+                    "the new round ended the old session"
+                );
+                pair.offer.goes_on();
+                time::sleep(Duration::from_millis(300)).await;
+                assert!(
+                    pair.hub.has_session(&peer.id()) && peer_hub.has_session(&pair.server.id()),
+                    "both halves of the new session stay"
+                );
+
+                pair.router.shutdown().await.expect("shutdown");
+                pair.server.close().await;
+                peer.close().await;
+            },
+        );
+    }
+
+    /// A peer that offers again has no session of its own any more, so its new round takes the place of the session that
+    /// this node still holds.
+    #[test]
+    fn a_new_offer_takes_the_place_of_a_session_that_the_peer_lost() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (offerer, offerer_hub) = endpoint().await;
+                let (server, server_hub) = endpoint().await;
+                let server_router = serve(&server, &server_hub, &SignalAdmission::new(8));
+                let earlier_hub =
+                    Box::pin(half_dead_session(offerer.id(), server.id(), &server_hub)).await;
+
+                let ice = IceProfile { host_only: true };
+                let book = lookup::address_book(&offerer);
+                dial_signal::dial_signal_with(
+                    &offerer,
+                    &book,
+                    server.addr(),
+                    &offerer_hub,
+                    quick(),
+                    ice,
+                )
+                .await
+                .expect("the new offer is answered");
+
+                assert!(
+                    until(|| !earlier_hub.has_session(&server.id())).await,
+                    "the server ended the session that the offerer lost"
+                );
+                assert!(
+                    offerer_hub.has_session(&server.id()),
+                    "the offerer holds the new session"
+                );
+                assert!(
+                    until(|| server_hub.has_session(&offerer.id())).await,
+                    "the server holds the new session"
+                );
+
+                server_router.shutdown().await.expect("shutdown");
+                server.close().await;
+                offerer.close().await;
+            },
+        );
+    }
+
+    /// An offer that its sender gave up says nothing about the session that the pair has by then, so the session stays
+    /// when the connection of that offer comes late.
+    #[test]
+    fn an_offer_that_was_given_up_ends_no_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (first, first_hub) = endpoint().await;
+                let (second, second_hub) = endpoint().await;
+                let ((lower, lower_hub), (higher, higher_hub)) = if first.id() < second.id() {
+                    ((first, first_hub), (second, second_hub))
+                } else {
+                    ((second, second_hub), (first, first_hub))
+                };
+                let ice = IceProfile { host_only: true };
+                let long = SignalDeadlines {
+                    exchange: Duration::from_secs(10),
+                    round: Duration::from_secs(20),
+                };
+                let higher_admission = SignalAdmission::new(8);
+                let higher_router = serve_within(&higher, &higher_hub, &higher_admission, long);
+                let (open, gate) = watch::channel(false);
+                let (seen, mut at_gate) = mpsc::unbounded_channel();
+                let lower_admission = SignalAdmission::new(8);
+                let gated = GatedAcceptor {
+                    signal: acceptor(&lower, &lower_hub, &lower_admission, long),
+                    gate,
+                    seen,
+                };
+                let lower_router: Router = Router::builder(lower.clone())
+                    .accept(NUDGE_ALPN, NudgeAcceptor)
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
+                    .spawn();
+
+                let offer = higher_admission
+                    .try_admit_offer(lower.id(), &higher_hub)
+                    .expect("the higher id offers");
+                let offering = {
+                    let (higher, hub, peer) = (higher.clone(), higher_hub.clone(), lower.addr());
+                    tokio::spawn(async move {
+                        let book = lookup::address_book(&higher);
+                        dial_signal::dial_signal(&higher, &book, peer, &hub, long, ice, &offer)
+                            .await
+                    })
+                };
+                assert_eq!(
+                    at_gate.recv().await,
+                    Some(AtGate::Waits),
+                    "the connection of the higher id reached the lower id"
+                );
+                dial_signal::dial_signal_with(
+                    &lower,
+                    &lookup::address_book(&lower),
+                    higher.addr(),
+                    &lower_hub,
+                    long,
+                    ice,
+                )
+                .await
+                .expect("the offer of the lower id is answered");
+                let given_up = offering.await.expect("the task of the offer ends");
+                assert!(
+                    given_up.is_err_and(|error| format!("{error:#}").contains("given up")),
+                    "the higher id gave its offer up"
+                );
+                assert!(
+                    until(|| higher_hub.has_session(&lower.id())).await,
+                    "the higher id holds the session"
+                );
+                // the wait below owns its share of the wake
+                let wake: Arc<Notify> = lower_hub.session_ended();
+                let mut ended = Box::pin(wake.notified_owned());
+                assert!(
+                    !ended.as_mut().enable(),
+                    "no session ended before the late connection"
+                );
+
+                open.send(true).expect("the acceptor waits at the gate");
+                assert_eq!(
+                    at_gate.recv().await,
+                    Some(AtGate::Passed),
+                    "the late connection passes the gate"
+                );
+                assert!(
+                    time::timeout(Duration::from_secs(1), ended).await.is_err(),
+                    "the session of the lower id does not end"
+                );
+                assert!(
+                    lower_hub.has_session(&higher.id()),
+                    "the lower id keeps the healthy session"
+                );
+                assert!(
+                    until(|| lower_admission.in_flight() == 0).await,
+                    "the round of the late connection ends"
+                );
+                assert!(
+                    !lower_admission.has_failed_round(&higher.id()),
+                    "the offer that was given up is no failed round of the pair"
                 );
 
                 higher_router.shutdown().await.expect("shutdown");

@@ -90,8 +90,11 @@ impl SignalAdmission {
     /// Whether a table that refuses at its ceiling refuses `peer` now: it holds no unit, and the units
     /// and the rounds in flight fill the cap.
     fn refuses_at_cap(&self, inner: &Inner, peer: EndpointId) -> bool {
-        let taken = inner.ceiling.units() + inner.rounds_with_others(peer);
-        inner.ceiling.refuses() && !inner.ceiling.holds(peer) && taken >= self.cap
+        if !inner.ceiling.refuses() || inner.ceiling.holds(peer) {
+            return false;
+        }
+        let own_round = usize::from(inner.negotiating(peer));
+        inner.ceiling.units() + inner.places_of_rounds() - own_round >= self.cap
     }
 
     /// How many new rounds the table admits now: the cap less the units and the rounds in flight.
@@ -103,7 +106,7 @@ impl SignalAdmission {
         // right after a session ends, and must see the unit free.
         inner.sample();
         self.cap
-            .saturating_sub(inner.ceiling.units() + inner.rounds_in_flight())
+            .saturating_sub(inner.ceiling.units() + inner.places_of_rounds())
     }
 
     /// An admission table with a ceiling of `cap` direct connections and none in use.
@@ -293,6 +296,13 @@ impl SignalAdmission {
         if inner.closed {
             return Err(Refusal::ShuttingDown);
         }
+        // Our own offer needs no round while the pair has a session. A peer that offers can have lost its half: the answer
+        // finds out, and replaces the session.
+        // Nesting the transport's own lock is safe: it is a leaf, with no path
+        // back into us.
+        if side == Side::Offering && handle.has_session(&peer) {
+            return Err(Refusal::HaveSession);
+        }
         let yields = inner
             .slots
             .get(&peer)
@@ -301,11 +311,6 @@ impl SignalAdmission {
             Some(Refusal::InFlight) if yields => {}
             Some(refusal) => return Err(refusal),
             None => {}
-        }
-        // Nesting the transport's own lock is safe: it is a leaf, with no path
-        // back into us.
-        if handle.has_session(&peer) {
-            return Err(Refusal::HaveSession);
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
         let evicted_lately = inner
@@ -569,6 +574,12 @@ impl SignalAdmission {
             admission.lock().wake_is_out = false;
             admission.freed.notify_one();
         });
+    }
+
+    /// Whether the transport holds a session with `peer`.
+    pub(crate) fn has_session(&self, peer: &EndpointId) -> bool {
+        let inner = self.lock();
+        inner.hub.as_ref().is_some_and(|hub| hub.has_session(peer))
     }
 
     /// Whether `peer` rests after a round that failed: the pass at the end of a round leaves it out, until
@@ -844,7 +855,7 @@ impl SignalAdmission {
     /// units.
     pub(crate) fn session_fits_without_eviction(&self, peer: EndpointId) -> bool {
         let inner = self.lock();
-        inner.ceiling.has_room_for(peer, inner.rounds_in_flight())
+        inner.ceiling.has_room_for(peer, inner.places_of_rounds())
     }
 
     /// Reserve a unit for a dial that no send asked for, or refuse it when the ceiling is full (see
