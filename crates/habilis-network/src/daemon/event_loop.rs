@@ -1593,6 +1593,24 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         }
     }
 
+    async fn wake(&mut self, wake: Wake) {
+        match wake {
+            Wake::Offers => self.top_up_lanes().await,
+            Wake::Underlay => {
+                self.state.idle.ext.other += 1;
+                #[cfg(feature = "multihop")]
+                self.underlay_round_ended().await;
+            }
+            Wake::Route => {
+                // The vector first: a hop that was admitted again is back in our own table, so the
+                // pass over the pairs reads the table as it stands.
+                #[cfg(feature = "multihop")]
+                self.gate_changed_links().await;
+                self.route_wake();
+            }
+        }
+    }
+
     /// A lane slot freed: the offers that waited for it are made now.
     async fn top_up_lanes(&mut self) {
         self.state.idle.ext.other += 1;
@@ -2258,10 +2276,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     log_daemon_start(&author);
     // The rendezvous takes no unit of the ceiling: a member at its ceiling may still return to it.
     state.webrtc_admission.set_rendezvous(rendezvous_params.id);
-    let slot_freed = state.webrtc_admission.slot_freed();
-    let underlay_slot_freed = underlay_slot_freed_of(&state);
-    let underlay_session_ended = underlay_session_ended_of(&state);
-    let route_wake = route_wake_of(&state);
+    let wakes = Wakes::of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
     // the tap the caller attached to `output` before handing it in (both this
@@ -2346,17 +2361,52 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     };
     lp.start().await;
     let mut underlay_changes = underlay_relay_changes(&lp.state);
-    let outcome = run_loop(
-        &mut lp,
-        &mut address_changes,
-        &mut underlay_changes,
-        &slot_freed,
-        &underlay_slot_freed,
-        &underlay_session_ended,
-        &route_wake,
-    )
-    .await;
+    let outcome = run_loop(&mut lp, &mut address_changes, &mut underlay_changes, &wakes).await;
     lp.finish(outcome).await
+}
+
+/// The wakes of the loop that carry no value: the holder of each one rings it.
+pub(crate) struct Wakes {
+    /// See [`SignalAdmission::slot_freed`](transport::SignalAdmission::slot_freed).
+    slot_freed: Arc<Notify>,
+    /// See [`underlay_slot_freed_of`].
+    underlay_slot_freed: Arc<Notify>,
+    /// See [`underlay_session_ended_of`].
+    underlay_session_ended: Arc<Notify>,
+    /// See [`route_wake_of`].
+    route: Arc<Notify>,
+}
+
+/// What a wake of [`Wakes`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// An offer of a session that waited can start now.
+    Offers,
+    /// A round or a session of the multihop underlay ended.
+    Underlay,
+    /// The best first hop to a pair can be another now.
+    Route,
+}
+
+impl Wakes {
+    pub(crate) fn of(state: &EventLoopState) -> Self {
+        Self {
+            slot_freed: state.webrtc_admission.slot_freed(),
+            underlay_slot_freed: underlay_slot_freed_of(state),
+            underlay_session_ended: underlay_session_ended_of(state),
+            route: route_wake_of(state),
+        }
+    }
+
+    /// The next wake. A call that is dropped takes no wake with it.
+    pub(crate) async fn next(&self) -> Wake {
+        tokio::select! {
+            () = self.slot_freed.notified() => Wake::Offers,
+            () = self.underlay_slot_freed.notified() => Wake::Underlay,
+            () = self.underlay_session_ended.notified() => Wake::Underlay,
+            () = self.route.notified() => Wake::Route,
+        }
+    }
 }
 
 /// The daemon's `select!` loop. Returns whether the process exits once the beacon is released:
@@ -2365,10 +2415,7 @@ async fn run_loop<Driver: NodeDriver>(
     lp: &mut Loop<'_, Driver>,
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     underlay_changes: &mut BoxStream<EndpointAddr>,
-    slot_freed: &Notify,
-    underlay_slot_freed: &Notify,
-    underlay_session_ended: &Notify,
-    route_wake: &Notify,
+    wakes: &Wakes,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
     let mut exit_after_release = false;
@@ -2394,24 +2441,7 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.gossip_event(event).await;
             }
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
-            () = slot_freed.notified() => { lp.top_up_lanes().await; },
-            () = underlay_slot_freed.notified() => {
-                lp.state.idle.ext.other += 1;
-                #[cfg(feature = "multihop")]
-                lp.underlay_round_ended().await;
-            }
-            () = underlay_session_ended.notified() => {
-                lp.state.idle.ext.other += 1;
-                #[cfg(feature = "multihop")]
-                lp.underlay_round_ended().await;
-            }
-            () = route_wake.notified() => {
-                // The vector first: a hop that was admitted again is back in our own table, so the
-                // pass over the pairs reads the table as it stands.
-                #[cfg(feature = "multihop")]
-                lp.gate_changed_links().await;
-                lp.route_wake();
-            }
+            wake = wakes.next() => { lp.wake(wake).await; },
             () = sleep_until_opt(linkstate_due_at(&lp.state)) => {
                 #[cfg(feature = "multihop")]
                 lp.linkstate_due().await;
