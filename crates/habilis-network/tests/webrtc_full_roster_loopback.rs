@@ -19,8 +19,9 @@ use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 
 use habilis_network::net::test_relay;
-use std::{env, fs};
-use tokio::{sync, time};
+use std::process::{Child, Command, Stdio};
+use std::{env, fs, io};
+use tokio::{sync, task, time};
 /// One more than `MAX_CONNECTIONS + 1`, so that a node cannot hold a session
 /// to every other member and still keep one for the rendezvous.
 const MEMBERS: usize = 18;
@@ -29,6 +30,41 @@ const FORMATION_DEADLINE: Duration = Duration::from_mins(2);
 /// ends of a pair can offer, and a round that fails is offered again. Fewer offers than members means that the log line
 /// that the test counts has another text.
 const OFFERS_PER_PAIR: usize = 6;
+
+/// The test binary runs [`CRASH_TEST`] again, in a process of its own, with the mesh to join in this variable.
+const MESH_OF_THE_CHILD: &str = "HABILIS_TEST_MESH_OF_THE_CHILD";
+const CRASH_TEST: &str = "a_joiner_after_a_crash_still_gets_the_full_roster";
+
+/// A member in a process of its own. Its end is a crash: the process is killed, so it says nothing to the others.
+struct MemberProcess(Child);
+
+impl MemberProcess {
+    fn start(mesh: &str) -> Self {
+        let mut command = Command::new(env::current_exe().expect("the test binary"));
+        command
+            .args(["--exact", CRASH_TEST, "--nocapture", "--test-threads=1"])
+            .env(MESH_OF_THE_CHILD, mesh)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        Self(command.spawn().expect("run the test binary"))
+    }
+
+    /// The process of the child: a member of `mesh` until its input ends, so it does not outlive the test.
+    async fn run(mesh: String) {
+        let options = membership::JoinOptions::default()
+            .bind(Bind::Loopback)
+            .mesh(Some(mesh));
+        let _member = open("member-that-crashes", options).await;
+        let _ = task::block_in_place(|| io::stdin().read_line(&mut String::new()));
+    }
+}
+
+impl Drop for MemberProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 /// The tests share one log buffer, and a test counts lines in it, so a second test that runs at
 /// the same time adds its own lines to the count.
@@ -68,9 +104,9 @@ async fn roster_len(member: &Membership) -> usize {
         .unwrap_or(0)
 }
 
-/// A creator that hosts the rendezvous and `MEMBERS - 1` joiners on one
+/// A creator that hosts the rendezvous and `count - 1` joiners on one
 /// `WebRTC`-only mesh over a local relay, as live members.
-async fn start_group(relay: &RelayUrl) -> Vec<Membership> {
+async fn start_group(relay: &RelayUrl, count: usize) -> Vec<Membership> {
     let relay_urls = vec![relay.to_string()];
     let creator_options: membership::JoinOptions = membership::JoinOptions::default()
         .bind(Bind::Loopback)
@@ -89,7 +125,7 @@ async fn start_group(relay: &RelayUrl) -> Vec<Membership> {
 
     let mesh = creator.node.mesh_id().to_string();
     let mut members = vec![creator];
-    for index in 1..MEMBERS {
+    for index in 1..count {
         members.push(
             open(
                 &format!("member-{index:02}"),
@@ -143,7 +179,7 @@ fn every_member_of_a_webrtc_only_mesh_past_the_ceiling_gets_the_full_roster() {
         habilis_network_test_tracing::clear_captured_logs();
 
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
-        let members = start_group(&relay).await;
+        let members = start_group(&relay, MEMBERS).await;
 
         let rosters = rosters_until(&members, MEMBERS - 1, FORMATION_DEADLINE).await;
         let text = logs();
@@ -187,12 +223,18 @@ fn a_joiner_after_a_crash_still_gets_the_full_roster() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug",
     );
+    if let Ok(mesh) = env::var(MESH_OF_THE_CHILD) {
+        habilis_network_test_tracing::run_multi_thread(guard, 2, MemberProcess::run(mesh));
+        return;
+    }
     habilis_network_test_tracing::run_multi_thread(guard, 8, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
 
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
-        let mut members = start_group(&relay).await;
+        let mut members = start_group(&relay, MEMBERS - 1).await;
+        let mesh = members[0].node.mesh_id().to_string();
+        let doomed = MemberProcess::start(&mesh);
         let rosters = rosters_until(&members, MEMBERS - 1, FORMATION_DEADLINE).await;
         assert!(
             rosters.iter().all(|len| *len == MEMBERS - 1),
@@ -200,12 +242,8 @@ fn a_joiner_after_a_crash_still_gets_the_full_roster() {
         );
         let visits_before = rendezvous_visits();
 
-        // A crash, as a dead process leaves things: no `Left`, and its sessions
-        // abort with no close, so the survivors drop them when ICE consent times
-        // out. Dropping the member instead leaves its sessions answering consent,
-        // and each survivor keeps one of its direct-peer slots for it.
         tracing::info!(target: "habilis_network::test", "member crashed");
-        members.pop().expect("a member to crash").node.crash().await;
+        drop(doomed);
         let swept = rosters_until(&members, MEMBERS - 2, Duration::from_mins(4)).await;
         assert!(
             swept.iter().all(|len| *len == MEMBERS - 2),
@@ -236,7 +274,6 @@ fn a_joiner_after_a_crash_still_gets_the_full_roster() {
             time::sleep(Duration::from_secs(1)).await;
         }
 
-        let mesh = members[0].node.mesh_id().to_string();
         members.push(
             open(
                 "late-joiner",
