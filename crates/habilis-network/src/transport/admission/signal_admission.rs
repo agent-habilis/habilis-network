@@ -531,6 +531,32 @@ impl SignalAdmission {
         }
     }
 
+    /// Read at `now` which sessions ended since the last call. Each one gives its unit back, and a short one is a failed
+    /// round, see [`LastRound::Session`](super::LastRound::Session).
+    pub(crate) fn note_ended_sessions(&self, now: Instant) {
+        let mut rests = Vec::new();
+        let mut inner = self.lock();
+        let Some(hub) = inner.hub.clone() else {
+            return;
+        };
+        inner.sample();
+        let ended: Vec<(EndpointId, Instant)> = inner
+            .refused
+            .with_session()
+            .filter(|(peer, _)| !hub.has_session(peer))
+            .collect();
+        for (peer, since) in ended {
+            let rest = inner.refused.session_ended(peer, now);
+            let lived = now.saturating_duration_since(since);
+            tracing::debug!(target: transport::LOG_TARGET, %peer, lived_ms = lived.as_millis(), rests = rest.is_some(), "a session ended");
+            rests.extend(rest.map(|rest| (peer, rest)));
+        }
+        drop(inner);
+        for (peer, rest) in rests {
+            self.end_rest_later(peer, rest);
+        }
+    }
+
     /// The network of this node changed (an outage, or a new own address that says so): the rounds that failed before it
     /// say nothing about the paths of now. The peers that rest are offered again at once, and the next failure starts
     /// at the first step of the wait.

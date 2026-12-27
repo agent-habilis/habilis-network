@@ -71,8 +71,8 @@ impl RefusalBackoff {
         said
     }
 
-    /// A round with `peer` ended at `now` with no session, as `event` says.
-    fn round_failed(
+    /// A round with `peer` ended at `now`, as `event` says.
+    fn round_ended(
         &mut self,
         peer: EndpointId,
         event: RoundEvent,
@@ -106,26 +106,53 @@ impl RefusalBackoff {
         self.by_peer.retain(|peer, _| is_member(peer));
     }
 
-    /// A round with `peer` ended in a session: what the rounds before it said counts no more.
+    /// A round with `peer` ended in a session: see [`LastRound::Session`].
     pub(crate) fn note_session(&mut self, peer: EndpointId, now: Instant) {
-        self.end_round(peer, None, now);
+        self.round_ended(peer, RoundEvent::SessionAttached, now);
+    }
+
+    /// The peers whose last round ended in a session with an end that was not told yet, and when each one attached.
+    pub(crate) fn with_session(&self) -> impl Iterator<Item = (EndpointId, Instant)> {
+        self.by_peer
+            .iter()
+            .filter_map(|(peer, rounds)| Some((*peer, rounds.said?.session_since()?)))
+    }
+
+    /// The session of `peer` ended. Gives the rest when one starts now, as [`Self::note_failed`] does.
+    pub(crate) fn session_ended(&mut self, peer: EndpointId, now: Instant) -> Option<NewRest> {
+        self.apply(peer, RoundEvent::SessionEnded, now);
+        match self.last(&peer, now) {
+            Some(last @ LastRound::Failed { since, window, .. }) if last.rests() => {
+                Some(NewRest { since, window })
+            }
+            Some(
+                LastRound::Failed { .. }
+                | LastRound::TurnedAway { .. }
+                | LastRound::Refused { .. }
+                | LastRound::Session { .. },
+            )
+            | None => None,
+        }
     }
 
     /// `peer` refused our offer at its cap.
     pub(crate) fn note(&mut self, peer: EndpointId, now: Instant) {
-        self.round_failed(peer, RoundEvent::CapRefused, now);
+        self.round_ended(peer, RoundEvent::CapRefused, now);
     }
 
     /// A round with `peer` failed for no reason that lasts. Gives the rest when one starts now: the caller ends it
     /// with [`Self::end_rest`].
     pub(crate) fn note_failed(&mut self, peer: EndpointId, now: Instant) -> Option<NewRest> {
         let rested = self.rests(&peer, now);
-        match self.round_failed(peer, RoundEvent::Failed, now) {
+        match self.round_ended(peer, RoundEvent::Failed, now) {
             Some(last @ LastRound::Failed { since, window, .. }) if last.rests() && !rested => {
                 Some(NewRest { since, window })
             }
             Some(
-                LastRound::Failed { .. } | LastRound::TurnedAway { .. } | LastRound::Refused { .. },
+                LastRound::Failed { .. }
+                | LastRound::TurnedAway { .. }
+                | LastRound::Refused { .. }
+                | LastRound::Session { .. },
             )
             | None => None,
         }
@@ -140,7 +167,7 @@ impl RefusalBackoff {
     /// yet. Whether the offer is tried again soon: only the first time in a row.
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn note_stranger(&mut self, peer: EndpointId, now: Instant) -> bool {
-        self.round_failed(peer, RoundEvent::TurnedAway, now)
+        self.round_ended(peer, RoundEvent::TurnedAway, now)
             .is_some_and(|last| !last.waits(now))
     }
 
@@ -180,7 +207,7 @@ impl RefusalBackoff {
     /// Whether a round with `peer` ended with no session since it started over, and not so long ago that it says
     /// nothing any more.
     pub(crate) fn has_failed(&self, peer: &EndpointId, now: Instant) -> bool {
-        self.last(peer, now).is_some()
+        self.last(peer, now).is_some_and(|last| last.has_failed())
     }
 
     /// How many peers have an entry.

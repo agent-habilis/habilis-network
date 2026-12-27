@@ -67,6 +67,7 @@ pub(crate) fn spawn_offer_round(
     offer: Offer,
     reason: DialReason,
 ) {
+    state.idle.offers += 1;
     let peer = address.id;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();

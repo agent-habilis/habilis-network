@@ -931,6 +931,11 @@ pub const FAILED_ROUND_RETRY: Duration = Duration::from_secs(1);
 /// costs 3 times the rounds of 30 s, and 15 s costs 1.7 times.
 pub const FAILED_ROUND_RETRY_MAX: Duration = Duration::from_secs(15);
 
+/// A session that ends sooner than this after its attach counts as one more failed round in the row of its
+/// peer. It is the longest wait of that row: with a shorter limit, a session that lives a little longer than the
+/// limit each time would be offered again with no wait.
+pub const SESSION_LIVED_AFTER: Duration = FAILED_ROUND_RETRY_MAX;
+
 /// How many events the mesh topic may queue for the splitter before iroh-gossip reports a lag
 /// and keeps the subscription (the engine counts the lag). It is also the size of the queue of
 /// mesh messages to the event loop. This is iroh's default, 2048: at most 8 MB of queued events

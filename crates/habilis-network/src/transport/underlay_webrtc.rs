@@ -38,6 +38,7 @@ mod tests {
 
     use super::plan::{self, Plan};
     use super::{Allowed, NamedUnderlays, UnderlaySignalGate, UnderlayWebRtc, tick};
+    use crate::transport::ceiling::DialReason;
     use crate::transport::probe::PathKind;
     use crate::transport::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
@@ -567,6 +568,50 @@ mod tests {
                 "alice and bob, in the order of their turns"
             );
             for handle in [ours, alice, bob] {
+                handle.close().await;
+            }
+            leg.endpoint.close().await;
+        });
+    }
+
+    /// **An underlay whose session ends right after its attach rests, as after a failed round.** The end of a session
+    /// makes a tick, so with no rest the tick offers again at once each time.
+    #[test]
+    fn an_underlay_whose_session_ends_at_once_rests() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ours = multihop_handle(HandleConfig::default()).await;
+            let alice = multihop_handle(HandleConfig::default()).await;
+            let endpoint = loopback_endpoint().await;
+            let leg = UnderlayWebRtc {
+                handle: lookup::build_webrtc_handle(endpoint.id()),
+                admission: SignalAdmission::new_route_table(8),
+                book: lookup::address_book(&endpoint),
+                endpoint,
+                allowed: Allowed::default(),
+                named: NamedUnderlays::default(),
+            };
+            let mut state = testing::fresh_state();
+            let key = testing::test_key("alice");
+            state.names.insert(key, testing::nick("alice"));
+            state.peers.insert(key);
+            let address = EndpointAddr::new(alice.app_id().get());
+            state.bind_peer_endpoint(key, testing::nick("alice"), address);
+            state.multihop = Some(ours.clone());
+            state.underlay_webrtc = Some(leg.clone());
+            let vector = alice.link_vector(vec![(ours.app_id(), 1)]);
+            assert!(ours.feed_topology(vector), "the vector is new to us");
+            tick::tick_now(&state);
+            let underlay = alice.underlay_addr().id;
+            let round = leg.admission.try_admit_offer(underlay, &leg.handle);
+            round
+                .expect("a round starts")
+                .note_session_for(DialReason::Demand);
+
+            tick::tick_now(&state);
+
+            assert!(leg.admission.is_resting(&underlay), "alice rests");
+            for handle in [ours, alice] {
                 handle.close().await;
             }
             leg.endpoint.close().await;

@@ -1764,6 +1764,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A node that cannot reach the overlay keeps the frames for when it meshes.
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
+        let offers = self.state.idle.offers;
         let context = self.parts.handler_ctx(&self.sender);
         alive_arm(
             &mut self.anchors,
@@ -1796,6 +1797,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.rendezvous_id,
         );
         probe::nudge_webrtc_riders(&mut self.state, &context);
+        self.state.idle.note_tick_offers(offers);
     }
 
     async fn sweep(&mut self) {
@@ -1821,6 +1823,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// An error ends the loop, which releases the beacon first.
     async fn heal(&mut self) -> Result<()> {
         self.state.idle.heal += 1;
+        let offers = self.state.idle.offers;
         let (mono_gap, wall_gap) = timers::note_tick_gap(
             "heal",
             &mut self.state.heal_anchor.mono,
@@ -1841,6 +1844,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.rival_probe,
             )
             .await;
+            self.state.idle.note_tick_offers(offers);
             maybe_cohost_with_bind(
                 &mut self.state,
                 &context,
@@ -2369,6 +2373,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
 pub(crate) struct Wakes {
     /// See [`SignalAdmission::slot_freed`](transport::SignalAdmission::slot_freed).
     slot_freed: Arc<Notify>,
+    /// See [`session_ended_of`].
+    session_ended: Arc<Notify>,
     /// See [`underlay_slot_freed_of`].
     underlay_slot_freed: Arc<Notify>,
     /// See [`underlay_session_ended_of`].
@@ -2392,6 +2398,7 @@ impl Wakes {
     pub(crate) fn of(state: &EventLoopState) -> Self {
         Self {
             slot_freed: state.webrtc_admission.slot_freed(),
+            session_ended: session_ended_of(state),
             underlay_slot_freed: underlay_slot_freed_of(state),
             underlay_session_ended: underlay_session_ended_of(state),
             route: route_wake_of(state),
@@ -2400,8 +2407,11 @@ impl Wakes {
 
     /// The next wake. A call that is dropped takes no wake with it.
     pub(crate) async fn next(&self) -> Wake {
+        let (slot_freed, session_ended) =
+            (self.slot_freed.notified(), self.session_ended.notified());
         tokio::select! {
-            () = self.slot_freed.notified() => Wake::Offers,
+            () = slot_freed => Wake::Offers,
+            () = session_ended => Wake::Offers,
             () = self.underlay_slot_freed.notified() => Wake::Underlay,
             () = self.underlay_session_ended.notified() => Wake::Underlay,
             () = self.route.notified() => Wake::Route,
@@ -2675,6 +2685,17 @@ fn underlay_slot_freed_of(state: &EventLoopState) -> Arc<Notify> {
 fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
     // without the feature, a fresh wake that nothing rings
     Arc::new(Notify::new())
+}
+
+/// The wake of the `WebRTC` sessions of this node, which rings when one ends, whatever ended it. A wake is no queue:
+/// one turn of the loop serves each session that ended before it.
+// the wake is the session registry's, which the loop and the sessions share
+fn session_ended_of(state: &EventLoopState) -> Arc<Notify> {
+    state.webrtc.as_ref().map_or_else(
+        // a node with no sessions gets a fresh wake that nothing rings
+        || Arc::new(Notify::new()),
+        habilis_network_iroh_webrtc_transport::WebRtcHandle::session_ended,
+    )
 }
 
 /// The wake of the `WebRTC` sessions of the multihop underlay, which rings when one ends: a

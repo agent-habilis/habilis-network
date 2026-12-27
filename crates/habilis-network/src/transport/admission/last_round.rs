@@ -41,6 +41,14 @@ pub(crate) enum LastRound {
         /// What the peer refused for.
         by: RefusedFor,
     },
+    /// The round ended in a session. A session that only attached proves little, so the row of failures before it
+    /// ends when the session lived for [`tuning::SESSION_LIVED_AFTER`].
+    Session {
+        /// When it attached.
+        since: Instant,
+        /// How long the rest of the failure before it was, if the round before it failed.
+        after: Option<Duration>,
+    },
 }
 
 /// A rest that a failure started. Its caller ends it after the window, with [`RoundEvent::RestEnded`].
@@ -94,6 +102,10 @@ pub(crate) enum RoundEvent {
     /// [`tuning::CAP_REFUSAL_COOLDOWN_MAX`] after it, or after the end of its wait: the paths and the load of the
     /// peer can be others by then.
     TimePassed,
+    /// The round ended in a session.
+    SessionAttached,
+    /// The session of the peer ended, whatever ended it.
+    SessionEnded,
     /// The rest that started at `since` ended.
     RestEnded {
         /// The start of the rest.
@@ -128,7 +140,8 @@ impl LastRound {
                         rest: Rest::Over, ..
                     }
                     | Self::TurnedAway { .. }
-                    | Self::Refused { .. },
+                    | Self::Refused { .. }
+                    | Self::Session { .. },
                 ) => Self::failed(last, now),
             }),
             RoundEvent::TurnedAway => Some(match last {
@@ -140,15 +153,30 @@ impl LastRound {
                     },
                 ) => Self::refused(last, RefusedFor::NotANeighbor, now),
                 Some(waiting @ Self::Refused { until, .. }) if now < until => waiting,
-                Some(Self::Failed { window, .. }) => Self::TurnedAway {
+                Some(
+                    Self::Failed { window, .. }
+                    | Self::Session {
+                        after: Some(window),
+                        ..
+                    },
+                ) => Self::TurnedAway {
                     at: now,
                     after: Some(window),
                 },
-                None | Some(Self::Refused { .. }) => Self::TurnedAway {
-                    at: now,
-                    after: None,
-                },
+                None | Some(Self::Refused { .. } | Self::Session { after: None, .. }) => {
+                    Self::TurnedAway {
+                        at: now,
+                        after: None,
+                    }
+                }
             }),
+            RoundEvent::SessionAttached => Some(Self::Session {
+                since: now,
+                after: last
+                    .and_then(|last| last.without_its_session(now))
+                    .and_then(Self::last_rest),
+            }),
+            RoundEvent::SessionEnded => last.and_then(|last| last.without_its_session(now)),
             RoundEvent::VectorSent => last.and_then(|last| match last {
                 Self::TurnedAway { at, after } => after.map(|window| Self::Failed {
                     since: at,
@@ -160,6 +188,7 @@ impl LastRound {
                     ..
                 } => None,
                 Self::Failed { .. }
+                | Self::Session { .. }
                 | Self::Refused {
                     by: RefusedFor::Cap,
                     ..
@@ -171,7 +200,10 @@ impl LastRound {
                     window,
                     rest: Rest::Over,
                 },
-                Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => last,
+                Self::Failed { .. }
+                | Self::TurnedAway { .. }
+                | Self::Refused { .. }
+                | Self::Session { .. } => last,
             }),
             RoundEvent::NetworkChanged => last.and_then(|last| last.without_failures(|_| true)),
             RoundEvent::PeerMoved => last.and_then(|last| {
@@ -188,25 +220,43 @@ impl LastRound {
                 at,
                 after: Some(window),
             } if ends(window) => Some(Self::TurnedAway { at, after: None }),
-            Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => Some(self),
+            Self::Session {
+                since,
+                after: Some(window),
+            } if ends(window) => Some(Self::Session { since, after: None }),
+            Self::Failed { .. }
+            | Self::TurnedAway { .. }
+            | Self::Refused { .. }
+            | Self::Session { .. } => Some(self),
         }
+    }
+
+    /// How long the last rest in the row of failures is, if the row still counts.
+    fn last_rest(self) -> Option<Duration> {
+        match self {
+            Self::Failed { window, .. } => Some(window),
+            Self::TurnedAway { after, .. } | Self::Session { after, .. } => after,
+            Self::Refused { .. } => None,
+        }
+    }
+
+    /// This after the end of the session. One that lived ends the row of failures, and a shorter one is one more failure.
+    fn without_its_session(self, now: Instant) -> Option<Self> {
+        let Self::Session { since, .. } = self else {
+            return Some(self);
+        };
+        let lived = now.saturating_duration_since(since) >= tuning::SESSION_LIVED_AFTER;
+        (!lived).then(|| Self::failed(Some(self), now))
     }
 
     /// A failure at `now` that starts a rest: the first one rests for [`tuning::FAILED_ROUND_RETRY`], and each
     /// further one in a row rests twice as long, up to [`tuning::FAILED_ROUND_RETRY_MAX`].
     fn failed(last: Option<Self>, now: Instant) -> Self {
-        let window = match last {
-            Some(
-                Self::Failed { window, .. }
-                | Self::TurnedAway {
-                    after: Some(window),
-                    ..
-                },
-            ) => Ladder::new(tuning::FAILED_ROUND_RETRY_MAX).doubled(window),
-            None | Some(Self::TurnedAway { after: None, .. } | Self::Refused { .. }) => {
-                tuning::FAILED_ROUND_RETRY
-            }
-        };
+        let window = last
+            .and_then(Self::last_rest)
+            .map_or(tuning::FAILED_ROUND_RETRY, |window| {
+                Ladder::new(tuning::FAILED_ROUND_RETRY_MAX).doubled(window)
+            });
         Self::Failed {
             since: now,
             window,
@@ -221,7 +271,7 @@ impl LastRound {
             Some(Self::Refused { window, .. }) => {
                 Ladder::new(tuning::CAP_REFUSAL_COOLDOWN_MAX).doubled(window)
             }
-            None | Some(Self::Failed { .. } | Self::TurnedAway { .. }) => {
+            None | Some(Self::Failed { .. } | Self::TurnedAway { .. } | Self::Session { .. }) => {
                 tuning::CAP_REFUSAL_COOLDOWN
             }
         };
@@ -236,7 +286,20 @@ impl LastRound {
     pub(crate) fn waits(&self, now: Instant) -> bool {
         match self {
             Self::Refused { until, .. } => now < *until,
-            Self::Failed { .. } | Self::TurnedAway { .. } => false,
+            Self::Failed { .. } | Self::TurnedAway { .. } | Self::Session { .. } => false,
+        }
+    }
+
+    /// Whether the round ended with no session.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.session_since().is_none()
+    }
+
+    /// When the session attached, if the round ended in one and its end was not told yet.
+    pub(crate) fn session_since(&self) -> Option<Instant> {
+        match self {
+            Self::Session { since, .. } => Some(*since),
+            Self::Failed { .. } | Self::TurnedAway { .. } | Self::Refused { .. } => None,
         }
     }
 
@@ -244,14 +307,14 @@ impl LastRound {
     pub(crate) fn rests(&self) -> bool {
         match self {
             Self::Failed { rest, .. } => *rest == Rest::Resting,
-            Self::TurnedAway { .. } | Self::Refused { .. } => false,
+            Self::TurnedAway { .. } | Self::Refused { .. } | Self::Session { .. } => false,
         }
     }
 
     /// Whether nothing happened with the peer for so long that this says nothing about it any more.
     fn is_forgotten(&self, now: Instant) -> bool {
         let quiet_since = match self {
-            Self::Failed { since, .. } => *since,
+            Self::Failed { since, .. } | Self::Session { since, .. } => *since,
             Self::TurnedAway { at, .. } => *at,
             Self::Refused { until, .. } => *until,
         };
@@ -439,6 +502,71 @@ mod tests {
             ),
         ];
         assert_table(&table, since, now);
+    }
+
+    /// A session that attached or ended, in each state. A session that lived ends the row of failures. A shorter one is
+    /// one more failure.
+    #[test]
+    fn a_session_that_lived_ends_the_row_of_failures_and_a_short_one_is_a_failure() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let since = Instant::now();
+        let short = since + Duration::from_secs(1);
+        let lived = since + tuning::SESSION_LIVED_AFTER;
+        let (first, max) = (tuning::FAILED_ROUND_RETRY, tuning::FAILED_ROUND_RETRY_MAX);
+        let session = |attached, after| {
+            Some(LastRound::Session {
+                since: attached,
+                after,
+            })
+        };
+        let refused = Some(LastRound::Refused {
+            until: since,
+            window: tuning::CAP_REFUSAL_COOLDOWN,
+            by: RefusedFor::Cap,
+        });
+        let over = |window| Some(failed(since, window, Rest::Over));
+        let before_a_session = [
+            ("none", None, None),
+            ("rest over", over(first), Some(first)),
+            ("longest rest over", over(max), Some(max)),
+            ("turned away", Some(turned_away(since, None)), None),
+            (
+                "turned away after a failure",
+                Some(turned_away(since, Some(first))),
+                Some(first),
+            ),
+            ("refused", refused, None),
+            (
+                "a session that ended early",
+                session(since, None),
+                Some(first),
+            ),
+        ];
+        for (name, last, after) in before_a_session {
+            assert_eq!(
+                LastRound::next(last, RoundEvent::SessionAttached, short),
+                session(short, after),
+                "a session after `{name}`"
+            );
+        }
+        let rests = |window| Some(failed(short, window, Rest::Resting));
+        let ended = [
+            ("the first", None, rests(first)),
+            ("the second", Some(first), rests(first * 2)),
+            ("one after the longest rest", Some(max), rests(max)),
+        ];
+        for (name, after, next) in ended {
+            let end = |now| LastRound::next(session(since, after), RoundEvent::SessionEnded, now);
+            assert_eq!(end(short), next, "the end of a short session, {name}");
+            assert_eq!(end(lived), None, "the end of a session that lived, {name}");
+        }
+        for no_session in [None, over(first), refused] {
+            assert_eq!(
+                LastRound::next(no_session, RoundEvent::SessionEnded, short),
+                no_session,
+                "the end of a session that the state does not know"
+            );
+        }
     }
 
     /// What a round said counts for the longest wait. Then the peer is one that no round was tried with: each event

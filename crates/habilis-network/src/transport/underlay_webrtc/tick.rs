@@ -8,6 +8,7 @@ use super::underlay_web_rtc::UnderlayWebRtc;
 use crate::transport::admission::AdmissionGuard;
 use crate::transport::ceiling::DialReason;
 use crate::transport::webrtc;
+use crate::util::clock::Instant;
 
 use iroh::EndpointId;
 
@@ -66,6 +67,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
     let Some(multihop) = state.multihop() else {
         return;
     };
+    underlay.admission.note_ended_sessions(Instant::now());
     let neighbors = neighbors_of(state, multihop);
     let reachable = neighbors.iter().map(|(_, address)| address.id);
     underlay.allowed.replace(reachable.collect());

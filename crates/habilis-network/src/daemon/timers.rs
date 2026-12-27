@@ -344,6 +344,8 @@ fn log_wire_census(
     tracing::info!(
         target: "habilis_network::lifecycle",
         idle_join_phase = join_phase,
+        idle_offers = idle.offers,
+        idle_tick_offers = idle.tick_offers,
         idle_bin_fresh = %by_class(&idle.wire_in.fresh),
         idle_bin_dup = %by_class(&idle.wire_in.dup),
         idle_bin_dup_path = %by_arrival(&idle.wire_in.dup_by_arrival),

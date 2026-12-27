@@ -94,7 +94,7 @@ mod tests {
         WebRtcSignalAcceptor, backend_native, dial_signal, lane_needs, negotiate_session,
         open_session, rendezvous, retry, session_policy, web_rtc_signal_acceptor,
     };
-    use crate::daemon::handler_ctx;
+    use crate::daemon::{event_loop, handler_ctx};
     use crate::lookup::EndpointError;
     use crate::transport::admission::{Refusal, SignalAdmission};
     use crate::transport::probe::PathKind;
@@ -4918,6 +4918,8 @@ mod tests {
         TopUp,
         /// [`probe::on_relay_refused`]: the first member closed our gossip dial.
         Refused,
+        /// [`probe::top_up_lane_offers`] now and at each wake of the table, until it offers to the first member.
+        TopUpAtEachWake,
     }
 
     /// The members that `pass` starts a round with, and what the node knows after it, on a node with the key of `own`
@@ -4982,6 +4984,19 @@ mod tests {
                 let peer = testing::endpoint_id(seeds[0]);
                 let refused = probe::RelayRefused { peer };
                 probe::on_relay_refused(refused, &mut state, &context).await;
+            }
+            TickPass::TopUpAtEachWake => {
+                let wake = state.webrtc_admission.slot_freed();
+                loop {
+                    probe::top_up_lane_offers(&mut state, &context).await;
+                    let offered = state
+                        .webrtc_admission
+                        .negotiating(testing::endpoint_id(seeds[0]));
+                    let woken = time::timeout(Duration::from_secs(10), wake.notified());
+                    if offered || woken.await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let rounds = seeds.iter().map(|seed| testing::endpoint_id(*seed));
@@ -5071,6 +5086,147 @@ mod tests {
                         .await;
                     assert_eq!(rounds, [refuser], "the member reads as {known:?} before");
                 }
+            },
+        );
+    }
+
+    /// A round of `node` with `peer` ends in a session, and the session ends at once.
+    fn end_a_short_session(node: &state::EventLoopState, peer: EndpointId) {
+        let hub = node.webrtc.as_ref().expect("the node has a hub");
+        let round = node.webrtc_admission.try_admit_offer(peer, hub);
+        round
+            .expect("the round starts")
+            .note_session_for(DialReason::Demand);
+        node.webrtc_admission
+            .note_ended_sessions(clock::Instant::now());
+    }
+
+    /// **The end of a round or of a session starts the offers that a pair or a place waited for.** The rows: a member
+    /// that needs a session, the rendezvous with no link, and members that had no place, as many as places came free.
+    /// One pass serves all sessions that ended before it.
+    #[test]
+    fn a_pass_offers_to_each_peer_that_the_end_of_a_session_left_without_one() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let pass = TickPass::TopUp;
+                let member = testing::endpoint_id(1);
+                let (rounds, _) = Box::pin(rounds_of_a_pass(50, &[1], pass, |_| {})).await;
+                assert_eq!(rounds, [member], "a member that needs a session");
+
+                let rendezvous = testing::endpoint_id(99);
+                let (offers, _) = Box::pin(rounds_of_a_pass(50, &[99], pass, |node| {
+                    node.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
+                }))
+                .await;
+                assert_eq!(offers, [rendezvous], "the rendezvous with no link");
+
+                let waiting = [1, 2, 3];
+                let (served, _) = Box::pin(rounds_of_a_pass(50, &waiting, pass, |node| {
+                    end_a_short_session(node, testing::endpoint_id(100));
+                    take_units(node, 0);
+                }))
+                .await;
+                assert_eq!(served.len(), waiting.len(), "each place is free again");
+            },
+        );
+    }
+
+    /// **The rendezvous rests as a member does, and the end of its rest offers to it again.** 2 sessions with it ended
+    /// at once, one after the other.
+    #[test]
+    fn the_rendezvous_is_offered_a_session_again_when_its_rest_ends() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let rendezvous = testing::endpoint_id(99);
+                let prepare = |node: &mut state::EventLoopState| {
+                    node.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
+                    end_a_short_session(node, rendezvous);
+                    end_a_short_session(node, rendezvous);
+                };
+                let (rounds, _) =
+                    Box::pin(rounds_of_a_pass(50, &[99], TickPass::TopUp, prepare)).await;
+                assert_eq!(rounds, [], "the rendezvous rests");
+
+                let pass = TickPass::TopUpAtEachWake;
+                let (offers, _) = Box::pin(rounds_of_a_pass(50, &[99], pass, prepare)).await;
+                assert_eq!(offers, [rendezvous], "its rest ended");
+            },
+        );
+    }
+
+    /// **A session that this node ended itself starts no offer when the pair needs none.** UDP carries the pair again,
+    /// so the node lets the session go.
+    #[test]
+    fn a_session_that_the_node_let_go_for_udp_is_not_offered_again() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let member = testing::endpoint_id(1);
+                let (rounds, _) = Box::pin(rounds_of_a_pass(50, &[1], TickPass::TopUp, |node| {
+                    let address = EndpointAddr::new(member)
+                        .with_ip_addr("192.0.2.1:4000".parse().expect("an address"));
+                    node.peer_endpoints
+                        .insert(testing::nick("member1"), address);
+                    node.direct.insert(member, DirectState::Direct);
+                }))
+                .await;
+                assert_eq!(rounds, [], "the pair has UDP");
+            },
+        );
+    }
+
+    /// **The end of a session is no need for a session.** The pass reads again what the node needs: a link. So an idle
+    /// session that ended is not offered again by a node that has all its links, nor to a member that refused the link.
+    /// `lived` says how long the session was up: after a long one the member does not rest.
+    #[test]
+    fn an_idle_session_that_ended_is_not_offered_again_while_nothing_is_sent() {
+        let ended = |node: &mut state::EventLoopState| {
+            let hub = node.webrtc.as_ref().expect("the node has a hub");
+            let member = testing::endpoint_id(1);
+            let round = node.webrtc_admission.try_admit_offer(member, hub);
+            round
+                .expect("the round starts")
+                .note_session_for(DialReason::Demand);
+            node.webrtc_admission
+                .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
+            assert!(
+                !node.webrtc_admission.is_resting(&member),
+                "the session lived"
+            );
+        };
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let member = testing::endpoint_id(1);
+                let pass = TickPass::TopUp;
+                let (with_links, _) = Box::pin(rounds_of_a_pass(50, &[1], pass, |node| {
+                    ended(node);
+                    let links = (100..164).map(testing::endpoint_id);
+                    node.linked_endpoints.extend(links);
+                }))
+                .await;
+                assert_eq!(with_links, [], "the node has all its links");
+
+                let (refused, _) = Box::pin(rounds_of_a_pass(50, &[1], pass, |node| {
+                    ended(node);
+                    let now = clock::Instant::now();
+                    node.linked_endpoints.insert(testing::endpoint_id(100));
+                    let asked = now.checked_sub(tuning::GRAFT_REFUSED_AFTER);
+                    node.graft_backoff.asked(member, asked.expect("a clock"));
+                    node.settle_graft_backoff(now);
+                    assert!(node.graft_blocked(member, now), "the refusal is known");
+                }))
+                .await;
+                assert_eq!(refused, [], "the member refused the link");
+
+                let (alone, _) = Box::pin(rounds_of_a_pass(50, &[1], pass, ended)).await;
+                assert_eq!(alone, [member], "the node needs a link");
             },
         );
     }
@@ -5676,6 +5832,52 @@ mod tests {
                 lower_router.shutdown().await.expect("shutdown");
                 higher.close().await;
                 lower.close().await;
+            },
+        );
+    }
+
+    /// **The end of a session wakes the loop for the offers that waited.** The pair has a session on loopback, and the
+    /// far side closes it.
+    #[test]
+    fn the_end_of_a_session_wakes_the_loop_for_its_offers() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (alice, alice_hub) = endpoint().await;
+                let (bob, bob_hub) = endpoint().await;
+                let bob_router = serve(&bob, &bob_hub, &SignalAdmission::new(8));
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(alice_hub.clone());
+                let wakes = event_loop::Wakes::of(&state);
+                dial_signal::dial_signal_with(
+                    &alice,
+                    &lookup::address_book(&alice),
+                    bob.addr(),
+                    &alice_hub,
+                    SignalDeadlines::DEFAULT,
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("bob answers");
+                assert!(
+                    until(|| bob_hub.has_session(&alice.id())).await,
+                    "bob holds the session"
+                );
+                let quiet = time::timeout(Duration::from_millis(200), wakes.next()).await;
+                assert!(quiet.is_err(), "a wake with no end of a session: {quiet:?}");
+
+                assert!(bob_hub.detach(&alice.id()), "bob ends the session");
+
+                let woken = time::timeout(Duration::from_secs(10), wakes.next()).await;
+                assert_eq!(
+                    woken.ok(),
+                    Some(event_loop::Wake::Offers),
+                    "the wake of alice"
+                );
+                bob_router.shutdown().await.expect("shutdown");
+                alice.close().await;
+                bob.close().await;
             },
         );
     }

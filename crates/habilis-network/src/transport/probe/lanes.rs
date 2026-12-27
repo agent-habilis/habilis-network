@@ -105,24 +105,46 @@ pub(crate) async fn retry_one(
     }
 }
 
-/// Offer a session to the lane members that a pass left out, as far as the rounds in flight
-/// allow. The event loop calls this when a round ends, whatever its end (see
+/// Offer a session to the rendezvous if it has no link, and to the lane members that a pass left out, as far as the
+/// rounds in flight allow. The event loop calls this when a round or a session ends, whatever its end (see
 /// [`SignalAdmission::slot_freed`](crate::transport::admission::SignalAdmission::slot_freed)), so that the
-/// next members do not wait for the alive tick. A member whose round failed rests
+/// next members do not wait for the alive tick. A peer whose round failed rests
 /// first, from [`FAILED_ROUND_RETRY`](crate::util::tuning::FAILED_ROUND_RETRY) and twice as long after each
 /// further failure in a row, and the end of the rest calls this again.
+///
+/// The events that start an offer, each one at once and inside the limits of the admission table. The alive tick and
+/// the heal tick are the safety net: the census field `idle_tick_offers` counts what they still start.
+///
+/// The end of a session or of a round makes no need. It lets this pass read the need again, and the need is a gossip
+/// link: a node that has all its links offers to nobody, and a member that refused the link is left alone.
+///
+/// 1. A new or changed `PeerInfo` of a member.
+/// 2. A round ended, or the rest of a member or of the rendezvous: this function.
+/// 3. A session with a member or with the rendezvous ended: this function. It can free a place for another member.
+/// 4. A member closed our gossip dial as relay-only ([`on_relay_refused`](super::on_relay_refused)): this function.
+/// 5. A linked member whose pair reads as the relay lost its gossip link (`on_link_loss`).
+/// 6. A pair lost its last direct path (`on_pair_moved`, `on_path_change`).
+/// 7. A frame waits for a member with no direct path (`want_lane_session`).
+/// 8. The gossip link to the rendezvous ended (`offer_rendezvous_off_tick`).
+/// 9. The linked rendezvous lost its last direct path (`offer_rendezvous_on_path_loss`).
+/// 10. A node claimed the rendezvous (`offer_to_the_new_holder`).
 pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     if state.relay_transport.relay_allowed() || state.webrtc.is_none() {
         return;
     }
+    let now = Instant::now();
+    state.webrtc_admission.note_ended_sessions(now);
+    if !state.webrtc_admission.is_resting(&context.rendezvous_id) {
+        webrtc::rendezvous::offer_rendezvous_on_retry(state, context);
+    }
     let offerable = |address: &iroh::EndpointAddr| {
         is_lane_offer(state, address) && !state.webrtc_admission.is_resting(&address.id)
     };
-    let (rendezvous, now) = (context.rendezvous_id, Instant::now());
-    let lane: Vec<_> = regraft::offer_candidates(state, rendezvous, context.max_connections, now)
-        .into_iter()
-        .filter(offerable)
-        .collect();
+    let lane: Vec<_> =
+        regraft::offer_candidates(state, context.rendezvous_id, context.max_connections, now)
+            .into_iter()
+            .filter(offerable)
+            .collect();
     for address in plan_lane_offers(&state.webrtc_admission, lane) {
         retry_one(state, context, address, false).await;
     }
@@ -131,8 +153,8 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
 #[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
-    use std::net;
     use std::time::Duration;
+    use std::{net, slice};
 
     use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
     use tokio::time;
@@ -142,6 +164,8 @@ mod tests {
     use crate::testing;
     use crate::transport::SignalAdmission;
     use crate::transport::admission::AdmissionGuard;
+    use crate::transport::ceiling::DialReason;
+    use crate::util::clock::Instant;
     use crate::util::tuning::{self, LANE_OFFERS_IN_FLIGHT};
 
     /// **A member whose last round failed takes no place that another member can take.** A round with a member that
@@ -377,6 +401,79 @@ mod tests {
                 "the fault of {seconds} s ended, and the next round started {waited:?} later"
             );
         }
+    }
+
+    fn relayed_member() -> iroh::EndpointAddr {
+        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+        iroh::EndpointAddr::new(testing::endpoint_id(1)).with_relay_url(relay)
+    }
+
+    /// The seconds of the offers in `window` to a member whose sessions end at once, each time.
+    async fn offers_of_short_sessions(window: Duration) -> Vec<u64> {
+        time::pause();
+        let member = relayed_member();
+        let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
+        let admission = SignalAdmission::new(128);
+        let round_ended = admission.slot_freed();
+        let started = time::Instant::now();
+        let mut offers = Vec::new();
+        // A node with no wait offers with no end in no time.
+        while started.elapsed() < window && offers.len() < 100 {
+            admission.note_ended_sessions(Instant::now());
+            if admission.is_resting(&member.id) {
+                let _ = time::timeout(window, round_ended.notified()).await;
+                continue;
+            }
+            for address in lanes::plan_lane_offers(&admission, vec![member.clone()]) {
+                offers.push(started.elapsed().as_secs());
+                let round = admission.try_admit_offer(address.id, &hub);
+                round
+                    .expect("the planner picks a member that a round can start with")
+                    .note_session_for(DialReason::Unprompted);
+            }
+        }
+        offers
+    }
+
+    /// **A session that ends at once each time is offered as rarely as a round that fails.** The attach alone says
+    /// nothing, so the wait grows with each short session in a row.
+    #[test]
+    fn a_member_whose_sessions_end_at_once_is_offered_fewer_and_fewer() {
+        let offers = ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            offers_of_short_sessions(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            offers,
+            [0, 1, 3, 7, 15, 30, 45],
+            "the seconds of the offers in 1 minute"
+        );
+    }
+
+    /// **A session that lived is offered again at once.** Its end says nothing about the paths of the pair.
+    #[test]
+    fn a_member_whose_session_lived_is_offered_at_once_after_each_end() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let member = relayed_member();
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
+            let admission = SignalAdmission::new(128);
+            for sessions in 0..4 {
+                assert!(
+                    !admission.is_resting(&member.id),
+                    "the member rests after {sessions} sessions that lived"
+                );
+                assert_eq!(
+                    lanes::plan_lane_offers(&admission, vec![member.clone()]),
+                    slice::from_ref(&member),
+                    "the offers after {sessions} sessions that lived"
+                );
+                let round = admission.try_admit_offer(member.id, &hub);
+                round
+                    .expect("the round starts")
+                    .note_session_for(DialReason::Unprompted);
+                admission.note_ended_sessions(Instant::now() + tuning::SESSION_LIVED_AFTER);
+            }
+        });
     }
 
     /// A member of a test lane: its id and whether it is in the last group.
