@@ -1,6 +1,6 @@
 use std::future;
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 use iroh::{Endpoint, EndpointId};
 use n0_future::task::{self, JoinHandle};
 use tokio::sync::oneshot;
@@ -91,7 +91,7 @@ pub(crate) async fn build_public_rendezvous_endpoint(
 pub(crate) async fn build_rendezvous_endpoint(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     rungs: &mut RungWatch,
 ) -> Walk {
     params.beacon_begun.set();
@@ -315,9 +315,9 @@ pub(crate) async fn bind_outcome(pending: &mut Option<RendezvousBind>) -> BindOu
 
 #[cfg(all(test, feature = "host"))]
 mod tests {
-    use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh::address_lookup::memory::MemoryLookup;
+    use crate::lookup::AddressBook;
+    use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
     use iroh_gossip::proto::TopicId;
     #[cfg(feature = "iroh-test-utils")]
@@ -381,7 +381,7 @@ mod tests {
             let peer = lookup::build_peer_endpoint(&LookupOpts::loopback())
                 .await
                 .expect("a loopback peer endpoint");
-            let book = MemoryLookup::new();
+            let book = AddressBook::default();
             let mut rungs = super::RungWatch::new(reports);
 
             let walk = super::build_rendezvous_endpoint(&params, &peer, &book, &mut rungs).await;

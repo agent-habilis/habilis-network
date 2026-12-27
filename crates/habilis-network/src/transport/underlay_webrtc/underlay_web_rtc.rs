@@ -5,7 +5,7 @@ use super::named_underlays::NamedUnderlays;
 use crate::transport::SignalAdmission;
 use iroh::Endpoint;
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 
 /// What the event loop keeps of the `WebRTC` leg of the underlay.
 #[derive(Debug, Clone)]
@@ -14,7 +14,7 @@ pub(crate) struct UnderlayWebRtc {
     pub(crate) admission: SignalAdmission,
     pub(crate) endpoint: Endpoint,
     /// The address book of `endpoint`: the sessions of the underlay are named in it.
-    pub(crate) book: memory::MemoryLookup,
+    pub(crate) book: AddressBook,
     pub(crate) allowed: Allowed,
     pub(crate) named: NamedUnderlays,
 }

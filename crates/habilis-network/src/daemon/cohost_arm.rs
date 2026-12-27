@@ -573,7 +573,7 @@ fn forget_the_shed_rung(
         state.rungs.release_rung(port);
     }
     if params.bind_ports.is_empty() {
-        state.address_book.remove_endpoint_info(params.id);
+        state.address_book.forget(params.id);
     } else {
         let not_ours = state.rungs.not_ours_rungs();
         beacon::forget_rungs_in_book(params, &state.address_book, |port| {
@@ -1199,7 +1199,7 @@ mod tests {
 
         cohost_arm::forget_the_shed_rung(&mut state, &params, Some(41_001));
 
-        let info = state.address_book.get_endpoint_info(params.id);
+        let info = state.address_book.info_of(params.id);
         let mut booked: Vec<u16> = Vec::new();
         if let Some(info) = info {
             booked = info.ip_addrs().map(net::SocketAddr::port).collect();
@@ -2060,7 +2060,7 @@ mod tests {
                     member.apply_later(&params, answer).await;
 
                     let waits = member.state.later_rungs.join_wanted.contains(&holder);
-                    let known = member.state.address_book.get_endpoint_info(holder);
+                    let known = member.state.address_book.info_of(holder);
                     let relays = known.map(EndpointInfo::into_endpoint_addr);
                     let on_the_asked = relays.is_some_and(|address| {
                         address.relay_urls().any(|url| *url == unserved_list()[1])
@@ -3879,7 +3879,7 @@ mod tests {
             assert!(rendezvous.is_none(), "the beacon was released");
 
             assert!(
-                state.address_book.get_endpoint_info(params.id).is_none(),
+                state.address_book.info_of(params.id).is_none(),
                 "the book still names the beacon that was shed"
             );
         });
@@ -4377,7 +4377,8 @@ mod tests {
         state.webrtc_ice = IceProfile { host_only: true };
         state.local_udp_transport = UdpTransport::Absent;
         state.address_book = lookup::address_book(&endpoint);
-        state.address_book.add_endpoint_info(
+        lookup::add_peer_addr(
+            &state.address_book,
             iroh::EndpointAddr::new(rendezvous_id).with_relay_url(relay.clone()),
         );
         super::note_rival_holds(
@@ -4455,7 +4456,7 @@ mod tests {
     /// Whether a joiner that has a link to a member keeps its session with the rendezvous at `look`. The session has no
     /// link yet, and the joiner wanted no more than that 1 link.
     async fn keeps_an_unwanted_session(look: Look) -> bool {
-        use iroh::address_lookup::memory::MemoryLookup;
+        use crate::lookup::AddressBook;
         use iroh::protocol::Router;
 
         use crate::daemon::event_loop::tick_gap::TickGap;
@@ -4469,7 +4470,7 @@ mod tests {
         let signal = WebRtcSignalAcceptor::new(
             host.handle.clone(),
             host.endpoint.clone(),
-            MemoryLookup::new(),
+            AddressBook::default(),
             host.endpoint.id(),
             SignalAdmission::new(tuning::MAX_CONNECTIONS),
             IceProfile { host_only: true },
@@ -4484,7 +4485,7 @@ mod tests {
         let mut state = joiner.state();
         state.rendezvous_id = Some(context.rendezvous_id);
         state.webrtc_ice = IceProfile { host_only: true };
-        state.address_book.add_endpoint_info(host.endpoint.addr());
+        lookup::add_peer_addr(&state.address_book, host.endpoint.addr());
         state
             .rendezvous_flags
             .insert(state::RendezvousFlag::OfferFallback);
@@ -4969,7 +4970,7 @@ mod tests {
                 Some(rung_of("first")),
                 "the next claim homes on the rung that the beacon moved to"
             );
-            let info = state.address_book.get_endpoint_info(params.id);
+            let info = state.address_book.info_of(params.id);
             let first_rung = rung_of("first");
             assert!(
                 info.is_some_and(|info| info

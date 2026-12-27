@@ -95,14 +95,13 @@ mod tests {
         open_session, rendezvous, retry, session_policy, web_rtc_signal_acceptor,
     };
     use crate::daemon::{event_loop, handler_ctx};
-    use crate::lookup::EndpointError;
+    use crate::lookup::{AddressBook, EndpointError};
     use crate::transport::admission::{Refusal, SignalAdmission};
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{
         MAX_ENVELOPE_BYTES, Rung, SignalEnvelope, WebRtcHandle, block_rung,
     };
-    use iroh::address_lookup::memory::MemoryLookup;
     use iroh::endpoint::{Connection, ConnectionError, IdleTimeout, QuicTransportConfig};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -885,7 +884,7 @@ mod tests {
                     habilis_network_iroh_webrtc_transport::custom_addr(server.id()),
                 );
                 let in_book = |node: &state::EventLoopState| {
-                    let info = node.address_book.get_endpoint_info(server.id());
+                    let info = node.address_book.info_of(server.id());
                     info.expect("the book has the peer").into_endpoint_addr()
                 };
                 let tells = |node: &mut state::EventLoopState, port: u16| {
@@ -2719,7 +2718,7 @@ mod tests {
     #[test]
     fn the_offer_to_the_rendezvous_dials_with_the_addresses_of_the_book() {
         let _guard = ::habilis_network_test_tracing::init();
-        let book = MemoryLookup::new();
+        let book = AddressBook::default();
         let id = SecretKey::generate().public();
         let at = |port: u16| SocketAddr::from((std_Ipv4Addr::LOCALHOST, port));
         assert_eq!(
@@ -2733,7 +2732,7 @@ mod tests {
         // A claim of the first beacon, its shed, a claim of the second beacon: the dial carries
         // the second beacon's address only.
         lookup::replace_peer_addr(&book, EndpointAddr::new(id).with_ip_addr(at(4000)));
-        book.remove_endpoint_info(id);
+        book.forget(id);
         lookup::replace_peer_addr(&book, EndpointAddr::new(id).with_ip_addr(at(5000)));
 
         let target = rendezvous::rendezvous_dial_target(&book, id);
@@ -2750,7 +2749,7 @@ mod tests {
 
         // An entry with a relay (a relay-homed rendezvous, as `register_rendezvous` writes it).
         let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
-        book.set_endpoint_info(EndpointAddr::new(id).with_relay_url(relay.clone()));
+        lookup::replace_peer_addr(&book, EndpointAddr::new(id).with_relay_url(relay.clone()));
         let relays: Vec<_> = rendezvous::rendezvous_dial_target(&book, id)
             .relay_urls()
             .cloned()

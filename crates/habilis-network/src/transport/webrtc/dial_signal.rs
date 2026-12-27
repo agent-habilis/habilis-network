@@ -6,9 +6,9 @@ use super::round_connection::{self, RoundConnection};
 use super::signal_deadlines::SignalDeadlines;
 use super::web_rtc_signal_acceptor;
 
+use crate::lookup::AddressBook;
 use anyhow::Result;
 use habilis_network_iroh_webrtc_transport::{SignalEnvelope, WebRtcHandle};
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr};
 
 use crate::transport::LOG_TARGET;
@@ -32,7 +32,7 @@ use n0_future::time;
 /// complete before the deadline.
 pub(crate) async fn dial_signal(
     endpoint: &Endpoint,
-    book: &MemoryLookup,
+    book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
@@ -78,7 +78,7 @@ pub(crate) async fn dial_signal(
 
 pub(crate) async fn dial_signal_round(
     endpoint: &Endpoint,
-    book: &MemoryLookup,
+    book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
@@ -168,7 +168,7 @@ pub(crate) async fn dial_signal_round(
 #[cfg(test)]
 pub(crate) async fn dial_signal_with(
     endpoint: &Endpoint,
-    book: &MemoryLookup,
+    book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,

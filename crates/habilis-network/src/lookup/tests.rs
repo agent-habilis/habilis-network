@@ -8,9 +8,9 @@ use crate::transport::{PathGate, PayloadPath};
 #[cfg(feature = "host")]
 use std::collections::HashSet;
 
-use crate::transport::webrtc;
 #[cfg(feature = "host")]
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
+use crate::transport::webrtc;
 #[cfg(feature = "host")]
 use iroh::endpoint;
 #[cfg(feature = "host")]
@@ -239,15 +239,14 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             use iroh_gossip::api::Event;
 
             use iroh::Endpoint;
-            use iroh::address_lookup::memory::MemoryLookup;
             use iroh::protocol::Router;
             use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 
-            use super::{LanEvent, address_book};
+            use super::{AddressBook, LanEvent, add_peer_addr, address_book};
 
             struct Member {
                 endpoint: Endpoint,
-                book: MemoryLookup,
+                book: AddressBook,
                 sender: api::GossipSender,
                 receiver: api::GossipReceiver,
                 events: mpsc::Receiver<LanEvent>,
@@ -295,7 +294,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                         if let LanEvent::Seen(address) = event {
                             let _ = writeln!(stderr, "lan: first saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_first.insert(address.id);
-                            first.book.add_endpoint_info(address.clone());
+                            add_peer_addr(&first.book, address.clone());
                             first.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
@@ -303,7 +302,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                         if let LanEvent::Seen(address) = event {
                             let _ = writeln!(stderr, "lan: second saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_second.insert(address.id);
-                            second.book.add_endpoint_info(address.clone());
+                            add_peer_addr(&second.book, address.clone());
                             second.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
@@ -344,7 +343,7 @@ fn replacing_a_peer_address_leaves_exactly_the_new_one() {
     use super::{add_peer_addr, replace_peer_addr};
 
     let _guard = ::habilis_network_test_tracing::init();
-    let book = memory::MemoryLookup::new();
+    let book = AddressBook::default();
     let id = iroh::SecretKey::generate().public();
     let at = |port: u16| {
         iroh::EndpointAddr::new(id)
@@ -354,10 +353,7 @@ fn replacing_a_peer_address_leaves_exactly_the_new_one() {
 
     replace_peer_addr(&book, at(5000));
 
-    let entry = book
-        .get_endpoint_info(id)
-        .expect("an entry")
-        .into_endpoint_addr();
+    let entry = book.info_of(id).expect("an entry").into_endpoint_addr();
     let ip_addrs: Vec<_> = entry.ip_addrs().copied().collect();
     assert_eq!(
         ip_addrs,
@@ -1144,7 +1140,7 @@ fn the_address_of_a_peer_has_one_source() {
         use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
         use iroh_gossip::proto::TopicId;
 
-        use super::{TransportHandles, address_book, build_endpoint, build_mesh};
+        use super::{TransportHandles, add_peer_addr, address_book, build_endpoint, build_mesh};
 
         let bind = || async {
             let protocols = vec![GOSSIP_ALPN.to_vec()];
@@ -1167,7 +1163,7 @@ fn the_address_of_a_peer_has_one_source() {
         let (first, second, peer) = (bind().await, bind().await, bind().await);
         let (first_gossip, first_router, _first_book) = member(first.clone());
         let (second_gossip, second_router, second_book) = member(second.clone());
-        second_book.add_endpoint_info(first.addr());
+        add_peer_addr(&second_book, first.addr());
         let _first_topic = first_gossip
             .subscribe(topic, Vec::new())
             .await
@@ -1179,7 +1175,7 @@ fn the_address_of_a_peer_has_one_source() {
         second_topic.joined().await.expect("the members link");
 
         // The gossip of the library, with its defaults: this peer is no member of the engine.
-        address_book(&peer).add_endpoint_info(second.addr());
+        add_peer_addr(&address_book(&peer), second.addr());
         let peer_gossip = Gossip::builder().spawn(peer.clone());
         let peer_router: Router = Router::builder(peer.clone())
             .accept(GOSSIP_ALPN, peer_gossip.clone())

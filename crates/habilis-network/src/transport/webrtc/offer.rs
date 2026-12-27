@@ -78,7 +78,7 @@ pub(crate) fn spawn_offer_round(
     let node = endpoint.id();
     let task = task::spawn(async move {
         let started = Instant::now();
-        tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
+        tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.info_of(peer), "offer round started");
         let dialed = dial_signal::dial_signal(
             &endpoint,
             &book,

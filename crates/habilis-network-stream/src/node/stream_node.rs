@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use habilis_network::iroh::address_lookup::memory::MemoryLookup;
 use habilis_network::iroh::protocol::Router;
 use habilis_network::iroh::{Endpoint, EndpointAddr};
 use habilis_network::net::direct::{
@@ -10,7 +9,7 @@ use habilis_network::net::direct::{
     PROBE_DEADLINE, PayloadPath, SignalAdmission, UdpTransport, WebRtcHandle, WebRtcSignalAcceptor,
     build_peer_webrtc, open_session, pair_needs_lane, wait_direct,
 };
-use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
+use habilis_network::net::{AddressBook, TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
@@ -62,7 +61,7 @@ pub struct StreamNode {
     ice: IceProfile,
     /// The address book of the endpoint: the producers this node has opened, and
     /// the peers of its `WebRTC` sessions.
-    producers: MemoryLookup,
+    producers: AddressBook,
 }
 
 impl StreamNode {

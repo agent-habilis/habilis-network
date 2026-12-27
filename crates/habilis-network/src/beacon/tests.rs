@@ -26,11 +26,11 @@ use tokio::sync::oneshot;
 use crate::beacon;
 use crate::daemon::setup;
 use crate::lookup;
+use crate::lookup::AddressBook;
 #[cfg(feature = "host")]
 use crate::testing;
 use crate::transport::{PathGate, PayloadPath, SignalAdmission};
 use crate::util::tuning;
-use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
 use std::collections::BTreeSet;
 use std::time::Duration as std_Duration;
@@ -1742,7 +1742,7 @@ fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
             })
             .unwrap_or_default();
         let entry = book
-            .get_endpoint_info(params.id)
+            .info_of(params.id)
             .expect("an entry")
             .into_endpoint_addr();
         let booked: Vec<u16> = entry.ip_addrs().map(net::SocketAddr::port).collect();
@@ -2149,7 +2149,7 @@ fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
         for _ in 0..3 {
             super::refresh_holder_rung(&params, &member, &book, &mut rungs_watch).await;
             let held = book
-                .get_endpoint_info(params.id)
+                .info_of(params.id)
                 .map(EndpointInfo::into_endpoint_addr);
             let held_ref = held.as_ref();
             let single = held_ref.is_some_and(|address| address.ip_addrs().count() == 1);
@@ -2170,7 +2170,7 @@ fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
         rungs_watch.finish().await;
 
         let entry = book
-            .get_endpoint_info(params.id)
+            .info_of(params.id)
             .expect("an entry")
             .into_endpoint_addr();
         let kept: Vec<u16> = entry.ip_addrs().map(net::SocketAddr::port).collect();
@@ -2256,7 +2256,7 @@ async fn member_settled_on_the_first_rung() -> (
     RendezvousParams,
     Vec<u16>,
     Endpoint,
-    memory::MemoryLookup,
+    AddressBook,
     super::RungWatch,
 ) {
     let (squat, ports) = ladder_of_two();
@@ -2397,7 +2397,7 @@ fn forgetting_a_rung_leaves_the_address_of_another_host_with_the_same_port() {
 
         rung_ladder::forget_rungs(&params, &peer, &book, |rung| rung == ports[0]).await;
 
-        let info: Option<EndpointInfo> = book.get_endpoint_info(params.id);
+        let info: Option<EndpointInfo> = book.info_of(params.id);
         let mut kept: Vec<net::SocketAddr> = Vec::new();
         if let Some(info) = info {
             kept = info.ip_addrs().copied().collect();
@@ -2599,13 +2599,13 @@ fn a_claim_keeps_the_relay_rung_of_the_rendezvous() {
         iroh::EndpointAddr::new(params.id)
             .with_ip_addr(net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port)))
     };
-    let book = memory::MemoryLookup::new();
+    let book = AddressBook::default();
     lookup::add_peer_addr(&book, at(4000));
 
     lookup::replace_peer_addr(&book, rung_ladder::holder_entry(at(5000), &params, &[]));
 
     let entry = book
-        .get_endpoint_info(params.id)
+        .info_of(params.id)
         .expect("an entry")
         .into_endpoint_addr();
     assert!(
@@ -3867,7 +3867,7 @@ fn the_rendezvous_reaches_each_member_that_its_holder_knows() {
         let rungs = RungWatch::new(mpsc::unbounded_channel().0);
         let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
         lookup::add_peer_addr(&book, member.addr());
-        book.remove_endpoint_info(dropped);
+        book.forget(dropped);
         let in_session = testing::endpoint_id(10);
         let session = habilis_network_iroh_webrtc_transport::custom_addr(in_session);
         lookup::add_peer_addr(
@@ -4152,8 +4152,8 @@ fn a_rung_watch_that_asks_and_then_finishes_leaves_no_open_endpoint() {
 }
 
 /// The ports that the book of `peer` holds for the endpoint `id`.
-fn booked_rungs(book: &memory::MemoryLookup, id: EndpointId) -> Vec<u16> {
-    let info: Option<EndpointInfo> = book.get_endpoint_info(id);
+fn booked_rungs(book: &AddressBook, id: EndpointId) -> Vec<u16> {
+    let info: Option<EndpointInfo> = book.info_of(id);
     let Some(info) = info else {
         return Vec::new();
     };

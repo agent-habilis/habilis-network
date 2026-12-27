@@ -1,5 +1,5 @@
+use crate::lookup::AddressBook;
 use iroh::Endpoint;
-use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lookup::{add_peer_addr, build_mesh, replace_peer_addr};
@@ -26,7 +26,7 @@ use std::time::Duration;
 pub(crate) async fn ensure_holder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
@@ -61,7 +61,7 @@ pub(crate) async fn ensure_holder(
 pub(crate) async fn ensure(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
@@ -77,7 +77,7 @@ pub(crate) async fn ensure(
 pub(crate) async fn claim(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
 ) -> bool {
     claim_holder(params, peer, peer_book, current, &mut RungWatch::detached()).await
@@ -96,7 +96,7 @@ pub(crate) async fn claim(
 pub(crate) async fn claim_again(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
     closing: &mut Option<oneshot::Receiver<()>>,
@@ -125,7 +125,7 @@ pub(crate) async fn claim_again(
 pub(crate) async fn claim_holder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
 ) -> Held {
@@ -165,7 +165,7 @@ pub(crate) async fn claim_holder(
 pub(crate) fn finish_public_claim(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     rungs: &RungWatch,
     endpoint: Endpoint,
     lane: RendezvousLane,
@@ -181,7 +181,7 @@ pub(crate) fn finish_public_claim(
 fn stand_up_rendezvous(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     endpoint: Endpoint,
     lane: RendezvousLane,
 ) -> Rendezvous {

@@ -7,9 +7,9 @@ use super::nudge_acceptor;
 use super::round_connection::{self, RoundConnection};
 use super::signal_deadlines::SignalDeadlines;
 
+use crate::lookup::AddressBook;
 use anyhow::{Context, Result};
 use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, SignalEnvelope, WebRtcHandle};
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -35,7 +35,7 @@ use n0_future::{task, time};
 /// Without this registration every connection to a session-holding peer still
 /// carried exactly one path, the relay, which the lookup-only accept gate then
 /// (correctly) refused.
-pub(crate) fn register_session_addr(book: &MemoryLookup, remote: EndpointId) {
+pub(crate) fn register_session_addr(book: &AddressBook, remote: EndpointId) {
     let address = EndpointAddr::from_parts(
         remote,
         [iroh::TransportAddr::Custom(
@@ -159,7 +159,7 @@ pub struct WebRtcSignalAcceptor {
     /// [`register_session_addr`].
     endpoint: Endpoint,
     /// The address book of `endpoint`, where that address goes.
-    book: MemoryLookup,
+    book: AddressBook,
     local: EndpointId,
     /// Shared with the dialing side, so the ceiling is one number for the node
     /// rather than one per role.
@@ -175,7 +175,7 @@ impl WebRtcSignalAcceptor {
     pub fn new(
         handle: WebRtcHandle,
         endpoint: Endpoint,
-        book: MemoryLookup,
+        book: AddressBook,
         local: EndpointId,
         admission: SignalAdmission,
         ice: IceProfile,

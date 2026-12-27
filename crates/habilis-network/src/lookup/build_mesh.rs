@@ -3,8 +3,8 @@ use crate::transport::webrtc;
 // Only the `host` loopback bind names a socket address; a browser has no IP
 // stack to bind one on.
 
+use crate::lookup::AddressBook;
 use iroh::Endpoint;
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::protocol::Router;
 use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 use iroh_gossip::proto::HyparviewConfig;
@@ -40,7 +40,7 @@ pub(crate) fn build_mesh(
     gate: transport::PathGate,
     protocols: habilis_network_iroh_transport_util::ProtocolSet,
     policy: GatePolicy,
-) -> (Gossip, Router, MemoryLookup) {
+) -> (Gossip, Router, AddressBook) {
     let GatePolicy {
         relay_transport,
         needs_session,

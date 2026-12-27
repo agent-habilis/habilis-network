@@ -8,7 +8,7 @@ use crate::daemon::state_file::StateFile;
 use crate::protocol::MeshId;
 use crate::protocol::identity::Identity;
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 
 use crate::transport;
 /// The two keys of one run. The session key is made fresh each run: it signs every frame, and it is the
@@ -87,7 +87,7 @@ pub(crate) struct StateInit {
     pub(crate) webrtc_admission: transport::SignalAdmission,
     /// The address book of the member endpoint, made by `lookup::address_book` where the
     /// endpoint was built.
-    pub(crate) address_book: memory::MemoryLookup,
+    pub(crate) address_book: AddressBook,
     /// How far ICE may reach, derived from the mesh's own lookups so it cannot
     /// disagree with them.
     pub(crate) webrtc_ice: transport::IceProfile,

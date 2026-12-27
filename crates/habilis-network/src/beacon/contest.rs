@@ -1,4 +1,4 @@
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 use iroh::{Endpoint, EndpointId};
 
 use super::{Miss, Rendezvous, RendezvousParams, RungWatch, claim};
@@ -28,7 +28,7 @@ impl<Peer: Ord> Contest<Peer> {
 pub(crate) async fn claim_after_probe(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
 ) -> Result<(), Miss> {

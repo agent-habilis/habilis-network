@@ -67,13 +67,13 @@ use super::state::RunKeys;
 use super::{CoHostPolicy, DriverMode, EventLoopConfig};
 
 use crate::gossip::split;
+use crate::lookup::AddressBook;
 use crate::protocol::meshes::RelayChoice;
 use crate::protocol::{Seed, SymmetricKey, TransportPolicy as crate_TransportPolicy, identity};
 #[cfg(any(feature = "host", feature = "multihop"))]
 use crate::transport::underlay_webrtc;
 use crate::transport::webrtc;
 use crate::util::{clock, consts, tuning};
-use iroh::address_lookup::memory;
 use iroh::protocol::{Router, Router as iroh_Router};
 
 pub use injected_endpoint::InjectedEndpoint;
@@ -187,11 +187,7 @@ pub(crate) fn rungs_offered_at_setup(read: &[(u16, ProbeAnswer)]) -> Vec<u16> {
 /// with the rival probe's dial target: the probe asks whether anyone serves
 /// the identity *a joiner would reach*, so the two must name the same place or
 /// it is answering a different question.
-pub(crate) fn register_rendezvous(
-    book: &memory::MemoryLookup,
-    params: &RendezvousParams,
-    offered: &[u16],
-) {
+pub(crate) fn register_rendezvous(book: &AddressBook, params: &RendezvousParams, offered: &[u16]) {
     // Relay disabled (not in the allowlist) or private without a port ladder:
     // nothing to pre-register — joiners resolve the rendezvous id via
     // mDNS/DHT only.
@@ -227,7 +223,7 @@ pub(crate) fn register_rendezvous(
 /// nobody read lately stays: the absence of a reading says nothing, and a member that is meshed does
 /// not read the ladder. The rung of the holder, in particular, stays after a stall.
 pub(crate) async fn reregister_rendezvous(
-    book: &memory::MemoryLookup,
+    book: &AddressBook,
     peer: &Endpoint,
     params: &RendezvousParams,
     rungs: &beacon::RungWatch,
@@ -648,7 +644,7 @@ struct Assembled {
     /// and the answering side must share a ceiling, or neither enforces it.
     webrtc_admission: transport::SignalAdmission,
     /// The address book of the member endpoint: the one place its peers' addresses are registered.
-    address_book: memory::MemoryLookup,
+    address_book: AddressBook,
     /// How far ICE may reach — host-only on a loopback mesh. Derived from the
     /// mesh's own lookups, so it cannot disagree with them.
     webrtc_ice: transport::IceProfile,
@@ -2518,7 +2514,7 @@ fn build_overlay(
     net::Gossip,
     Router,
     transport::SignalAdmission,
-    memory::MemoryLookup,
+    AddressBook,
     transport::IceProfile,
 ) {
     let ice = transport::IceProfile {

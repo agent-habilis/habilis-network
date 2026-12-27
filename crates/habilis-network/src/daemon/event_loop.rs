@@ -3989,7 +3989,7 @@ mod rung_arm_tests {
             let node = Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
 
             let registered = || -> Vec<RelayUrl> {
-                let Some(info) = book.get_endpoint_info(rendezvous) else {
+                let Some(info) = book.info_of(rendezvous) else {
                     return Vec::new();
                 };
                 let address = info.into_endpoint_addr();

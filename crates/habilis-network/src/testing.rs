@@ -28,7 +28,7 @@ use crate::protocol::{AuthorKey, Channel, MeshId, Nickname, SymmetricKey, peer_a
 use crate::util::clock::Instant;
 use crate::util::tuning;
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 
 #[cfg(feature = "host")]
 pub(crate) use lane_node::LaneNode;
@@ -64,11 +64,11 @@ pub(crate) fn free_rung_port() -> u16 {
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer
 /// gate. The starting point for a test that only cares about one field.
 pub(crate) fn fresh_state() -> EventLoopState {
-    fresh_state_with_book(memory::MemoryLookup::new())
+    fresh_state_with_book(AddressBook::default())
 }
 
 /// [`fresh_state`] with the given address book.
-pub(crate) fn fresh_state_with_book(address_book: memory::MemoryLookup) -> EventLoopState {
+pub(crate) fn fresh_state_with_book(address_book: AddressBook) -> EventLoopState {
     fresh_state_that_waits_with_book(address_book)
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn fresh_state_with_book(address_book: memory::MemoryLookup) -> Event
 /// no proof request.
 pub(crate) fn fresh_state_without_member_key() -> EventLoopState {
     fresh_state_that_waits_with_book_and_member(
-        memory::MemoryLookup::new(),
+        AddressBook::default(),
         false,
         MeshSecrets::default(),
     )
@@ -88,15 +88,15 @@ pub(crate) fn fresh_state_with_mesh_key(key: SymmetricKey) -> EventLoopState {
         password: None,
         key: Some(key),
     };
-    fresh_state_that_waits_with_book_and_member(memory::MemoryLookup::new(), true, secrets)
+    fresh_state_that_waits_with_book_and_member(AddressBook::default(), true, secrets)
 }
 
-fn fresh_state_that_waits_with_book(address_book: memory::MemoryLookup) -> EventLoopState {
+fn fresh_state_that_waits_with_book(address_book: AddressBook) -> EventLoopState {
     fresh_state_that_waits_with_book_and_member(address_book, true, MeshSecrets::default())
 }
 
 fn fresh_state_that_waits_with_book_and_member(
-    address_book: memory::MemoryLookup,
+    address_book: AddressBook,
     member_key: bool,
     secrets: MeshSecrets,
 ) -> EventLoopState {

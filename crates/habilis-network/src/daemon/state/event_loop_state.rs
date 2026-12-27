@@ -77,6 +77,7 @@ use crate::protocol::crypto;
 const REGRAFT_JITTER: JitterFraction = JitterFraction::new(0.3);
 
 use crate::lookup;
+use crate::lookup::AddressBook;
 #[cfg(test)]
 use crate::testing;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -87,7 +88,6 @@ use crate::transport::webrtc::web_rtc_signal_acceptor;
 use crate::transport::{graft_backoff, probe, proven_endpoints};
 use crate::util::tuning;
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
 
 /// A run of live frames of one key, counted for a stamp that proves nothing alone: a stamp before
@@ -921,7 +921,7 @@ pub struct EventLoopState {
     pub(crate) webrtc_admission: transport::SignalAdmission,
     /// The address book of the member endpoint (`lookup::address_book`): what a dial by id reads.
     /// [`Self::register_addresses`] writes the entry of a member.
-    pub(crate) address_book: memory::MemoryLookup,
+    pub(crate) address_book: AddressBook,
     /// The addresses that each endpoint gave in its `PeerInfo` frames. An entry goes with the entry of
     /// the address book.
     pub(crate) card_addresses: HashMap<EndpointId, CardAddresses>,
@@ -2006,7 +2006,7 @@ impl EventLoopState {
         self.route_dialed.remove(&endpoint);
         self.clear_lane_wanted(endpoint);
         self.card_addresses.remove(&endpoint);
-        self.address_book.remove_endpoint_info(endpoint);
+        self.address_book.forget(endpoint);
         self.unicast_pool.forget_addr(endpoint);
     }
 
@@ -3034,7 +3034,7 @@ impl EventLoopState {
     /// The address book of the member endpoint: one per endpoint, made by
     /// `lookup::address_book`. Write to it with `add_peer_addr`.
     #[must_use]
-    pub fn address_book(&self) -> &memory::MemoryLookup {
+    pub fn address_book(&self) -> &AddressBook {
         &self.address_book
     }
 

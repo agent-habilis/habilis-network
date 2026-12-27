@@ -1,7 +1,7 @@
 //! A session with a peer, for a caller that has no event loop.
 
+use crate::lookup::AddressBook;
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr};
 use n0_future::time::{self, Instant};
 
@@ -38,7 +38,7 @@ use crate::transport::admission::{AdmissionGuard, Refusal, SignalAdmission};
 /// ```
 pub async fn open_session(
     endpoint: &Endpoint,
-    book: &MemoryLookup,
+    book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     admission: &SignalAdmission,
@@ -54,7 +54,7 @@ pub async fn open_session(
 /// As [`open_session`].
 pub(crate) async fn open_session_with(
     endpoint: &Endpoint,
-    book: &MemoryLookup,
+    book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     admission: &SignalAdmission,

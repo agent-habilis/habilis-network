@@ -5,8 +5,8 @@ use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;
 
+use crate::lookup::AddressBook;
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
@@ -190,8 +190,8 @@ pub(crate) fn offer_rendezvous_on_path_loss(
 /// it. A dial by the bare id carries no ip address, so iroh opens only the custom path first and the
 /// connection waits for the first retransmit onto the ip path it learns meanwhile. The peers already
 /// dial with an explicit address; this was the one dial that did not.
-pub(crate) fn rendezvous_dial_target(book: &MemoryLookup, rendezvous: EndpointId) -> EndpointAddr {
-    book.get_endpoint_info(rendezvous).map_or_else(
+pub(crate) fn rendezvous_dial_target(book: &AddressBook, rendezvous: EndpointId) -> EndpointAddr {
+    book.info_of(rendezvous).map_or_else(
         || EndpointAddr::new(rendezvous),
         address_lookup::EndpointInfo::into_endpoint_addr,
     )

@@ -843,6 +843,7 @@ mod tests {
     use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
     use n0_future::time::Instant as TokioInstant;
 
+    use crate::lookup::AddressBook;
     use crate::protocol::messages;
     use crate::transport::probe::PathKind;
     use crate::transport::proven_endpoints::ProvenEndpoints;
@@ -850,7 +851,6 @@ mod tests {
     use crate::transport::{Lane, PayloadPath};
     use crate::util::tuning;
     use crate::{lookup, protocol};
-    use iroh::address_lookup::memory;
     use std::net;
     use tokio::time;
     fn lower_and_higher() -> (EndpointId, EndpointId) {
@@ -1275,13 +1275,10 @@ mod tests {
     #[test]
     fn the_address_book_of_the_state_is_the_book_it_was_given() {
         let _guard = ::habilis_network_test_tracing::init();
-        let book = memory::MemoryLookup::new();
+        let book = AddressBook::default();
         let state = fresh_state_with_book(book.clone());
         let bob = endpoint_id(1);
-        assert!(
-            book.get_endpoint_info(bob).is_none(),
-            "the book starts empty"
-        );
+        assert!(book.info_of(bob).is_none(), "the book starts empty");
 
         lookup::add_peer_addr(
             state.address_book(),
@@ -1289,7 +1286,7 @@ mod tests {
         );
 
         assert!(
-            book.get_endpoint_info(bob).is_some(),
+            book.info_of(bob).is_some(),
             "an address written through the accessor reaches the book of the endpoint"
         );
     }
@@ -1302,7 +1299,7 @@ mod tests {
         let bob = endpoint_id(1);
         let of_each_kind = |numbers| addresses_of_each_kind(bob, numbers);
         for card in [false, true] {
-            let book = memory::MemoryLookup::new();
+            let book = AddressBook::default();
             let mut state = fresh_state_with_book(book.clone());
             state.note_peer_endpoint(nick("bob"), of_each_kind(1000..1100));
             if card {
@@ -1317,7 +1314,7 @@ mod tests {
             state.register_addresses(bob);
             web_rtc_signal_acceptor::register_session_addr(&book, bob);
 
-            let info = book.get_endpoint_info(bob);
+            let info = book.info_of(bob);
             let entry = info.expect("the book has the peer").into_endpoint_addr();
             let (ips, relays) = (entry.ip_addrs().count(), entry.relay_urls().count());
             assert_eq!(
@@ -1336,7 +1333,7 @@ mod tests {
         let bob = endpoint_id(1);
         let (old, new) = (test_key("old"), test_key("new"));
         let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
-        let book = memory::MemoryLookup::new();
+        let book = AddressBook::default();
         let mut state = fresh_state_with_book(book.clone());
         state.peers.insert(old);
         for (signer, stamp) in [(old, 100), (new, 200)] {
@@ -1352,7 +1349,7 @@ mod tests {
         }
         state.register_addresses(bob);
 
-        let info = book.get_endpoint_info(bob);
+        let info = book.info_of(bob);
         let entry = info.expect("the book has the peer").into_endpoint_addr();
         let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
         assert_eq!(ips, [at(4001), at(4002)], "the addresses of both runs");
@@ -1399,7 +1396,7 @@ mod tests {
         let bob = endpoint_id(1);
         let (old, new) = (test_key("old"), test_key("new"));
         let at = |port| net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
-        let book = memory::MemoryLookup::new();
+        let book = AddressBook::default();
         let mut state = fresh_state_with_book(book.clone());
         state.peers.insert(old);
         for (signer, stamp) in [(old, 100), (new, 200)] {
@@ -1411,7 +1408,7 @@ mod tests {
         }
         state.register_addresses(bob);
         let in_book = |peer| {
-            let info = book.get_endpoint_info(peer);
+            let info = book.info_of(peer);
             let entry = info.expect("the book has the peer").into_endpoint_addr();
             let ips: Vec<net::SocketAddr> = entry.ip_addrs().copied().collect();
             ips
@@ -1435,7 +1432,7 @@ mod tests {
             let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
             iroh::EndpointAddr::new(rendezvous).with_ip_addr(at)
         };
-        let book = memory::MemoryLookup::new();
+        let book = AddressBook::default();
         let mut state = fresh_state_with_book(book.clone());
         state.rendezvous_id = Some(rendezvous);
         lookup::add_peer_addr(&book, at(4001));
@@ -1446,7 +1443,7 @@ mod tests {
 
         state.register_addresses(rendezvous);
 
-        let info = book.get_endpoint_info(rendezvous);
+        let info = book.info_of(rendezvous);
         let entry = info.expect("the rung is there").into_endpoint_addr();
         assert_eq!(entry, at(4001), "the entry has the rung and nothing else");
     }
@@ -1485,7 +1482,7 @@ mod tests {
     #[test]
     fn a_pruned_endpoint_leaves_the_address_book_and_a_linked_one_stays() {
         let _guard = ::habilis_network_test_tracing::init();
-        let book = memory::MemoryLookup::new();
+        let book = AddressBook::default();
         let mut state = fresh_state_with_book(book.clone());
         let (pruned, linked) = (endpoint_id(1), endpoint_id(2));
         for endpoint in [pruned, linked] {
@@ -1500,11 +1497,11 @@ mod tests {
         state.release_unbound_endpoint(linked);
 
         assert!(
-            book.get_endpoint_info(pruned).is_none(),
+            book.info_of(pruned).is_none(),
             "the book lost the entry of the pruned endpoint"
         );
         assert!(
-            book.get_endpoint_info(linked).is_some(),
+            book.info_of(linked).is_some(),
             "the linked endpoint is a reconnect target and keeps its entry"
         );
     }
@@ -5101,7 +5098,7 @@ mod tests {
         state.known_endpoints.insert(peer);
         state.linked_endpoints.insert(peer);
         state.direct.insert(peer, DirectState::Direct);
-        state.address_book.add_endpoint_info(address);
+        lookup::add_peer_addr(&state.address_book, address);
 
         state.release_unbound_endpoint(peer);
         assert!(
@@ -5123,7 +5120,7 @@ mod tests {
             "a confirmed departure drops direct state"
         );
         assert!(
-            state.address_book.get_endpoint_info(peer).is_none(),
+            state.address_book.info_of(peer).is_none(),
             "a confirmed departure removes the address book entry"
         );
 

@@ -7446,7 +7446,7 @@ mod first_contact_tests {
 
             let known = state
                 .address_book
-                .get_endpoint_info(rival_id)
+                .info_of(rival_id)
                 .expect("the book holds the rival endpoint")
                 .into_endpoint_addr();
             let ports: Vec<net::SocketAddr> = known.ip_addrs().copied().collect();
@@ -7461,7 +7461,7 @@ mod first_contact_tests {
     /// The IP addresses that a dial of `peer` by its id reads from the address book, and the ones that
     /// the pool dials.
     fn dialed_ips(state: &EventLoopState, peer: EndpointId) -> [Vec<net::SocketAddr>; 2] {
-        let in_book = state.address_book.get_endpoint_info(peer);
+        let in_book = state.address_book.info_of(peer);
         let in_book = in_book.map(EndpointInfo::into_endpoint_addr);
         [in_book, state.unicast_pool.remembered_address(peer)].map(|address| {
             let address = address.unwrap_or_else(|| iroh::EndpointAddr::new(peer));
@@ -7811,7 +7811,7 @@ mod first_contact_tests {
             .await;
 
             assert!(
-                state.address_book.get_endpoint_info(endpoint_id).is_some(),
+                state.address_book.info_of(endpoint_id).is_some(),
                 "the address was held as a hint of another nickname and never reached the book"
             );
             assert!(

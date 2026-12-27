@@ -24,10 +24,10 @@ use crate::protocol::{AuthorKey, MeshId, Nickname};
 use crate::beacon;
 
 use crate::daemon::state::RunKeys;
+use crate::lookup::AddressBook;
 use crate::protocol::crypto;
 #[cfg(feature = "multihop")]
 use crate::transport::underlay_webrtc;
-use iroh::address_lookup::memory;
 
 use crate::{lookup, protocol, transport};
 use iroh_gossip::net;
@@ -116,7 +116,7 @@ pub(crate) struct TransportSet {
     pub(crate) webrtc_ice: transport::IceProfile,
     /// The address book of the member endpoint. `run()` moves it into
     /// `EventLoopState::address_book`, where the addresses of the peers are registered.
-    pub(crate) address_book: memory::MemoryLookup,
+    pub(crate) address_book: AddressBook,
     /// See `EventLoopState::local_udp_transport`. With `relay_transport` it
     /// also decides `EventLoopState::rendezvous_graft_needs_session`.
     pub(crate) local_udp_transport: UdpTransport,

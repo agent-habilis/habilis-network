@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 use iroh::{Endpoint, EndpointAddr};
 
 use crate::lookup::{ProbeAnswer, TransportHandles, build_endpoint, probe_answer};
@@ -95,7 +95,7 @@ pub(crate) struct BusyRungReads {
 pub(crate) async fn read_ladder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     rungs: &mut RungWatch,
 ) {
     let node = peer.id();
@@ -179,7 +179,7 @@ pub(crate) enum Held {
 pub(crate) async fn walk_ladder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
