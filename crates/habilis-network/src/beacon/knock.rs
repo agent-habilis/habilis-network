@@ -98,7 +98,7 @@ impl DoorAnswer {
     /// The answer that `frame` gives. `None` for any other length, or for no id.
     pub(super) fn of_frame(frame: &[u8]) -> Option<Self> {
         let frame = <&[u8; Self::FRAME_LEN]>::try_from(frame).ok()?;
-        let (holder, room) = frame.split_first_chunk::<32>()?;
+        let (holder, room): (&[u8; 32], &[u8]) = frame.split_first_chunk()?;
         Some(Self {
             holder: EndpointId::from_bytes(holder).ok()?,
             room: HolderRoom::of_byte(*room.first()?),

@@ -221,7 +221,7 @@ fn a_door_answers_with_the_room_of_the_time_of_the_answer() {
             let answer = answer_to(&connection, &Lane::AsItIs.frame()).await;
             connection.close(0u32.into(), b"knock");
 
-            assert_eq!(answer.map(|answer| answer.room), Some(room));
+            assert_eq!(answer.map(|answer| answer.room), Some(room), "{room:?}");
         }
         joiner.close().await;
         beacon.shed_and_wait().await;
