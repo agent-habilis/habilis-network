@@ -100,10 +100,9 @@ mod tests {
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{
-        MAX_ENVELOPE_BYTES, SignalEnvelope, WEBRTC_TRANSPORT_ID, WebRtcHandle,
+        MAX_ENVELOPE_BYTES, Rung, SignalEnvelope, WebRtcHandle, block_rung,
     };
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::endpoint::transports::{Addr, PathSelection, PathSelectionContext, PathSelector};
     use iroh::endpoint::{Connection, ConnectionError, IdleTimeout, QuicTransportConfig};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -445,6 +444,21 @@ mod tests {
         router.spawn()
     }
 
+    /// [`serve`], and a protocol that only holds a connection. A test that dials over the session uses
+    /// that one: the signal acceptor reads a new connection as a new offer and ends the session.
+    fn serve_and_hold(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+    ) -> Router {
+        let signal = acceptor(endpoint, handle, admission, quick());
+        let router = Router::builder(endpoint.clone());
+        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
+        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+        let router = router.accept(transport::UNICAST_ALPN, HoldUnicast);
+        router.spawn()
+    }
+
     /// The signal acceptor of a test node.
     fn acceptor(
         endpoint: &Endpoint,
@@ -770,11 +784,38 @@ mod tests {
         (endpoint, handle)
     }
 
+    /// Like [`endpoint_with_lookup`], with the path selector of the product and no IP path to select.
+    /// The signal round of a loopback pair goes over IP, and iroh looks for no other address of a peer
+    /// while an IP path is selected. The block is for this endpoint only.
+    async fn endpoint_that_selects_no_ip() -> (Endpoint, WebRtcHandle) {
+        let key = SecretKey::generate();
+        block_rung(key.public(), Rung::Ip, true);
+        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled);
+        let builder = builder.add_custom_transport(handle.transport());
+        let builder = builder.path_selector(handle.path_selector());
+        let endpoint: Endpoint = builder.bind().await.expect("bind loopback endpoint");
+        (endpoint, handle)
+    }
+
+    /// The selected path of `connection`, read until it is the session or 2 s are over.
+    async fn session_or_other_path(connection: &Connection) -> PathKind {
+        let deadline = time::Instant::now() + Duration::from_secs(2);
+        while probe::selected_kind(connection) != PathKind::WebRtc
+            && time::Instant::now() < deadline
+        {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        probe::selected_kind(connection)
+    }
+
     /// **The load-bearing assumption of the whole `WebRTC` lane**: after a
     /// session is attached and [`register_session_addr`] has run, a dial by
     /// *bare id* — which is all iroh-gossip's actor ever dials with — must
     /// resolve to the custom-transport path and connect over the data
-    /// channel. No relay and no IP address exist in this test, so a success
+    /// channel. The client selects no IP path and has no relay, so a success
     /// here is that resolution working and nothing else.
     #[test]
     fn a_bare_id_dial_resolves_to_the_attached_session() {
@@ -784,9 +825,9 @@ mod tests {
             async {
                 let (server, server_hub) = endpoint_with_lookup().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
-                let router = serve(&server, &server_hub, &admission);
+                let router = serve_and_hold(&server, &server_hub, &admission);
 
-                let (client, client_hub) = endpoint_with_lookup().await;
+                let (client, client_hub) = endpoint_that_selects_no_ip().await;
                 dial_signal::dial_signal_with(
                     &client,
                     &lookup::address_book(&client),
@@ -809,14 +850,14 @@ mod tests {
 
                 let connection: Connection = time::timeout(
                     Duration::from_secs(10),
-                    client.connect(EndpointAddr::new(server.id()), MESH_WEBRTC_SIGNAL_ALPN),
+                    client.connect(EndpointAddr::new(server.id()), transport::UNICAST_ALPN),
                 )
                 .await
                 .expect("a bare-id dial must not hang")
                 .expect("a bare-id dial must resolve through the registered custom address");
-                let direct = super::super::payload_path::selected_is_direct(&connection);
+                let selected = session_or_other_path(&connection).await;
                 connection.close(0u32.into(), b"done");
-                assert!(direct, "the connection's selected path must be the session");
+                assert_eq!(selected, PathKind::WebRtc, "the dial rides the session");
 
                 router.shutdown().await.expect("shutdown");
                 client.close().await;
@@ -901,13 +942,13 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let (server, server_hub) = endpoint_with_lookup().await;
+                let (server, server_hub) = endpoint_that_selects_no_ip().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
                 let router = serve(&server, &server_hub, &admission);
 
                 let (client, client_hub) = endpoint_with_lookup().await;
                 let client_admission = SignalAdmission::new(MAX_CONNECTIONS);
-                let client_router = serve(&client, &client_hub, &client_admission);
+                let client_router = serve_and_hold(&client, &client_hub, &client_admission);
                 dial_signal::dial_signal_with(
                     &client,
                     &lookup::address_book(&client),
@@ -928,16 +969,16 @@ mod tests {
 
                 let connection: Connection = time::timeout(
                     Duration::from_secs(10),
-                    server.connect(EndpointAddr::new(client.id()), MESH_WEBRTC_SIGNAL_ALPN),
+                    server.connect(EndpointAddr::new(client.id()), transport::UNICAST_ALPN),
                 )
                 .await
                 .expect("an answerer's bare-id dial must not hang")
                 .expect(
                     "an answerer's bare-id dial must resolve through the registered custom address",
                 );
-                let direct = super::super::payload_path::selected_is_direct(&connection);
+                let selected = session_or_other_path(&connection).await;
                 connection.close(0u32.into(), b"done");
-                assert!(direct, "the connection's selected path must be the session");
+                assert_eq!(selected, PathKind::WebRtc, "the dial rides the session");
 
                 router.shutdown().await.expect("shutdown");
                 client_router.shutdown().await.expect("shutdown");
@@ -962,7 +1003,7 @@ mod tests {
                 use futures_util::StreamExt as _;
                 use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 
-                let (server, server_hub) = endpoint_with_lookup().await;
+                let (server, server_hub) = endpoint_that_selects_no_ip().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
                 let server_gossip = Gossip::builder().spawn(server.clone());
                 // One Router for both ALPNs: `Router::spawn` overrides the endpoint's
@@ -991,7 +1032,7 @@ mod tests {
                 );
                 let router: Router = router.spawn();
 
-                let (client, client_hub) = endpoint_with_lookup().await;
+                let (client, client_hub) = endpoint_that_selects_no_ip().await;
                 let client_gossip = Gossip::builder().spawn(client.clone());
 
                 dial_signal::dial_signal_with(
@@ -5386,11 +5427,7 @@ mod tests {
         let builder = builder.add_custom_transport(transport).hooks(hook);
         let endpoint: Endpoint = builder.bind().await.expect("bind answerer endpoint");
         admission.set_local(endpoint.id());
-        let signal = acceptor(&endpoint, &handle, &admission, quick());
-        let router = Router::builder(endpoint.clone());
-        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
-        let router: Router = router.accept(transport::UNICAST_ALPN, HoldUnicast).spawn();
+        let router = serve_and_hold(&endpoint, &handle, &admission);
         (endpoint, handle, admission, router)
     }
 
@@ -5412,34 +5449,6 @@ mod tests {
         );
     }
 
-    /// Path selector for tests that verify a bare-id dial actually rides the attached `WebRTC`
-    /// session rather than falling back to the cached loopback IP path from signaling.
-    #[derive(Debug)]
-    struct PreferWebRtc;
-
-    impl PathSelector for PreferWebRtc {
-        fn select(&self, context: &PathSelectionContext<'_>) -> PathSelection {
-            let mut selection = PathSelection::none();
-            let mut fallback = None;
-            for path in context.paths() {
-                if matches!(
-                    path.network_path().remote(),
-                    Addr::Custom(address) if address.id() == WEBRTC_TRANSPORT_ID
-                ) {
-                    selection.set(&path);
-                    return selection;
-                }
-                if fallback.is_none() {
-                    fallback = Some(path);
-                }
-            }
-            if let Some(path) = fallback {
-                selection.set(&path);
-            }
-            selection
-        }
-    }
-
     /// **At the ceiling, an offered session becomes an extra, stays usable, and evicts nobody.**
     /// A node at `C = 2` (one gossip neighbor and one direct unicast peer) answers a session offer
     /// from an unheld peer. The held direct peer stays open, the newcomer becomes an extra, and
@@ -5452,7 +5461,6 @@ mod tests {
             async {
                 use super::super::pool::UnicastPool;
                 use std::collections::HashSet;
-                use std::sync::Arc;
 
                 let (victim_server, victim_router) = unicast_holder().await;
                 let (server, server_hub, server_admission, server_router) =
@@ -5474,18 +5482,7 @@ mod tests {
                     "ceiling is full with one neighbor and one direct unicast peer"
                 );
 
-                let offerer_key = SecretKey::generate();
-                let offerer_hub = WebRtcHandle::new(WebRtcTransport::new(offerer_key.public()));
-                let offerer_transport = offerer_hub.transport();
-                // Shared across every connection path selection callback inside iroh's endpoint.
-                let selector = Arc::new(PreferWebRtc);
-                let offerer_builder = Endpoint::builder(presets::Minimal)
-                    .secret_key(offerer_key)
-                    .relay_mode(RelayMode::Disabled);
-                let offerer_builder = offerer_builder
-                    .add_custom_transport(offerer_transport)
-                    .path_selector(selector);
-                let offerer: Endpoint = offerer_builder.bind().await.expect("bind offerer");
+                let (offerer, offerer_hub) = endpoint_that_selects_no_ip().await;
                 dial_signal::dial_signal_with(
                     &offerer,
                     &lookup::address_book(&offerer),
@@ -5512,13 +5509,7 @@ mod tests {
                     .connect(target, transport::UNICAST_ALPN)
                     .await
                     .expect("bare-id dial over attached extra session");
-                let deadline = time::Instant::now() + Duration::from_secs(2);
-                while probe::selected_kind(&session_connection) != PathKind::WebRtc
-                    && time::Instant::now() < deadline
-                {
-                    time::sleep(Duration::from_millis(20)).await;
-                }
-                let selected_path = probe::selected_kind(&session_connection);
+                let selected_path = session_or_other_path(&session_connection).await;
                 session_connection.close(0u32.into(), b"done");
 
                 server_router.shutdown().await.expect("shutdown server");
