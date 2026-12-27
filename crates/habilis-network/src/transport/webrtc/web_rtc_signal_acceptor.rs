@@ -1,6 +1,7 @@
 //! The signal acceptor of the `WebRTC` plane: answers an inbound offer.
 
 use std::future::{self, Future};
+use std::time::Duration;
 
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
@@ -25,7 +26,7 @@ use super::close_code;
 use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED};
 
 use crate::lookup;
-use iroh::endpoint::ConnectionError;
+use iroh::endpoint::{ConnectionError, StoppedError, VarInt};
 use n0_future::{task, time};
 /// Register `remote`'s `WebRTC` transport address after a session attach.
 ///
@@ -340,6 +341,20 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
     }
 }
 
+/// Wait until the peer took the whole answer. `end` is the end of the stream of the answer: `None` says that the peer
+/// acknowledged each byte, and a code says that it stopped the stream.
+async fn peer_took_the_answer(
+    end: impl Future<Output = Result<Option<VarInt>, StoppedError>>,
+    limit: Duration,
+) -> Result<()> {
+    let stopped = time::timeout(limit, end)
+        .await
+        .context("timed out waiting for the peer to take the answer")?
+        .context("the peer took no answer")?;
+    anyhow::ensure!(stopped.is_none(), "the peer stopped the answer");
+    Ok(())
+}
+
 /// Read the offer off `conn`, answer it, and attach the session.
 pub(crate) async fn answer_one(
     connection: &Connection,
@@ -375,10 +390,7 @@ pub(crate) async fn answer_one(
     // with it is half-dead, and it would keep the new one out. Only the acknowledgment of the answer says that the round
     // still runs: the offer can be one that its sender gave up before the session came.
     if handle.has_session(&remote) {
-        time::timeout(deadlines.exchange, send.stopped())
-            .await
-            .context("timed out waiting for the peer to take the answer")?
-            .context("the peer took no answer")?;
+        peer_took_the_answer(send.stopped(), deadlines.exchange).await?;
         if handle.detach(&remote) {
             tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session for a new offer");
         }
@@ -386,5 +398,48 @@ pub(crate) async fn answer_one(
     tokio::select! {
         attached = answer.complete(remote, handle) => attached,
         () = round_connection::given_up(connection) => anyhow::bail!("the peer gave its offer up"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::web_rtc_signal_acceptor;
+
+    use iroh::endpoint::{ConnectionError, StoppedError};
+    use std::future;
+    use std::time::Duration;
+    use tokio::time;
+
+    /// **A stop of the stream is no acknowledgment.** The peer took the answer only when it acknowledged each byte.
+    #[test]
+    fn only_an_acknowledged_answer_is_taken() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let limit = Duration::from_secs(1);
+            let took = async |end| {
+                let taken =
+                    web_rtc_signal_acceptor::peer_took_the_answer(future::ready(end), limit);
+                taken.await.map_err(|error| error.to_string())
+            };
+            let lost = StoppedError::ConnectionLost(ConnectionError::TimedOut);
+            assert_eq!(took(Ok(None)).await, Ok(()), "each byte is acknowledged");
+            assert_eq!(
+                took(Ok(Some(0_u32.into()))).await,
+                Err("the peer stopped the answer".to_owned()),
+                "a stop fails the round"
+            );
+            assert_eq!(
+                took(Err(lost)).await,
+                Err("the peer took no answer".to_owned()),
+                "a lost connection fails the round"
+            );
+
+            let silent = web_rtc_signal_acceptor::peer_took_the_answer(future::pending(), limit);
+            assert_eq!(
+                silent.await.map_err(|error| error.to_string()),
+                Err("timed out waiting for the peer to take the answer".to_owned()),
+                "a silent peer fails the round at the limit"
+            );
+        });
     }
 }
