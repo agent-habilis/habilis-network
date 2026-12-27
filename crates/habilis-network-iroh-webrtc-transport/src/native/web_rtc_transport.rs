@@ -120,6 +120,11 @@ impl WebRtcTransport {
         self.registry.remove(remote)
     }
 
+    /// Tears down every session. Returns how many were live.
+    pub fn detach_all(&self) -> usize {
+        self.registry.clear()
+    }
+
     /// Whether a session with `remote` is open.
     #[must_use]
     pub fn has_session(&self, remote: &EndpointId) -> bool {

@@ -125,6 +125,13 @@ impl WebRtcHandle {
     pub fn detach(&self, remote: &iroh_base::EndpointId) -> bool {
         self.inner.detach(remote)
     }
+
+    /// End every session, and say how many were live. For the owner of an endpoint that closes it and keeps a handle:
+    /// the sessions go with the last handle otherwise.
+    #[must_use]
+    pub fn detach_all(&self) -> usize {
+        self.inner.detach_all()
+    }
 }
 
 #[cfg(all(feature = "web", not(feature = "native")))]
@@ -262,5 +269,12 @@ impl WebRtcHandle {
     #[must_use]
     pub fn detach(&self, remote: &iroh_base::EndpointId) -> bool {
         self.inner.detach(remote)
+    }
+
+    /// End every session, and say how many were live. For the owner of an endpoint that closes it and keeps a handle:
+    /// the sessions go with the last handle otherwise.
+    #[must_use]
+    pub fn detach_all(&self) -> usize {
+        self.inner.detach_all()
     }
 }

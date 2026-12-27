@@ -3,6 +3,7 @@ use crate::daemon::config::{EndpointOwner, TransportSet};
 use std::pin::pin;
 use std::time::Duration;
 
+use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::protocol;
 use n0_future::time;
 
@@ -35,6 +36,9 @@ pub(in crate::daemon) struct OwnedEndpoints {
     pub(in crate::daemon) owner: EndpointOwner,
     #[cfg(feature = "multihop")]
     pub(in crate::daemon) multihop: Option<habilis_network_iroh_multihop_transport::MultihopHandle>,
+    /// The `WebRTC` sessions of those endpoints. A run that a newer one replaced goes on with its handles after the
+    /// close, so the sessions do not end by themselves.
+    pub(in crate::daemon) sessions: Vec<WebRtcHandle>,
 }
 
 impl OwnedEndpoints {
@@ -44,13 +48,12 @@ impl OwnedEndpoints {
         owner: EndpointOwner,
         transports: &TransportSet,
     ) -> Self {
-        #[cfg(not(feature = "multihop"))]
-        let _ = transports;
         Self {
             router,
             owner,
             #[cfg(feature = "multihop")]
             multihop: transports.multihop.clone(),
+            sessions: transports.webrtc_handles(),
         }
     }
 
@@ -84,6 +87,9 @@ impl OwnedEndpoints {
             }
         };
         tokio::join!(app, underlay);
+        // After the endpoints, so that the closes of their connections still travel in the sessions.
+        let ended: usize = self.sessions.iter().map(WebRtcHandle::detach_all).sum();
+        tracing::debug!(target: "habilis_network::lifecycle", ended, "ended the sessions of the endpoints");
     }
 }
 
@@ -141,13 +147,17 @@ mod tests {
     use std::future::{self, Future};
     use std::time::Duration;
 
+    use habilis_network_iroh_webrtc_transport::{
+        IceConfig, WebRtcTransport, answer_with, offer_with,
+    };
+    use iroh::SecretKey;
     use iroh::endpoint::Connection;
     use iroh::protocol::{AcceptError, ProtocolHandler, Router};
     use n0_future::time;
 
     use super::{CloseBounds, OwnedEndpoints};
     use crate::daemon::config::EndpointOwner;
-    use crate::lookup::{TransportHandles, build_endpoint};
+    use crate::lookup::{TransportHandles, build_endpoint, build_webrtc_handle};
     use crate::protocol::meshes::LookupOpts;
 
     /// A protocol handler whose shutdown never ends: the part that the loops of the field showed.
@@ -198,6 +208,7 @@ mod tests {
                 owner: EndpointOwner::Engine,
                 #[cfg(feature = "multihop")]
                 multihop: None,
+                sessions: Vec::new(),
             };
 
             let ended = time::timeout(
@@ -220,6 +231,83 @@ mod tests {
         });
     }
 
+    /// A connection keeps the transports of its endpoint, also after the last handle of the endpoint went. The close of
+    /// the owned endpoints ends the sessions without a look at who keeps what.
+    #[test]
+    fn a_close_ends_the_sessions_beside_a_kept_connection() {
+        const ALPN: &[u8] = b"habilis-test/holds/1";
+        const SESSION_OPENS: Duration = Duration::from_secs(30);
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let lookups = LookupOpts::loopback();
+            let other = build_endpoint(
+                &lookups,
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("a loopback endpoint");
+            let other_router = Router::builder(other.clone()).accept(ALPN, Holds).spawn();
+
+            let secret = SecretKey::generate();
+            let (own, far) = (secret.public(), SecretKey::generate().public());
+            let webrtc = build_webrtc_handle(own);
+            let handles = TransportHandles {
+                webrtc: Some(webrtc.clone()),
+                ..TransportHandles::default()
+            };
+            let endpoint = build_endpoint(&lookups, Some(secret), None, Vec::new(), handles)
+                .await
+                .expect("an endpoint with sessions");
+            let ice = IceConfig::host_only();
+            let (offering, offer) = offer_with(far, &ice).await.expect("an offer");
+            let (answering, answer) = answer_with(own, &offer, &ice).await.expect("an answer");
+            let (far_half, own_half) = tokio::join!(
+                offering.complete(&answer, SESSION_OPENS),
+                answering.complete(SESSION_OPENS),
+            );
+            let far_transport = WebRtcTransport::new(far);
+            far_transport
+                .attach(own, far_half.expect("the far half opens"))
+                .expect("the far half attaches");
+            webrtc
+                .attach(far, own_half.expect("the own half opens"))
+                .expect("the own half attaches");
+
+            let kept = endpoint
+                .connect(other.addr(), ALPN)
+                .await
+                .expect("a connection");
+            let owned = OwnedEndpoints {
+                router: Router::builder(endpoint).spawn(),
+                owner: EndpointOwner::Engine,
+                #[cfg(feature = "multihop")]
+                multihop: None,
+                sessions: vec![webrtc],
+            };
+            assert!(
+                far_transport.has_session(&own),
+                "the session lives while its endpoint is open"
+            );
+            owned.close().await;
+            let ended = time::timeout(Duration::from_secs(2), async {
+                while far_transport.has_session(&own) {
+                    time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            drop(kept);
+            let stopped = other_router.shutdown().await;
+
+            assert!(
+                ended.is_ok(),
+                "a kept connection held the session of a closed endpoint"
+            );
+            stopped.expect("the router of the other endpoint stops");
+        });
+    }
+
     /// **An underlay that does not stop is not left open either.** The leave closes the router of
     /// the application and the router of the multi-hop underlay together. A handler of the underlay
     /// that never stops must not hold the leave past its bounds: the abort of `NODE_LEAVE` would
@@ -231,7 +319,6 @@ mod tests {
         use habilis_network_iroh_multihop_transport::{
             HandleConfig, MultihopHandle, ProtocolSet, underlay_secret,
         };
-        use iroh::SecretKey;
         use iroh::endpoint::presets;
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -267,6 +354,7 @@ mod tests {
                 router,
                 owner: EndpointOwner::Engine,
                 multihop: Some(handle.clone()),
+                sessions: Vec::new(),
             };
 
             let ended = time::timeout(
@@ -379,6 +467,7 @@ mod tests {
                 owner: EndpointOwner::Engine,
                 #[cfg(feature = "multihop")]
                 multihop: None,
+                sessions: Vec::new(),
             };
 
             owned

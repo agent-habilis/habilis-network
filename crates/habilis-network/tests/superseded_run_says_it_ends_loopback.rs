@@ -22,6 +22,10 @@ use habilis_network::runtime::{
 };
 use habilis_network::util::tuning::{self, Tuning};
 use habilis_network::{membership, ops};
+use habilis_network_iroh_webrtc_transport::{
+    IceConfig, WebRtcHandle, WebRtcTransport, answer_with, offer_with,
+};
+use iroh::{EndpointId, SecretKey};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
@@ -31,6 +35,8 @@ const MEET_BOUND: Duration = Duration::from_mins(1);
 /// The period of the application tick in the test that counts the ticks. The stall detector reads the wall clock in
 /// whole seconds, so it takes a shorter period for a suspended process. The other tests of this file get it too.
 const TICK: Duration = Duration::from_secs(1);
+/// How long the far end of a session may hold it after the run closed its endpoint.
+const SESSION_END_BOUND: Duration = Duration::from_secs(5);
 
 /// The count of the ticks of 1 run. The app of the run adds to it, and the test reads it.
 type TickCount = Arc<AtomicUsize>;
@@ -224,6 +230,7 @@ struct FirstRun {
     new: PathBuf,
     mesh: String,
     run: Node<TestApp>,
+    webrtc: WebRtcHandle,
     ticks: TickCount,
     heard: mpsc::UnboundedReceiver<Heard>,
     folder: TestFolder,
@@ -248,6 +255,7 @@ async fn first_run(name: &str, owner: Option<u32>) -> FirstRun {
     if let Some(owner) = owner {
         config = config.set_owner_pid(owner).expect("a live owner");
     }
+    let webrtc = config.webrtc_handle();
     let (old_run, old_ticks) = spawn_counted(config);
     let mesh = old_run.mesh_id().to_string();
     FirstRun {
@@ -255,9 +263,53 @@ async fn first_run(name: &str, owner: Option<u32>) -> FirstRun {
         new,
         mesh,
         run: old_run,
+        webrtc,
         ticks: old_ticks,
         heard,
         folder,
+    }
+}
+
+/// The far end of a session with `run`, whose handle is `webrtc`. It is no member of the mesh.
+struct FarEnd {
+    // the crate of the transport gives it out as a shared handle
+    transport: Arc<WebRtcTransport>,
+    run: EndpointId,
+}
+
+impl FarEnd {
+    async fn new(run: EndpointId, webrtc: &WebRtcHandle) -> Self {
+        let far = SecretKey::generate().public();
+        let ice = IceConfig::host_only();
+        let (offering, offer) = offer_with(far, &ice).await.expect("an offer");
+        let (answering, answer) = answer_with(run, &offer, &ice).await.expect("an answer");
+        let (far_half, half_of_the_run) = tokio::join!(
+            offering.complete(&answer, MEET_BOUND),
+            answering.complete(MEET_BOUND),
+        );
+        let transport = WebRtcTransport::new(far);
+        transport
+            .attach(run, far_half.expect("the far half opens"))
+            .expect("the far half attaches");
+        webrtc
+            .attach(far, half_of_the_run.expect("the half of the run opens"))
+            .expect("the half of the run attaches");
+        Self { transport, run }
+    }
+
+    fn holds_the_session(&self) -> bool {
+        self.transport.has_session(&self.run)
+    }
+
+    /// Whether the session ends in [`SESSION_END_BOUND`].
+    async fn lets_the_session_go(&self) -> bool {
+        time::timeout(SESSION_END_BOUND, async {
+            while self.holds_the_session() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
     }
 }
 
@@ -269,6 +321,7 @@ impl FirstRun {
             new,
             mesh,
             run: old_run,
+            webrtc: _,
             ticks: old_ticks,
             mut heard,
             folder,
@@ -334,6 +387,49 @@ fn a_superseded_run_says_at_its_end_that_it_ends() {
             "a superseded run that stays said that it ends"
         );
         assert!(said_at_its_end, "a superseded run ended and did not say so");
+    });
+}
+
+/// A run that a newer run replaced stays, but its endpoint does not. So the far end of each session of the run hears
+/// the end of it.
+#[test]
+fn a_superseded_run_ends_its_sessions() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let first = first_run("superseded-session", None).await;
+        let far = Box::pin(FarEnd::new(first.run.endpoint_id(), &first.webrtc)).await;
+        assert!(far.holds_the_session(), "the run is a member");
+        let pair = first.supersede().await;
+        wait_until_no_member(&pair.old).await;
+        let let_go = far.lets_the_session_go().await;
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert!(let_go, "a superseded run kept its session");
+    });
+}
+
+/// The handle of the sessions is public, so an application can hold it for longer than its node.
+#[test]
+fn a_node_that_left_ends_its_sessions_beside_a_kept_handle() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let first = first_run("left-session", None).await;
+        let far = Box::pin(FarEnd::new(first.run.endpoint_id(), &first.webrtc)).await;
+        assert!(far.holds_the_session(), "the run is a member");
+        first.run.leave().await.expect("the run ends");
+        let let_go = far.lets_the_session_go().await;
+
+        assert_eq!(
+            first.webrtc.session_count(),
+            0,
+            "the handle of a node that left counts a session"
+        );
+        assert!(let_go, "a node that left kept its session");
     });
 }
 

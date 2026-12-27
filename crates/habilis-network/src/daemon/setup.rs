@@ -2352,6 +2352,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         owner: endpoint_owner,
         #[cfg(feature = "multihop")]
         multihop: multihop_handle.clone(),
+        // The setup returns with an error then, and its handles go with it.
+        sessions: Vec::new(),
     };
     #[cfg(feature = "host")]
     let daemon_lock: Option<DaemonLock> = match known_lock {

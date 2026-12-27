@@ -140,6 +140,22 @@ pub(crate) struct TransportSet {
     pub(crate) underlay_webrtc: Option<underlay_webrtc::UnderlayWebRtc>,
 }
 
+impl TransportSet {
+    /// The `WebRTC` handle of each endpoint: the one of the member, and the one of its multi-hop underlay.
+    pub(crate) fn webrtc_handles(
+        &self,
+    ) -> Vec<habilis_network_iroh_webrtc_transport::WebRtcHandle> {
+        #[cfg(feature = "multihop")]
+        let underlay = self.underlay_webrtc.as_ref().map(|leg| leg.handle.clone());
+        #[cfg(not(feature = "multihop"))]
+        let underlay = None;
+        [Some(self.webrtc.clone()), underlay]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
 /// The endpoint the loop runs on, the gossip topic on it, and the accept loop that serves it.
 #[derive(Debug)]
 pub(crate) struct Endpoints {
