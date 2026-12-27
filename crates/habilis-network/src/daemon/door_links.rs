@@ -225,6 +225,16 @@ pub(super) fn note_door_answer(
     held
 }
 
+/// Whether this node, as a holder, has a free connection: what its doors answer, and what bounds
+/// the `Join`s of the knocks.
+pub(super) fn holder_room(state: &EventLoopState, max_connections: usize) -> beacon::HolderRoom {
+    if state.linked_endpoints.len() < max_connections {
+        beacon::HolderRoom::Free
+    } else {
+        beacon::HolderRoom::Full
+    }
+}
+
 /// Link to the joiner of `knock`, or drop the knock. Only a knock that starts a dial takes from the
 /// limits.
 pub(super) async fn answer_knock(
@@ -236,7 +246,7 @@ pub(super) async fn answer_knock(
 ) {
     let joiner = knock.joiner;
     let now = Instant::now();
-    let at_ceiling = state.linked_endpoints.len() >= context.max_connections;
+    let at_ceiling = holder_room(state, context.max_connections) == beacon::HolderRoom::Full;
     if !holds_beacon
         || joiner == context.endpoint.id()
         || state.holder_is_in_mesh(joiner)
@@ -336,7 +346,7 @@ mod tests {
     use iroh_gossip::proto::TopicId;
     use tokio::sync::mpsc;
 
-    use super::{DoorLinks, answer_knock, expire, note_door_answer};
+    use super::{DoorLinks, answer_knock, expire, holder_room, note_door_answer};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState};
     use crate::gossip::event::SilentSink;
@@ -374,6 +384,18 @@ mod tests {
             links.hold_claim_for(endpoint_id(3), after),
             "another one does"
         );
+    }
+
+    #[test]
+    fn a_holder_is_full_at_its_ceiling_and_free_again_below_it() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state.link(endpoint_id(1));
+        assert_eq!(holder_room(&state, 2), beacon::HolderRoom::Free, "1 of 2");
+        state.link(endpoint_id(2));
+        assert_eq!(holder_room(&state, 2), beacon::HolderRoom::Full, "2 of 2");
+        state.unlink(endpoint_id(1));
+        assert_eq!(holder_room(&state, 2), beacon::HolderRoom::Free, "1 left");
     }
 
     #[test]

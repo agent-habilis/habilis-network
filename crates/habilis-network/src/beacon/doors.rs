@@ -1,5 +1,6 @@
 //! The doors that the holder of a beacon keeps: 1 on each relay of the list.
 
+use std::mem;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,7 +19,7 @@ use crate::protocol::meshes::{LookupOpts, Mesh, RelayChoice};
 use crate::util::clock::Instant;
 use crate::util::tuning::{DOOR_MAX_CONNECTIONS, DOOR_MAX_PENDING, DOOR_RETRY_MAX, DOOR_RETRY_MIN};
 
-use super::knock::{DOOR_ALPN, DoorHandler};
+use super::knock::{DOOR_ALPN, DoorHandler, HolderRoom};
 use super::{Knock, KnockLimits};
 
 /// The budget of the knocks. Every door of the node takes from the same one.
@@ -37,6 +38,8 @@ pub(crate) struct DoorPlan {
     sites: Vec<DoorSite>,
     limits: SharedKnockLimits,
     knocks: mpsc::Sender<Knock>,
+    /// What each answer says of the holder, as the event loop last read it.
+    room: Arc<watch::Sender<HolderRoom>>,
     /// The cap of attempts of each door.
     pending: usize,
     /// How many sets of doors this plan opened. The clones of the plan count together.
@@ -72,6 +75,7 @@ impl DoorPlan {
             // Every door of the node takes from it.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks,
+            room: Arc::default(),
             pending: DOOR_MAX_PENDING,
             #[cfg(test)]
             opened: Arc::default(),
@@ -86,6 +90,7 @@ impl DoorPlan {
             // As in `of`.
             limits: Arc::new(Mutex::new(KnockLimits::new(Instant::now()))),
             knocks: mpsc::channel(1).0,
+            room: Arc::default(),
             pending: DOOR_MAX_PENDING,
             opened: Arc::default(),
         }
@@ -118,6 +123,12 @@ impl DoorPlan {
         self.limits.lock().take(joiner, Instant::now());
     }
 
+    /// The answers of every door of the node say `room` from now.
+    pub(crate) fn note_room(&self, room: HolderRoom) {
+        self.room
+            .send_if_modified(|held| mem::replace(held, room) != room);
+    }
+
     /// Open the doors, each off the caller. `holder` is the member that they name.
     pub(crate) fn open(&self, holder: EndpointId, bind: TransportOpts) -> Option<Doors> {
         if self.sites.is_empty() {
@@ -138,6 +149,7 @@ impl DoorPlan {
                     pending: Arc::new(Semaphore::new(self.pending)),
                     limits: Arc::clone(&self.limits),
                     knocks: self.knocks.clone(),
+                    room: Arc::clone(&self.room),
                 };
                 (site.secret.clone(), handler)
             })

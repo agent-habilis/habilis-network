@@ -5,7 +5,7 @@ use std::str;
 use iroh::{EndpointId, SecretKey};
 
 use super::beacon_who::{BEACON_WHO_ALPN, Cause, WhoAnswer, answer_of, frame_of};
-use super::knock::{DOOR_ALPN, Lane};
+use super::knock::{DOOR_ALPN, DoorAnswer, HolderRoom, Lane};
 use crate::row::{Row, check_text_rows, hex_of};
 
 /// The id of the member made from a fixed key.
@@ -28,7 +28,7 @@ fn alpn() -> String {
     )
 }
 
-/// The request of a knock is 1 byte, and the answer is the 32 bytes of the id of the holder.
+/// The request of a knock is 1 byte.
 const KNOCKS: &[Row<Lane>] = &[
     Row {
         file: "door-knock-as-it-is.hex",
@@ -62,6 +62,69 @@ fn a_knock_is_written_as_its_fixture_and_read_back_from_it() {
 fn another_knock_frame_is_refused() {
     for frame in [&[][..], &[2], &[0, 0]] {
         assert_eq!(Lane::of_frame(frame), None, "{frame:?}");
+    }
+}
+
+/// The answer is the 32 bytes of the id of the holder, then 1 byte of its room.
+const ANSWERS: &[Row<HolderRoom>] = &[
+    Row {
+        file: "door-answer-free.hex",
+        text: include_str!("../../wire-vectors/door-answer-free.hex"),
+        value: || HolderRoom::Free,
+    },
+    Row {
+        file: "door-answer-full.hex",
+        text: include_str!("../../wire-vectors/door-answer-full.hex"),
+        value: || HolderRoom::Full,
+    },
+];
+
+#[test]
+fn an_answer_is_written_as_its_fixture_and_read_back_from_it() {
+    for row in ANSWERS {
+        let answer = DoorAnswer {
+            holder: member(5),
+            room: (row.value)(),
+        };
+
+        assert_eq!(
+            hex_of(&answer.frame()),
+            row.fixture(),
+            "{}: the bytes it is written as",
+            row.file
+        );
+        assert_eq!(
+            DoorAnswer::of_frame(&answer.frame()),
+            Some(answer),
+            "{}",
+            row.file
+        );
+    }
+}
+
+/// A later version can add a state, and this one reads it as a holder with room.
+#[test]
+fn an_answer_with_a_state_that_nobody_knows_reads_as_free() {
+    for state in [2, u8::MAX] {
+        let mut frame = [state; 33];
+        frame[..32].copy_from_slice(member(5).as_bytes());
+
+        let answer = DoorAnswer::of_frame(&frame);
+
+        assert_eq!(
+            answer.map(|answer| answer.room),
+            Some(HolderRoom::Free),
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_of_another_length_is_no_answer() {
+    let mut long = [0; 34];
+    long[..32].copy_from_slice(member(5).as_bytes());
+    for length in [0, 32, 34] {
+        assert_eq!(DoorAnswer::of_frame(&long[..length]), None, "{length}");
     }
 }
 

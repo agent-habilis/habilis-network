@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::{runtime, time};
 
 use super::claim::{claim, claim_again};
-use super::knock::{DOOR_ALPN, Knock, Lane};
+use super::knock::{DOOR_ALPN, DoorAnswer, HolderRoom, Knock, Lane};
 use super::{DoorPlan, Doors, Rendezvous, RendezvousParams, RungWatch};
 use crate::lookup::{
     self, EndpointRole, RungChange, RungDecision, TransportHandles, TransportOpts,
@@ -96,12 +96,18 @@ pub(crate) async fn connect(
 
 /// Send `request` on 1 stream and read the answer. `None` when the door gives no whole id.
 async fn ask(connection: &Connection, request: &[u8]) -> Option<EndpointId> {
+    answer_to(connection, request)
+        .await
+        .map(|answer| answer.holder)
+}
+
+/// As [`ask`], with the whole answer.
+async fn answer_to(connection: &Connection, request: &[u8]) -> Option<DoorAnswer> {
     let (mut send, mut recv) = connection.open_bi().await.ok()?;
     send.write_all(request).await.ok()?;
     send.finish().ok()?;
-    let frame = recv.read_to_end(33).await.ok()?;
-    let bytes = <[u8; 32]>::try_from(frame).ok()?;
-    EndpointId::from_bytes(&bytes).ok()
+    let frame = recv.read_to_end(DoorAnswer::FRAME_LEN).await.ok()?;
+    DoorAnswer::of_frame(&frame)
 }
 
 pub(crate) async fn knock(
@@ -193,6 +199,31 @@ fn a_knock_on_each_door_names_the_holder() {
             );
             joiner.close().await;
         }
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn a_door_answers_with_the_room_of_the_time_of_the_answer() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let (knocks, _queue) = mpsc::channel(8);
+        let plan = DoorPlan::of(&mesh, knocks);
+        let beacon = holder_with_plan(&plan, member()).await;
+        let joiner = client(&urls[0]).await;
+
+        for room in [HolderRoom::Full, HolderRoom::Free] {
+            plan.note_room(room);
+            let connection = connect(&joiner, door_of(&mesh, &urls[0]), OPENS)
+                .await
+                .expect("the door opens");
+            let answer = answer_to(&connection, &Lane::AsItIs.frame()).await;
+            connection.close(0u32.into(), b"knock");
+
+            assert_eq!(answer.map(|answer| answer.room), Some(room));
+        }
+        joiner.close().await;
         beacon.shed_and_wait().await;
     });
 }

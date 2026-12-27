@@ -71,7 +71,7 @@ pub(crate) use holder_contest::{
     ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
     log_claim_on_free, log_holder_probe,
 };
-pub(crate) use knock::{Knock, Lane};
+pub(crate) use knock::{DoorAnswer, HolderRoom, Knock, Lane};
 pub(crate) use knock_limits::KnockLimits;
 pub(crate) use knocker::Knocker;
 pub(crate) use later_rungs::LaterRungs;

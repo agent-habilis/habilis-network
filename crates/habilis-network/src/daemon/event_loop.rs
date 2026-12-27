@@ -81,7 +81,7 @@ use super::config::{
 };
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
-use super::door_links::{self, answer_knock, note_door_answer};
+use super::door_links::{self, answer_knock, holder_room, note_door_answer};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{
     GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, retry_join, run_heal,
@@ -1744,8 +1744,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     }
 
     /// A door answered our knock, or gave up.
-    fn door_answered(&mut self, holder: Option<EndpointId>) {
-        let Some(holder) = holder else {
+    fn door_answered(&mut self, answer: Option<beacon::DoorAnswer>) {
+        let Some(beacon::DoorAnswer { holder, .. }) = answer else {
             return;
         };
         let held = note_door_answer(
@@ -1757,6 +1757,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         if held && let Some(pending) = self.pending_bind.as_mut() {
             pending.mark_stale();
         }
+    }
+
+    /// The doors of our beacon answer with the room that the links leave now.
+    fn note_room(&self) {
+        let room = holder_room(&self.state, self.parts.max_connections);
+        self.rendezvous_params.doors.note_room(room);
     }
 
     /// A joiner knocked on a door of our beacon.
@@ -2372,6 +2378,8 @@ async fn run_loop<Driver: NodeDriver>(
     let mut exit_after_release = false;
     lp.knock_doors();
     loop {
+        // Links come and go in the arms: after each of them, and before the first.
+        lp.note_room();
         lp.turn_start().await;
         tokio::select! {
             () = sleep_until_opt(lp.state.ping_round.as_ref().map(|round| round.deadline)) => { lp.ping_deadline(); },
@@ -2453,7 +2461,7 @@ async fn run_loop<Driver: NodeDriver>(
             _ = lp.intervals.digest_round.tick() => { lp.digest_round().await; },
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
             Some(knock) = lp.knock_rx.recv() => { lp.knocked(knock).await; },
-            holder = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(holder); },
+            answer = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(answer); },
             (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },

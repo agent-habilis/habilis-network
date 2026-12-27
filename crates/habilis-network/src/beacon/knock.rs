@@ -1,8 +1,9 @@
 //! The protocol of a door: a joiner knocks, and the answer names the member that holds the door.
 //!
 //! A door is an endpoint with an identity of its own for each relay of the list. The request is 1
-//! byte on 1 stream: whether the joiner needs a `WebRTC` lane. The answer is the endpoint id of
-//! the holder. The id of the joiner is the one that the connection proves.
+//! byte on 1 stream: whether the joiner needs a `WebRTC` lane. The answer is 33 bytes: the endpoint
+//! id of the holder, then 1 byte that says whether it is at its connection ceiling. The id of the
+//! joiner is the one that the connection proves.
 
 use std::fmt;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{EndpointId, RelayUrl};
 use n0_future::time;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::util::clock::Instant;
 use crate::util::tuning::{DOOR_KNOCK, DOOR_LINGER};
@@ -49,6 +50,62 @@ impl Lane {
     }
 }
 
+/// Whether the holder has a free connection, as the last byte of its answer says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HolderRoom {
+    #[default]
+    Free,
+    /// The holder is at its connection ceiling.
+    Full,
+}
+
+impl HolderRoom {
+    fn byte(self) -> u8 {
+        match self {
+            Self::Free => 0,
+            Self::Full => 1,
+        }
+    }
+
+    /// The room that `byte` says. A byte that a later version adds reads as [`Self::Free`].
+    fn of_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::Full,
+            _ => Self::Free,
+        }
+    }
+}
+
+/// What a door answers to a knock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DoorAnswer {
+    /// The member that holds the door.
+    pub(crate) holder: EndpointId,
+    pub(crate) room: HolderRoom,
+}
+
+impl DoorAnswer {
+    /// The length of the answer on the wire.
+    pub(super) const FRAME_LEN: usize = 33;
+
+    /// The answer frame.
+    pub(super) fn frame(self) -> [u8; Self::FRAME_LEN] {
+        let mut frame = [self.room.byte(); Self::FRAME_LEN];
+        frame[..32].copy_from_slice(self.holder.as_bytes());
+        frame
+    }
+
+    /// The answer that `frame` gives. `None` for any other length, or for no id.
+    pub(super) fn of_frame(frame: &[u8]) -> Option<Self> {
+        let frame = <&[u8; Self::FRAME_LEN]>::try_from(frame).ok()?;
+        let (holder, room) = frame.split_first_chunk::<32>()?;
+        Some(Self {
+            holder: EndpointId::from_bytes(holder).ok()?,
+            room: HolderRoom::of_byte(*room.first()?),
+        })
+    }
+}
+
 /// A knock that may lead to a dial, as the event loop gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Knock {
@@ -69,6 +126,8 @@ pub(super) struct DoorHandler {
     /// Its handshakes and open connections together.
     pub(super) pending: Arc<Semaphore>,
     pub(super) limits: SharedKnockLimits,
+    /// The reading of the event loop, at the time of each answer.
+    pub(super) room: Arc<watch::Sender<HolderRoom>>,
     pub(super) knocks: mpsc::Sender<Knock>,
 }
 
@@ -127,12 +186,16 @@ impl DoorHandler {
             return;
         };
         let joiner = connection.remote_id();
-        // The limits are on what a knock costs, which is the dial. The answer is 32 bytes, and a
+        // The limits are on what a knock costs, which is the dial. The answer is 33 bytes, and a
         // joiner that knocks on each door at once needs each of them.
         self.queue(joiner, lane);
-        let written = send.write_all(self.holder.as_bytes()).await;
+        let answer = DoorAnswer {
+            holder: self.holder,
+            room: *self.room.borrow(),
+        };
+        let written = send.write_all(&answer.frame()).await;
         if written.is_ok() && send.finish().is_ok() {
-            // The joiner closes once it has read the id; a close here would cut the stream.
+            // The joiner closes once it has read the answer; a close here would cut the stream.
             let _ = time::timeout(DOOR_LINGER, connection.closed()).await;
         }
     }

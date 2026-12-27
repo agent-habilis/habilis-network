@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::{Endpoint, EndpointAddr};
 use n0_future::task::JoinSet;
 use n0_future::time;
 
@@ -11,7 +11,7 @@ use crate::util::clock::Instant;
 use crate::util::tuning::{DOOR_ANSWER, DOOR_KNOCK_MAX_SPACING, DOOR_KNOCK_SPACING, HEAL_INTERVAL};
 
 use super::DoorSite;
-use super::knock::{DOOR_ALPN, Lane};
+use super::knock::{DOOR_ALPN, DoorAnswer, Lane};
 
 // A member that stays alone says why from the answers of the last `ANSWER_HOLDS`, and the doors can
 // be its only ones. So the next answer must come first: the longest wait, then the heal tick that
@@ -26,7 +26,7 @@ const _: () = assert!(
 #[derive(Debug, Default)]
 pub(crate) struct Knocker {
     /// The knocks of the round that runs. Dropped, it ends them.
-    round: JoinSet<Option<EndpointId>>,
+    round: JoinSet<Option<DoorAnswer>>,
     last: Option<Instant>,
     /// How long the next round waits after the last one.
     spacing: Duration,
@@ -97,8 +97,8 @@ impl Knocker {
         !self.round.is_empty()
     }
 
-    /// The next knock that ends: the holder that its door named, or `None` for no whole answer.
-    pub(crate) async fn answer(&mut self) -> Option<EndpointId> {
+    /// The next knock that ends: what its door answered, or `None` for no whole answer.
+    pub(crate) async fn answer(&mut self) -> Option<DoorAnswer> {
         self.round.join_next().await?.ok().flatten()
     }
 }
@@ -110,22 +110,22 @@ fn next_spacing(previous: Option<Duration>) -> Duration {
     })
 }
 
-/// 1 knock: the lane byte out, the id of the holder back, all within `within`.
+/// 1 knock: the lane byte out, the answer back, all within `within`.
 async fn ask(
     endpoint: &Endpoint,
     door: EndpointAddr,
     lane: Lane,
     within: Duration,
-) -> Option<EndpointId> {
+) -> Option<DoorAnswer> {
     let knock = async {
         let connection = endpoint.connect(door, DOOR_ALPN).await.ok()?;
         let (mut send, mut recv) = connection.open_bi().await.ok()?;
         send.write_all(&lane.frame()).await.ok()?;
         send.finish().ok()?;
-        let frame = recv.read_to_end(33).await.ok()?;
+        // A longer answer is an error of the read.
+        let frame = recv.read_to_end(DoorAnswer::FRAME_LEN).await.ok()?;
         connection.close(0u32.into(), b"knocked");
-        let bytes = <[u8; 32]>::try_from(frame).ok()?;
-        EndpointId::from_bytes(&bytes).ok()
+        DoorAnswer::of_frame(&frame)
     };
     time::timeout(within, knock).await.ok().flatten()
 }
