@@ -185,6 +185,52 @@ fn a_detach_ends_a_quiet_session_of_the_far_side_too() -> anyhow::Result<()> {
     })
 }
 
+/// An endpoint that closed holds no session: the far side of each one hears the end at once.
+#[test]
+fn a_closed_endpoint_ends_its_sessions() -> anyhow::Result<()> {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run(guard, async {
+        let key_client = SecretKey::generate();
+        let id_client = key_client.public();
+        let id_server = SecretKey::generate().public();
+        let transport_client = WebRtcTransport::new(id_client);
+        let transport_server = WebRtcTransport::new(id_server);
+
+        let (pending_offer, offer_env) = offer_with(id_client, &IceConfig::host_only()).await?;
+        let (pending_answer, answer_env) =
+            answer_with(id_server, &offer_env, &IceConfig::host_only()).await?;
+        let (client_session, server_session) = tokio::join!(
+            pending_offer.complete(&answer_env, JSEP_DEADLINE),
+            pending_answer.complete(JSEP_DEADLINE),
+        );
+        transport_client.attach(id_server, client_session?)?;
+        transport_server.attach(id_client, server_session?)?;
+
+        let endpoint = Endpoint::builder(transport_client.preset())
+            .secret_key(key_client)
+            .bind()
+            .await?;
+        drop(transport_client);
+        time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            transport_server.has_session(&id_client),
+            "the session lives while its endpoint is open"
+        );
+        endpoint.close().await;
+        drop(endpoint);
+
+        let started = Instant::now();
+        while transport_server.has_session(&id_client) {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the far side still holds the session of a closed endpoint"
+            );
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn detach_then_reattach() -> anyhow::Result<()> {
     let guard = habilis_network_test_tracing::init();

@@ -16,8 +16,8 @@ mod session_counters;
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use futures::channel::mpsc;
@@ -81,6 +81,8 @@ impl Drop for SessionKeepalive {
 
 // the session map is shared by the hub and its sessions
 type SessionMap = Arc<Registry<SessionHandle>>;
+/// The session map, as the hooks of a session hold it. The map owns the hooks, so a hub that is gone ends its sessions.
+type WeakSessionMap = Weak<Registry<SessionHandle>>;
 
 /// [`DISCONNECT_GRACE_MS`] for `sleep_ms`, which takes the browser's `i32`
 /// milliseconds. Written out rather than cast so the two cannot drift.
@@ -111,7 +113,7 @@ fn phase_of(state: RtcPeerConnectionState) -> ConnectionPhase {
 /// so a recovery cancels the eviction with no bookkeeping, and a second
 /// `disconnected` inside the window only re-reads again.
 fn watch_connection_state(
-    sessions: SessionMap,
+    sessions: WeakSessionMap,
     remote: EndpointId,
     generation: u64,
     peer_connection: &RtcPeerConnection,
@@ -122,13 +124,14 @@ fn watch_connection_state(
         match judge_state(phase_of(now), None) {
             Verdict::Keep => {}
             Verdict::Remove => {
-                let sessions = Arc::clone(&sessions);
+                let sessions = Weak::clone(&sessions);
                 wasm_bindgen_futures::spawn_local(async move {
-                    evict_if_generation(&sessions, remote, generation, now, 0.0);
+                    let why = format!("peer connection {now:?} after 0 ms grace");
+                    evict_if_generation(&sessions, remote, generation, &why);
                 });
             }
             Verdict::Wait => {
-                let sessions = Arc::clone(&sessions);
+                let sessions = Weak::clone(&sessions);
                 let watched = watched.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let since = now_ms();
@@ -144,7 +147,10 @@ fn watch_connection_state(
                         match watch_step(phase_of(after), elapsed) {
                             WatchStep::Keep => return,
                             WatchStep::Remove => {
-                                evict_if_generation(&sessions, remote, generation, after, elapsed);
+                                let why = format!(
+                                    "peer connection {after:?} after {elapsed:.0} ms grace"
+                                );
+                                evict_if_generation(&sessions, remote, generation, &why);
                                 return;
                             }
                             WatchStep::SleepAgain(rest) => wait = rest,
@@ -156,19 +162,14 @@ fn watch_connection_state(
     })
 }
 
-/// Drop `remote`'s slot if it is still the one stamped `generation`, and say
-/// why: the state that condemned it and how long it was given.
-fn evict_if_generation(
-    sessions: &SessionMap,
-    remote: EndpointId,
-    generation: u64,
-    state: RtcPeerConnectionState,
-    grace_ms: f64,
-) {
-    if sessions.remove_if_generation(&remote, generation) {
+/// Drop `remote`'s slot if it is still the one stamped `generation`, and say why.
+fn evict_if_generation(sessions: &WeakSessionMap, remote: EndpointId, generation: u64, why: &str) {
+    let removed = sessions
+        .upgrade()
+        .is_some_and(|sessions| sessions.remove_if_generation(&remote, generation));
+    if removed {
         console::log_1(&JsValue::from_str(&format!(
-            "[habilis-network webrtc] session for {remote} detached (peer connection {state:?} \
-             after {grace_ms:.0} ms grace)"
+            "[habilis-network webrtc] session for {remote} detached ({why})"
         )));
     }
 }

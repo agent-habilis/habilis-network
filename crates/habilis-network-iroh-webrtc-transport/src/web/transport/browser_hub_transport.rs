@@ -5,7 +5,7 @@ use super::{
 use crate::SessionCounts;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::channel::mpsc;
 use futures::{SinkExt as _, StreamExt as _};
@@ -137,15 +137,11 @@ impl BrowserHubTransport {
         // close event arrives after the peer reconnected — would take out the
         // replacement instead.
         for event in ["close", "error"] {
-            let sessions = Arc::clone(&self.sessions);
+            let sessions = Arc::downgrade(&self.sessions);
             let hook: Closure<dyn FnMut()> = Closure::new(move || {
-                let sessions = Arc::clone(&sessions);
+                let sessions = Weak::clone(&sessions);
                 wasm_bindgen_futures::spawn_local(async move {
-                    if sessions.remove_if_generation(&remote, generation) {
-                        console::log_1(&JsValue::from_str(&format!(
-                            "[habilis-network webrtc] session for {remote} detached (channel closed)"
-                        )));
-                    }
+                    super::evict_if_generation(&sessions, remote, generation, "channel closed");
                 });
             });
             let handle: &JsValue = hook.as_ref();
@@ -160,7 +156,7 @@ impl BrowserHubTransport {
         // the channel keeps reading `open` and never fires. Watch the peer
         // connection too, through the same generation-scoped removal path.
         let hook = super::watch_connection_state(
-            Arc::clone(&self.sessions),
+            Arc::downgrade(&self.sessions),
             remote,
             generation,
             &peer_connection,

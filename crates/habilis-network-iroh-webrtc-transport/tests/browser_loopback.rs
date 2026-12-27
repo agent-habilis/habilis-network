@@ -31,6 +31,7 @@ use browser_harness::{Direction, Pair};
 use futures::future;
 use habilis_network_iroh_webrtc_transport::bench::BULK_BYTES;
 use js_sys::{JSON, Reflect};
+use n0_future::time::{self, Instant};
 use std::time::Duration;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
@@ -104,6 +105,23 @@ async fn a_small_request_round_trips() {
     // unambiguously about size and not about the pair being broken.
     pair.request(32).await.expect("small request");
     pair.shutdown().await;
+}
+
+/// An endpoint that closed holds no session: the far side of each one hears the end.
+#[wasm_bindgen_test]
+async fn a_closed_endpoint_ends_its_sessions() {
+    let pair = Pair::negotiate().await.expect("negotiate");
+    let server = pair.server_id;
+    let (client, hub) = pair.close_server().await;
+    let started = Instant::now();
+    while hub.has_session(&server) && started.elapsed() < Duration::from_secs(2) {
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !hub.has_session(&server),
+        "the far side still holds the session of a closed endpoint"
+    );
+    client.close().await;
 }
 
 #[wasm_bindgen_test]

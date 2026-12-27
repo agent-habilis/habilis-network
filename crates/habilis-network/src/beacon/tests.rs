@@ -3900,6 +3900,53 @@ fn the_rendezvous_reaches_each_member_that_its_holder_knows() {
     });
 }
 
+/// **A session with the rendezvous ends with the beacon that serves it.** The member that holds it can then offer one to
+/// the next beacon.
+#[test]
+fn a_beacon_that_ends_ends_its_sessions() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{RungWatch, rendezvous_bind};
+        use crate::transport::IceProfile;
+        use crate::transport::webrtc::dial_signal;
+        use crate::transport::webrtc::signal_deadlines::SignalDeadlines;
+
+        let params = public_params();
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&params, peer.id())
+                .await
+                .expect("bind a public rendezvous");
+        let rungs = RungWatch::new(mpsc::unbounded_channel().0);
+        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+
+        let member = loopback_endpoint().await;
+        let sessions = lookup::build_webrtc_handle(member.id());
+        dial_signal::dial_signal_with(
+            &member,
+            &lookup::address_book(&member),
+            held.endpoint.addr(),
+            &sessions,
+            SignalDeadlines::DEFAULT,
+            IceProfile { host_only: true },
+        )
+        .await
+        .expect("a session with the rendezvous");
+        let held_before = sessions.has_session(&params.id);
+
+        held.shed_and_wait().await;
+        let ended = becomes_true(|| !sessions.has_session(&params.id)).await;
+
+        member.close().await;
+        peer.close().await;
+        assert!(
+            held_before,
+            "the member holds a session with the rendezvous"
+        );
+        assert!(ended, "the session outlives the beacon that served it");
+    });
+}
+
 /// Fill `table` with the sessions of other peers, up to the most that it holds: 2 for each place.
 fn fill_the_table(table: &SignalAdmission) {
     for other in 0..2 * table.cap() {

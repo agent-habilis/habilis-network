@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -278,8 +278,8 @@ pub(crate) async fn drive_session(
     session: NegotiatedSession,
     remote: EndpointId,
     generation: u64,
-    // the driver and the transport share the session registry
-    registry: Arc<SessionRegistry>,
+    // Weak: the registry owns this driver, so a transport that is gone ends its sessions.
+    registry: Weak<SessionRegistry>,
     mut out_rx: mpsc::Receiver<Bytes>,
     in_tx: mpsc::Sender<InboundPacket>,
     // the driver and the session handles share the drop counter
@@ -400,7 +400,9 @@ pub(crate) async fn drive_session(
     if dropped_total > 0 {
         tracing::info!(%remote, dropped_total, "webrtc session dropped datagrams over its lifetime");
     }
-    registry.remove_if_generation(&remote, generation);
+    if let Some(registry) = registry.upgrade() {
+        registry.remove_if_generation(&remote, generation);
+    }
 }
 
 /// Whether a session "failure" is the far side closing DTLS, which is how a

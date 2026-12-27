@@ -98,7 +98,7 @@ impl WebRtcTransport {
             session,
             remote,
             generation,
-            Arc::clone(&self.registry),
+            Arc::downgrade(&self.registry),
             out_rx,
             self.inbound_tx.clone(),
             Arc::clone(&dropped_tx),
