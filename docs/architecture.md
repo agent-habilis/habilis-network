@@ -394,7 +394,7 @@ A flag from a proven holder with a lower id brings the next ask to now.
 A door is a small endpoint with an identity of its own for each relay, derived from the seed of the mesh and the relay URL, so only a holder of the seed can compute it (`beacon/doors.rs`).
 It has 1 relay, no IP transport, no lookup, and small limits: 1 stream, windows of 1 KiB, 16 open connections and 32 attempts at once.
 A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round each 40 s, so that the next answer of a door comes before the last one stops counting for the join reason of §6.5, and a new loss of its links starts at the short one, never sooner than 3 s after the last round. While the answer of a door holds its claim, at most 30 s, and no answer of another holder makes that longer, the rounds stay 3 s apart, so a holder that has no room yet takes it soon after.
-The knock is 1 byte on `habilis-mesh/door/1`, which says whether the joiner needs a `WebRTC` lane, and the answer is the endpoint id of the holder.
+The knock is 1 byte on `habilis-mesh/door/1`, which says whether the joiner needs a `WebRTC` lane, and the answer is 33 bytes: the endpoint id of the holder, then 1 byte that says whether it has a free connection (0) or is at its connection ceiling (1). A byte that a joiner does not know reads as free, so a later version can add one. The holder says what its links are at the time of the answer. A door whose own slots are all taken closes the connection instead: that is a busy door and not a full holder.
 The holder then dials the joiner over every relay of the list, so a relay that refuses or cannot be reached by the joiner does not stop the link: the direction is from the holder to the home of the joiner.
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
 A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at once and 1 more each second.
@@ -616,10 +616,12 @@ The first cause that holds is the one that it gives:
 | Cause | When it holds | What to check |
 | --- | --- | --- |
 | `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
+| `HolderFull` | In the last 60 seconds a door answered (§5.4), and the last answer said that its holder is at its connection ceiling. | Nothing. The node keeps trying, and the firewall is not the cause. |
 | `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
 | `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
 
-Two limits of the hint are known.
+Three limits of the hint are known.
+A joiner that has taken a beacon of its own knocks no more, so `HolderFull` ends 60 seconds after the last answer of a door.
 An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
 
 The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.

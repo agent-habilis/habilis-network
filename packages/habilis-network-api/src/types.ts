@@ -118,10 +118,11 @@ export interface Message {
 }
 
 /**
- * Why a node has no link to a member: it has no relay connection, nobody answered, or a member
- * was found and no allowed path to it came up.
+ * Why a node has no link to a member: it has no relay connection, a member answered that it has
+ * no free connection now, nobody answered, or a member was found and no allowed path to it came
+ * up.
  */
-export type JoinStall = 'no_relay' | 'nobody_answered' | 'no_path'
+export type JoinStall = 'no_relay' | 'holder_full' | 'nobody_answered' | 'no_path'
 
 export type MeshEvent =
   | { kind: 'ready' }
