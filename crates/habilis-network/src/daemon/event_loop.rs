@@ -1664,21 +1664,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         gossip::directed_send_started(&mut self.state, &context, peer);
     }
 
-    fn relay_refused(&mut self, refused: probe::RelayRefused) {
+    async fn relay_refused(&mut self, refused: probe::RelayRefused) {
         self.state.idle.ext.relay_refused += 1;
-        let local = self.parts.handler_ctx(&self.sender).endpoint.id();
-        let probe::RefusalEffect {
-            outcome,
-            stamp_cleared,
-        } = self.state.note_relay_refused(refused.peer);
-        tracing::debug!(
-            target: transport::LOG_TARGET,
-            local = %local.fmt_short(),
-            peer = %refused.peer.fmt_short(),
-            outcome,
-            stamp_cleared,
-            "a peer closed our gossip dial as relay-only"
-        );
+        let context = self.parts.handler_ctx(&self.sender);
+        probe::on_relay_refused(refused, &mut self.state, &context).await;
     }
 
     fn pair_moved(&mut self, moved: probe::PairMoved) {
@@ -2435,7 +2424,7 @@ async fn run_loop<Driver: NodeDriver>(
             Some(_) = underlay_changes.next() => { lp.underlay_moved().await; },
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
-            Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },
+            Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused).await; },
             Some(moved) = lp.pair_moved_rx.recv() => { lp.pair_moved(moved); },
             frame = recv_opt(&mut lp.unicast_rx) => match frame {
                 Some(frame) => { lp.unicast(frame).await; },

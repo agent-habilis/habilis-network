@@ -3,6 +3,10 @@
 use iroh::EndpointId;
 use iroh::endpoint::ConnectionError;
 
+use super::lanes;
+use crate::daemon::handler_ctx::HandlerCtx;
+use crate::daemon::state::EventLoopState;
+use crate::transport;
 use crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE;
 
 /// The peer told us, by the close code of a gossip connection that we dialed, that the pair has no
@@ -29,6 +33,27 @@ pub(crate) fn is_relay_refusal(reason: &ConnectionError) -> bool {
         ConnectionError::ApplicationClosed(close)
             if close.error_code.into_inner() == u64::from(GOSSIP_RELAY_REFUSED_CODE)
     )
+}
+
+/// A peer closed our gossip dial as relay-only: the pair needs a session before it can link, so the node offers one now.
+pub(crate) async fn on_relay_refused(
+    refused: RelayRefused,
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+) {
+    let RefusalEffect {
+        outcome,
+        stamp_cleared,
+    } = state.note_relay_refused(refused.peer);
+    tracing::debug!(
+        target: transport::LOG_TARGET,
+        local = %context.endpoint.id().fmt_short(),
+        peer = %refused.peer.fmt_short(),
+        outcome,
+        stamp_cleared,
+        "a peer closed our gossip dial as relay-only"
+    );
+    lanes::top_up_lane_offers(state, context).await;
 }
 
 #[cfg(test)]

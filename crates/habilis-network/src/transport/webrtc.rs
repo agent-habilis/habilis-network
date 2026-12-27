@@ -4916,6 +4916,8 @@ mod tests {
         Direct,
         /// [`probe::top_up_lane_offers`] at the end of a round.
         TopUp,
+        /// [`probe::on_relay_refused`]: the first member closed our gossip dial.
+        Refused,
     }
 
     /// The members that `pass` starts a round with, and what the node knows after it, on a node with the key of `own`
@@ -4976,6 +4978,11 @@ mod tests {
             TickPass::Sessions => retry::retry_sessions(&mut state, &context),
             TickPass::Direct => probe::retry_direct(&mut state, &context, false).await,
             TickPass::TopUp => probe::top_up_lane_offers(&mut state, &context).await,
+            TickPass::Refused => {
+                let peer = testing::endpoint_id(seeds[0]);
+                let refused = probe::RelayRefused { peer };
+                probe::on_relay_refused(refused, &mut state, &context).await;
+            }
         }
         let rounds = seeds.iter().map(|seed| testing::endpoint_id(*seed));
         let rounds = rounds
@@ -5042,6 +5049,27 @@ mod tests {
                         [waits],
                         "{pass:?}, the member that a frame waits for"
                     );
+                }
+            },
+        );
+    }
+
+    /// **A member that closed our gossip dial as relay-only gets the offer of a session at once.** The gossip forgets the
+    /// member after such a close, so the pair has no link until the session comes.
+    #[test]
+    fn a_member_that_refuses_the_relay_is_offered_a_session_at_once() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let refuser = testing::endpoint_id(1);
+                for known in [DirectState::Direct, DirectState::RelayOnly] {
+                    let (rounds, _) =
+                        Box::pin(rounds_of_a_pass(50, &[1], TickPass::Refused, |node| {
+                            node.direct.insert(refuser, known);
+                        }))
+                        .await;
+                    assert_eq!(rounds, [refuser], "the member reads as {known:?} before");
                 }
             },
         );

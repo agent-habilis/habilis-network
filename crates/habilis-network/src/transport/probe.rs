@@ -48,7 +48,7 @@ pub(crate) use path_change::PathChange;
 pub(crate) use path_kind::PathKind;
 pub(crate) use path_watches::PathWatches;
 pub(crate) use regraft::{refill_isolated, regraft_due};
-pub(crate) use relay_refused::{RefusalEffect, RelayRefused, is_relay_refusal};
+pub(crate) use relay_refused::{RefusalEffect, RelayRefused, is_relay_refusal, on_relay_refused};
 pub(crate) use step::step;
 pub(crate) use watchers::{
     ensure_watchers, mark_proven, nudge_climbing_pairs, nudge_known, nudge_webrtc_riders,
