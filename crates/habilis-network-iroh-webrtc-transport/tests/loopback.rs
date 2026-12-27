@@ -147,6 +147,44 @@ fn a_detach_ends_the_far_sides_session_too() -> anyhow::Result<()> {
     })
 }
 
+/// A session that carries nothing hears the detach of the far side as soon as a busy one.
+#[test]
+fn a_detach_ends_a_quiet_session_of_the_far_side_too() -> anyhow::Result<()> {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run(guard, async {
+        let id_client = SecretKey::generate().public();
+        let id_server = SecretKey::generate().public();
+        let transport_client = WebRtcTransport::new(id_client);
+        let transport_server = WebRtcTransport::new(id_server);
+
+        let (pending_offer, offer_env) = offer_with(id_client, &IceConfig::host_only()).await?;
+        let (pending_answer, answer_env) =
+            answer_with(id_server, &offer_env, &IceConfig::host_only()).await?;
+        let (client_session, server_session) = tokio::join!(
+            pending_offer.complete(&answer_env, JSEP_DEADLINE),
+            pending_answer.complete(JSEP_DEADLINE),
+        );
+        transport_client.attach(id_server, client_session?)?;
+        transport_server.attach(id_client, server_session?)?;
+        // Every packet of the handshake is answered by then.
+        time::sleep(Duration::from_secs(1)).await;
+
+        assert!(
+            transport_client.detach(&id_server),
+            "the client had a session"
+        );
+        let started = Instant::now();
+        while transport_server.has_session(&id_client) {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the far side still holds the quiet session"
+            );
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn detach_then_reattach() -> anyhow::Result<()> {
     let guard = habilis_network_test_tracing::init();

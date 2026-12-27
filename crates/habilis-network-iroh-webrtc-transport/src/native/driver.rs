@@ -459,6 +459,9 @@ async fn pump_outputs(
             Output::Event(Event::ChannelClose(id)) if id == channel_id => {
                 return Err(SessionEnd::Closed("data channel closed"));
             }
+            Output::Event(Event::Closed) => {
+                return Err(SessionEnd::Closed("the far side closed it"));
+            }
             Output::Event(Event::IceConnectionStateChange(state)) => {
                 // Each event moves the time that the disconnect began: a recovery and a second disconnect inside one pump are two
                 // disconnects, and the second one gets its own grace.
@@ -489,7 +492,6 @@ async fn pump_outputs(
                 | Event::SenderFeedback(_)
                 | Event::RtpPacket(_)
                 | Event::AppSpecificFeedback(_)
-                | Event::Closed
                 | Event::RawPacket(_)
                 | _,
             ) => {}
