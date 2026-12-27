@@ -1745,9 +1745,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// A door answered our knock, or gave up.
     fn door_answered(&mut self, answer: Option<beacon::DoorAnswer>) {
-        let Some(beacon::DoorAnswer { holder, .. }) = answer else {
+        let Some(beacon::DoorAnswer { holder, room }) = answer else {
             return;
         };
+        self.state.door_links.note_room(room, Instant::now());
         let held = note_door_answer(
             &mut self.state,
             self.parts.endpoint.id(),
@@ -2577,6 +2578,7 @@ fn stall_facts(lookups: &LookupOpts, endpoint: &Endpoint, state: &EventLoopState
         uses_relay: lookups.relay_lookup != RelayChoice::Disabled,
         has_relay: relays.iter().any(RelayStatus::is_connected),
         found: state.member_answered(Instant::now()),
+        holder: state.door_links.holder_room(Instant::now()),
     }
 }
 

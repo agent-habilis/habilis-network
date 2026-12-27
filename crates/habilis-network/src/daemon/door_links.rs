@@ -8,7 +8,7 @@ use iroh::{EndpointAddr, EndpointId};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::{probe, webrtc};
+use crate::transport::{ANSWER_HOLDS, probe, webrtc};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::tuning::{
@@ -40,6 +40,8 @@ pub(crate) struct DoorLinks {
     /// The joiners that a knock dials and that have no link yet.
     waiting: HashMap<EndpointId, Waiting>,
     last_join: Option<Instant>,
+    /// What the last answer of a door said of its holder, and when.
+    last_room: Option<(beacon::HolderRoom, Instant)>,
 }
 
 impl Default for DoorLinks {
@@ -50,6 +52,7 @@ impl Default for DoorLinks {
             booked: BoundedFifoSet::new(DOOR_COOLDOWN_SLOTS),
             waiting: HashMap::new(),
             last_join: None,
+            last_room: None,
         }
     }
 }
@@ -58,6 +61,19 @@ impl DoorLinks {
     /// Whether an answer of a door holds our claim back at `now`.
     pub(crate) fn holds_claim(&self, now: Instant) -> bool {
         self.hold_until.is_some_and(|until| now < until)
+    }
+
+    /// A door answered at `now` that its holder has `room`.
+    pub(crate) fn note_room(&mut self, room: beacon::HolderRoom, now: Instant) {
+        self.last_room = Some((room, now));
+    }
+
+    /// The room of the holder, as the last answer of a door said it. An answer older than
+    /// [`ANSWER_HOLDS`] at `now` says nothing, and reads as free.
+    pub(crate) fn holder_room(&self, now: Instant) -> beacon::HolderRoom {
+        self.last_room
+            .filter(|(_, at)| now.saturating_duration_since(*at) < ANSWER_HOLDS)
+            .map_or_else(beacon::HolderRoom::default, |(room, _)| room)
     }
 
     /// A door named `holder`, which is not in our mesh. Returns whether that starts a hold: once
@@ -354,7 +370,7 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
-    use crate::transport::{BeaconBegun, MeshSender, PayloadPath};
+    use crate::transport::{ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath};
     use crate::util::clock::Instant;
     use crate::util::tuning::{
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
@@ -384,6 +400,23 @@ mod tests {
             links.hold_claim_for(endpoint_id(3), after),
             "another one does"
         );
+    }
+
+    #[test]
+    fn a_full_holder_is_said_until_a_newer_answer_or_the_end_of_its_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+        let full = |of: &DoorLinks, at| of.holder_room(at) == beacon::HolderRoom::Full;
+        assert!(!full(&links, start), "no answer");
+
+        links.note_room(beacon::HolderRoom::Full, start);
+        let late = start + ANSWER_HOLDS.saturating_sub(Duration::from_millis(1));
+        assert!(full(&links, late), "it holds");
+        assert!(!full(&links, start + ANSWER_HOLDS), "it ran out");
+
+        links.note_room(beacon::HolderRoom::Free, start);
+        assert!(!full(&links, start), "a free place ends it");
     }
 
     #[test]

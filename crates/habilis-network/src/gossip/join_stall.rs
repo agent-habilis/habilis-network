@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use n0_future::time::Instant;
 
+use crate::beacon::HolderRoom;
 use crate::directory;
 use crate::protocol::MeshId;
 use crate::protocol::meshes::{LookupOpts, MeshName};
@@ -34,6 +35,8 @@ const STALL_LATER: Duration = Duration::from_secs(15);
 pub enum JoinStall {
     /// The mesh uses relays, and this node has no relay connection.
     NoRelay,
+    /// A member answered, and said that it is at its connection ceiling.
+    HolderFull,
     /// This node has a relay, or the mesh uses none, and no member or beacon was reached.
     NobodyAnswered,
     /// A remote endpoint answered, and no link to a member came up.
@@ -53,6 +56,10 @@ impl JoinStall {
             (Self::NoRelay, _) => {
                 "No link to a member yet: this node has no relay connection. \
                  Check the network, the firewall and the relay address."
+            }
+            (Self::HolderFull, _) => {
+                "No link to a member yet: a member answered, and it has no free connection now. \
+                 This node keeps trying. There is nothing to check in the firewall."
             }
             (Self::NoPath, _) => {
                 "No link to a member yet: a member answered, and no allowed path to it came up. \
@@ -84,14 +91,19 @@ pub(crate) struct StallFacts {
     pub(crate) uses_relay: bool,
     /// This node has a relay connection.
     pub(crate) has_relay: bool,
+    /// What the doors said lately of their holder, see `DoorLinks::holder_room`.
+    pub(crate) holder: HolderRoom,
     /// A remote endpoint answered lately, see `EventLoopState::member_answered`.
     pub(crate) found: bool,
 }
 
-/// The cause of a stall: no relay comes first, then no path, then nobody answered.
+/// The cause of a stall: no relay comes first, then a full holder, then no path, then nobody
+/// answered.
 pub(crate) fn stall_cause(facts: StallFacts) -> JoinStall {
     if facts.uses_relay && !facts.has_relay {
         JoinStall::NoRelay
+    } else if facts.holder == HolderRoom::Full {
+        JoinStall::HolderFull
     } else if facts.found {
         JoinStall::NoPath
     } else {
@@ -146,6 +158,7 @@ mod tests {
         JoinStall, JoinWatch, STALL_AFTER, STALL_LATER, STALL_RECHECK, StallFacts, is_directory,
         stall_cause,
     };
+    use crate::beacon::HolderRoom;
     use crate::daemon::params;
     use crate::directory;
     use crate::protocol::MeshId;
@@ -157,6 +170,14 @@ mod tests {
             uses_relay,
             has_relay,
             found,
+            holder: HolderRoom::Free,
+        }
+    }
+
+    fn full(facts: StallFacts) -> StallFacts {
+        StallFacts {
+            holder: HolderRoom::Full,
+            ..facts
         }
     }
 
@@ -208,6 +229,33 @@ mod tests {
             JoinStall::NoRelay,
             "no relay wins over no path"
         );
+    }
+
+    #[test]
+    fn a_full_holder_comes_before_no_path_and_after_no_relay() {
+        for found in [false, true] {
+            assert_eq!(
+                stall_cause(full(facts(true, true, found))),
+                JoinStall::HolderFull,
+                "a full holder, found = {found}"
+            );
+        }
+        assert_eq!(
+            stall_cause(full(facts(true, false, true))),
+            JoinStall::NoRelay,
+            "no relay wins over a full holder"
+        );
+    }
+
+    #[test]
+    fn a_full_holder_asks_for_no_check_of_the_firewall() {
+        for topic in [false, true] {
+            let text = JoinStall::HolderFull.message(topic);
+            assert!(
+                text.contains("nothing to check in the firewall"),
+                "{topic}: {text}"
+            );
+        }
     }
 
     #[test]
