@@ -215,6 +215,8 @@ A `PeerInfo` also carries a proof: the key of its endpoint signs the author key 
 The proof is required: a node takes no address and no binding from a `PeerInfo` with no valid proof.
 So a session gives an address for its own endpoint only.
 The membership messages of the gossip carry no address: a node puts none in them, and it takes none from them.
+The rendezvous endpoint of a node reads the address book of that node, so it reaches each member that the node knows.
+It takes the IP and relay addresses only, because a `WebRTC` session and a multihop route belong to one endpoint.
 A session counts its `PeerInfo` frames from 1, and the body carries the count as `number`.
 The mesh can bring the frames in another order, so a node drops a `PeerInfo` with a lower number than the last one of that session.
 The number is required: a node takes no address and no binding from a `PeerInfo` with no number.

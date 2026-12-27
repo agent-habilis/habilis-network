@@ -2,7 +2,10 @@
 // stack to bind one on.
 
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::{Endpoint, EndpointAddr};
+use iroh::address_lookup::{AddressLookup, EndpointInfo, Error, Item};
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use n0_future::boxed::BoxStream;
+use n0_future::stream;
 
 /// The address book of `endpoint`: one `MemoryLookup`, added to the lookup services of the
 /// endpoint. Call it once per endpoint, where the endpoint is built, and keep the book with the
@@ -24,15 +27,44 @@ use iroh::{Endpoint, EndpointAddr};
 /// let _book = address_book(endpoint);
 /// # }
 /// ```
+#[must_use]
 pub fn address_book(endpoint: &Endpoint) -> MemoryLookup {
     let book = MemoryLookup::new();
+    add_lookup(endpoint, book.clone());
+    book
+}
+
+/// Let the rendezvous endpoint of a node find peers in `book`, the address book of that node.
+pub(crate) fn read_book_of_member(rendezvous: &Endpoint, book: &MemoryLookup) {
+    add_lookup(rendezvous, BookOfMember(book.clone()));
+}
+
+/// The address book of a node, as its rendezvous endpoint reads it. A `WebRTC` session and a multihop route belong to
+/// one endpoint, so their addresses in the book of the node are no addresses for its rendezvous.
+#[derive(Debug)]
+struct BookOfMember(MemoryLookup);
+
+impl AddressLookup for BookOfMember {
+    fn resolve(&self, endpoint_id: EndpointId) -> Option<BoxStream<Result<Item, Error>>> {
+        let mut address = self.0.get_endpoint_info(endpoint_id)?.into_endpoint_addr();
+        address
+            .addrs
+            .retain(|known| !matches!(known, TransportAddr::Custom(_)));
+        if address.is_empty() {
+            return None;
+        }
+        let item = Item::new(EndpointInfo::from(address), MemoryLookup::PROVENANCE, None);
+        Some(Box::pin(stream::once(Ok(item))))
+    }
+}
+
+fn add_lookup(endpoint: &Endpoint, lookup: impl AddressLookup) {
     match endpoint.address_lookup() {
-        Ok(services) => services.add(book.clone()),
+        Ok(services) => services.add(lookup),
         Err(error) => {
             tracing::warn!(target: "habilis_network::lookup", %error, "the endpoint has no lookup services for its address book");
         }
     }
-    book
 }
 
 /// Register a peer's address in the address book of the endpoint, so that the endpoint can
@@ -70,11 +102,52 @@ pub(crate) fn replace_peer_addr(book: &MemoryLookup, address: EndpointAddr) {
 
 #[cfg(test)]
 mod tests {
+    use iroh::address_lookup::AddressLookup as _;
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::{EndpointAddr, SecretKey};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use n0_future::{StreamExt as _, future};
+    use std::collections::BTreeSet;
     use std::net::SocketAddr;
 
     use super as address_book;
+
+    /// The rendezvous of a node gets the IP and relay addresses of a peer. A session and a route belong to the endpoint
+    /// of the node, so it gets no address of them.
+    #[test]
+    fn the_rendezvous_gets_only_the_ip_and_relay_addresses_of_its_node() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let peer = SecretKey::from_bytes(&[5; 32]).public();
+        let direct = TransportAddr::Ip("192.0.2.1:4000".parse().expect("an address"));
+        let relay = TransportAddr::Relay("https://relay.example".parse().expect("a relay"));
+        let session =
+            TransportAddr::Custom(habilis_network_iroh_webrtc_transport::custom_addr(peer));
+        let route = TransportAddr::Custom((7_u64, &[1_u8][..]).into());
+        let book = MemoryLookup::new();
+        let addresses: [TransportAddr; 4] = [
+            direct.clone(),
+            relay.clone(),
+            session.clone(),
+            route.clone(),
+        ];
+        address_book::add_peer_addr(&book, EndpointAddr::from_parts(peer, addresses));
+
+        let found = address_book::BookOfMember(book.clone())
+            .resolve(peer)
+            .expect("the peer has an address for the rendezvous");
+        let first = future::block_on(async { { found }.next().await });
+        let item = first.expect("one item").expect("an address");
+        assert_eq!(
+            item.into_endpoint_addr().addrs,
+            BTreeSet::from([direct, relay]),
+            "the rendezvous gets the IP and relay addresses only"
+        );
+
+        book.set_endpoint_info(EndpointAddr::from_parts(peer, [session, route]));
+        assert!(
+            address_book::BookOfMember(book).resolve(peer).is_none(),
+            "a peer with a session and a route only has no address for the rendezvous"
+        );
+    }
 
     /// An address that is added to the entry of an endpoint replaces none: the first address is still there.
     #[test]

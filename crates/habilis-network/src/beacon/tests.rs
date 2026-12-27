@@ -3830,6 +3830,76 @@ async fn becomes_true(mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// **The rendezvous reaches each member that its holder knows.** It reads the address book of its holder: an address
+/// that the holder learns later counts, and one that the holder drops does not.
+#[test]
+fn the_rendezvous_reaches_each_member_that_its_holder_knows() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{RungWatch, rendezvous_bind};
+
+        let params = public_params();
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let member = loopback_endpoint().await;
+        let (_gossip, router, _book) = lookup::build_mesh(
+            member.clone(),
+            tuning::MAX_CONNECTIONS,
+            None,
+            None,
+            PathGate::SelectedOnly,
+            habilis_network_iroh_transport_util::ProtocolSet::default(),
+            lookup::GatePolicy {
+                relay_transport: false,
+                needs_session: false,
+            },
+        );
+        let dropped = testing::endpoint_id(9);
+        lookup::add_peer_addr(
+            &book,
+            iroh::EndpointAddr::new(dropped)
+                .with_ip_addr(net::SocketAddr::from(([127, 0, 0, 1], 9))),
+        );
+
+        let (endpoint, lane) =
+            rendezvous_bind::build_public_rendezvous_endpoint(&params, peer.id())
+                .await
+                .expect("bind a public rendezvous");
+        let rungs = RungWatch::new(mpsc::unbounded_channel().0);
+        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+        lookup::add_peer_addr(&book, member.addr());
+        book.remove_endpoint_info(dropped);
+        let in_session = testing::endpoint_id(10);
+        let session = habilis_network_iroh_webrtc_transport::custom_addr(in_session);
+        lookup::add_peer_addr(
+            &book,
+            iroh::EndpointAddr::from_parts(in_session, [iroh::TransportAddr::Custom(session)]),
+        );
+
+        let reached = held.endpoint.connect(member.id(), iroh_gossip::ALPN).await;
+        let refused = held.endpoint.connect(dropped, iroh_gossip::ALPN).await;
+        let of_a_session = held.endpoint.connect(in_session, iroh_gossip::ALPN).await;
+
+        held.shed_and_wait().await;
+        let _ = router.shutdown().await;
+        peer.close().await;
+        assert!(
+            reached.is_ok(),
+            "the rendezvous reaches no member that its holder knows: {:?}",
+            reached.err()
+        );
+        let refusal = refused.map(|_| ()).map_err(|error| error.to_string());
+        assert!(
+            matches!(&refusal, Err(text) if text.contains("No addressing information")),
+            "the rendezvous keeps an address that its holder dropped: {refusal:?}"
+        );
+        let no_address = of_a_session.map(|_| ()).map_err(|error| error.to_string());
+        assert!(
+            matches!(&no_address, Err(text) if text.contains("No addressing information")),
+            "the rendezvous tries a session address of its holder: {no_address:?}"
+        );
+    });
+}
+
 /// Fill `table` with the sessions of other peers, up to the most that it holds: 2 for each place.
 fn fill_the_table(table: &SignalAdmission) {
     for other in 0..2 * table.cap() {

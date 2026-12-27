@@ -156,7 +156,7 @@ pub(crate) async fn claim_holder(
             holder_entry(endpoint.addr(), params, &rungs.offered_rungs()),
         ),
     }
-    *current = Some(stand_up_rendezvous(params, peer, endpoint, lane));
+    *current = Some(stand_up_rendezvous(params, peer, peer_book, endpoint, lane));
     Held::Claimed
 }
 
@@ -174,13 +174,14 @@ pub(crate) fn finish_public_claim(
         peer_book,
         holder_entry(endpoint.addr(), params, &rungs.offered_rungs()),
     );
-    stand_up_rendezvous(params, peer, endpoint, lane)
+    stand_up_rendezvous(params, peer, peer_book, endpoint, lane)
 }
 
 /// Wire gossip, router, address book, and relay monitor onto an already-bound rendezvous endpoint.
 fn stand_up_rendezvous(
     params: &RendezvousParams,
     peer: &Endpoint,
+    peer_book: &memory::MemoryLookup,
     endpoint: Endpoint,
     lane: RendezvousLane,
 ) -> Rendezvous {
@@ -211,6 +212,8 @@ fn stand_up_rendezvous(
     );
 
     add_peer_addr(&book, peer.addr());
+    // Only the member reads the `PeerInfo` of the others, so its beacon finds them in the book of the member.
+    lookup::read_book_of_member(&endpoint, peer_book);
     let topic_id = params.topic_id;
     let list: Vec<_> = lookup::relay_list(&params.lookups.relay_lookup).collect();
     let monitors_relay = !params.lookups.is_loopback() && !list.is_empty();

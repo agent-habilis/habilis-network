@@ -102,8 +102,8 @@ pub use endpoint::build_endpoint;
 pub(crate) use build_mesh::build_mesh;
 pub(crate) use gate_policy::GatePolicy;
 
-pub(crate) use address_book::replace_peer_addr;
 pub use address_book::{add_peer_addr, address_book};
+pub(crate) use address_book::{read_book_of_member, replace_peer_addr};
 
 #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
 pub use underlay_leg::set_underlay_leg_off;
