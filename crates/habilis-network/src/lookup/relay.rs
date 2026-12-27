@@ -3042,11 +3042,13 @@ mod tests {
         }
     }
 
-    /// Wait until the home relay of the endpoint is `rung`.
+    /// Wait until the home relay of the endpoint is `rung`, and holds its connection. The endpoint names its home before
+    /// it connects, so a test that closes it on the name alone can cut the handshake, and the relay warns.
     async fn home_becomes(endpoint: &iroh::Endpoint, rung: &RelayUrl) {
         loop {
             let home: Vec<RelayUrl> = endpoint.addr().relay_urls().cloned().collect();
-            if home == [rung.clone()] {
+            let connected = super::home_connected(&endpoint.home_relay_status().get(), rung);
+            if home == [rung.clone()] && connected {
                 return;
             }
             time::sleep(std_Duration::from_millis(500)).await;
@@ -3110,6 +3112,11 @@ mod tests {
             ::habilis_network_test_tracing::allow_warn(
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
+            );
+            // The choice of the relay ends the probe of a slower one, also in the middle of its handshake.
+            ::habilis_network_test_tracing::allow_warn(
+                "iroh_relay::server::http_server",
+                "error accepting upgraded connection",
             );
             let (far, _far_server) = test_relay::spawn_plain().await.expect("a local relay");
             let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
