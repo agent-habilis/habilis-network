@@ -143,6 +143,21 @@ fn beacons_up() -> usize {
     started.saturating_sub(logs.matches("beacon closed").count())
 }
 
+/// The captured lines that say who holds the beacon, and why.
+fn beacon_lines(logs: &str) -> String {
+    let marks = [
+        "holder probe",
+        "rendezvous read",
+        "claim",
+        "beacon assumed",
+        "beacon role active",
+        "ask who",
+    ];
+    let says = |line: &&str| marks.iter().any(|mark| line.contains(mark));
+    let said: Vec<&str> = logs.lines().filter(says).collect();
+    said.join("\n")
+}
+
 async fn holds_the_beacon(creator: &Member) {
     let node = &creator.membership.node;
     let id = node.endpoint_id().fmt_short().to_string();
@@ -156,7 +171,8 @@ async fn holds_the_beacon(creator: &Member) {
         }
         assert!(
             started.elapsed() < FORM_DEADLINE,
-            "the creator never read its rendezvous as its own"
+            "the creator never read its rendezvous as its own:\n{}",
+            beacon_lines(&logs)
         );
         time::sleep(Duration::from_millis(250)).await;
     }
