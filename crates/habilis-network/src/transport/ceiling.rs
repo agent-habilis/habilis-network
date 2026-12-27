@@ -631,12 +631,7 @@ impl Ceiling {
     /// Whether a newcomer that must not evict takes an extra instead of a unit for `peer`.
     fn takes_extra(&self, peer: EndpointId) -> bool {
         let already = self.holds(peer);
-        let reserved_by_others: usize = self
-            .dials
-            .iter()
-            .filter(|(other, dial)| **other != peer && dial.holds_unit())
-            .count();
-        let full = self.units() + reserved_by_others >= self.cap;
+        let full = self.units() + self.reserved_units_except(Some(peer)) >= self.cap;
         !already && full && self.evicts
     }
 
@@ -671,7 +666,21 @@ impl Ceiling {
 
     /// The units that dials in flight hold.
     fn reserved_units(&self) -> usize {
-        self.dials.values().filter(|dial| dial.holds_unit()).count()
+        self.reserved_units_except(None)
+    }
+
+    /// The units that dials in flight hold, without the dial of `except`. A dial reserves a place only for a peer that has
+    /// none. A dial to the rendezvous reserves none.
+    fn reserved_units_except(&self, except: Option<EndpointId>) -> usize {
+        self.dials
+            .iter()
+            .filter(|(peer, dial)| {
+                except != Some(**peer)
+                    && dial.holds_unit()
+                    && !self.holds(**peer)
+                    && self.rendezvous != Some(**peer)
+            })
+            .count()
     }
 
     /// Whether a multihop dial of `peer` is in flight.
@@ -680,8 +689,8 @@ impl Ceiling {
     }
 
     /// The dial of `peer` holds no reserved unit any more: a connection or a session of the peer
-    /// registers. The dial entry itself stays until [`Self::register_quic`] or
-    /// [`Self::release_dial`].
+    /// registers, including as an extra where [`Self::holds`] stays false. The dial entry itself
+    /// stays until [`Self::register_quic`] or [`Self::release_dial`].
     fn give_back_unit(&mut self, peer: EndpointId) {
         if let Some(Dial::Demand { unit } | Dial::Unprompted { unit }) = self.dials.get_mut(&peer) {
             *unit = false;
@@ -2787,6 +2796,305 @@ mod tests {
             "the unprompted session is an extra"
         );
         assert_eq!(ceiling.units(), 2, "units stay at the ceiling");
+    }
+
+    /// **A peer that becomes a gossip neighbor mid-dial takes one place at the ceiling.**
+    /// Both a demand dial and an unprompted dial stop counting as a separate reservation once
+    /// `set_neighbors` counts the peer, so a free unit stays available for other peers and for
+    /// promoting waiting extras.
+    #[test]
+    fn a_neighbor_added_mid_dial_is_counted_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let peer_a = testing::endpoint_id(1);
+        let peer_b = testing::endpoint_id(2);
+        let peer_c = testing::endpoint_id(3);
+
+        for proactive in [false, true] {
+            let mut ceiling = Ceiling::new(2);
+            if proactive {
+                assert!(
+                    ceiling.reserve_proactive(peer_a),
+                    "proactive dial reserves a unit below the ceiling"
+                );
+            } else {
+                assert_eq!(
+                    ceiling.plan_dial(peer_a, false, DialReason::Demand),
+                    DialPlan::Direct,
+                    "demand dial reserves a unit below the ceiling"
+                );
+            }
+            assert_eq!(ceiling.reserved_units(), 1, "dial reserves unit 1");
+
+            let admission = ceiling.set_neighbors(&HashSet::from([peer_a]), at(start, 1));
+            assert!(admission.evict.is_empty(), "neighbor fits below ceiling");
+            assert_eq!(ceiling.units(), 1, "peer A holds one unit as neighbor");
+            assert_eq!(
+                ceiling.reserved_units(),
+                0,
+                "peer A dial must not reserve a second unit (proactive={proactive})"
+            );
+            assert!(
+                ceiling.has_room(peer_b),
+                "one unit is still free at C=2 (proactive={proactive})"
+            );
+            assert!(
+                ceiling.reserve_proactive(peer_b),
+                "proactive dial for B takes the free unit (proactive={proactive})"
+            );
+            ceiling.release_dial(peer_b);
+            assert_eq!(
+                ceiling.plan_dial(peer_b, true, DialReason::Demand),
+                DialPlan::Direct,
+                "demand dial for B takes the free unit instead of multihop (proactive={proactive})"
+            );
+            ceiling.release_dial(peer_b);
+            let inbound = ceiling.register_inbound(peer_c, at(start, 2));
+            assert!(inbound.evict.is_empty(), "inbound C evicts nobody");
+            assert!(
+                !ceiling.is_extra(peer_c),
+                "inbound C takes the free unit instead of an extra (proactive={proactive})"
+            );
+            assert_eq!(ceiling.units(), 2, "peer A and peer C hold the two units");
+        }
+    }
+
+    /// **An extra promoted to a unit mid-dial takes one place at the ceiling.**
+    /// When `promote_extras` promotes a peer whose dial is in flight, its dial reservation leaves
+    /// the count immediately so the remaining free unit stays open to other peers.
+    #[test]
+    fn a_promoted_extra_with_a_dial_in_flight_is_counted_once() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(3);
+        let holder_one = testing::endpoint_id(10);
+        let holder_two = testing::endpoint_id(11);
+        let other_dial = testing::endpoint_id(12);
+        let peer_a = testing::endpoint_id(1);
+        let peer_b = testing::endpoint_id(2);
+        let peer_c = testing::endpoint_id(3);
+
+        ceiling.register_quic(holder_one, start);
+        ceiling.register_quic(holder_two, start);
+        assert_eq!(
+            ceiling.plan_dial(other_dial, false, DialReason::Demand),
+            DialPlan::Direct,
+            "other dial reserves unit 3"
+        );
+        ceiling.register_inbound(peer_a, at(start, 1));
+        assert!(ceiling.is_extra(peer_a), "peer A starts as an extra at C=3");
+        ceiling.release_dial(other_dial);
+        assert!(ceiling.is_extra(peer_a), "peer A stays an extra");
+
+        assert_eq!(
+            ceiling.plan_dial(peer_a, false, DialReason::Demand),
+            DialPlan::Direct,
+            "dial for extra peer A reserves unit 3"
+        );
+        assert_eq!(ceiling.units(), 2, "two direct units held");
+        assert_eq!(ceiling.reserved_units(), 1, "peer A dial reserves unit 3");
+
+        ceiling.unregister_quic(holder_two);
+        assert!(ceiling.holds(peer_a), "promote_extras promoted peer A");
+        assert_eq!(ceiling.units(), 2, "holder_one and peer A hold two units");
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
+            "promoted peer A must not also count in reserved_units"
+        );
+        assert!(
+            ceiling.has_room(peer_b),
+            "one unit is free at C=3 with two peers"
+        );
+        assert_eq!(
+            ceiling.plan_dial(peer_b, true, DialReason::Demand),
+            DialPlan::Direct,
+            "dial for B takes the free unit instead of multihop"
+        );
+        ceiling.release_dial(peer_b);
+        ceiling.register_inbound(peer_c, at(start, 2));
+        assert!(
+            !ceiling.is_extra(peer_c),
+            "inbound C takes the free unit instead of an extra"
+        );
+        assert_eq!(ceiling.units(), 3, "three peers fill C=3");
+    }
+
+    /// **A peer that leaves the neighbor set while its dial is still in flight keeps its reservation.**
+    /// While the peer is a neighbor it counts once via `units`; if it leaves the neighbor set
+    /// before its dial ends, the dial still holds that one place until it registers or releases.
+    #[test]
+    fn a_peer_that_leaves_the_neighbor_set_mid_dial_keeps_its_reservation() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let holder = testing::endpoint_id(1);
+        let peer_a = testing::endpoint_id(2);
+        let peer_b = testing::endpoint_id(3);
+
+        ceiling.register_quic(holder, start);
+        assert_eq!(
+            ceiling.plan_dial(peer_a, false, DialReason::Demand),
+            DialPlan::Direct,
+            "peer A reserves unit 2"
+        );
+        assert_eq!(ceiling.units(), 1, "holder occupies unit 1");
+        assert_eq!(ceiling.reserved_units(), 1, "peer A reserves unit 2");
+
+        ceiling.set_neighbors(&HashSet::from([peer_a]), at(start, 1));
+        assert_eq!(ceiling.units(), 2, "holder and neighbor A hold both units");
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
+            "neighbor A counts once, not twice"
+        );
+
+        ceiling.set_neighbors(&HashSet::new(), at(start, 2));
+        assert_eq!(ceiling.units(), 1, "only holder remains counted in entries");
+        assert_eq!(
+            ceiling.reserved_units(),
+            1,
+            "in-flight dial of A still reserves unit 2"
+        );
+        assert!(
+            !ceiling.has_room(peer_b),
+            "peer B must not steal the unit reserved for A"
+        );
+        assert_eq!(
+            ceiling.plan_dial(peer_b, true, DialReason::Demand),
+            DialPlan::Multihop,
+            "peer B rides multihop while A's dial still holds unit 2"
+        );
+
+        ceiling.release_dial(peer_a);
+        assert_eq!(ceiling.reserved_units(), 0, "released dial frees unit 2");
+        assert!(
+            ceiling.has_room(testing::endpoint_id(4)),
+            "freed unit is open after A's dial ends"
+        );
+    }
+
+    /// **A rendezvous that becomes known mid-dial holds no reserved unit.**
+    /// Once `set_rendezvous` identifies a peer whose dial is in flight, its dial stops reserving
+    /// a unit, freeing the slot for a waiting extra and for other peers.
+    #[test]
+    fn a_rendezvous_that_became_known_mid_dial_holds_no_reserved_unit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let holder = testing::endpoint_id(1);
+        let rendezvous = testing::endpoint_id(9);
+        let waiting = testing::endpoint_id(2);
+
+        let mut ceiling = Ceiling::new(2);
+        ceiling.register_quic(holder, start);
+        assert_eq!(
+            ceiling.plan_dial(rendezvous, false, DialReason::Demand),
+            DialPlan::Direct,
+            "before it is known, the dial reserves unit 2"
+        );
+        ceiling.register_inbound(waiting, at(start, 1));
+        assert!(
+            ceiling.is_extra(waiting),
+            "waiting peer starts as an extra while unit 2 is reserved"
+        );
+
+        ceiling.set_rendezvous(rendezvous);
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
+            "once known as rendezvous, its dial reserves no unit"
+        );
+        assert!(
+            !ceiling.is_extra(waiting),
+            "set_rendezvous promotes the waiting extra into the freed unit"
+        );
+        assert_eq!(ceiling.units(), 2, "holder and waiting peer hold two units");
+
+        let mut second = Ceiling::new(2);
+        second.register_quic(holder, start);
+        assert_eq!(
+            second.plan_dial(rendezvous, false, DialReason::Demand),
+            DialPlan::Direct,
+            "rendezvous dial reserves unit 2 before it is known"
+        );
+        second.set_rendezvous(rendezvous);
+        assert!(
+            second.has_room(waiting),
+            "freed unit is open to another peer"
+        );
+        second.register_inbound(waiting, at(start, 2));
+        assert!(
+            !second.is_extra(waiting),
+            "takes_extra does not count the rendezvous dial as a reservation"
+        );
+    }
+
+    /// **An inbound extra from a peer whose dial reserved a unit gives that reservation back.**
+    /// If the ceiling fills mid-dial and the peer arrives inbound as an extra, clearing the
+    /// reserved flag lets `promote_extras` promote the extra as soon as another unit closes.
+    #[test]
+    fn an_inbound_extra_from_a_peer_mid_dial_releases_its_reserved_unit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let holder = testing::endpoint_id(1);
+        let neighbor = testing::endpoint_id(2);
+        let peer_a = testing::endpoint_id(3);
+
+        ceiling.register_quic(holder, start);
+        assert_eq!(
+            ceiling.plan_dial(peer_a, false, DialReason::Demand),
+            DialPlan::Direct,
+            "peer A reserves unit 2"
+        );
+        ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 1));
+        assert_eq!(ceiling.units(), 2, "ceiling is full");
+
+        let admission = ceiling.register_inbound(peer_a, at(start, 2));
+        assert!(admission.evict.is_empty(), "inbound at cap evicts nobody");
+        assert!(ceiling.is_extra(peer_a), "peer A registers as an extra");
+        assert_eq!(
+            ceiling.reserved_units(),
+            0,
+            "registering as an extra gives back the dial reservation"
+        );
+
+        ceiling.unregister_quic(holder);
+        assert!(
+            !ceiling.is_extra(peer_a),
+            "closing a unit promotes peer A once its dial reservation was given back"
+        );
+        assert_eq!(ceiling.units(), 2, "neighbor and peer A hold both units");
+    }
+
+    /// **The dial of a peer keeps its place for that peer.** An inbound connection or an unprompted session of it takes
+    /// the place, and is no extra.
+    #[test]
+    fn a_peer_takes_the_place_that_its_own_dial_reserved() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let holder = testing::endpoint_id(1);
+        let peer = testing::endpoint_id(2);
+        for by_session in [false, true] {
+            let mut ceiling = Ceiling::new(2);
+            ceiling.register_quic(holder, start);
+            assert_eq!(
+                ceiling.plan_dial(peer, false, DialReason::Demand),
+                DialPlan::Direct,
+                "the dial takes the last place"
+            );
+            let admission = if by_session {
+                ceiling.register_unprompted_session(peer, at(start, 1))
+            } else {
+                ceiling.register_inbound(peer, at(start, 1))
+            };
+            assert!(admission.evict.is_empty(), "nobody goes for it");
+            assert!(
+                !ceiling.is_extra(peer),
+                "the peer is an extra beside the place of its own dial (by_session={by_session})"
+            );
+            assert_eq!(ceiling.units(), 2, "both places are taken");
+        }
     }
 }
 
