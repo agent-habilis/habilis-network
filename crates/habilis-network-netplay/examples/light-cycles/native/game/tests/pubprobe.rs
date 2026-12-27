@@ -17,9 +17,7 @@ use std::time::Duration;
 
 use habilis_network::embed::SilentSink;
 use habilis_network::protocol::{LookupOpts, Nickname};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use habilis_network_netplay::RollbackDriver;
 
 use light_cycles_native::dir::Dir;
@@ -51,8 +49,7 @@ async fn spawn_bot(topic: &str, nick: &str) -> Bot {
     .expect("setup_mesh on a loopback mesh must not touch the network");
 
     let (driver, pending): (RollbackDriver<LightCycles>, _) = RollbackDriver::new();
-    let node: Node<RollbackDriver<LightCycles>> =
-        Node::spawn(config, driver, None, SignalHandling::Leave);
+    let node: Node<RollbackDriver<LightCycles>> = Node::spawn(config, driver, None);
     let game = Game::new(pending.connect(node.sender()), topic.to_string(), author);
 
     Bot { node, game }

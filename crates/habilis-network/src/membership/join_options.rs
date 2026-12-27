@@ -9,8 +9,8 @@ use crate::protocol::{
     DirectorySelection, JoinTarget, Lookup, MeshConfig, MeshName, Nickname, RelayList, Transport,
 };
 use crate::runtime::{
-    CreateParams, JoinParams, Node, Resolved, SetupKind, SetupParams, SignalHandling,
-    derive_topic_mesh_config, setup_mesh,
+    CreateParams, JoinParams, Node, Resolved, SetupKind, SetupParams, derive_topic_mesh_config,
+    setup_mesh,
 };
 use crate::util::tuning;
 use anyhow::Result;
@@ -331,16 +331,9 @@ pub async fn join<S: NodeSink + 'static>(
         beacon::set_blind_rung_probes(config.endpoints.endpoint.id(), true);
     }
 
-    // `SignalHandling::Leave` — this is a library inside somebody else's
-    // process, unlike a CLI that owns its own: installing process-wide ctrl-c /
-    // SIGTERM listeners would hijack the host's own handling. A foreign caller
-    // traps signals itself and closes the handle.
-    let node = Node::spawn(
-        config,
-        MembershipApp::new(inbound_tx),
-        /* push */ None,
-        SignalHandling::Leave,
-    );
+    // A node registers no signal handler: a foreign caller traps signals
+    // itself and closes the handle.
+    let node = Node::spawn(config, MembershipApp::new(inbound_tx), /* push */ None);
 
     Ok(Membership { node, inbound })
 }

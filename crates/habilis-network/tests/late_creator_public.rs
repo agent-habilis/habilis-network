@@ -16,9 +16,7 @@ use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{
     Lookup, Mesh, MeshConfig, MeshName, MessageKind, Nickname, PresenceSubtype, RelayList, Seed,
 };
-use habilis_network::runtime::{
-    CoHostPolicy, Node, SetupKind, SetupParams, SignalHandling, setup_mesh,
-};
+use habilis_network::runtime::{CoHostPolicy, Node, SetupKind, SetupParams, setup_mesh};
 use habilis_network::util::tuning::{self, Tuning};
 use tokio::sync::Notify;
 use tokio::time;
@@ -136,10 +134,7 @@ async fn spawn(mesh: &Mesh, name: &str, cohost: CoHostPolicy) -> (Node<Inert>, A
     )
     .await
     .expect("setup_mesh on a loopback mesh must not touch the network");
-    (
-        Node::spawn(config, Inert, None, SignalHandling::Leave),
-        sink,
-    )
+    (Node::spawn(config, Inert, None), sink)
 }
 
 /// The creator starts this long after the joiner: past the window and the first 3 tries.

@@ -15,7 +15,7 @@ use habilis_network::protocol::{MeshConfig, MeshName, Nickname};
 use tokio::sync::oneshot;
 
 use habilis_network::runtime::{
-    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, SignalHandling, setup_mesh,
+    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, setup_mesh,
 };
 
 struct Idle;
@@ -87,7 +87,7 @@ fn a_second_start_of_the_state_path_of_a_running_node_fails_and_works_after_it_l
         let state = dir.join("member.json");
 
         let config = start("lock-first", &state).await.expect("the first start");
-        let node = Node::spawn(config, Idle, None, SignalHandling::Leave);
+        let node = Node::spawn(config, Idle, None);
         // Wait until the loop of the first node answers: the second start then meets a node that runs,
         // and not a setup that is still on its way, so the result does not depend on timing.
         let (running, answered) = oneshot::channel();
@@ -113,9 +113,7 @@ fn a_second_start_of_the_state_path_of_a_running_node_fails_and_works_after_it_l
             after.as_ref().err()
         );
         if let Ok(third) = after {
-            let _ = Node::spawn(third, Idle, None, SignalHandling::Leave)
-                .leave()
-                .await;
+            let _ = Node::spawn(third, Idle, None).leave().await;
         }
         fs::remove_dir_all(&dir).ok();
     });

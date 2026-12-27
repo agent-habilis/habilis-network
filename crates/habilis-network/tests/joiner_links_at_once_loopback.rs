@@ -17,9 +17,7 @@ use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{
     Mesh, MeshConfig, MeshName, MessageKind, Nickname, PresenceSubtype, Seed,
 };
-use habilis_network::runtime::{
-    CoHostPolicy, Node, SetupKind, SetupParams, SignalHandling, setup_mesh,
-};
+use habilis_network::runtime::{CoHostPolicy, Node, SetupKind, SetupParams, setup_mesh};
 use tokio::sync::Notify;
 use tokio::time;
 
@@ -138,10 +136,7 @@ async fn spawn(mesh: &Mesh, name: &str, cohost: CoHostPolicy) -> (Node<Inert>, A
     )
     .await
     .expect("setup_mesh on a loopback mesh must not touch the network");
-    (
-        Node::spawn(config, Inert, None, SignalHandling::Leave),
-        sink,
-    )
+    (Node::spawn(config, Inert, None), sink)
 }
 
 /// The origin co-hosts from t=0 (`Eager`, as `create` does) and so holds a rung of the ladder; the

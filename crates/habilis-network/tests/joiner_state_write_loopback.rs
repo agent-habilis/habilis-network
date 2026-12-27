@@ -10,9 +10,7 @@ use habilis_network::embed::{
 use habilis_network::ops::{StateMergeParams, broadcast_state_merge};
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{Channel, LookupOpts, Nickname};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -77,7 +75,7 @@ async fn spawn(topic: &str, name: &str) -> Node<Writer> {
     )
     .max_connections(16);
     let loop_config = setup_mesh(kind, params).await.expect("a joined mesh");
-    Node::spawn(loop_config, Writer, None, SignalHandling::Leave)
+    Node::spawn(loop_config, Writer, None)
 }
 
 async fn merge(node: &Node<Writer>) -> Result<(), String> {

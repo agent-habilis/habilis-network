@@ -11,7 +11,7 @@ use habilis_network::embed::SilentSink;
 use habilis_network::protocol::js_number::JsUint;
 use habilis_network::protocol::{LookupOpts, MeshConfig, Nickname, TransportPolicy};
 use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_config, setup_mesh,
+    Node, SetupKind, SetupParams, derive_topic_mesh_config, setup_mesh,
 };
 use habilis_network::util::clock::Instant;
 use habilis_network_netplay::RollbackDriver;
@@ -83,10 +83,8 @@ impl LightCyclesPeer {
         .await
         .map_err(js_error::to_js_error)?;
 
-        // `handle_signals: false` — nothing to catch in a browser.
         let (driver, pending): (RollbackDriver<LightCycles>, _) = RollbackDriver::new();
-        let node: Node<RollbackDriver<LightCycles>> =
-            Node::spawn(config, driver, None, SignalHandling::Leave);
+        let node: Node<RollbackDriver<LightCycles>> = Node::spawn(config, driver, None);
         let game = Game::new(pending.connect(node.sender()), author);
 
         Ok(LightCyclesPeer {
