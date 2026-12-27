@@ -584,9 +584,9 @@ mod tests {
             relay_transport: PayloadPath::DirectOnly,
             bootstrap_relay: None,
             rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: transport::BeaconBegun::default(),
             bind_options: TransportOpts::default(),
             doors: beacon::DoorPlan::none(),
-            beacon_begun: transport::BeaconBegun::default(),
         };
         let parts = CtxParts {
             endpoint: &node.endpoint,
