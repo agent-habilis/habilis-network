@@ -4228,8 +4228,6 @@ mod tests {
             );
         });
     }
-
-    use crate::daemon::node::SignalHandling;
     use crate::transport::PayloadPath;
     use crate::{embed, lookup, membership, transport};
     use tokio::time;
@@ -4480,12 +4478,8 @@ mod tests {
                     let shown = (config.member_key(), config.mesh.keys.run);
                     let joined = config.mesh_id().to_string();
                     let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-                    let node = node::Node::spawn(
-                        config,
-                        membership::MembershipApp::new(inbound_tx),
-                        None,
-                        SignalHandling::Leave,
-                    );
+                    let node =
+                        node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
                     let deadline = time::Instant::now() + Duration::from_secs(10);
                     while !state.exists() && time::Instant::now() < deadline {
                         time::sleep(Duration::from_millis(20)).await;
@@ -4544,12 +4538,8 @@ mod tests {
                 let before: Option<String> = config.member_key().map(|key| key.to_string());
                 let mesh = config.mesh_id().to_string();
                 let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-                let first = node::Node::spawn(
-                    config,
-                    membership::MembershipApp::new(inbound_tx),
-                    None,
-                    SignalHandling::Leave,
-                );
+                let first =
+                    node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
                 let second_options = options("member-b", Some(mesh));
                 let (sink, _events) = membership::json_sink();
                 let second = membership::join(&second_options, sink)
@@ -5246,12 +5236,7 @@ mod tests {
         let endpoint = config.endpoints.endpoint.clone();
         let underlay = config.transports.multihop.clone();
         let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-        let node = node::Node::spawn(
-            config,
-            membership::MembershipApp::new(inbound_tx),
-            None,
-            SignalHandling::Leave,
-        );
+        let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
         node.leave().await.expect("the node leaves");
         (endpoint, underlay)
     }
@@ -5674,12 +5659,7 @@ mod tests {
             let folder =
                 super::default_chunks_path(base.path(), &config.mesh.mesh, &config.mesh.author);
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             let deadline = time::Instant::now() + Duration::from_secs(10);
             while !folder.exists() && time::Instant::now() < deadline {
                 time::sleep(Duration::from_millis(20)).await;
@@ -5751,12 +5731,7 @@ mod tests {
             let lock =
                 registry::daemon_lock_path(&runtime_base, &config.mesh.mesh, &config.mesh.author);
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             let deadline = time::Instant::now() + Duration::from_secs(10);
             while !(folder.exists() && lock.exists()) && time::Instant::now() < deadline {
                 time::sleep(Duration::from_millis(20)).await;
@@ -5826,12 +5801,7 @@ mod tests {
                 .expect("the twin writes its record");
 
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             time::sleep(Duration::from_millis(500)).await;
             let made_folder = folder.exists();
             let left = node.leave().await;
@@ -5895,12 +5865,7 @@ mod tests {
                 .expect("the twin start holds the locks folder");
 
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             time::sleep(Duration::from_millis(500)).await;
             fs::remove_file(&lock).expect("the cleaner deletes the lock file");
             let mut twin_process = process::Command::new("sleep")
@@ -5988,12 +5953,8 @@ mod tests {
                     );
                     let joined = config.mesh_id().to_string();
                     let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-                    let node = node::Node::spawn(
-                        config,
-                        membership::MembershipApp::new(inbound_tx),
-                        None,
-                        SignalHandling::Leave,
-                    );
+                    let node =
+                        node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
                     (node, folder, joined)
                 }
             };
@@ -6077,12 +6038,7 @@ mod tests {
                 .expect("the twin makes a new lock file with its record, and holds no lock of it");
 
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             time::sleep(Duration::from_millis(500)).await;
             let made_folder = folder.exists();
             let left = node.leave().await;
@@ -6212,12 +6168,7 @@ mod tests {
                 .expect("another start holds the locks folder");
 
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = node::Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = node::Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
             time::sleep(Duration::from_millis(300)).await;
             let asked = time::Instant::now();
             let left = node.leave().await;
@@ -6331,7 +6282,6 @@ mod tests {
                     resume: Mutex::new(resume_rx),
                 },
                 None,
-                SignalHandling::Leave,
             );
             while !twin_start.is_finished() {
                 time::sleep(Duration::from_millis(20)).await;

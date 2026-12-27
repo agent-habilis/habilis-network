@@ -20,7 +20,7 @@ use tokio::time::MissedTickBehavior;
 use habilis_network::embed::SilentSink;
 use habilis_network::protocol::{LookupOpts, MeshConfig, MeshName, Nickname, TransportPolicy};
 use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_config, setup_mesh,
+    Node, SetupKind, SetupParams, derive_topic_mesh_config, setup_mesh,
 };
 
 use habilis_network_netplay::RollbackDriver;
@@ -194,13 +194,10 @@ async fn run(room: &str, nick: &str, local: bool, relay_transport: bool) -> Resu
     )
     .await?;
 
-    // `handle_signals: false` — see `mesh_peer.rs`'s own note: registering
-    // tokio's signal handler suppresses the OS default-terminate for the
-    // whole process, permanently. This CLI races its own `ctrl_c()` in
-    // `render_loop` instead, and always reaches `node.leave()` below.
+    // A node registers no signal handler: this CLI races its own `ctrl_c()` in
+    // `render_loop`, and always reaches `node.leave()` below.
     let (driver, pending): (RollbackDriver<LightCycles>, _) = RollbackDriver::new();
-    let node: Node<RollbackDriver<LightCycles>> =
-        Node::spawn(config, driver, None, SignalHandling::Leave);
+    let node: Node<RollbackDriver<LightCycles>> = Node::spawn(config, driver, None);
     let mut game = Game::new(pending.connect(node.sender()), room.to_string(), my_nick);
 
     let result = render_loop(&mut game).await;

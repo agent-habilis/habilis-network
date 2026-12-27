@@ -528,8 +528,9 @@ Topic setup makes the first peer claim the beacon eagerly, because a topic mesh 
 ### 6.2 Driver modes
 
 `DriverMode` is the single branch between the two ways to drive a node.
-`Cli` binds the control socket and exits the process on quit.
+`Cli` binds the control socket, registers the termination signal handlers, and exits the process on quit.
 `InProcess` takes typed requests over channels and returns cleanly.
+It registers no signal handler: the program that embeds the node owns the signals of its process, and calls `Node::leave` when it wants a graceful leave.
 A browser node and an embedded node are always `InProcess`.
 
 ### 6.3 The event loop

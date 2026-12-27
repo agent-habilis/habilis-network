@@ -16,9 +16,7 @@ use habilis_network::embed::{
     AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver, NodeEvent, NodeSink,
 };
 use habilis_network::protocol::{LookupOpts, MessageKind, Nickname, PresenceSubtype, Transport};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::sync::Notify;
 
 use tokio::time;
@@ -105,7 +103,7 @@ async fn spawn(topic: &str, nick: &str, sink: Arc<Joined>) -> Node<Probe> {
     )
     .await
     .expect("setup_mesh on a loopback mesh must not touch the network");
-    Node::spawn(config, Probe, None, SignalHandling::Leave)
+    Node::spawn(config, Probe, None)
 }
 
 #[test]

@@ -14,9 +14,7 @@ use habilis_network::embed::{
 };
 use habilis_network::iroh::RelayUrl;
 use habilis_network::protocol::{LookupOpts, MeshConfig, MeshName, Nickname, RelayChoice};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::time;
 
 /// The do-nothing application.
@@ -87,7 +85,7 @@ async fn spawn(kind: SetupKind, nick: &str, sink: Arc<Stalls>) -> Node<Probe> {
     let config = setup_mesh(kind, SetupParams::new(author, sink).max_connections(8))
         .await
         .expect("a dead relay does not fail the setup");
-    Node::spawn(config, Probe, None, SignalHandling::Leave)
+    Node::spawn(config, Probe, None)
 }
 
 #[test]

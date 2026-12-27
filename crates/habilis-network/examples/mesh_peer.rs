@@ -31,7 +31,7 @@ use habilis_network::protocol::{
     DirectorySelection, JoinTarget, LookupOpts, MeshConfig, MeshName, TransportPolicy,
 };
 use habilis_network::runtime::{
-    CreateParams, JoinParams, LiveCount, Node, Resolved, SetupParams, SignalHandling, setup_mesh,
+    CreateParams, JoinParams, LiveCount, Node, Resolved, SetupParams, setup_mesh,
 };
 
 use habilis_network::protocol::RelayChoice;
@@ -176,10 +176,8 @@ async fn run_peer(kind: SetupKind, author: protocol::Nickname) -> anyhow::Result
     println!("mesh    {}", config.mesh_id().as_str());
     println!("nick    {author}");
 
-    // `handle_signals: false` — registering tokio's signal handlers suppresses
-    // the OS default-terminate for the whole process, permanently. This example
-    // wants ctrl-c to keep working.
-    let node: Node<Probe> = Node::spawn(config, Probe, None, SignalHandling::Leave);
+    // A node registers no signal handler, so ctrl-c keeps its default action here.
+    let node: Node<Probe> = Node::spawn(config, Probe, None);
 
     let ticker = async {
         loop {
