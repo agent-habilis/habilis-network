@@ -1958,21 +1958,16 @@ fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at
     });
 }
 
-/// The same, with a dial that starts before the beacon binds. The book offers nothing then, so
-/// that dial ends at once on the absence of an address, and not on the answer of the other mesh. The
-/// gossip actor takes that end as "no address yet" and dials again when it has one
-/// (`dial_had_no_address`). The dial after the read of the ladder reaches the beacon.
+/// The same, with a dial that starts before the beacon binds. The book offers nothing then, so that dial waits for an
+/// address. The read of the ladder writes the rung of the beacon, and the same dial reaches the beacon.
 #[test]
-fn a_dial_that_starts_before_the_beacon_binds_has_no_address_and_not_another_identity() {
+fn a_dial_that_starts_before_the_beacon_binds_reaches_it_and_not_another_identity() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let met = dial_of_the_rendezvous_after_the_bind(true, true).await;
-        let early = met
-            .early
-            .expect("the test started a dial before the bind")
-            .expect_err("a dial with no address cannot connect");
-        assert!(
-            early.contains("No addressing information"),
-            "the early dial ended on something else than a missing address: {early}"
+        assert_eq!(
+            met.early,
+            Some(Ok(())),
+            "the dial that waited for the address"
         );
         assert_eq!(met.result, Ok(()), "the dial after the read of the ladder");
         assert_eq!(
