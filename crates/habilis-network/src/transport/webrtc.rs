@@ -3027,9 +3027,9 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                Box::pin(idle_session_detaches(|id| {
+                Box::pin(idle_session_detaches(Some(|id| {
                     EndpointAddr::new(id).with_ip_addr("127.0.0.1:4000".parse().expect("addr"))
-                }))
+                })))
                 .await;
             },
         );
@@ -3043,10 +3043,10 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                Box::pin(idle_session_detaches(|id| {
+                Box::pin(idle_session_detaches(Some(|id| {
                     EndpointAddr::new(id)
                         .with_relay_url("https://relay.invalid".parse().expect("relay url"))
-                }))
+                })))
                 .await;
             },
         );
@@ -3142,7 +3142,130 @@ mod tests {
         endpoint.close().await;
     }
 
-    async fn idle_session_detaches(bob_addr: fn(EndpointId) -> EndpointAddr) {
+    /// **A node that uses nothing holds nothing.** The rule for an idle session asks for no address: no send goes to a
+    /// peer that has none.
+    #[test]
+    fn an_idle_session_of_a_peer_with_no_known_address_goes_too() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            idle_session_detaches(None),
+        );
+    }
+
+    /// Gives each frame back to its sender.
+    #[derive(Debug, Clone, Copy)]
+    struct EchoUnicast;
+
+    impl ProtocolHandler for EchoUnicast {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let frame = recv.read_to_end(64).await.map_err(AcceptError::from_err)?;
+            send.write_all(&frame)
+                .await
+                .map_err(AcceptError::from_err)?;
+            send.finish()?;
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// The node cannot dial a peer with no known address, but the peer can dial the node. After the idle session of
+    /// the pair ended, the peer offers the next one for its next frame, and the frame arrives.
+    #[test]
+    fn a_peer_with_no_known_address_opens_the_next_session_for_its_next_frame() {
+        async fn offer(peer: &Endpoint, hub: &WebRtcHandle, node: &Endpoint) {
+            let book = lookup::address_book(peer);
+            let profile = IceProfile { host_only: true };
+            dial_signal::dial_signal_with(peer, &book, node.addr(), hub, quick(), profile)
+                .await
+                .expect("the signal round attaches a session");
+            web_rtc_signal_acceptor::register_session_addr(&book, node.id());
+        }
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (node, node_hub) = endpoint_with_lookup().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let router: Router = Router::builder(node.clone())
+                    .accept(
+                        MESH_WEBRTC_SIGNAL_ALPN,
+                        acceptor(&node, &node_hub, &admission, quick()),
+                    )
+                    .accept(transport::UNICAST_ALPN, EchoUnicast)
+                    .spawn();
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(node_hub.clone());
+                state.webrtc_admission = admission;
+
+                let (peer, peer_hub) = endpoint_that_selects_no_ip().await;
+                offer(&peer, &peer_hub, &node).await;
+                assert!(
+                    until(|| node_hub.has_session(&peer.id())).await,
+                    "the pair has a session"
+                );
+                let past_the_window = clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP;
+                assert_eq!(
+                    retry::detach_idle_sessions_at(&mut state, past_the_window),
+                    [peer.id()],
+                    "the session of a peer that the roster does not name"
+                );
+                assert!(
+                    until(|| !peer_hub.has_session(&node.id())).await,
+                    "the peer hears the end"
+                );
+
+                offer(&peer, &peer_hub, &node).await;
+                let connection: Connection = peer
+                    .connect(EndpointAddr::new(node.id()), transport::UNICAST_ALPN)
+                    .await
+                    .expect("a dial by the bare id");
+                let selected = session_or_other_path(&connection).await;
+                let (mut send, mut recv) = connection.open_bi().await.expect("a stream");
+                send.write_all(b"frame").await.expect("the frame is sent");
+                send.finish().expect("the end of the frame");
+                let echo = recv.read_to_end(64).await.expect("the frame comes back");
+                connection.close(0u32.into(), b"done");
+                router.shutdown().await.expect("shutdown");
+                peer.close().await;
+
+                assert_eq!(
+                    selected,
+                    PathKind::WebRtc,
+                    "the frame rides the new session"
+                );
+                assert_eq!(echo, b"frame", "the frame arrived");
+            },
+        );
+    }
+
+    /// The rendezvous has no address in the roster. Its session idles out as any other, and a node that wants the
+    /// rendezvous offers it the next one.
+    #[test]
+    fn an_idle_session_with_the_rendezvous_comes_back_while_the_node_wants_it() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let rendezvous = testing::endpoint_id(99);
+                let (offers, _) = Box::pin(rounds_of_a_pass(50, &[99], TickPass::TopUp, |node| {
+                    node.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
+                    let hub = node.webrtc.as_ref().expect("the node has a hub");
+                    let round = node.webrtc_admission.try_admit_offer(rendezvous, hub);
+                    round
+                        .expect("the round starts")
+                        .note_session_for(DialReason::Demand);
+                    node.webrtc_admission
+                        .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
+                }))
+                .await;
+                assert_eq!(offers, [rendezvous], "the node wants the rendezvous");
+            },
+        );
+    }
+
+    /// The session of `bob`, whose address the node knows if `bob_addr` gives one, goes when its window closes.
+    async fn idle_session_detaches(bob_addr: Option<fn(EndpointId) -> EndpointAddr>) {
         use crate::util::clock::Instant;
 
         let (server, server_hub) = endpoint_with_lookup().await;
@@ -3177,9 +3300,11 @@ mod tests {
         state.webrtc = Some(client_hub.clone());
         state.webrtc_admission = client_admission.clone();
         state.local_udp_transport = UdpTransport::Present;
-        state
-            .peer_endpoints
-            .insert(testing::nick("bob"), bob_addr(server.id()));
+        if let Some(bob_addr) = bob_addr {
+            state
+                .peer_endpoints
+                .insert(testing::nick("bob"), bob_addr(server.id()));
+        }
         let window = tuning::DIRECT_IDLE_BACKSTOP;
         let start = Instant::now();
 
@@ -3202,13 +3327,12 @@ mod tests {
             "the idle session is detached when its window closes"
         );
         assert!(!client_hub.has_session(&server.id()), "the session is gone");
-        assert!(
-            retry::held_back(
-                &state,
-                &state.peer_endpoints.values().next().expect("bob").clone()
-            ),
-            "the pair waits for a send again"
-        );
+        if let Some(address) = state.peer_endpoints.values().next().cloned() {
+            assert!(
+                retry::held_back(&state, &address),
+                "the pair waits for a send again"
+            );
+        }
 
         router.shutdown().await.expect("shutdown");
         client.close().await;

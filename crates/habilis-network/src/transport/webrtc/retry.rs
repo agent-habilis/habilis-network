@@ -138,8 +138,8 @@ pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -
 ///
 /// The last use is the one of the ledger of the admission table. A round in flight holds a peer,
 /// and so does a live gossip connection, so a gossip neighbor never idles out. A pair detaches its
-/// session a window after its last send, plus one tick of the retry pass. A peer whose address is
-/// not known keeps its session: see [`held_back`]. Returns the peers detached.
+/// session a window after its last send, plus one tick of the retry pass. That holds for a peer whose
+/// address is not known too. Returns the peers detached.
 pub(crate) fn detach_idle_sessions_at(
     state: &mut state::EventLoopState,
     now: clock::Instant,
@@ -150,10 +150,7 @@ pub(crate) fn detach_idle_sessions_at(
     let window = tuning::DIRECT_IDLE_BACKSTOP;
     let mut detached = Vec::new();
     for peer in state.webrtc_admission.idle_sessions(now, window) {
-        // A peer whose key lapsed has no member address either, and it is gone: its session goes.
-        let unknown = state.member_address_of(peer).is_none() && !state.lapsed_endpoint(peer);
-        let kept = state.linked_endpoints.contains(&peer) || unknown;
-        if kept || !handle.detach(&peer) {
+        if state.linked_endpoints.contains(&peer) || !handle.detach(&peer) {
             continue;
         }
         tracing::debug!(target: LOG_TARGET, %peer, "detached an idle session");
