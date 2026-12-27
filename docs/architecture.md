@@ -620,7 +620,9 @@ The first cause that holds is the one that it gives:
 | `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
 | `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
 
-Three limits of the hint are known.
+Four limits of the hint are known.
+Until iroh 1.6, a relay of the list that refuses connections stops, after a while, what this node sends through the other relays too.
+The doors then give no more answers, so `HolderFull` ends 60 seconds after the last one.
 A joiner that has taken a beacon of its own knocks no more, so `HolderFull` ends 60 seconds after the last answer of a door.
 An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
 
