@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use habilis_network::iroh::{EndpointId, RelayUrl};
 use habilis_network::membership::{
-    self, Blocking, Inbound, Inspect, Membership, Messaging, Request,
+    self, Beacons, Blocking, Inbound, Inspect, Membership, Messaging, Request,
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -278,6 +278,14 @@ impl Member {
             .expect("the loop answers");
     }
 
+    /// This member claims no rendezvous from now on.
+    async fn hold_claims(&self) {
+        self.membership
+            .request(|reply| Request::Beacons(Beacons::HoldClaims { hold: true, reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp(&self, blocked: bool) {
         self.membership
             .request(|reply| Request::Blocking(Blocking::BlockUdp { blocked, reply }))
@@ -411,6 +419,52 @@ fn the_beacon_holder_leaving_is_replaced_though_every_other_member_let_go_of_it(
         let trace = rendezvous_trace();
         leave_all(members).await;
         assert!(replaced, "no member took the beacon over\n{trace}");
+    });
+}
+
+/// The members take turns to claim the beacon, and the lowest id goes first. When that member
+/// cannot claim, the next one does, and once the last turn passed there is still only one new
+/// holder.
+#[test]
+fn one_other_member_takes_the_beacon_when_the_lowest_one_cannot() {
+    /// The last turn: three steps of 2 s and a random part of one more.
+    const LAST_TURN: Duration = Duration::from_secs(8);
+    let guard = habilis_network_test_tracing::init_capturing(
+        "habilis_network=info,habilis_network::beacon=debug,habilis_network::gossip=info",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let _serial = serial().lock().await;
+        habilis_network_test_tracing::clear_captured_logs();
+
+        let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+        let mut members = group_that_let_go(&relay).await;
+        let before = count("beacon role active");
+
+        let holder = members.remove(0);
+        let lowest: &Member = members
+            .iter()
+            .min_by_key(|member| member.membership.node.endpoint_id())
+            .expect("five members are left");
+        lowest.hold_claims().await;
+        let lowest_id = lowest.membership.node.endpoint_id();
+        let lowest_node = format!("node={}", lowest_id.fmt_short());
+        let _ = holder.membership.node.leave().await;
+        let replaced = eventually(Duration::from_secs(45) + LAST_TURN, || {
+            count("beacon role active") > before
+        })
+        .await;
+        time::sleep(LAST_TURN).await;
+
+        let claims = count("beacon role active") - before;
+        let log = logs();
+        let by_lowest: bool = log.lines().any(|line| {
+            line.contains("rendezvous read free twice: claiming") && line.contains(&lowest_node)
+        });
+        let trace = rendezvous_trace();
+        leave_all(members).await;
+        assert!(replaced, "no member took the beacon over\n{trace}");
+        assert_eq!(claims, 1, "one member takes it\n{trace}");
+        assert!(!by_lowest, "the lowest member was held back\n{trace}");
     });
 }
 
