@@ -1325,6 +1325,28 @@ struct EventLoop<Driver: NodeDriver> {
     owned_files: OwnedFiles,
 }
 
+/// The wakes that the loop waits on beside its channels and timers. Each one is rung from another
+/// task: an admission table or a transport handle.
+struct Wakes {
+    slot_freed: Arc<Notify>, // shared with the admission table that rings it
+    underlay_slot_freed: Arc<Notify>, // shared with the underlay admission
+    offers_due: [Arc<Notify>; 2], // shared with the admission tables
+    underlay_session_ended: Arc<Notify>, // shared with the underlay sessions
+    route_wake: Arc<Notify>, // shared with the multihop handle
+}
+
+impl Wakes {
+    fn of(state: &EventLoopState) -> Self {
+        Self {
+            slot_freed: state.webrtc_admission.slot_freed(),
+            underlay_slot_freed: underlay_slot_freed_of(state),
+            offers_due: offers_due_of(state),
+            underlay_session_ended: underlay_session_ended_of(state),
+            route_wake: route_wake_of(state),
+        }
+    }
+}
+
 /// The daemon's `select!` loop. Never returns normally on the CLI
 /// path (ctrl-c / SIGTERM `std::process::exit`s); in-process drivers
 /// break out via their external quit channel and get `Ok(())`.
@@ -2272,11 +2294,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     log_daemon_start(&author);
     // The rendezvous takes no unit of the ceiling: a member at its ceiling may still return to it.
     state.webrtc_admission.set_rendezvous(rendezvous_params.id);
-    let slot_freed = state.webrtc_admission.slot_freed();
-    let underlay_slot_freed = underlay_slot_freed_of(&state);
-    let offers_due = offers_due_of(&state);
-    let underlay_session_ended = underlay_session_ended_of(&state);
-    let route_wake = route_wake_of(&state);
+    let wakes = Wakes::of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
     // the tap the caller attached to `output` before handing it in (both this
@@ -2364,17 +2382,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     };
     lp.start().await;
     let mut underlay_changes = underlay_relay_changes(&lp.state);
-    let outcome = run_loop(
-        &mut lp,
-        &mut address_changes,
-        &mut underlay_changes,
-        &slot_freed,
-        &underlay_slot_freed,
-        &offers_due,
-        &underlay_session_ended,
-        &route_wake,
-    )
-    .await;
+    let outcome = run_loop(&mut lp, &mut address_changes, &mut underlay_changes, &wakes).await;
     lp.finish(outcome).await
 }
 
@@ -2384,12 +2392,7 @@ async fn run_loop<Driver: NodeDriver>(
     lp: &mut Loop<'_, Driver>,
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     underlay_changes: &mut BoxStream<EndpointAddr>,
-    slot_freed: &Notify,
-    underlay_slot_freed: &Notify,
-    // the admission tables ring these handles from their own tasks
-    offers_due: &[Arc<Notify>; 2],
-    underlay_session_ended: &Notify,
-    route_wake: &Notify,
+    wakes: &Wakes,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
     let mut exit_after_release = false;
@@ -2415,20 +2418,20 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.gossip_event(event).await;
             }
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
-            () = slot_freed.notified() => { lp.top_up_lanes().await; },
-            () = underlay_slot_freed.notified() => {
+            () = wakes.slot_freed.notified() => { lp.top_up_lanes().await; },
+            () = wakes.underlay_slot_freed.notified() => {
                 lp.state.idle.ext.other += 1;
                 #[cfg(feature = "multihop")]
                 lp.underlay_round_ended().await;
             }
-            () = offers_due[0].notified() => { lp.retry_offers(); },
-            () = offers_due[1].notified() => { lp.retry_offers(); },
-            () = underlay_session_ended.notified() => {
+            () = wakes.offers_due[0].notified() => { lp.retry_offers(); },
+            () = wakes.offers_due[1].notified() => { lp.retry_offers(); },
+            () = wakes.underlay_session_ended.notified() => {
                 lp.state.idle.ext.other += 1;
                 #[cfg(feature = "multihop")]
                 lp.underlay_round_ended().await;
             }
-            () = route_wake.notified() => {
+            () = wakes.route_wake.notified() => {
                 // The vector first: a hop that was admitted again is back in our own table, so the
                 // pass over the pairs reads the table as it stands.
                 #[cfg(feature = "multihop")]
