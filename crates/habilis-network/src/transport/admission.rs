@@ -580,6 +580,34 @@ mod tests {
         assert!(later_kept, "the later round is refused");
     }
 
+    /// The running poll of a taken-back round attaches when a later round holds the slot: the
+    /// session can be the later one's, so it stays, and the ledger counts it.
+    #[test]
+    fn a_session_that_a_stale_round_leaves_is_counted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        let later = admission.try_admit(peer(1), &hub).expect("a later round");
+        let later_epoch = later.epoch();
+        hub.attach(peer(1));
+
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
+
+        assert!(!kept, "a stale round registered");
+        assert_eq!(admission.ledger().units, 1, "no ledger counts it");
+        drop(later);
+        let later_on = Instant::now() + Duration::from_secs(3600);
+        let idle = admission.idle_sessions(later_on, Duration::from_secs(1));
+        assert_eq!(idle, vec![peer(1)], "the idle sweep cannot end it");
+        assert!(
+            admission.note_success_of_round(peer(1), later_epoch),
+            "the later round is refused"
+        );
+        assert_eq!(admission.ledger().units, 1, "counted twice");
+    }
+
     /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a
     /// third session is admitted, and the least recently used of the first two is detached.
     #[test]

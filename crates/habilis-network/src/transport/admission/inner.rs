@@ -130,17 +130,21 @@ impl Inner {
     /// Whether the round `round` of `peer` still holds the slot, for what it attached. `abort`
     /// does not stop a poll that runs already, so a round that was given up can still attach a
     /// session: it is detached here, under the lock, unless a later round was admitted, whose
-    /// session it can be.
-    pub(crate) fn holds_or_drops(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+    /// session it can be. That one stays, and the ledger counts it, so that the idle sweep and
+    /// the ceiling can end it: only if it evicts nobody, as the round can be a door's.
+    pub(crate) fn holds_or_drops(&mut self, peer: EndpointId, round: RoundEpoch) -> bool {
         let slot = self.slots.get(&peer);
         if slot.is_some_and(|slot| slot.epoch.holds(round)) {
             return true;
         }
-        if slot.is_none_or(|slot| slot.admitted <= round)
-            && let Some(hub) = &self.hub
-        {
+        let later_round = slot.is_some_and(|slot| slot.admitted > round);
+        if let Some(hub) = &self.hub {
             // The lock of the transport is a leaf.
-            let _ = hub.detach(&peer);
+            if !later_round {
+                let _ = hub.detach(&peer);
+            } else if hub.has_session(&peer) && self.ceiling.registers_without_eviction(peer) {
+                let _ = self.ceiling.register_session(peer, Instant::now());
+            }
         }
         false
     }
