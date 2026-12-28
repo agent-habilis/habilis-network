@@ -201,7 +201,7 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         }
         // A round or a session that is left is the joiner's own. It is then held by more than the
         // knock: what carries its session is not closed, as after an offer of it with no knock.
-        let holds_its_own = state.webrtc_admission.holds_round(peer)
+        let holds_its_own: bool = state.webrtc_admission.holds_round(peer)
             || state
                 .webrtc
                 .as_ref()
