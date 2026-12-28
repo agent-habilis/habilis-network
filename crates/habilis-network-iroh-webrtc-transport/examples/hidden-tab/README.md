@@ -20,7 +20,7 @@ not known.
   33 s after the page stops. Longer ICE limits were not measured. Our judgement: longer limits would
   also keep the state of peers that are gone, and hide that they are dead.
 - The application has to connect again, and must not wait for `Connection::closed()` to tell it: after
-  the stop, the page saw no close for 180 s (see below). The viewer of
+  the stop, a page saw no close for 180 s in 2 of 2 runs that logged that long (see below). The viewer of
   [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) did so in 6 of 6 runs, 2.6 to 4.8 s
   after the window came back, with its content unchanged. In those runs `WebKit` had suspended the
   page 3 to 4 s after it was hidden, on a locked screen, so the page stayed `hidden` after the return.
@@ -214,14 +214,15 @@ the return it closes the connection if it is still open.
 
 It did not test what it was for. In both runs the connection closed with `timed out` at once when the
 page ran again, so there was no stuck connection to wake. In both, datagrams reached the page until it
-stopped, at 244 s, and it had sent nothing unanswered. In the first of the 2 the screen was unlocked
-while it ran; in the second it was unlocked from start to end.
+stopped, at 244 s, and it had sent nothing unanswered. The screen was unlocked
+during the first of the 2, so that run does not count by the rule of the harness. It was unlocked from
+the start to the end of the second.
 
 In all runs with a beat or a datagram log, then:
 
 | Last datagram in the page, page stops | After the return |
 |---|---|
-| 240 s, 244 s | no close (A: unlocked runs 2 and 3, locked, restore, and runs 2 and 3 above) |
+| 240 s, 244 s | no close as far as the log goes (A: unlocked runs 2 and 3, locked, restore, and runs 2 and 3 above) |
 | 244 s, 244 s | closed at once (the 2 wake runs) |
 
 Why the datagrams stop 4 s before the page in most runs, and not in these 2, is not known.
