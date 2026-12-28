@@ -2,7 +2,7 @@
 
 /// The number of a signalling round of one peer. Each round that takes the slot, and each round that is given
 /// up, makes the next number, so a guard of an older round never names the round that holds the slot now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct RoundEpoch(u64);
 
 impl RoundEpoch {

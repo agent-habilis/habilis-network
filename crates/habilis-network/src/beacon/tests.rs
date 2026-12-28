@@ -14,8 +14,8 @@ use n0_future::boxed::BoxStream;
 use n0_future::stream;
 
 use super::{
-    Cause, Contest, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer, claim,
-    releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
+    Cause, Contest, DoorPlan, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer,
+    claim, releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
@@ -969,6 +969,7 @@ async fn dead_beacon(endpoint: Endpoint) -> Rendezvous {
         released: false,
         republished: 0,
         generation: lookup::Generation::next(),
+        doors: None,
     }
 }
 
@@ -979,6 +980,7 @@ fn public_params() -> RendezvousParams {
     let secret = SecretKey::generate();
     let id = secret.public();
     RendezvousParams {
+        doors: DoorPlan::none(),
         topic_id: TopicId::from_bytes([7u8; 32]),
         secret,
         bind_ports: Vec::new(),
@@ -1565,6 +1567,7 @@ fn shed_and_wait_mid_rewalk_closes_the_monitor_probe_endpoint() {
             released: false,
             republished: 0,
             generation: lookup::Generation::next(),
+            doors: None,
         };
 
         rendezvous.shed_and_wait().await;
@@ -3431,6 +3434,7 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             released: false,
             republished: 0,
             generation: lookup::Generation::next(),
+            doors: None,
         });
 
         assert!(!releasable(&mut slot), "a live beacon is not releasable");

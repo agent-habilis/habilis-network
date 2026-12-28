@@ -17,6 +17,8 @@ pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle> {
     pub(crate) conns: Vec<Conn>,
     /// Which round holds the slot: a guard releases the slot only if its round still does.
     pub(crate) epoch: RoundEpoch,
+    /// The epoch of the last round that was admitted to this slot.
+    pub(crate) admitted: RoundEpoch,
 }
 
 /// What an offer of the peer did to the slot.
@@ -29,11 +31,18 @@ pub(crate) enum Preempted<Abort> {
 }
 
 impl<Abort, Conn> Slot<Abort, Conn> {
+    #[cfg(kani)]
     pub(crate) fn new() -> Self {
+        Self::starting_at(RoundEpoch::FIRST)
+    }
+
+    /// A slot with no round, whose first round gets the number after `epoch`.
+    pub(crate) fn starting_at(epoch: RoundEpoch) -> Self {
         Self {
             state: RoundState::Free,
             conns: Vec::new(),
-            epoch: RoundEpoch::FIRST,
+            epoch,
+            admitted: RoundEpoch::FIRST,
         }
     }
 
@@ -41,6 +50,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     pub(crate) fn begin(&mut self, side: Side) -> RoundEpoch {
         self.state = RoundState::admitted(side);
         self.epoch = self.epoch.next();
+        self.admitted = self.epoch;
         self.epoch
     }
 

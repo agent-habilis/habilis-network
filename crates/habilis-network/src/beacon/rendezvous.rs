@@ -9,7 +9,7 @@ use crate::lookup::await_close;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use super::rung_ladder;
+use super::{Doors, rung_ladder};
 
 use crate::{lookup, transport};
 use n0_future::task;
@@ -62,6 +62,8 @@ pub(crate) struct Rendezvous {
     pub(crate) generation: lookup::Generation,
     /// How many times this beacon published its record again from the same endpoint.
     pub(crate) republished: u32,
+    /// The doors on the relays of the list. They live as long as the beacon.
+    pub(crate) doors: Option<Doors>,
 }
 
 /// A beacon's `WebRTC` answerer and the table that admits its sessions.
@@ -130,6 +132,7 @@ impl Rendezvous {
             arrivals: mpsc::channel(1).1,
             released: false,
             republished: 0,
+            doors: None,
             generation: lookup::Generation::next(),
         }
     }
@@ -142,12 +145,22 @@ impl Rendezvous {
         drop(self.shed_then());
     }
 
+    /// Close the doors on a task of their own, bounded, with a receiver that resolves when it is
+    /// done. `None` when there are none. A relay that does not answer holds this close and not
+    /// the one of the endpoint, whose id is free without the doors.
+    pub(crate) fn close_doors_beside(&mut self) -> Option<oneshot::Receiver<()>> {
+        let doors = self.doors.take()?;
+        Some(spawn_bounded_close(RENDEZVOUS_CLOSE, doors.close()))
+    }
+
     /// [`Self::shed`], and a receiver that resolves when the close of the endpoint is done. The
     /// event loop waits on it to re-probe the id at once: the wait is the close, and the close is
     /// an event, not a time.
     pub(crate) fn shed_then(mut self) -> oneshot::Receiver<()> {
         self.released = true;
         let endpoint = self.endpoint.clone();
+        // Whoever must see the end of their close takes the receiver before this.
+        drop(self.close_doors_beside());
         let shed_at = Instant::now();
         let closed = spawn_bounded_close(RENDEZVOUS_CLOSE, async move {
             endpoint.close().await;
@@ -183,6 +196,7 @@ impl Rendezvous {
     pub(crate) async fn shed_and_wait(mut self) {
         let endpoint = self.endpoint.clone();
         let monitor = self.monitor.take();
+        let doors = self.doors.take();
         self.released = true;
         // Abort the co-host task first, so it is not still driving the
         // endpoint while it closes.
@@ -196,7 +210,14 @@ impl Rendezvous {
                     monitor.stop_and_wait().await;
                 }
             },
+            close_doors(doors),
         );
+    }
+}
+
+async fn close_doors(doors: Option<Doors>) {
+    if let Some(doors) = doors {
+        doors.close().await;
     }
 }
 

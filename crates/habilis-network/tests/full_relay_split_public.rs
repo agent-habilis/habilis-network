@@ -8,10 +8,10 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
-use std::future;
+mod filling_relay;
+
 use std::net::Ipv4Addr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use habilis_network::iroh::RelayUrl;
@@ -20,7 +20,6 @@ use habilis_network::net::{Bind, test_relay};
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::topology::TopologySnapshot;
 use habilis_network::util::tuning::MIN_MAX_CONNECTIONS;
-use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time;
@@ -33,46 +32,6 @@ const MESH_DEADLINE: Duration = Duration::from_mins(3);
 
 /// The quiet moment before the nodes leave: the gossip of the join is done by then.
 const QUIET: Duration = Duration::from_secs(3);
-
-/// The access rule of a relay that can be full: then it refuses each new client, and the clients
-/// that it has stay.
-#[derive(Debug)]
-struct Gate {
-    /// The test sets it and the relay reads it, so both own it.
-    full: Arc<AtomicBool>,
-}
-
-impl AccessControl for Gate {
-    fn on_connect(&self, _request: &ClientRequest) -> impl Future<Output = Access> + Send {
-        future::ready(if self.full.load(Ordering::SeqCst) {
-            Access::Deny {
-                reason: Some("relay full".to_owned()),
-            }
-        } else {
-            Access::Allow
-        })
-    }
-}
-
-/// A plain-HTTP relay on a loopback port, with the flag that makes it full.
-async fn spawn_relay_that_fills() -> (RelayUrl, Server, Arc<AtomicBool>) {
-    // The relay reads the flag that the test sets.
-    let full = Arc::new(AtomicBool::new(false));
-    let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
-    // The relay config takes a shared access rule.
-    relay.access = Arc::new(Gate {
-        full: Arc::clone(&full),
-    });
-    let mut config = ServerConfig::default();
-    config.relay = Some(relay);
-    config.quic = None;
-    let server = Server::spawn(config).await.expect("local relay");
-    let address = server.http_addr().expect("the relay serves HTTP");
-    let url = format!("http://{address}/")
-        .parse()
-        .expect("a literal http URL parses");
-    (url, server, full)
-}
 
 /// What the relays of the mesh carry.
 #[derive(Debug, Clone, Copy)]
@@ -222,8 +181,8 @@ async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, h
     );
     // The proof that the first relay refused the joiner.
     habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
-    let (first, _first_server, full) = spawn_relay_that_fills().await;
-    let (second, _second_server, second_full) = spawn_relay_that_fills().await;
+    let (first, _first_server, full) = filling_relay::spawn_relay_that_fills().await;
+    let (second, _second_server, second_full) = filling_relay::spawn_relay_that_fills().await;
     let (third, _third_server) = test_relay::spawn_plain().await.expect("local relay");
 
     let ladder = match later {

@@ -62,8 +62,10 @@ pub(crate) type IpcMessage<Cmd> = (Cmd, oneshot::Sender<String>);
 mod mesh_sender;
 mod send;
 
+#[cfg(test)]
+pub(crate) use admission::Sessions;
 pub use admission::SignalAdmission;
-pub(crate) use admission::{BeaconBegun, LedgerView};
+pub(crate) use admission::{ANSWER_HOLDS, AdmissionGuard, BeaconBegun, LedgerView, RoundEpoch};
 pub(crate) use chunk_acceptor::{CHUNKS_ALPN, ChunkAcceptor, ChunkAsk};
 pub(crate) use direct_only_gossip::DirectOnlyGossip;
 pub use mesh_sender::MeshSender;

@@ -31,6 +31,9 @@ pub enum EndpointRole {
     /// resolves nothing, so it wires no mDNS and no DHT lookup of its own. How far its socket reaches comes
     /// from the lookups of the mesh, as for any other role.
     Dialer,
+    /// The door of a beacon: it takes knocks on 1 relay. It wires no lookup, and its connections
+    /// have small limits of their own.
+    Door,
 }
 
 impl EndpointRole {
@@ -42,6 +45,7 @@ impl EndpointRole {
             Self::Beacon | Self::BeaconWithoutRelay => "beacon",
             Self::Underlay => "underlay",
             Self::Dialer => "dialer",
+            Self::Door => "door",
         }
     }
 }

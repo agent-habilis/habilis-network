@@ -82,6 +82,7 @@ fn rendezvous_params(
     lookups: &LookupOpts,
     options: lookup::TransportOpts,
     rung_tx: mpsc::UnboundedSender<lookup::RungDecision>,
+    knocks: mpsc::Sender<beacon::Knock>,
 ) -> RendezvousParams {
     let bind_ports = if mesh.is_loopback() {
         mesh.rendezvous_ports().to_vec()
@@ -106,6 +107,7 @@ fn rendezvous_params(
         relay_transport: transport::PayloadPath::from(relay_transport),
         bootstrap_relay,
         rung_tx,
+        doors: beacon::DoorPlan::of(mesh, knocks),
         beacon_begun: transport::BeaconBegun::default(),
     }
 }
@@ -592,6 +594,7 @@ struct SetupBuild<'build> {
     /// `Mutex` is bought purely for the `Sync` it carries.
     protocols: sync::Mutex<CallerProtocols>,
     rung_tx: &'build mpsc::UnboundedSender<lookup::RungDecision>,
+    knock_tx: &'build mpsc::Sender<beacon::Knock>,
     /// The mesh's `transport.relay_transport`, for the accept gates.
     relay_transport: transport::PayloadPath,
 }
@@ -2019,6 +2022,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     // only when its verdict is another rung.
     let list: Vec<_> = relay_list(&lookups.relay_lookup).collect();
     let (rung_tx, rung_rx) = mpsc::unbounded_channel();
+    let (knock_tx, knock_rx) = mpsc::channel(tuning::DOOR_MAX_CONNECTIONS);
     // The table of the node, made before the acceptors that read it and before the endpoint that
     // reports its connections to it from the first handshake on. An endpoint that the caller
     // injected brought its own table, and the node uses that one.
@@ -2045,6 +2049,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         transports,
         protocols: sync::Mutex::new(protocols),
         rung_tx: &rung_tx,
+        knock_tx: &knock_tx,
         relay_transport,
     };
     tracing::info!(target: "habilis_network::lifecycle", phase = "assemble", "startup phase started");
@@ -2157,6 +2162,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         rendezvous: RendezvousConfig {
             rendezvous_params: rdv,
             rung_rx,
+            knock_rx,
             // Off the critical path: nothing below blocks `ready`, which `run` emits
             // once the IPC socket accepts. Confirm/correct the optimistic rung 0 in the
             // background (covers a joiner, which has no beacon self-monitor of its own).
@@ -2400,6 +2406,7 @@ async fn setup_create(
         build.lookups,
         build.transports,
         build.rung_tx.clone(),
+        build.knock_tx.clone(),
     );
     // Creator has no peers yet — bootstrap is empty.
     let topic = split::subscribe_mesh(&gossip, topic_id, rdv.id, []).await?;
@@ -2482,6 +2489,7 @@ async fn setup_join(
         build.lookups,
         build.transports,
         build.rung_tx.clone(),
+        build.knock_tx.clone(),
     );
     let (gossip, router, webrtc_admission, address_book, webrtc_ice) =
         build_overlay(build, &mesh, &endpoint, &webrtc, admission);

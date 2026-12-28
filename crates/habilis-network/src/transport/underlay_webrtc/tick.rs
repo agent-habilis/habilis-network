@@ -140,7 +140,9 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             .await
             {
                 Ok(()) => {
-                    admission.note_success(peer);
+                    if !admission.note_success_of_round(peer, epoch) {
+                        return;
+                    }
                     // The acceptor of the other side nudges when it takes the
                     // session; the dialer must too. An underlay connection that
                     // was dialed before the session learns the address of the

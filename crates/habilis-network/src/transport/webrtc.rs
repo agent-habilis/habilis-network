@@ -45,6 +45,8 @@ pub(crate) mod rendezvous;
 pub(crate) mod retry;
 pub(crate) mod session_policy;
 pub(crate) mod signal_deadlines;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod signal_peer;
 pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
@@ -385,7 +387,7 @@ mod tests {
 
     /// Short enough that a test finishes, long enough that a loopback dial and
     /// a QUIC handshake comfortably fit inside it.
-    fn quick() -> SignalDeadlines {
+    pub(super) fn quick() -> SignalDeadlines {
         SignalDeadlines {
             exchange: Duration::from_millis(400),
             round: Duration::from_millis(900),
@@ -393,7 +395,7 @@ mod tests {
     }
 
     /// Offline: loopback only, no relay, no address lookup.
-    async fn endpoint() -> (Endpoint, WebRtcHandle) {
+    pub(super) async fn endpoint() -> (Endpoint, WebRtcHandle) {
         let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
@@ -421,7 +423,11 @@ mod tests {
         (endpoint, handle)
     }
 
-    fn serve(endpoint: &Endpoint, handle: &WebRtcHandle, admission: &SignalAdmission) -> Router {
+    pub(super) fn serve(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+    ) -> Router {
         let book = lookup::address_book(&endpoint.clone());
         let signal: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
             handle.clone(),
@@ -1986,7 +1992,8 @@ mod tests {
                 probe::is_lane_offer(&state, &bare),
                 "the retry pass offers the pair"
             );
-            let joins = probe::ensure_direct(&mut state, &context, peer, &bare);
+            let joins =
+                probe::ensure_direct(&mut state, &context, peer, &bare) == probe::Ensured::Graft;
 
             assert!(!joins, "nothing is proven yet");
             assert!(
@@ -2932,8 +2939,11 @@ mod tests {
             server.id(),
             server.addr(),
             handle.clone(),
-            guard,
-            offer,
+            super::offer::Admitted {
+                guard,
+                offer,
+                origin: super::offer::Origin::Member,
+            },
         );
 
         assert!(
@@ -3004,7 +3014,8 @@ mod tests {
                     "cold: nothing asks for the session yet"
                 );
 
-                let grafted = probe::ensure_direct(&mut state, &context, peer, &address);
+                let grafted = probe::ensure_direct(&mut state, &context, peer, &address)
+                    == probe::Ensured::Graft;
                 assert!(!grafted, "the graft waits for the session");
                 assert!(
                     !retry::held_back(&state, &address),
@@ -4026,6 +4037,7 @@ mod tests {
             direct: true,
             answered: true,
             running: None,
+            round: None,
         };
         let offered = DirectOutcome {
             answered: false,

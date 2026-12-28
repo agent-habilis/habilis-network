@@ -8,10 +8,11 @@ use std::time::Duration;
 use iroh::EndpointId;
 use iroh::endpoint::WeakConnectionHandle;
 
+use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, RefusalBackoff, Sessions, Slot, Victims};
+use super::{BeaconBegun, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -21,6 +22,12 @@ use std::fmt;
 #[derive(Clone)]
 pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
+    /// The highest epoch of a slot that the sample dropped. A new slot starts at it, so that no
+    /// round gets the number of a round before it.
+    pub(crate) epoch_floor: RoundEpoch,
+    /// The rounds that were given up, by take-back, by the offer of the peer, or for a new holder of
+    /// its identity. A slot can be sampled away, and a success of such a round is still stale.
+    pub(crate) given_up: BoundedFifoSet<(EndpointId, RoundEpoch)>,
     /// Peers that refused us at their cap, each with its wait.
     pub(crate) refused: RefusalBackoff,
     pub(crate) pace: super::OfferPace,
@@ -119,7 +126,39 @@ impl Inner {
     }
 
     pub(crate) fn slot(&mut self, peer: EndpointId) -> &mut Slot {
-        self.slots.entry(peer).or_insert_with(Slot::new)
+        let floor = self.epoch_floor;
+        self.slots
+            .entry(peer)
+            .or_insert_with(|| Slot::starting_at(floor))
+    }
+
+    /// Whether the round `round` of `peer` still holds the slot, for what it attached. `abort`
+    /// does not stop a poll that runs already, so a round that was given up can still attach a
+    /// session: it is detached here, under the lock, unless a later round was admitted, whose
+    /// session it can be. That one stays, and the ledger counts it, so that the idle sweep and
+    /// the ceiling can end it: only if it evicts nobody, as the round can be a door's.
+    pub(crate) fn holds_or_drops(&mut self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let slot = self.slots.get(&peer);
+        if slot.is_some_and(|slot| slot.epoch.holds(round)) {
+            return true;
+        }
+        let later_round = slot.is_some_and(|slot| slot.admitted > round);
+        if let Some(hub) = &self.hub {
+            // The lock of the transport is a leaf.
+            if !later_round {
+                let _ = hub.detach(&peer);
+            } else if hub.has_session(&peer) && self.ceiling.registers_without_eviction(peer) {
+                let _ = self.ceiling.register_session(peer, Instant::now());
+            }
+        }
+        false
+    }
+
+    /// Remember the last round that was admitted to the slot of `peer` as given up.
+    pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
+        if let Some(slot) = self.slots.get(&peer) {
+            self.given_up.insert((peer, slot.admitted));
+        }
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {
@@ -253,9 +292,14 @@ impl Inner {
                 }
             }
         }
+        let floor = &mut self.epoch_floor;
         self.slots.retain(|peer, slot| {
             let session = hub.as_ref().is_some_and(|hub| hub.has_session(peer));
-            slot.state.is_held() || !slot.conns.is_empty() || session
+            let kept = slot.state.is_held() || !slot.conns.is_empty() || session;
+            if !kept {
+                *floor = (*floor).max(slot.epoch);
+            }
+            kept
         });
     }
 }

@@ -2,7 +2,7 @@
 
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::transport::admission::AdmissionGuard;
+use crate::transport::{AdmissionGuard, RoundEpoch, SignalAdmission};
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::{EndpointAddr, EndpointId};
@@ -37,6 +37,22 @@ pub(crate) enum Offer {
     AfterLoss,
 }
 
+/// Who asked for a round, which decides how its session takes its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A knock on a door: a stranger asks, so its session evicts nobody.
+    Door,
+    /// Any other reason: the session registers as every session does, and can evict.
+    Member,
+}
+
+/// A round that was admitted: the slot that it holds, what it is for and who asked for it.
+pub(crate) struct Admitted {
+    pub(crate) guard: AdmissionGuard,
+    pub(crate) offer: Offer,
+    pub(crate) origin: Origin,
+}
+
 /// The shared tail of every offer: hold the admission slot in a spawned
 /// task (released by `Drop`, so the slot comes back whether the task
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
@@ -52,9 +68,13 @@ pub(crate) fn spawn_offer_round(
     peer: EndpointId,
     address: EndpointAddr,
     handle: WebRtcHandle,
-    guard: AdmissionGuard,
-    offer: Offer,
+    round: Admitted,
 ) {
+    let Admitted {
+        guard,
+        offer,
+        origin,
+    } = round;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
     let admission = state.webrtc_admission.clone();
@@ -72,10 +92,12 @@ pub(crate) fn spawn_offer_round(
         ))
         .await
         {
-            if matches!(error, EndpointError::CapRefused { .. }) {
+            if matches!(error, EndpointError::CapRefused { .. })
+                && admission.is_live_round(peer, epoch)
+            {
                 admission.note_refused(peer);
             }
-            admission.note_round_failed(peer);
+            admission.note_round_failed_of(peer, epoch);
             admission.wake_when_due(peer);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
@@ -93,17 +115,22 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            admission.note_success(peer);
+            if !registers(&admission, peer, origin, epoch) {
+                return;
+            }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 direct: true,
                 answered: false,
                 running: None,
+                round: Some(epoch),
             });
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        admission.note_success(peer);
+        if !registers(&admission, peer, origin, epoch) {
+            return;
+        }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         } else {
@@ -123,10 +150,68 @@ pub(crate) fn spawn_offer_round(
                 direct: true,
                 answered: false,
                 running: None,
+                round: Some(epoch),
             });
         }
     });
     state
         .webrtc_admission
         .track(peer, epoch, task.abort_handle());
+}
+
+/// Put the session of a round of `origin` in the ledger. Returns whether it stays: the admission
+/// table detaches one that does not, and a session of a door evicts nobody.
+fn registers(
+    admission: &SignalAdmission,
+    peer: EndpointId,
+    origin: Origin,
+    epoch: RoundEpoch,
+) -> bool {
+    match origin {
+        Origin::Member => admission.note_success_of_round(peer, epoch),
+        Origin::Door => admission.note_success_without_eviction(peer, epoch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Origin, SignalAdmission, registers};
+    use crate::testing::{self, FakeHub};
+    use crate::transport::Sessions;
+
+    #[test]
+    fn a_stale_door_round_keeps_the_session_of_a_later_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let first = admission.try_admit(joiner, &hub).expect("a round");
+        admission.take_back_round(joiner, first.epoch(), &hub);
+        let _later = admission.try_admit(joiner, &hub).expect("a later round");
+        hub.attach(joiner);
+
+        let kept = registers(&admission, joiner, Origin::Door, first.epoch());
+
+        assert!(!kept, "a stale round registered");
+        assert!(hub.has_session(&joiner), "the later round lost its session");
+    }
+
+    #[test]
+    fn a_door_round_with_no_room_loses_its_own_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let round = admission.try_admit(joiner, &hub).expect("a round");
+        for byte in [2, 3] {
+            hub.attach(testing::endpoint_id(byte));
+            admission.note_success(testing::endpoint_id(byte));
+        }
+        hub.attach(joiner);
+
+        let kept = registers(&admission, joiner, Origin::Door, round.epoch());
+
+        assert!(!kept, "a session fitted over the cap");
+        assert!(!hub.has_session(&joiner), "the session stays attached");
+    }
 }

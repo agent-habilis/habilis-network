@@ -460,6 +460,29 @@ mod tests {
         });
     }
 
+    /// An endpoint that no nickname binds has nothing that would ever drop its records, and ids
+    /// are free: the loss of its link is the last sign of it.
+    #[test]
+    fn an_unbound_endpoint_that_loses_its_link_is_forgotten() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut state = fresh_state();
+            let stranger = iroh::SecretKey::generate().public();
+            state.link(stranger);
+            state.direct.insert(stranger, DirectState::Direct);
+            state
+                .unicast_pool
+                .note_addr(&iroh::EndpointAddr::new(stranger));
+
+            state.unlink(stranger);
+            tick_sweep(&mut state, &SilentSink);
+            lifecycle::end_pending_endpoints(&mut state).await;
+
+            assert_eq!(state.direct.get(&stranger), None, "its verdict stays");
+            let kept = state.unicast_pool.has_addr(stranger);
+            assert!(!kept, "its entry of the pool stays");
+        });
+    }
+
     /// More endpoints are released at once than the queue of the teardown holds (256): the others are not lost. They
     /// wait in the orphan set, and the sweep that follows the drain queues them again, so every released endpoint
     /// gets its teardown.

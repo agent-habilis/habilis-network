@@ -1,10 +1,11 @@
 //! The outcome of a direct probe of one peer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use iroh::EndpointId;
 
 use crate::daemon::state::EventLoopState;
+use crate::transport::RoundEpoch;
 use crate::util::clock::Instant;
 
 /// A probe's verdict, reported back to the event loop.
@@ -20,6 +21,8 @@ pub(crate) struct DirectOutcome {
     /// `EventLoopState::probe_in_flight`.
     // Arc: the state holds a `Weak` of it.
     pub(crate) running: Option<Arc<()>>,
+    /// The round that attached the session of this outcome, `None` for a verdict of a probe.
+    pub(crate) round: Option<RoundEpoch>,
 }
 
 impl DirectOutcome {
@@ -28,5 +31,23 @@ impl DirectOutcome {
     /// the attach to be flushed.
     pub(crate) fn applies(&self, state: &EventLoopState, now: Instant) -> bool {
         !self.answered || state.lane_session_wanted(self.peer, now)
+    }
+
+    /// Whether this is the verdict of a probe whose mark the state holds no more: the peer was
+    /// forgotten, or a later probe of it started, between the queueing and the read.
+    pub(crate) fn of_a_probe_that_is_gone(&self, state: &EventLoopState) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        let live = state.direct_probes.get(&self.peer).and_then(Weak::upgrade);
+        !live.is_some_and(|live| Arc::ptr_eq(&live, running))
+    }
+
+    /// Whether this is the outcome of a round that is stale: it was given up, or a later round
+    /// took its slot. A round that ended by itself is live, also when its session went before this
+    /// read (UDP took over, the ceiling or the idle sweep took it): the peer is still grafted.
+    pub(crate) fn of_a_round_that_is_gone(&self, state: &EventLoopState) -> bool {
+        self.round
+            .is_some_and(|round| state.webrtc_admission.is_stale_round(self.peer, round))
     }
 }

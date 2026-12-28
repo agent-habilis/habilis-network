@@ -11,6 +11,7 @@ use iroh::endpoint::{Connection, WeakConnectionHandle};
 use n0_future::task::AbortHandle;
 use n0_future::time;
 
+use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 use crate::util::tuning;
@@ -24,7 +25,7 @@ use tokio::sync::mpsc;
 /// How long an answer counts. Longer than one retry round of an offer or a probe, which the
 /// heal and alive ticks drive, so a member that is still there counts again in time, and one
 /// that left stops counting.
-const ANSWER_HOLDS: Duration = Duration::from_secs(60);
+pub(crate) const ANSWER_HOLDS: Duration = Duration::from_secs(60);
 
 use crate::transport;
 use iroh::endpoint::ConnectionError;
@@ -97,6 +98,8 @@ impl SignalAdmission {
             // the table and the sampler share the inner state
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
+                epoch_floor: RoundEpoch::FIRST,
+                given_up: BoundedFifoSet::new(tuning::GIVEN_UP_ROUNDS),
                 refused: RefusalBackoff::default(),
                 pace: super::OfferPace::default(),
                 failed_rounds: HashSet::new(),
@@ -402,6 +405,7 @@ impl SignalAdmission {
         if let Some(abort) = task {
             abort.abort();
         }
+        inner.give_up_admitted(peer);
         true
     }
 
@@ -424,10 +428,46 @@ impl SignalAdmission {
         if let Some(abort) = slot.end_round() {
             abort.abort();
         }
+        inner.give_up_admitted(peer);
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
         self.freed.notify_one();
         true
+    }
+
+    /// Take back the round `round` of `peer`: cancel it if it still runs, and detach the session of
+    /// the peer, which it attached. Does nothing once a later round took the slot, or the round was
+    /// given up: what the peer holds now is not of this round.
+    pub(crate) fn take_back_round<Handle: Sessions>(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+        handle: &Handle,
+    ) {
+        let mut inner = self.lock();
+        // Also with no slot, or a later round in it: a success of this round can still wait.
+        inner.given_up.insert((peer, round));
+        let Some(slot) = inner
+            .slots
+            .get_mut(&peer)
+            .filter(|slot| slot.epoch == round)
+        else {
+            return;
+        };
+        let held = slot.state.is_held();
+        // Also for a round that ended: its epoch is stale from here on.
+        if let Some(abort) = slot.end_round() {
+            abort.abort();
+        }
+        // An aborted round never reaches its error branch, so this records no wait of its own.
+        inner.refused.forget(&peer);
+        // Under the lock, so that no round is admitted between the check and this. The lock of the
+        // transport is a leaf.
+        let _ = handle.detach(&peer);
+        drop(inner);
+        if held {
+            self.freed.notify_one();
+        }
     }
 
     /// Record the task holding `peer`'s slot, so shutdown can cancel it.
@@ -478,6 +518,7 @@ impl SignalAdmission {
 
     /// A round with `peer` ended in a session: it is no longer refusing us, so
     /// its wait starts over.
+    #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
@@ -487,6 +528,24 @@ impl SignalAdmission {
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
         victims.end();
+    }
+
+    /// The round `round` with `peer` ended in a session: it is no longer refusing us, so its wait
+    /// starts over, and the session is registered. Only while that round holds the slot; returns
+    /// whether it did, see [`Inner::holds_or_drops`].
+    pub(crate) fn note_success_of_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let mut inner = self.lock();
+        if !inner.holds_or_drops(peer, round) {
+            return false;
+        }
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+        inner.pace.attach(peer, Instant::now());
+        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let victims = inner.take_victims(&evictions, "a session");
+        drop(inner);
+        victims.end();
+        true
     }
 
     /// Drop the wait that `peer`'s refusals earned, because the peer at that
@@ -518,8 +577,23 @@ impl SignalAdmission {
     }
 
     /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
         self.lock().failed_rounds.insert(peer);
+    }
+
+    /// Record that the negotiation round `round` with `peer` failed (ICE, signaling, or timeout),
+    /// only while it holds the slot: the record of a round that was given up would stay, and ids
+    /// are free.
+    pub(crate) fn note_round_failed_of(&self, peer: EndpointId, round: RoundEpoch) {
+        let mut inner = self.lock();
+        if inner
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.epoch.holds(round))
+        {
+            inner.failed_rounds.insert(peer);
+        }
     }
 
     /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
@@ -713,6 +787,31 @@ impl SignalAdmission {
         self.lock().ceiling.has_room(peer)
     }
 
+    /// Whether what the round `round` of `peer` made still counts: no take-back and no later round
+    /// gave the slot a new epoch. A slot that the sample dropped says nothing, so it counts.
+    pub(crate) fn is_live_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        self.lock()
+            .slots
+            .get(&peer)
+            .is_none_or(|slot| slot.epoch.holds(round))
+    }
+
+    /// Whether a success of the round `round` of `peer` that waits for the event loop is stale: the
+    /// round was given up, which also a slot that the sample dropped cannot hide, or it is not
+    /// live, see [`Self::is_live_round`].
+    pub(crate) fn is_stale_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let given_up = self.lock().given_up.contains(&(peer, round));
+        given_up || !self.is_live_round(peer, round)
+    }
+
+    /// Whether a signalling round with `peer` runs.
+    pub(crate) fn holds_round(&self, peer: EndpointId) -> bool {
+        self.lock()
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.state.is_held())
+    }
+
     /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
     /// rounds in flight counted as units. A round holds no unit until its session registers, so
     /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.
@@ -854,15 +953,52 @@ impl SignalAdmission {
 
     /// A session to `peer` attached on the answering side. The loop flushes the frames held for the
     /// peer, if there are any: the offering side does the same on its own attach.
-    pub(crate) fn report_answered(&self, peer: EndpointId) {
+    pub(crate) fn report_answered(&self, peer: EndpointId, round: RoundEpoch) {
         if let Some(sink) = &self.lock().proven_sink {
             let _ = sink.send(probe::DirectOutcome {
                 peer,
                 direct: true,
                 answered: true,
                 running: None,
+                round: Some(round),
             });
         }
+    }
+
+    /// [`Self::note_success_of_round`] for a session that may evict nobody: registers it only if it fits, and
+    /// returns whether it did. The check and the registration are under one lock, and so is the
+    /// detach of a session that did not fit. A stale round is [`Inner::holds_or_drops`]'s to drop.
+    #[must_use]
+    pub(crate) fn note_success_without_eviction(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+    ) -> bool {
+        let mut inner = self.lock();
+        if !inner.holds_or_drops(peer, round) {
+            return false;
+        }
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+        // A session that ended holds its unit until a sample reaps it.
+        if !inner.ceiling.registers_without_eviction(peer) {
+            inner.sample();
+        }
+        if !inner.ceiling.registers_without_eviction(peer) {
+            // Under the lock, so that it is this round's session. The lock of the transport is a
+            // leaf.
+            if let Some(hub) = &inner.hub {
+                let _ = hub.detach(&peer);
+            }
+            tracing::debug!(target: transport::LOG_TARGET, %peer, "no room for the session of a knock: detached");
+            return false;
+        }
+        inner.pace.attach(peer, Instant::now());
+        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let victims = inner.take_victims(&evictions, "a session");
+        drop(inner);
+        victims.end();
+        true
     }
 
     /// The ledger of direct connections, read at one instant.
