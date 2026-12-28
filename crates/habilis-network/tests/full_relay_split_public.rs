@@ -165,20 +165,14 @@ async fn url_of_a_relay_that_is_down() -> RelayUrl {
 }
 
 async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, holder: Holder) {
-    habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-    habilis_network_test_tracing::allow_warn(
+    // The joiner goes on dialing the full relay, and iroh says so each time.
+    habilis_network_test_tracing::expect_warn(
         "iroh::socket::transports::relay::actor",
         "Failed to connect to relay server",
     );
-    // A ping of the relay that is late under load ends the connection, and iroh connects again.
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Lost connection to relay server",
-    );
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Dropped datagram(s): ActiveRelayActor closed",
-    );
+    if matches!(later, Later::DownThenLive) {
+        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
+    }
     // The proof that the first relay refused the joiner.
     habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     let (first, _first_server, full) = filling_relay::spawn_relay_that_fills().await;

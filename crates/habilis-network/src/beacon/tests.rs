@@ -3815,6 +3815,10 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
         ::habilis_network_test_tracing::init(),
         4,
         async {
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));

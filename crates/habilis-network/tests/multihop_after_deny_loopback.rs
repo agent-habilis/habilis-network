@@ -40,10 +40,6 @@ use habilis_network::net;
 use tokio::time;
 /// Long enough for the climb to multihop and for the topology to hold the route.
 const STEP_DEADLINE: Duration = Duration::from_mins(3);
-/// The WARN that the underlay logs for a hop that stays on the relay for longer than the stuck limit.
-const STUCK_TARGET: &str = "habilis_network_iroh_multihop_transport::underlay";
-const STUCK_TEXT: &str =
-    "multihop underlay stays on the relay: this hop is not advertised as a link";
 
 /// How long a message may take over a route that is already up.
 const PAYLOAD_DEADLINE: Duration = Duration::from_secs(30);
@@ -240,13 +236,6 @@ fn a_pair_that_denied_each_other_still_gets_a_message_through_a_third_member() {
         bob.deny_peer("carol").await;
         carol.deny_peer("bob").await;
         cut_ip_between(&bob, &carol).await;
-        // Their hop to each other stays on the relay, which carries no cell. After
-        // `MULTIHOP_RELAY_STUCK` (20 s) the underlay says once that the hop is not advertised as a
-        // link. The test lasts about as long, so on a slow host the WARN comes and on a fast host
-        // it does not. It is part of the scenario. The test does not wait for it: waiting made the
-        // test twice as long and let timers fire that no other run reaches.
-        habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
-        habilis_network_test_tracing::allow_relay_cell_refusal();
 
         // The rung is read on bob's pooled connection to carol. A probe goes out each second,
         // because it is traffic that makes the engine try a better path.

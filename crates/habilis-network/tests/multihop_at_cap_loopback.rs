@@ -71,10 +71,6 @@ const JOINERS: [&str; 9] = [
 /// Long enough for the cuts to take effect, for the gossip view to settle, and for the topology to
 /// hold the route.
 const STEP_DEADLINE: Duration = Duration::from_mins(3);
-/// The WARN that the underlay logs for a hop that stays on the relay for longer than the stuck limit.
-const STUCK_TARGET: &str = "habilis_network_iroh_multihop_transport::underlay";
-const STUCK_TEXT: &str =
-    "multihop underlay stays on the relay: this hop is not advertised as a link";
 /// How long the snapshot may take to show the path of a peer after its first frame.
 const LABEL_DEADLINE: Duration = Duration::from_secs(60);
 /// The cause that the eviction line carries when a gossip neighbor took the unit.
@@ -752,8 +748,6 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     let alice_only: Vec<(&str, &Member)> = vec![("alice", &alice)];
     cut_far_from(&dave, far_nick, &alice_only).await;
     cut_relay_between(&alice, &dave).await;
-    habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
-    habilis_network_test_tracing::allow_relay_cell_refusal();
 
     // The first frame goes while no route may be known yet: a send that finds no route
     // dials as it always did, and the test waits for a route before it counts.

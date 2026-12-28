@@ -1284,6 +1284,8 @@ mod tests {
                 .await
                 .expect("subscribe without a bootstrap")
                 .split();
+            // These tests have no peers: a `Join` must fail each time, not only when the actor is gone by then.
+            gossip.shutdown().await.expect("the gossip actor stops");
             let mut state = testing::fresh_state();
             state.rungs = beacon::RungWatch::detached();
             Self {
@@ -3882,7 +3884,7 @@ mod tests {
             2,
             async {
                 // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
-                habilis_network_test_tracing::allow_warn(
+                habilis_network_test_tracing::expect_warn(
                     "habilis_network::transport",
                     "graft request failed",
                 );
@@ -4211,7 +4213,7 @@ mod tests {
             2,
             async {
                 // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
-                habilis_network_test_tracing::allow_warn(
+                habilis_network_test_tracing::expect_warn(
                     "habilis_network::beacon",
                     "was not asked for",
                 );

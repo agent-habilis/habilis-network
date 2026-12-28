@@ -282,8 +282,6 @@ async fn advertised_after_stuck() -> Option<[Duration; 2]> {
         time::sleep(Duration::from_millis(250)).await;
     }
 
-    habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
-    habilis_network_test_tracing::allow_relay_cell_refusal();
     // The log names the link of the pair as it formed: the reading below finds what it looks for.
     assert!(
         !neighbor_events_between("up", bob_id, carol_id).is_empty(),
@@ -384,7 +382,7 @@ fn a_stuck_hop_leaves_the_graph_of_the_others_soon_after() {
     // The log of the gossip target is kept, to read every neighbor down of the pair.
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::gossip=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
+        habilis_network_test_tracing::expect_warn(STUCK_TARGET, STUCK_TEXT);
         for _ in 0..TRIES {
             let Some(measured) = advertised_after_stuck().await else {
                 continue;

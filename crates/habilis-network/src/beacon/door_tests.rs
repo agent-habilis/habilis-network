@@ -446,11 +446,7 @@ async fn knock_until_up(
 #[test]
 fn a_door_whose_relay_is_down_comes_up_when_the_relay_does() {
     run(async {
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
-        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
+        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
         let port = {
             let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             reserved.local_addr().expect("the bound address").port()
@@ -479,12 +475,11 @@ fn a_door_whose_relay_is_down_comes_up_when_the_relay_does() {
 #[test]
 fn a_door_that_a_full_relay_refuses_comes_up_when_it_has_room() {
     run(async {
-        habilis_network_test_tracing::allow_warn(
+        habilis_network_test_tracing::expect_warn(
             "iroh::socket::transports::relay::actor",
             "Failed to connect to relay server",
         );
-        habilis_network_test_tracing::allow_warn("iroh_relay::server::http_server", "relay full");
-        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         // The relay reads the flag that the test clears.
         let full = Arc::new(AtomicBool::new(true));
         let port = {
@@ -670,10 +665,6 @@ fn the_close_of_the_doors_resolves_when_they_are_closed() {
 #[test]
 fn the_new_doors_answer_after_a_rehome() {
     run(async {
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Relay server reports problem",
-        );
         let (urls, _servers) = relays(2).await;
         let mesh = mesh_with(&urls);
         let (knocks, _queue) = mpsc::channel(32);
