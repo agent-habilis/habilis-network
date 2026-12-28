@@ -52,6 +52,10 @@ const marks: Record<string, number | string | boolean> = {
   control,
   lockedAtStart: screenLocked(),
 }
+// WebKit counts every window of a locked screen as covered: with its occlusion detection on, the page
+// is hidden from the load on.
+const noVisiblePhase = browser === 'webkit' && occlusion === 'default' && marks.lockedAtStart === true
+marks.noVisiblePhase = noVisiblePhase
 const children: ChildProcess[] = []
 const cleanup: (() => void)[] = []
 
@@ -108,6 +112,7 @@ const server = Bun.serve({
 interface Window {
   hide(): Promise<void>
   show(): Promise<void>
+  dump?(): Promise<void>
 }
 
 function webkit(url: string): Window {
@@ -127,7 +132,7 @@ function webkit(url: string): Window {
       new Promise<void>((resolve) => child.stdout!.once('data', () => resolve())),
     )
   }
-  return { hide: () => say('hide'), show: () => say('show') }
+  return { hide: () => say('hide'), show: () => say('show'), dump: () => say('dump') }
 }
 
 async function chrome(url: string): Promise<Window> {
@@ -205,8 +210,10 @@ try {
     relay: ticket.relay,
     idle: String(page.idle),
     keepAlive: String(page.keepAlive),
-    // In a control run the page is never hidden, so it hands its log over after this time.
+    // In a control run the page is never hidden, and without a visible phase it never comes back to
+    // view, so it hands its log over after this time.
     ...(control ? { handOver: String((10 + hiddenSecs) * 1000) } : {}),
+    ...(noVisiblePhase ? { anyVisibility: '1', handOver: String((30 + hiddenSecs) * 1000) } : {}),
   })
   const url = `http://localhost:${server.port}/#${hash}`
   const window = browser === 'webkit' ? webkit(url) : await chrome(url)
@@ -218,7 +225,13 @@ try {
   await sleep(hiddenSecs * 1000)
   marks.show = Date.now()
   if (!control) await window.show()
+  const late = sleep(60_000).then(async () => {
+    if (marks.failure !== undefined || !window.dump) return
+    marks.askedForLog = Date.now()
+    await window.dump()
+  })
   writeFileSync(path.join(dir, 'page.json'), await within(90_000, 'page log', logged.promise))
+  void late
 } catch (error) {
   failure = error
   marks.failure = String(error)

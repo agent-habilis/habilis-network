@@ -78,6 +78,9 @@ const handOver = async () => {
   await post('/log', { events, streams, worker: await own, userAgent: navigator.userAgent })
 }
 
+// For the harness, when a page that is never visible has not handed over on its own.
+Object.assign(window, { handOver })
+
 let wasHidden = false
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') wasHidden = true
@@ -101,7 +104,8 @@ watchStates(link.peerConnection())
 let announced = false
 const ready = setInterval(() => {
   status.textContent = `${document.visibilityState} datagrams=${streams.datagram.length}`
-  if (!announced && document.visibilityState === 'visible' && streams.datagram.length >= 5) {
+  const seen = document.visibilityState === 'visible' || query.has('anyVisibility')
+  if (!announced && seen && streams.datagram.length >= 5) {
     announced = true
     void post('/ready', {})
     clearInterval(ready)

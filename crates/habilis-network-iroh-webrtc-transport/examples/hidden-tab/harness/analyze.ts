@@ -43,25 +43,25 @@ for (const name of readdirSync(out).sort()) {
   const visibility = log.events.filter((event) => event[2] === 'visibilitychange')
   let hidden = visibility.find((event) => event[3] === 'hidden')?.[0]
   let shown = visibility.find((event) => event[3] === 'visible' && event[0] > (hidden ?? 0))?.[0]
-  if (harness.control) {
-    // Never hidden: the span that the other runs were hidden for.
+  if (harness.control || harness.noVisiblePhase) {
+    // No visibility events to go by: the span that the harness hid the window for.
     hidden = harness.hide
     shown = harness.show
   }
   const lockChanged = harness.lockedAtStart !== harness.lockedAtEnd
-  if (hidden === undefined || shown === undefined || log.events[0]?.[3] !== 'visible' || lockChanged) {
+  if (hidden === undefined || shown === undefined || (!harness.noVisiblePhase && log.events[0]?.[3] !== 'visible') || lockChanged) {
     const why = lockChanged ? 'the screen changed its lock' : 'no visible, hidden, visible sequence'
     rows.push(`| ${name} | does not count: ${why} |`)
     continue
   }
-  const setup = `locked=${harness.lockedAtStart ?? '?'} occlusion=${harness.occlusion ?? '?'}`
+  const setup = `locked=${harness.lockedAtStart ?? '?'} occlusion=${harness.occlusion ?? '?'}${harness.noVisiblePhase ? ' no-visible-phase' : ''}${harness.askedForLog ? ' asked-for-log' : ''}`
   const at = (ms: number) => ((ms - hidden) / 1000).toFixed(1)
 
   const native: [number, string][] = []
   for (const line of readFileSync(path.join(dir, 'peer.log'), 'utf8').split('\n')) {
     const time = Date.parse(line.slice(0, 27))
     // The harness stops the browser and the peer after the page log, so later lines say nothing.
-    if (Number.isNaN(time) || time > shown + 24_000) continue
+    if (Number.isNaN(time) || time > (harness.control ? shown - 500 : shown + 24_000)) continue
     const state = /State change \((.*)\): (\w+) -> (\w+)/.exec(line)
     const session = /webrtc session (closed|failed).*/.exec(line)
     const closed = /data connection closed reason=(.*)$/.exec(line)
@@ -80,11 +80,11 @@ for (const name of readdirSync(out).sort()) {
   const resumed = log.streams.datagram.some((entry) => entry[0] > shown + 10_000)
   // `performance.now` falls behind `Date.now` if the clock of the page stops.
   const drift = (stamp: Stamp) => stamp[0] - stamp[1]
-  const before = log.streams.timeout.filter((stamp) => stamp[0] < hidden).at(-1)!
-  const after = log.streams.timeout.find((stamp) => stamp[0] > shown)!
+  const before = log.streams.timeout.filter((stamp) => stamp[0] < hidden!).at(-1)
+  const after = log.streams.timeout.find((stamp) => stamp[0] > shown!)
 
   rows.push(
-    `| ${name} | ${setup} | ${secs(shown - hidden)} | ${span(log.streams.timeout, hidden, shown)} | ${span(log.streams.channel, hidden, shown)} | ${span(log.worker, hidden, shown)} | ${span(log.streams.workerArrival, hidden, shown)} | ${span(log.streams.datagram, hidden, shown)} | ${resumed ? 'yes' : 'no'} | ${pageClosed ? `${at(pageClosed[0])}: ${pageClosed[3]}` : 'open'} | ${nativeClosed ? `${at(nativeClosed[0])}: ${nativeClosed[1].slice(13)}` : 'open'} | ${sessionEnd ? at(sessionEnd[0]) : '-'} | ${lastReceived ? at(Date.parse(lastReceived[1]!)) : '-'} | ${secs(drift(after) - drift(before))} |`,
+    `| ${name} | ${setup} | ${secs(shown - hidden)} | ${span(log.streams.timeout, hidden, shown)} | ${span(log.streams.channel, hidden, shown)} | ${span(log.worker, hidden, shown)} | ${span(log.streams.workerArrival, hidden, shown)} | ${span(log.streams.datagram, hidden, shown)} | ${harness.control ? '-' : resumed ? 'yes' : 'no'} | ${pageClosed ? `${at(pageClosed[0])}: ${pageClosed[3]}` : 'open'} | ${nativeClosed ? `${at(nativeClosed[0])}: ${nativeClosed[1].slice(13)}` : 'open'} | ${sessionEnd ? at(sessionEnd[0]) : '-'} | ${lastReceived ? at(Date.parse(lastReceived[1]!)) : '-'} | ${after && before ? secs(drift(after) - drift(before)) : '-'} |`,
   )
   const timeline = [
     ...log.events.map((event): [number, string] => [event[0], `page ${event[2]} ${event[3]}`]),

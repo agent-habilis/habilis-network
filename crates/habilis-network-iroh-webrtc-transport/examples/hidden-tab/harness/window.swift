@@ -38,6 +38,7 @@ DispatchQueue.global().async {
       switch line {
       case "hide": window.orderOut(nil)
       case "show": window.orderFrontRegardless()
+      case "dump": web.evaluateJavaScript("void window.handOver()")
       default: exit(0)
       }
       print("done \(line)")
