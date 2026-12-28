@@ -453,8 +453,9 @@ impl SignalAdmission {
         victims.end();
     }
 
-    /// [`Self::note_success`] for the session that the round `round` attached, only while that
-    /// round holds the slot. Returns whether it did, see [`Inner::holds_or_drops`].
+    /// The round `round` with `peer` ended in a session: it is no longer refusing us, so its wait
+    /// starts over, and the session is registered. Only while that round holds the slot; returns
+    /// whether it did, see [`Inner::holds_or_drops`].
     pub(crate) fn note_success_of_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
         let mut inner = self.lock();
         if !inner.holds_or_drops(peer, round) {
@@ -503,8 +504,9 @@ impl SignalAdmission {
         self.lock().failed_rounds.insert(peer);
     }
 
-    /// [`Self::note_round_failed`] for the round `round`, only while it holds the slot: the record
-    /// of a round that was given up would stay, and ids are free.
+    /// Record that the negotiation round `round` with `peer` failed (ICE, signaling, or timeout),
+    /// only while it holds the slot: the record of a round that was given up would stay, and ids
+    /// are free.
     pub(crate) fn note_round_failed_of(&self, peer: EndpointId, round: RoundEpoch) {
         let mut inner = self.lock();
         if inner
@@ -877,7 +879,7 @@ impl SignalAdmission {
         }
     }
 
-    /// [`Self::note_success`] for a session that may evict nobody: registers it only if it fits, and
+    /// [`Self::note_success_of_round`] for a session that may evict nobody: registers it only if it fits, and
     /// returns whether it did. The check and the registration are under one lock. The caller
     /// detaches a session that did not fit.
     #[must_use]
