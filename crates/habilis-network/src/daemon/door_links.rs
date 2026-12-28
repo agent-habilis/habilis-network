@@ -1125,6 +1125,48 @@ mod tests {
         });
     }
 
+    /// The sample dropped the slot of a taken-back round, and a later rung probes the peer.
+    #[test]
+    fn a_success_of_a_dropped_slot_leaves_the_probe_that_runs() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let peer = SecretKey::generate().public();
+            let ended = state.webrtc_admission.try_admit(peer, &webrtc);
+            let round = ended.expect("a round").epoch();
+            state.webrtc_admission.take_back_round(peer, round, &webrtc);
+            // The idle sweep samples, which drops the slot that nothing holds.
+            drop(
+                state
+                    .webrtc_admission
+                    .idle_sessions(Instant::now(), Duration::ZERO),
+            );
+            let dropped = state.webrtc_admission.is_live_round(peer, round);
+            assert!(dropped, "the slot is still there");
+            state.direct.insert(peer, DirectState::Pending);
+            let mark = Arc::new(());
+            state.direct_probes.insert(peer, Arc::downgrade(&mark));
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: None,
+                round: Some(round),
+            };
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                Some(&DirectState::Pending),
+                "the old success gave the verdict of the probe"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
     /// The verdict of the knock's probe can wait in its channel when the deadline forgets the
     /// joiner.
     #[test]

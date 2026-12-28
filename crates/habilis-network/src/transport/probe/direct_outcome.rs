@@ -46,8 +46,10 @@ impl DirectOutcome {
     /// Whether this is the outcome of a round that is stale: it was taken back, or a later round
     /// took its slot. A round that ended by itself is live, also when its session went before this
     /// read (UDP took over, the ceiling or the idle sweep took it): the peer is still grafted.
-    /// The one exception is a success for a peer of which the state keeps no verdict at all: the
-    /// sample dropped the slot, and its epoch with it, so a take-back shows only there.
+    /// A success whose session is gone has 2 exceptions, because the sample drops a slot that
+    /// holds nothing, and its epoch with it, so a take-back can show only in the state: a peer of
+    /// which the state keeps no verdict at all, and a peer that a probe runs for, which brings
+    /// its own.
     pub(crate) fn of_a_round_that_is_gone(&self, state: &EventLoopState) -> bool {
         let Some(round) = self.round else {
             return false;
@@ -59,6 +61,9 @@ impl DirectOutcome {
             .webrtc
             .as_ref()
             .is_some_and(|handle| handle.has_session(&self.peer));
-        self.direct && !self.answered && !attached && !state.direct.contains_key(&self.peer)
+        self.direct
+            && !self.answered
+            && !attached
+            && (!state.direct.contains_key(&self.peer) || state.probe_in_flight(self.peer))
     }
 }
