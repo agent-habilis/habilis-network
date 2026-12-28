@@ -39,6 +39,8 @@ jobs:
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `--include-ignored --test-threads=1`: every cell and every D11 test, one at a time.
       - name: Every cell and the D11 gate

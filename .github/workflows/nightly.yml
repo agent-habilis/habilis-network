@@ -35,6 +35,8 @@ jobs:
           target: wasm32-unknown-unknown
           cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The CLI's version is read out of Cargo.lock, as in `e2e.yml`.
       - name: Install wasm-bindgen-cli
