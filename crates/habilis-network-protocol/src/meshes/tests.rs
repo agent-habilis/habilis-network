@@ -957,7 +957,7 @@ fn a_door_id_keeps_the_final_slash_of_a_named_path() {
             "d5b844cc142441446e3725da60865ff193d2e8813d41f5e37f803013ca67e865",
         ),
     ] {
-        let relay = named.parse().expect("the literal is a valid URL");
+        let relay: url::Url = named.parse().expect("the literal is a valid URL");
         let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay]));
         let transport = MeshConfig::default_transport(&lookups);
         let config = MeshConfig::new(lookups, None, None, transport);
