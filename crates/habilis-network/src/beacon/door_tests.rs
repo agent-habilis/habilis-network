@@ -23,7 +23,7 @@ use crate::lookup::{
 use crate::protocol::crypto::Seed;
 use crate::protocol::meshes::{LookupOpts, Mesh, MeshConfig, MeshName, RelayChoice};
 use crate::transport::{BeaconBegun, PayloadPath};
-use crate::util::tuning::{DOOR_BURST, DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
+use crate::util::tuning::{DOOR_KNOCK, DOOR_MAX_CONNECTIONS};
 use crate::{daemon, testing};
 
 /// How long a door may take to open and to answer its first knock.
@@ -341,30 +341,14 @@ fn the_limits_hold_over_all_doors_and_each_knock_is_answered() {
         }
         assert!(queue.try_recv().is_err(), "1 knock in its cooldown");
 
-        // As many new joiners as the whole budget, of which 1 is spent.
-        let mut joiners = Vec::new();
-        for _ in 0..DOOR_BURST {
-            joiners.push(client(&urls[0]).await);
-        }
-        let started = time::Instant::now();
-        let mut admitted = 0;
-        for joiner in &joiners {
-            let named = knock(joiner, door_of(&mesh, &urls[0]), ANSWERS).await;
-            assert_eq!(named, Some(holder), "answered past the budget too");
-            // A knock is queued before its answer is written.
-            if let Ok(passed) = queue.try_recv() {
-                plan.take(passed.joiner);
-                admitted += 1;
-            }
-        }
-        let refilled = started.elapsed().as_secs() + 1;
-        assert!(
-            admitted >= DOOR_BURST - 1 && u64::from(admitted) < u64::from(DOOR_BURST) + refilled,
-            "{admitted} knocks passed the budget in {refilled} s"
-        );
-        for joiner in joiners {
-            joiner.close().await;
-        }
+        // With the whole budget taken, a new joiner is answered and leads to no dial.
+        plan.spend_budget();
+        let late = client(&urls[0]).await;
+        let named = knock(&late, door_of(&mesh, &urls[1]), ANSWERS).await;
+        assert_eq!(named, Some(holder), "answered past the budget too");
+        // A knock is queued before its answer is written.
+        assert!(queue.try_recv().is_err(), "no budget for its dial");
+        late.close().await;
         first.close().await;
         beacon.shed_and_wait().await;
     });

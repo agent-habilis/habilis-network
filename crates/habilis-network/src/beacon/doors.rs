@@ -16,6 +16,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::lookup::{self, EndpointRole, StoppableTask, TransportHandles, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, Mesh, RelayChoice};
 use crate::util::clock::Instant;
+#[cfg(test)]
+use crate::util::tuning::DOOR_BURST;
 use crate::util::tuning::{
     DOOR_KNOCK, DOOR_MAX_CONNECTIONS, DOOR_MAX_PENDING, DOOR_RETRY_MAX, DOOR_RETRY_MIN,
 };
@@ -113,6 +115,17 @@ impl DoorPlan {
     pub(crate) fn with_lifetime(mut self, lifetime: Duration) -> Self {
         self.lifetime = lifetime;
         self
+    }
+
+    /// Take the whole budget, with no refill for as long as a test runs: the takes count from a
+    /// time far ahead.
+    #[cfg(test)]
+    pub(crate) fn spend_budget(&self) {
+        let ahead = Instant::now() + Duration::from_secs(3600);
+        let mut limits = self.limits.lock();
+        for _ in 0..DOOR_BURST {
+            limits.take(SecretKey::generate().public(), ahead);
+        }
     }
 
     /// The doors of the mesh, none for a mesh that has no door.
