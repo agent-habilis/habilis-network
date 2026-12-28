@@ -120,7 +120,15 @@ The lost WebKit runs, in seconds after the page reports itself hidden:
 At the return, the page's ICE state was `failed` (and the connection `closed`) in 3 of the 6 lost runs,
 and `disconnected` in the other 3 (run 3 of A turned `disconnected` 5 s after the return).
 
-The one close that the page saw (A, run 1) came from the stall below, not from the stop at 244 s. So
+- A worker does not keep the page alive: it stops with the page.
+- A long QUIC idle timeout is not enough: the native end ends the `WebRTC` session about 33 s after
+  the page stops.
+- In the first pair of runs, side by side, page and worker also stalled once for about 15 s, from
+  141 s to 156 s after the hide. That is longer than the 10 s idle timeout, so in run 1 of A the
+  native end closed QUIC at 154 s. Run 1 of B went through it. Of the other runs, only run 1 of
+  the 3 runs of *The missing close* had such a stall, and the cause is not known.
+
+The one close that the page saw (A, run 1) came from the 15 s stall above, not from the stop at 244 s. So
 after that stop the page saw no close in any run of A, up to 25 s after the return, where its log ends.
 
 ### The missing close
@@ -140,27 +148,18 @@ In runs 2 and 3 the native end closed at 251 s. So:
   that `closed()` had failed to deliver.
 - The idle timeout was not moved far out by a late acknowledgement: nothing arrived, and the
   round-trip time did not grow.
-- The connection sent nothing and did not close, although its idle timeout had passed and the
-  `n0_future` sleep of the beat fired. So its expired timers were not processed. Why is not known: the
-  driver of the connection may not have been woken, or the timer may not have been set. A read of the
-  code of `noq` says that it was set.
+- It did not close and it sent nothing, although its idle timeout had passed and the `n0_future`
+  sleep of the beat fired. Whether the driver of the connection ran is not known.
 
-In runs 2 and 3 the page received its last datagram at 240 s and ran on to 244 s. It sent 1 or 2
-datagrams after that, then none, although it still ran: with data unanswered, `noq` sends probes at
-most 1 s apart. So it looks as if the connection stopped working **before** the page did. This is an
-inference from 2 runs.
+In runs 2 and 3 the page received nothing after 240 s (its datagram log, the connection's receive
+count and the native end's count agree) and ran on to 244 s. In that time it sent 1 datagram, which
+the native end did not get. So the page's network stopped about 4 s before the page. Whether the
+connection itself still worked in those 4 s is not shown: a working connection with a silent peer sent
+1 datagram per 2 s in run 1.
 
-In run 1 the page stalled for 13 s, about 11 s after the hide, and saw `timed out` 40 s after the hide.
-So a close is delivered while the page runs, and a hidden page can lose its connection well before
-244 s.
-
-- A worker does not keep the page alive: it stops with the page.
-- A long QUIC idle timeout is not enough: the native end ends the `WebRTC` session about 33 s after
-  the page stops.
-- In the first pair of runs, side by side, page and worker also stalled once for about 15 s, from
-  141 s to 156 s after the hide. That is longer than the 10 s idle timeout, so in run 1 of A the
-  native end closed QUIC at 154 s. Run 1 of B went through it. Of the other runs, only run 1 of
-  the 3 runs below had such a stall, and the cause is not known.
+In run 1 the page stalled for 13 s, about 11 s after the hide, and saw `timed out` 40 s after the hide
+(1 run, screen locked). So a close is delivered while the page runs, and a hidden page can lose its
+connection well before 244 s, as with the 15 s stall above.
 
 ### Screen locked, occlusion detection off
 
@@ -209,8 +208,9 @@ say nothing about a connection.
 
 ### The wake test
 
-2 more runs of A with `--wake true`: 20 s after the return the page sends 1 datagram, and 60 s after
-the return it closes the connection if it is still open.
+2 more runs of A with `--occlusion restore` and `--wake true`, on macOS 27.3.1, at commit
+`6a4244a60` plus the wake code, which `d7540f5c6` then committed. 20 s after the return the page sends
+1 datagram, and 60 s after the return it closes the connection if it is still open.
 
 It did not test what it was for. In both runs the connection closed with `timed out` at once when the
 page ran again, so there was no stuck connection to wake. In both, datagrams reached the page until it
@@ -225,7 +225,10 @@ In all runs with a beat or a datagram log, then:
 | 240 s, 244 s | no close as far as the log goes (A: unlocked runs 2 and 3, locked, restore, and runs 2 and 3 above) |
 | 244 s, 244 s | closed at once (the 2 wake runs) |
 
-Why the datagrams stop 4 s before the page in most runs, and not in these 2, is not known.
+So in all 6 stuck runs the page had received nothing for about 4 s when it stopped, and had data
+unanswered: the counts show it in 2, and in the other 4 we infer it from the 2 s keep-alive. In the 2
+runs that closed it had none. Why the datagrams stop 4 s before the page in most runs, and not in
+these 2, is not known.
 
 ### Which row of the issue's table
 
@@ -264,5 +267,7 @@ activity `Page updates its title`, and the suspended ones did not.
 - Why `WebKit` stops a page after about 244 s.
 - Why the connection of variant A did not process its timers after that stop, and whether a datagram
   sent on return, or `close()`, gets rid of the stuck connection. The wake test did not meet one.
+- The next step: a `tracing` subscriber in the page that keeps the `drive` and `timeout` lines of
+  `noq`. It shows whether the driver is polled and whether it finds the idle timer.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.

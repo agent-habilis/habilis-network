@@ -1,9 +1,9 @@
 // A WebKit window that the harness hides and shows with lines on stdin: `hide`, `show`, `quit`.
 //
-// window <url> <left> <bottom> <occlusion: default|off|restore>
+// window <url> <left> <bottom> <occlusion: default|off|restore> <lifetime in seconds>
 //
-// It quits on `quit`, when stdin closes, which happens when the harness dies, and at the latest 30
-// minutes after its start. macOS is told not to restore its window.
+// It quits on `quit`, when stdin closes, which happens when the harness dies, and at the latest when
+// its lifetime ends. macOS is told not to restore its window.
 //
 // `off` turns WebKit's occlusion detection off, with a private switch of our own view. With a locked
 // screen every window counts as covered, so that without the switch no page is ever visible.
@@ -40,7 +40,7 @@ window.contentView!.addSubview(web)
 window.orderFrontRegardless()
 web.load(URLRequest(url: url))
 
-DispatchQueue.main.asyncAfter(deadline: .now() + 30 * 60) { exit(0) }
+DispatchQueue.main.asyncAfter(deadline: .now() + Double(arguments[5])!) { exit(0) }
 
 DispatchQueue.global().async {
   while let line = readLine() {

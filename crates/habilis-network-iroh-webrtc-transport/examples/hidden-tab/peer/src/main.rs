@@ -134,6 +134,12 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // The harness holds stdin open, so its end means that the harness is gone.
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+
     let args = parse_args()?;
     tracing::info!(?args, "starting");
 

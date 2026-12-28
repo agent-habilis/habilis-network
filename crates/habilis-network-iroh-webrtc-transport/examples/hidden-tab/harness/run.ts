@@ -78,7 +78,7 @@ const within = <T>(ms: number, what: string, promise: Promise<T>): Promise<T> =>
 
 function startPeer(): Promise<{ id: string; relay: string }> {
   const binary = path.join(root, 'target/release/hidden-tab-peer')
-  const peer = spawn(binary, peerArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+  const peer = spawn(binary, peerArgs, { stdio: ['pipe', 'pipe', 'pipe'] })
   children.push(peer)
   const log: Buffer[] = []
   peer.stderr!.on('data', (chunk) => log.push(chunk))
@@ -127,7 +127,9 @@ function webkit(url: string): Window {
   const binary = path.join(app, 'Contents/MacOS/window')
   if (!existsSync(binary)) throw new Error('run `bun build.ts` first')
   const column = slot % 4
-  const child = spawn(binary, [url, String(20 + column * 440), '40', occlusion], {
+  // Longer than the whole run, so that the window never quits under it.
+  const lifetime = String(hiddenSecs + afterShowSecs + 300)
+  const child = spawn(binary, [url, String(20 + column * 440), '40', occlusion, lifetime], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   children.push(child)
@@ -209,7 +211,9 @@ async function chrome(url: string): Promise<Window> {
   }
 }
 
-// An interrupted run must leave no peer, no window and no browser behind.
+// An interrupted run must leave no peer, no window and no browser behind, for these 3 signals. A run
+// that is killed harder leaves Chrome and its profile: the peer and the window quit when their stdin
+// closes.
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
   process.on(signal, () => {
     for (const child of children) child.kill('SIGKILL')
