@@ -411,6 +411,10 @@ A holder says in its `PeerInfo` that it holds the rendezvous.
 Its word counts while the member has a link to it, and for 45 s after its last frame (`HOLDER_WORD`).
 When the word of the last known holder ends, the member asks at once who serves the rendezvous.
 It claims after 2 free answers in a row, and the second ask starts at the next reclaim tick.
+An ask gives an answer only if its prober had a way to a holder: its relay is connected, or a lookup of the mesh finds a holder with no relay (mDNS or the DHT) and the prober has an address that another host can reach.
+With no way the ask is no reading (`no_way`). It claims nothing and moves no wait, and the count of free answers starts again. A holder that reads it keeps its beacon and the counts of its contest.
+The time of an ask counts from the connection of its relay, and from its start when the relay does not connect in that time (`HEAL_PROBE`).
+So in a mesh with the relay only, no ask leads to a claim while the relay is away. With mDNS or the DHT beside it a member can claim then, and the contest ends a second holder when the relay is back.
 A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
 An answer that names a member of the mesh owes no return to the rendezvous.
 
@@ -491,7 +495,7 @@ A tab whose rendezvous link drops offers again at once too, and on the next heal
 A joiner that claims on an old free reading holds a newer claim than the members that claimed before it.
 The relay serves the newer claim, so only an older holder can read it, and it reads it at its next ask.
 Let P be the heal interval (15 s).
-An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) later. An ask that gets no answer is later: the prober closes before the answer is sent, and a close in the middle of a handshake drains for about 3 s, so an `Unknown` reaches the contest about 8 s after the start (measured: 8.0 s, 6 of 6 asks in one run on 3 hosts).
+An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) after the relay of the prober is connected. An ask that gets no answer is later: the prober closes before the answer is sent, and a close in the middle of a handshake drains for about 3 s, so an `Unknown` reaches the contest about 8 s after the start (measured: 8.0 s, 6 of 6 asks in one run on 3 hosts).
 The model in `beacon/holder_contest.rs` counts periods of P.
 The period model takes it that the relay serves a claim in the period of the claim.
 Under that condition, for 2 holders it ends the contest within 4 periods (60 s), on each relay rule that it tries.
@@ -509,7 +513,7 @@ The ask timer starts when the bind returns (`arm_holder_probe` in `daemon/cohost
 No log line marks that moment, so no host value of that delay exists.
 The 2 log lines `rendezvous read free twice: claiming` and `beacon assumed` of one node bound the local bind only.
 The log line of a holder probe has the fields `node`, `kind`, `cause`, `rival` and `action`, each one word, and `-` for a field that does not apply.
-The INFO line has a `kind` of `rival`, `reached` or `unknown`.
+The INFO line has a `kind` of `rival`, `reached`, `unknown` or `no_way`.
 An answer of `ours` writes the DEBUG line `holder probe: ours` and no other.
 The 15 words of `cause` are `dial_or_alpn_refused`, `no_connection`, `no_frame`, `frame_wrong_length`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
 A claim writes `rendezvous read free twice: claiming` at its start. It ends with `beacon assumed`, or with `rendezvous claim ended with no beacon` and a `cause` of `slot_taken` or `no_bind`.
@@ -628,7 +632,7 @@ The heal tick runs every 15 s.
 A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`), and of 1 heal period after a wake.
 The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
 A suspend stops the ticker of the heal tick too, so the reclaim ticker reads the wall clock against the last heal tick (`daemon/state/heal_anchor.rs`), and runs the heal tick at once after a suspend.
-The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
+The window of a wake re-grafts only, and walks no claim: the relay can still be away, a probe of a mesh with mDNS or the DHT then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
 Claims after a wake stay on the heal tick, which walks none in the window either, and the verdict of a probe before a claim that was in flight through the freeze is not read.
 A link that is lost after the wake opens a claim window, as at any other time.
 The end of the word of a holder opens one too, but not before the window of the wake is over.

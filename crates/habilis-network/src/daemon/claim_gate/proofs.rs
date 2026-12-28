@@ -3,16 +3,20 @@
 use crate::daemon::claim_gate::{ClaimGate, Probe, Reading};
 
 /// A claim needs two free readings in a row: it is the verdict of a free probe that follows a free reading and
-/// of nothing else, a rival never lets a claim go on, and the free reading is kept after the first free probe
-/// and after nothing else.
+/// of nothing else, a rival or a probe with no reading never lets a claim go on, and the free reading is kept
+/// after the first free probe and after nothing else.
 #[kani::proof]
 fn a_claim_needs_two_free_readings_in_a_row() {
     let found_rival: bool = kani::any();
+    let had_a_way: bool = kani::any();
     let previous_read_free: bool = kani::any();
+    let read_free = !found_rival && had_a_way;
     let probe = if found_rival {
         Probe::FoundRival
-    } else {
+    } else if had_a_way {
         Probe::ReadFree
+    } else {
+        Probe::ReadNothing
     };
     let before = if previous_read_free {
         Reading::Free
@@ -24,7 +28,7 @@ fn a_claim_needs_two_free_readings_in_a_row() {
 
     assert_eq!(
         gate == ClaimGate::Claim,
-        !found_rival && previous_read_free,
+        read_free && previous_read_free,
         "the claim is the second free reading in a row"
     );
     assert_eq!(
@@ -34,8 +38,8 @@ fn a_claim_needs_two_free_readings_in_a_row() {
     );
     assert_eq!(
         gate.reading_after() == Reading::Free,
-        !found_rival && !previous_read_free,
-        "the free reading is kept after the first free probe, and a claim or a rival starts the count again"
+        read_free && !previous_read_free,
+        "the free reading is kept after the first free probe, and any other probe starts the count again"
     );
     kani::cover!(gate == ClaimGate::Claim, "the second free reading claims");
     kani::cover!(
@@ -45,6 +49,10 @@ fn a_claim_needs_two_free_readings_in_a_row() {
     kani::cover!(
         gate == ClaimGate::StayPeer && previous_read_free,
         "a rival after a free reading starts the count again"
+    );
+    kani::cover!(
+        gate == ClaimGate::AskAgain && previous_read_free,
+        "a probe with no reading after a free one starts the count again"
     );
 }
 

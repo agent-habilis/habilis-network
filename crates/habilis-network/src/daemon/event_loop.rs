@@ -2074,7 +2074,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         let may_host = arm.may_host(&self.state);
         let gate = gate_of_verdict(&mut self.state, answer, Instant::now(), spread, may_host);
         match gate {
-            ClaimGate::WaitForSecondReading => return,
+            ClaimGate::WaitForSecondReading | ClaimGate::AskAgain => return,
             ClaimGate::StayPeer => {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(

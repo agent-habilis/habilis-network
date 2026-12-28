@@ -401,6 +401,8 @@ pub(super) fn note_rival_holds(
 /// Both ticks start probes, and every claim on a probe passes here, so the grace of a joiner is asked here:
 /// until it `may_host`, each free reading is a first one. On a private ladder no probe comes before a claim:
 /// the bind of the port takes the rung or finds it taken.
+///
+/// A probe that had no way to a holder is no reading: it moves no wait, and the next probe is a first one.
 pub(super) fn gate_of_verdict(
     state: &mut EventLoopState,
     answer: beacon::WhoAnswer,
@@ -409,16 +411,20 @@ pub(super) fn gate_of_verdict(
     may_host: bool,
 ) -> ClaimGate {
     let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), state, now);
-    state.probe_backoff.note_verdict(found_rival, now, spread);
+    let probe = if found_rival {
+        Probe::FoundRival
+    } else if answer == beacon::WhoAnswer::NoWay {
+        Probe::ReadNothing
+    } else {
+        Probe::ReadFree
+    };
+    if probe != Probe::ReadNothing {
+        state.probe_backoff.note_verdict(found_rival, now, spread);
+    }
     let before = if may_host && state.claim_readings.read_free {
         Reading::Free
     } else {
         Reading::NoneKept
-    };
-    let probe = if found_rival {
-        Probe::FoundRival
-    } else {
-        Probe::ReadFree
     };
     let gate = ClaimGate::after(probe, before);
     state.claim_readings.read_free = gate.reading_after() == Reading::Free;
@@ -1249,7 +1255,11 @@ mod tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
     use n0_future::task;
+    use std::collections::BTreeSet;
     use std::{future, net};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time;
 
@@ -2764,6 +2774,301 @@ mod tests {
             super::verdict_after_known_holders(true, &state, now),
             "the verdict after a known holder is still taken"
         );
+    }
+
+    /// The way of one member to a relay: a port that forwards to it until the way is cut.
+    struct OwnWay {
+        url: iroh::RelayUrl,
+        forwards: task::JoinHandle<()>,
+    }
+
+    impl OwnWay {
+        /// A way that holds each byte for `delay` in each direction.
+        async fn to(relay: &iroh::RelayUrl, delay: Duration) -> Self {
+            let listener = TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("a free loopback port");
+            let port = listener.local_addr().expect("the bound address").port();
+            let onward = (net::Ipv4Addr::LOCALHOST, relay.port().expect("a port"));
+            let forwards = task::spawn(async move {
+                let mut streams = task::JoinSet::new();
+                while let Ok((near, _from)) = listener.accept().await {
+                    streams.spawn(async move {
+                        if let Ok(far) = TcpStream::connect(onward).await {
+                            let (near_read, near_write) = near.into_split();
+                            let (far_read, far_write) = far.into_split();
+                            let there = carry(near_read, far_write, delay);
+                            let back = carry(far_read, near_write, delay);
+                            tokio::join!(there, back);
+                        }
+                    });
+                }
+            });
+            let url: iroh::RelayUrl = format!("http://127.0.0.1:{port}/")
+                .parse()
+                .expect("a relay URL");
+            Self { url, forwards }
+        }
+
+        async fn cut(self) {
+            self.forwards.abort();
+            let _ = self.forwards.await;
+        }
+    }
+
+    /// Carry each byte of `from` into `into`, `delay` after it came.
+    async fn carry(mut from: OwnedReadHalf, mut into: OwnedWriteHalf, delay: Duration) {
+        let (held, mut due) = mpsc::unbounded_channel();
+        let read = async move {
+            let mut bytes = vec![0; 65536];
+            while let Ok(count @ 1..) = from.read(&mut bytes).await {
+                let _ = held.send((time::Instant::now() + delay, bytes[..count].to_vec()));
+            }
+        };
+        let write = async move {
+            while let Some((at, bytes)) = due.recv().await {
+                time::sleep_until(at).await;
+                let _ = into.write_all(&bytes).await;
+            }
+        };
+        tokio::join!(read, write);
+    }
+
+    /// The gate that one ask before a claim gives to the member with this `state`.
+    async fn gate_of_one_ask(
+        params: &beacon::RendezvousParams,
+        state: &mut state::EventLoopState,
+    ) -> super::ClaimGate {
+        let ask = state.claim_readings.ask();
+        let mut probe = beacon::spawn_rival_probe(params, testing::endpoint_id(4), ask).await;
+        assert!(probe.is_some(), "the ask starts");
+        let (_ask, answer) = beacon::probe_outcome(&mut probe).await.into_parts();
+        super::gate_of_verdict(state, answer, clock::Instant::now(), Spread::new(0.0), true)
+    }
+
+    /// A holder of a new rendezvous that lives on a relay of this host.
+    struct LiveHolder {
+        params: beacon::RendezvousParams,
+        beacon: Option<beacon::Rendezvous>,
+    }
+
+    /// The params of the rendezvous of `secret` for a member whose only lookup is the relay `rung`.
+    fn rendezvous_on(rung: iroh::RelayUrl, secret: iroh::SecretKey) -> beacon::RendezvousParams {
+        beacon::RendezvousParams {
+            id: secret.public(),
+            secret,
+            lookups: meshes::LookupOpts::new(meshes::RelayChoice::Custom(vec![rung.clone()])),
+            bootstrap_relay: Some(rung),
+            ..public_params()
+        }
+    }
+
+    impl LiveHolder {
+        async fn on(relay: iroh::RelayUrl) -> Self {
+            let params = rendezvous_on(relay, iroh::SecretKey::generate());
+            let holder = loopback_endpoint().await;
+            let book = lookup::address_book(&holder);
+            let mut beacon = None;
+            assert!(
+                claim::claim(&params, &holder, &book, &mut beacon).await,
+                "the holder stands up"
+            );
+            Self { params, beacon }
+        }
+
+        /// The params of a member that reaches the relay of the holder over `rung`.
+        fn asked_over(&self, rung: iroh::RelayUrl) -> beacon::RendezvousParams {
+            rendezvous_on(rung, self.params.secret.clone())
+        }
+
+        /// Whether the holder served until now. It ends here.
+        async fn served(mut self) -> bool {
+            let Some(held) = self.beacon.take() else {
+                return false;
+            };
+            let serves = !held.endpoint.is_closed();
+            held.shed_and_wait().await;
+            serves
+        }
+    }
+
+    /// The test must see that the relay of an ask does not connect.
+    fn expect_a_dead_relay() {
+        ::habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        ::habilis_network_test_tracing::allow_warn(
+            "iroh::net_report::reportgen",
+            "probe failed: Failed to run HTTPS probe",
+        );
+    }
+
+    /// A relay that never answers: a port of this host that nobody listens on.
+    fn dead_relay() -> iroh::RelayUrl {
+        let url: Result<iroh::RelayUrl, _> = "http://127.0.0.1:9/".parse();
+        url.expect("a relay URL")
+    }
+
+    /// **The time of an ask counts from the connection of its relay.** The relay of the asker connects after 2 round
+    /// trips of its slow way, and the holder answers the dial after a third one: later than 1 budget from the start of
+    /// the ask, and sooner than 1 budget from the connection of the relay.
+    #[test]
+    fn an_ask_over_a_slow_relay_finds_the_holder() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = lookup::test_relay::spawn_plain()
+                .await
+                .expect("a local relay");
+            let way = OwnWay::to(&relay, Duration::from_millis(900)).await;
+            let holder = LiveHolder::on(relay).await;
+            let asker = holder.asked_over(way.url.clone());
+            let mut state = testing::fresh_state();
+
+            let gate = gate_of_one_ask(&asker, &mut state).await;
+
+            way.cut().await;
+            assert!(holder.served().await, "the holder serves until the end");
+            assert_eq!(
+                gate,
+                super::ClaimGate::StayPeer,
+                "the ask over a slow way finds the holder"
+            );
+        });
+    }
+
+    /// A mesh with a lookup beside the relay finds a holder with no relay, so 2 asks that find nobody claim, also when
+    /// the relay is dead.
+    #[cfg(all(feature = "iroh-test-utils", feature = "mdns"))]
+    #[test]
+    fn a_member_with_a_lookup_beside_a_dead_relay_claims() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            expect_a_dead_relay();
+            let mut params = rendezvous_on(dead_relay(), iroh::SecretKey::generate());
+            params.lookups = params.lookups.mdns(true);
+            params.bind_options = params.bind_options.bind(lookup::Bind::Loopback);
+            let mut state = testing::fresh_state();
+
+            let first = gate_of_one_ask(&params, &mut state).await;
+            let second = gate_of_one_ask(&params, &mut state).await;
+
+            assert_eq!(
+                (first, second),
+                (
+                    super::ClaimGate::WaitForSecondReading,
+                    super::ClaimGate::Claim
+                ),
+                "2 asks through the lookup read the rendezvous free"
+            );
+        });
+    }
+
+    /// The ask of a holder goes to the relay of its beacon only. When that relay does not connect, the ask is no
+    /// reading, whatever lookups the mesh has, and the holder keeps its beacon.
+    #[test]
+    fn a_holder_whose_relay_does_not_connect_reads_nothing() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            expect_a_dead_relay();
+            let mut params = rendezvous_on(dead_relay(), iroh::SecretKey::generate());
+            params.lookups = params.lookups.mdns(true);
+            #[cfg(feature = "iroh-test-utils")]
+            {
+                params.bind_options = params.bind_options.bind(lookup::Bind::Loopback);
+            }
+            let member = testing::endpoint_id(4);
+            let mut contest = beacon::HolderContest::default();
+            let endpoint = loopback_endpoint().await;
+            let services = endpoint.address_lookup().expect("an open endpoint").clone();
+
+            let mut probe = beacon::spawn_holder_probe(
+                &params,
+                member,
+                contest.ask(),
+                BTreeSet::new(),
+                services,
+            )
+            .await;
+            assert!(probe.is_some(), "the ask starts");
+            let (_ask, answer) = beacon::probe_outcome(&mut probe).await.into_parts();
+
+            assert_eq!(answer, beacon::WhoAnswer::NoWay, "the ask had no way");
+            for _ in 0..10 {
+                assert_eq!(
+                    contest.on_answer(member, answer),
+                    beacon::ContestAction::Stay,
+                    "an ask with no way moves the contest"
+                );
+            }
+        });
+    }
+
+    /// A probe with no way to a holder is no reading. The free reading before it does not count for a claim, and the
+    /// wait of the next probe stays as it is.
+    #[test]
+    fn a_probe_with_no_way_starts_the_count_again_and_moves_no_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let nobody = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+        let no_way = beacon::WhoAnswer::NoWay;
+        let somebody = beacon::WhoAnswer::Reached(beacon::Cause::NoFrame);
+        let now = clock::Instant::now();
+        let mut state = testing::fresh_state();
+        let mut gate =
+            |answer| super::gate_of_verdict(&mut state, answer, now, Spread::new(0.0), true);
+
+        let gates = [nobody, no_way, nobody, nobody].map(&mut gate);
+        gate(somebody);
+        gate(no_way);
+
+        assert_eq!(
+            gates,
+            [
+                super::ClaimGate::WaitForSecondReading,
+                super::ClaimGate::AskAgain,
+                super::ClaimGate::WaitForSecondReading,
+                super::ClaimGate::Claim,
+            ],
+            "a claim needs 2 free readings with nothing between them"
+        );
+        assert!(
+            !state.probe_backoff.due(now),
+            "the wait after a holder was found stays"
+        );
+    }
+
+    /// **An ask that had no network of its own is no reading.** The holder lives and its relay lives. The way of the
+    /// asker to that relay is cut, so its asks say nothing about the holder, and they give no claim.
+    #[test]
+    fn an_ask_with_no_network_of_its_own_gives_no_claim() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = lookup::test_relay::spawn_plain()
+                .await
+                .expect("a local relay");
+            let way = OwnWay::to(&relay, Duration::ZERO).await;
+            let holder = LiveHolder::on(relay).await;
+            let asker_params = holder.asked_over(way.url.clone());
+            let mut state = testing::fresh_state();
+
+            let with_network = gate_of_one_ask(&asker_params, &mut state).await;
+            way.cut().await;
+            expect_a_dead_relay();
+            let first = gate_of_one_ask(&asker_params, &mut state).await;
+            let second = gate_of_one_ask(&asker_params, &mut state).await;
+            let holder_lives = holder.served().await;
+
+            assert_eq!(
+                with_network,
+                super::ClaimGate::StayPeer,
+                "an ask over a way that works finds the holder"
+            );
+            assert!(holder_lives, "the holder serves until the end");
+            assert_ne!(
+                (first, second),
+                (
+                    super::ClaimGate::WaitForSecondReading,
+                    super::ClaimGate::Claim
+                ),
+                "2 asks with no network claim beside a holder that lives"
+            );
+        });
     }
 
     /// A member that holds nothing, on the ticks of its loop. The test moves the clock. Nobody serves the rendezvous, so

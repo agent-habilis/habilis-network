@@ -2635,11 +2635,11 @@ impl EventLoopState {
         self.join_retry.start(now, join_retry_spread());
     }
 
-    /// The process woke: the same, with a window that walks no claim. The network may still be
-    /// down, and a probe then reads the rendezvous as free: at the pace of the fast window, a
-    /// second reading would claim it in seconds. A claim window that is open, or that a lost link
-    /// opens later, claims as ever. The window lasts for a heal period, because a network can take
-    /// longer than [`RECLAIM_WINDOW`] to come back.
+    /// The process woke: the same, with a window that walks no claim. The relay can still be away,
+    /// and a probe that finds holders with no relay then reads the rendezvous as free: at the pace
+    /// of the fast window, a second reading would claim it in seconds. A claim window that is open,
+    /// or that a lost link opens later, claims as ever. The window lasts for a heal period, because
+    /// a network can take longer than [`RECLAIM_WINDOW`] to come back.
     pub(crate) fn arm_after_wake(&mut self, now: Instant) {
         self.wake_until = Some(now + heal_interval());
         self.join_retry.start(now, join_retry_spread());

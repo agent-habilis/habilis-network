@@ -1006,6 +1006,22 @@ fn home_connected(statuses: &[RelayStatus], rung: &RelayUrl) -> bool {
         .any(|status| status.url() == rung && status.is_connected())
 }
 
+/// Whether the endpoint holds a live connection to its home relay, whichever it is.
+pub(crate) fn relay_is_connected(endpoint: &Endpoint) -> bool {
+    let statuses = endpoint.home_relay_status().get();
+    statuses.iter().any(RelayStatus::is_connected)
+}
+
+/// Wait until the endpoint holds a live connection to its home relay, whichever it is, or closes.
+pub(crate) async fn relay_connects(endpoint: &Endpoint) {
+    let mut status = endpoint.home_relay_status();
+    while !status.get().iter().any(RelayStatus::is_connected) {
+        if status.updated().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Wait until the endpoint holds a live relay connection to `rung`. `false` once the watcher ends.
 async fn wait_for_home_connection(
     status: &mut impl Watcher<Value = Vec<RelayStatus>>,

@@ -8,10 +8,8 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use n0_future::task::JoinHandle;
 use tokio::sync::{oneshot, watch};
 
-#[cfg(all(feature = "host", feature = "dht"))]
-use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
+    self, EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
     await_close, build_endpoint, probe_answer,
 };
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
@@ -346,7 +344,8 @@ pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
 /// Whether the answer of the ask says that a holder serves the id. A node that holds nothing reads
 /// `Rival`, and also `Reached`: a connection that came up is proof that a holder is there, even
 /// when it sent no valid frame (a slow beacon), and a claim on the other reading stands up a
-/// second holder. Only `Unknown`, where nothing was reached, reads the id as free.
+/// second holder. Only `Unknown`, where nothing was reached, reads the id as free. `NoWay` is no
+/// reading, and not a free one.
 pub(crate) fn holder_is_there(answer: WhoAnswer) -> bool {
     matches!(answer, WhoAnswer::Rival(..) | WhoAnswer::Reached(_))
 }
@@ -503,6 +502,8 @@ struct ProberSpec {
     role: EndpointRole,
     mesh_relays: RelayChoice,
     lan_service: LanService,
+    /// Whether the ask can find a holder with no relay ([`finds_with_no_relay`]).
+    finds_with_no_relay: bool,
 }
 
 impl ProberSpec {
@@ -520,7 +521,16 @@ impl ProberSpec {
             role: prober_role(purpose),
             mesh_relays: params.lookups.relay_lookup.clone(),
             lan_service: LanService::Mesh(params.topic_id),
+            finds_with_no_relay: finds_with_no_relay(params, purpose),
         }
+    }
+
+    /// Whether `prober` has a way to a holder: its relay is connected, or it finds a holder with no relay and has an
+    /// address that another host can reach. An endpoint that listens on this host only needs no such address.
+    fn has_a_way(&self, prober: &Endpoint) -> bool {
+        lookup::relay_is_connected(prober)
+            || (self.finds_with_no_relay
+                && (lookup::binds_loopback_only(self.options) || is_on_a_network(&prober.addr())))
     }
 
     async fn bind(&self) -> Result<Endpoint, EndpointError> {
@@ -535,9 +545,25 @@ impl ProberSpec {
     }
 }
 
+/// Whether the ask of a probe can find a holder with no relay. A probe before a claim finds it through a lookup of the
+/// mesh. The ask of a holder goes to the relay rung that it names, or with no rung to the addresses of a record.
+pub(crate) fn finds_with_no_relay(params: &RendezvousParams, purpose: ProbePurpose) -> bool {
+    if purpose.is_ask_of_holder() {
+        params.bootstrap_relay.is_none()
+    } else {
+        bare_id_resolvable(&params.lookups)
+    }
+}
+
+/// Whether another host can reach one of the IP addresses of `address`.
+pub(crate) fn is_on_a_network(address: &EndpointAddr) -> bool {
+    let mut sockets = address.ip_addrs();
+    sockets.any(|socket| !socket.ip().is_loopback())
+}
+
 /// The budget of the ask of a probe: the read of a record in the DHT has [`DHT_HOLDER_PROBE`], and
-/// the ask of an address has [`HEAL_PROBE`]. Clamped so at most one probe is outstanding per heal
-/// tick even when tests shorten the cadence below the probe cap.
+/// the ask of an address has [`HEAL_PROBE`]. Clamped to the heal cadence, which tests shorten below
+/// the probe cap.
 pub(crate) fn probe_budget(dial: &Dial) -> Duration {
     let cap = match dial {
         Dial::At(_) => HEAL_PROBE,
@@ -582,13 +608,13 @@ async fn ask_dial(
     let Some(endpoint) = prober.as_ref() else {
         return WhoAnswer::Unknown(Cause::ProberNotBound);
     };
-    ask_who(
-        endpoint,
-        target,
-        node,
-        budget.saturating_sub(started.elapsed()),
-    )
-    .await
+    let left = budget.saturating_sub(started.elapsed());
+    let answer = ask_who(endpoint, target, node, left).await;
+    let is_unknown = matches!(answer, WhoAnswer::Unknown(_));
+    if is_unknown && !spec.has_a_way(endpoint) {
+        return WhoAnswer::NoWay;
+    }
+    answer
 }
 
 /// Start the probe of a holder: it asks who serves the id on the rung that its own beacon is homed

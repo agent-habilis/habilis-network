@@ -3,7 +3,7 @@
 /// What a probe of the public rendezvous says to do. One free reading is not enough to claim: one probe can read
 /// free while a live holder is slow to answer (a lost datagram, a holder in the middle of a bind), and a claim on
 /// it stands up a second copy of the id. A claim needs two free readings in a row, and a reading of a rival
-/// between them starts the count again.
+/// or a probe with no reading between them starts the count again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClaimGate {
     /// The probe read the rendezvous free for the first time: remember it, and wait for the next probe.
@@ -12,6 +12,8 @@ pub(super) enum ClaimGate {
     StayPeer,
     /// The second free reading in a row: claim the rendezvous.
     Claim,
+    /// The probe read nothing: it says neither "held" nor "free", so the next probe is a first one.
+    AskAgain,
 }
 
 /// What a probe of the public rendezvous found.
@@ -21,6 +23,8 @@ pub(super) enum Probe {
     FoundRival,
     /// Nobody answered for it: it reads free.
     ReadFree,
+    /// The prober had no way to a holder.
+    ReadNothing,
 }
 
 /// What the probe before this one read: the one free reading that a claim needs two of.
@@ -39,6 +43,7 @@ impl ClaimGate {
             (Probe::FoundRival, _) => Self::StayPeer,
             (Probe::ReadFree, Reading::NoneKept) => Self::WaitForSecondReading,
             (Probe::ReadFree, Reading::Free) => Self::Claim,
+            (Probe::ReadNothing, _) => Self::AskAgain,
         }
     }
 
@@ -46,7 +51,7 @@ impl ClaimGate {
     pub(super) fn reading_after(self) -> Reading {
         match self {
             Self::WaitForSecondReading => Reading::Free,
-            Self::StayPeer | Self::Claim => Reading::NoneKept,
+            Self::StayPeer | Self::Claim | Self::AskAgain => Reading::NoneKept,
         }
     }
 }

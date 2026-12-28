@@ -3343,6 +3343,63 @@ fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
     });
 }
 
+/// Which asks can find a holder with no relay: before a claim the lookups of the mesh decide, and for a holder the rung
+/// of its beacon does.
+#[cfg(all(feature = "host", feature = "mdns"))]
+#[test]
+fn a_lookup_finds_a_holder_with_no_relay_and_a_rung_does_not() {
+    use super::ProbePurpose::{BeforeClaim, OfHolder, OfLaterRung};
+    use crate::protocol::meshes::RelayChoice;
+
+    let _guard = ::habilis_network_test_tracing::init();
+    let rung = unserved_rungs(&["a"]).remove(0);
+    let mut params = public_params();
+    params.lookups = LookupOpts::new(RelayChoice::Custom(vec![rung.clone()]))
+        .mdns(false)
+        .dht(false);
+    let mut finds = |mdns: bool, has_rung: bool, purpose| {
+        params.lookups = params.lookups.clone().mdns(mdns);
+        params.bootstrap_relay = has_rung.then(|| rung.clone());
+        rival_probe::finds_with_no_relay(&params, purpose)
+    };
+
+    assert!(!finds(false, true, BeforeClaim), "no lookup but the relay");
+    assert!(finds(true, true, BeforeClaim), "mDNS beside the relay");
+    assert!(!finds(true, true, OfHolder), "a holder on a rung");
+    assert!(!finds(true, true, OfLaterRung), "a later rung");
+    assert!(finds(false, false, OfHolder), "a holder with no rung");
+}
+
+/// A loopback address is no way to another host, and each other address is one.
+#[test]
+fn an_endpoint_with_only_loopback_addresses_is_on_no_network() {
+    use iroh::EndpointAddr;
+
+    let _guard = ::habilis_network_test_tracing::init();
+    let id = SecretKey::from_bytes(&[1u8; 32]).public();
+    let at = |sockets: &[&str]| {
+        let mut address = EndpointAddr::new(id);
+        for socket in sockets {
+            address = address.with_ip_addr(socket.parse().expect("a socket address"));
+        }
+        address
+    };
+    let cases: [(&[&str], bool); 5] = [
+        (&[], false),
+        (&["127.0.0.1:1", "[::1]:1"], false),
+        (&["127.0.0.1:1", "192.0.2.1:1"], true),
+        (&["[2001:db8::1]:1"], true),
+        (&["169.254.0.1:1"], true),
+    ];
+    for (sockets, expected) in cases {
+        assert_eq!(
+            rival_probe::is_on_a_network(&at(sockets)),
+            expected,
+            "the addresses {sockets:?}"
+        );
+    }
+}
+
 /// **A member with no reachable rung reads the rendezvous as held, not as free.**
 ///
 /// The walk found no rung, so `bootstrap_relay` is `None` while the ladder is not empty. The beacon

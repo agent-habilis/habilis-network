@@ -3,6 +3,7 @@
 //! that was reached, and the beacon itself, since a member can bind more than one in its life.
 
 use std::fmt;
+use std::pin::pin;
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
@@ -10,8 +11,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time;
 
-use crate::util::clock::Instant;
-
+use crate::lookup;
 use crate::util::tuning::HEAL_PROBE;
 
 /// ALPN of the question. Wire-load-bearing: both ends must agree, so it moves only with a
@@ -143,6 +143,8 @@ pub(crate) enum WhoAnswer<Peer = EndpointId> {
     /// Nothing was reached: no answer in time, or a refusal of the dial or of the ALPN. The cause
     /// says why.
     Unknown(Cause),
+    /// The prober had no way to a holder, so the ask says nothing about one: it is no reading.
+    NoWay,
 }
 
 impl<Peer: Copy> WhoAnswer<Peer> {
@@ -150,7 +152,7 @@ impl<Peer: Copy> WhoAnswer<Peer> {
     pub(crate) fn beacon_of_rival(self) -> Option<BeaconNumber> {
         match self {
             Self::Rival(_, beacon) => Some(beacon),
-            Self::Ours | Self::Reached(_) | Self::Unknown(_) => None,
+            Self::Ours | Self::Reached(_) | Self::Unknown(_) | Self::NoWay => None,
         }
     }
 
@@ -158,7 +160,7 @@ impl<Peer: Copy> WhoAnswer<Peer> {
     pub(crate) fn rival(self) -> Option<Peer> {
         match self {
             Self::Rival(member, _) => Some(member),
-            Self::Ours | Self::Reached(_) | Self::Unknown(_) => None,
+            Self::Ours | Self::Reached(_) | Self::Unknown(_) | Self::NoWay => None,
         }
     }
 
@@ -170,6 +172,7 @@ impl<Peer: Copy> WhoAnswer<Peer> {
             Self::Rival(..) => "rival",
             Self::Reached(_) => "reached",
             Self::Unknown(_) => "unknown",
+            Self::NoWay => "no_way",
         }
     }
 
@@ -177,37 +180,49 @@ impl<Peer: Copy> WhoAnswer<Peer> {
     pub(crate) fn cause(self) -> Option<Cause> {
         match self {
             Self::Reached(cause) | Self::Unknown(cause) => Some(cause),
-            Self::Ours | Self::Rival(..) => None,
+            Self::Ours | Self::Rival(..) | Self::NoWay => None,
         }
     }
 }
 
-/// Ask the beacon at `target` which member serves it. `own` is the member that asks. `timeout` is
-/// the budget of the whole ask. Each answer that is not `Ours` or `Rival` is logged with its cause,
-/// so that the rate of them can be read from a log.
+/// Ask the beacon at `target` which member serves it. `own` is the member that asks. `budget` is
+/// the time of the whole ask ([`budget_ends`]). Each answer that is not `Ours` or `Rival` is logged
+/// with its cause, so that the rate of them can be read from a log.
 pub(crate) async fn ask_who(
     prober: &Endpoint,
     target: EndpointAddr,
     own: EndpointId,
-    timeout: Duration,
+    budget: Duration,
 ) -> WhoAnswer {
-    let started = Instant::now();
-    let dialed = time::timeout(timeout, prober.connect(target, BEACON_WHO_ALPN)).await;
-    let connection = match dialed {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(_)) => return nobody(Cause::DialOrAlpnRefused),
-        Err(_) => return nobody(Cause::NoConnection),
+    let mut end = pin!(budget_ends(prober, budget));
+    let connection = tokio::select! {
+        biased;
+        dialed = prober.connect(target, BEACON_WHO_ALPN) => match dialed {
+            Ok(connection) => connection,
+            Err(_) => return nobody(Cause::DialOrAlpnRefused),
+        },
+        () = &mut end => return nobody(Cause::NoConnection),
     };
-    let left = timeout.saturating_sub(started.elapsed());
-    let frame = time::timeout(left, read_frame(&connection)).await;
+    let frame = tokio::select! {
+        biased;
+        frame = read_frame(&connection) => frame.map_err(somebody),
+        () = &mut end => Err(somebody(Cause::NoFrame)),
+    };
     // An orderly close lets the beacon end its wait at once.
     connection.close(0u32.into(), b"who");
-    let frame = match frame {
-        Ok(Ok(frame)) => frame,
-        Ok(Err(cause)) => return somebody(cause),
-        Err(_) => return somebody(Cause::NoFrame),
-    };
-    answer_of(&frame, own)
+    frame.map_or_else(|answer| answer, |frame| answer_of(&frame, own))
+}
+
+/// Ends with the budget of an ask from `prober`. The dial starts at once, but over a relay it goes out only
+/// when the relay is connected, so the budget counts from then. A prober whose relay does not connect in the
+/// budget has the budget from its start.
+async fn budget_ends(prober: &Endpoint, budget: Duration) {
+    if time::timeout(budget, lookup::relay_connects(prober))
+        .await
+        .is_ok()
+    {
+        time::sleep(budget).await;
+    }
 }
 
 /// The answer that a frame gives to the member `own`: the frame is what [`frame_of`] writes, and nothing else.

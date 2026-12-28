@@ -75,11 +75,11 @@ pub use relay::{
 };
 pub(crate) use relay::{
     Generation, RungChange, RungDecision, RungRefresh, StoppableTask, plan_rung_refresh,
-    select_bootstrap_rung, spawn_relay_monitor,
+    relay_connects, relay_is_connected, select_bootstrap_rung, spawn_relay_monitor,
 };
 pub use transport_handles::TransportHandles;
 pub use transport_opts::TransportOpts;
-pub(crate) use transport_opts::{bind_only, stays_on_this_host};
+pub(crate) use transport_opts::{bind_only, binds_loopback_only, stays_on_this_host};
 
 #[cfg(all(feature = "multihop", not(feature = "host")))]
 pub(crate) use peer::browser_handle_config;

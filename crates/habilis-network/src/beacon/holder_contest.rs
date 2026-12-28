@@ -75,7 +75,9 @@ pub(crate) fn log_holder_probe(node: EndpointId, answer: WhoAnswer, action: Cont
     let cause = answer.cause().map_or("-", Cause::word);
     let rival = match answer {
         WhoAnswer::Rival(id, _) => id.fmt_short().to_string(),
-        WhoAnswer::Ours | WhoAnswer::Reached(_) | WhoAnswer::Unknown(_) => "-".to_owned(),
+        WhoAnswer::Ours | WhoAnswer::Reached(_) | WhoAnswer::Unknown(_) | WhoAnswer::NoWay => {
+            "-".to_owned()
+        }
     };
     tracing::info!(
         target: "habilis_network::beacon",
@@ -206,7 +208,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
     /// every rule of the relay, and the higher id keeps the rendezvous where the relay lets it.
     /// `Reached` and `Unknown` say nothing about a rival: only `UNKNOWN_BEFORE_CLAIM` of them in a
     /// row make us claim again, which repairs a beacon that stopped answering and a claim that the
-    /// relay lost.
+    /// relay lost. `NoWay` is no reading: it moves no count.
     pub(crate) fn on_answer(&mut self, own: Peer, answer: WhoAnswer<Peer>) -> ContestAction<Peer> {
         match answer {
             WhoAnswer::Ours => {
@@ -245,6 +247,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
                 }
                 ContestAction::Stay
             }
+            WhoAnswer::NoWay => ContestAction::Stay,
         }
     }
 }
@@ -534,6 +537,48 @@ mod tests {
         count + 2 + older
     }
 
+    /// An ask with no way to a holder moves no count: neither the unknown answers that make a holder claim again, nor
+    /// the claims against a rival.
+    #[test]
+    fn an_ask_with_no_way_moves_no_count() {
+        let (own, rival) = (1_u8, 2_u8);
+        let unknown = WhoAnswer::Unknown(Cause::NoConnection);
+        let mut contest: HolderContest<u8> = HolderContest::default();
+        let mut on = |answer| contest.on_answer(own, answer);
+
+        let of_unknown = [unknown, unknown, WhoAnswer::NoWay, unknown].map(&mut on);
+        let of_rival = [
+            WhoAnswer::Rival(rival, BEACON),
+            WhoAnswer::NoWay,
+            WhoAnswer::NoWay,
+            WhoAnswer::Rival(rival, BEACON),
+            WhoAnswer::Rival(rival, BEACON),
+        ]
+        .map(&mut on);
+
+        assert_eq!(
+            of_unknown,
+            [
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::ClaimAgain
+            ],
+            "the third unknown answer claims again"
+        );
+        assert_eq!(
+            of_rival,
+            [
+                ContestAction::ClaimAgain,
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::ClaimAgain,
+                ContestAction::YieldTo(rival)
+            ],
+            "2 claims against a rival, then the yield"
+        );
+    }
+
     /// The words of the log line of the holder probe are a contract with the parsers of the soak and
     /// of the analysers: a test fails if one changes, so that no parser reads a renamed word as zero.
     #[test]
@@ -552,6 +597,7 @@ mod tests {
                 "unknown",
                 Some(Cause::NoConnection),
             ),
+            (WhoAnswer::NoWay, "no_way", None),
         ];
         for (answer, kind, cause) in answers {
             assert_eq!(answer.kind(), kind, "the word of {answer:?}");
