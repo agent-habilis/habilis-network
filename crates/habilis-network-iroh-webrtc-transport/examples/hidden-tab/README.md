@@ -5,6 +5,22 @@ Why does a browser tab that is out of view lose its QUIC connection
 the diagnosis: a page and a native peer with 1 QUIC connection that only a `WebRTC` data channel
 carries. A relay is used to swap the JSEP offer and answer, and for nothing else.
 
+## Decision
+
+This is a limit of the browser, and the library adds no keep-alive for it.
+
+- A page that was visible first: `WKWebView` stops the page and its worker about 244 s after it is
+  hidden, until it is shown. The connection is then lost, also with a 5 min QUIC idle timeout.
+  Chrome kept it, 6 of 6 at 60 s and 2 of 2 at 5 min. WebKit kept it 6 of 6 at 60 s and lost it 6 of
+  6 at 5 min.
+- A worker tick cannot help: the worker stops with the page.
+- Longer limits only move the point of the loss. They also keep the state of peers that are gone and
+  hide that they are dead.
+- The application connects again when the page runs again. The viewer of
+  [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) did so in 6 of 6 runs, 2.6 to 4.8 s
+  after the window came back, with its content unchanged. Those runs had the screen locked, so the
+  page stayed `hidden` after the return.
+
 ## Run it
 
 macOS, with Homebrew `llvm`, `wasm-bindgen`, `bun` and Google Chrome.
@@ -29,9 +45,11 @@ anything.
 
 - **WebKit**: a floating `WKWebView` window, hidden with `orderOut`. It is not Safari.
 - **Chrome**: a real window with its own temporary profile, hidden by a new tab in front, opened
-  over the browser's debugging socket. The harness never attaches to the page. Chrome runs with
-  `--disable-backgrounding-occluded-windows`, so that another window over this one does not hide the
-  page in the visible phase.
+  over the browser's debugging socket. The harness never attaches to the page.
+
+`--occlusion off` is for a locked screen: Chrome then runs with
+`--disable-backgrounding-occluded-windows`, and the `WebKit` view has its occlusion detection switched
+off. The default leaves both as they are.
 
 ## What the page logs
 
@@ -138,14 +156,24 @@ From the unlocked runs.
 | Chrome | the connection survived | the connection survived (1 run per variant) |
 | WebKit | the connection survived | the page ran nothing from about 244 s, so longer limits (3 runs per variant) |
 
-The loss after 28 to 36 s that the issue reports did **not** happen in any run here.
+### The 2 losses that opened the issue
+
+The loss after a page was hidden for 28 to 36 s did **not** happen in any run here. For the 2 runs that
+reported it, the macOS system log (`log show`, category `ProcessSuspension` of `com.apple.WebKit`)
+shows that `WebKit` suspended the page of the probe 3 s after it was hidden, for 33 s and for 25 s.
+Both are longer than the 10 s QUIC idle timeout.
+
+The screen was locked, so the window of the probe was never visible. That this is why `WebKit`
+suspended the page so early is an inference: no run shows a locked and an unlocked case side by side.
 
 ### Not measured
 
-- Safari, iOS, a Mac that sleeps.
+- Safari itself, iOS, a Mac that sleeps.
 - A page hidden for between 60 s and 5 min, or for more than 5 min.
+- A return to a lost connection with the screen unlocked.
 - Both ends in hidden tabs, and a download in flight.
-- Why WebKit stopped the page. It may be the suspension of a hidden web view in this small app, which
-  Safari may do differently.
+- A hidden browser tab in `WebKit` that is the **provider**. If it stops, it may stop serving every
+  peer.
+- Why `WebKit` stops a page after about 244 s.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.
