@@ -25,6 +25,7 @@ const { values } = parseArgs({
     occlusion: { type: 'string', default: 'default' },
     control: { type: 'string', default: 'false' },
     'after-show': { type: 'string', default: '25' },
+    wake: { type: 'string', default: 'false' },
     out: { type: 'string', default: path.join(root, 'out') },
   },
 })
@@ -35,6 +36,7 @@ const slot = Number(values.slot)
 const occlusion = values.occlusion!
 const control = values.control === 'true'
 const afterShowSecs = Number(values['after-show'])
+const wake = values.wake === 'true'
 const cell = `${browser}-${variant}-${hiddenSecs}s${control ? '-control' : ''}-run${values.run}`
 const dir = path.join(values.out!, cell)
 mkdirSync(dir, { recursive: true })
@@ -52,6 +54,7 @@ const marks: Record<string, number | string | boolean> = {
   cell,
   hiddenSecs,
   afterShowSecs,
+  wake,
   occlusion,
   control,
   lockedAtStart: screenLocked(),
@@ -206,6 +209,15 @@ async function chrome(url: string): Promise<Window> {
   }
 }
 
+// An interrupted run must leave no peer, no window and no browser behind.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  process.on(signal, () => {
+    for (const child of children) child.kill('SIGKILL')
+    for (const step of cleanup) step()
+    process.exit(1)
+  })
+}
+
 let failure: unknown
 try {
   const ticket = await startPeer()
@@ -215,6 +227,7 @@ try {
     idle: String(page.idle),
     keepAlive: String(page.keepAlive),
     afterShow: String(afterShowSecs * 1000),
+    ...(wake ? { wake: '1' } : {}),
     // In a control run the page is never hidden, and without a visible phase it never comes back to
     // view, so it hands its log over after this time.
     ...(control ? { handOver: String((10 + hiddenSecs) * 1000) } : {}),

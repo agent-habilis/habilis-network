@@ -4,6 +4,9 @@
 type Stamp = [date: number, perf: number, ...rest: number[]]
 interface Link {
   peerConnection(): RTCPeerConnection
+  sendDatagram(): string
+  closeReason(): string | undefined
+  close(): void
 }
 interface Wasm {
   default(): Promise<unknown>
@@ -81,11 +84,27 @@ const handOver = async () => {
 // For the harness, when a page that is never visible has not handed over on its own.
 Object.assign(window, { handOver })
 
+// With `wake` in the query: 20 s after the page is back, so that a stuck connection shows first, send
+// 1 datagram. 60 s after it is back, close the connection if it is still open.
+let joined: Link | undefined
+const wake = () => {
+  setTimeout(() => {
+    note('wake-send', `${joined?.sendDatagram()} closed=${joined?.closeReason() ?? 'no'}`)
+  }, 20_000)
+  setTimeout(() => {
+    const reason = joined?.closeReason()
+    if (reason !== undefined) return note('wake-close', `not called, closed=${reason}`)
+    joined?.close()
+    note('wake-close', `called, closed=${joined?.closeReason() ?? 'no'}`)
+  }, 60_000)
+}
+
 let wasHidden = false
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') wasHidden = true
   else if (wasHidden) {
     wasHidden = false
+    if (query.has('wake')) wake()
     setTimeout(handOver, Number(query.get('afterShow') ?? 25_000))
   }
 })
@@ -98,6 +117,7 @@ const link = await wasm.join(
   Number(query.get('keepAlive')),
   onConnection,
 )
+joined = link
 note('joined')
 watchStates(link.peerConnection())
 

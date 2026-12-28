@@ -7,7 +7,9 @@ carries. A relay is used to swap the JSEP offer and answer, and for nothing else
 
 ## Decision
 
-This is a limit of the browser, and the library adds no keep-alive for it.
+There are 2 faults here. That the page stops is the browser's doing, and the library adds no
+keep-alive for it. That a connection can then stay open for good is a separate fault, whose cause is
+not known.
 
 - A page that was visible first: `WKWebView` stops the page and its worker about 244 s after it is
   hidden, until it is shown. The connection is then lost, also with a 5 min QUIC idle timeout.
@@ -124,7 +126,8 @@ after that stop the page saw no close in any run of A, up to 25 s after the retu
 ### The missing close
 
 3 more runs of A, with the beat and 180 s from the return to the end of the log, on macOS 27.3.1 with
-the screen locked and `--occlusion restore`.
+the screen locked and `--occlusion restore`. They ran before 2 call chains in `page/src/link.rs`
+were split, a change of style only.
 
 | Run | After the return, for 180 s |
 |---|---|
@@ -141,6 +144,11 @@ In runs 2 and 3 the native end closed at 251 s. So:
   `n0_future` sleep of the beat fired. So its expired timers were not processed. Why is not known: the
   driver of the connection may not have been woken, or the timer may not have been set. A read of the
   code of `noq` says that it was set.
+
+In runs 2 and 3 the page received its last datagram at 240 s and ran on to 244 s. It sent 1 or 2
+datagrams after that, then none, although it still ran: with data unanswered, `noq` sends probes at
+most 1 s apart. So it looks as if the connection stopped working **before** the page did. This is an
+inference from 2 runs.
 
 In run 1 the page stalled for 13 s, about 11 s after the hide, and saw `timed out` 40 s after the hide.
 So a close is delivered while the page runs, and a hidden page can lose its connection well before
@@ -199,6 +207,25 @@ With the detection at its default from the load on, the page is hidden from the 
 screen. 4 of 4 runs never joined within 90 s (the native end timed out the JSEP round), so those runs
 say nothing about a connection.
 
+### The wake test
+
+2 more runs of A with `--wake true`: 20 s after the return the page sends 1 datagram, and 60 s after
+the return it closes the connection if it is still open.
+
+It did not test what it was for. In both runs the connection closed with `timed out` at once when the
+page ran again, so there was no stuck connection to wake. In both, datagrams reached the page until it
+stopped, at 244 s, and it had sent nothing unanswered. In the first of the 2 the screen was unlocked
+while it ran; in the second it was unlocked from start to end.
+
+In all runs with a beat or a datagram log, then:
+
+| Last datagram in the page, page stops | After the return |
+|---|---|
+| 240 s, 244 s | no close (A: unlocked runs 2 and 3, locked, restore, and runs 2 and 3 above) |
+| 244 s, 244 s | closed at once (the 2 wake runs) |
+
+Why the datagrams stop 4 s before the page in most runs, and not in these 2, is not known.
+
 ### Which row of the issue's table
 
 From the unlocked runs.
@@ -234,7 +261,7 @@ activity `Page updates its title`, and the suspended ones did not.
 - A hidden browser tab in `WebKit` that is the **provider**. If it stops, it may stop serving every
   peer.
 - Why `WebKit` stops a page after about 244 s.
-- Why the connection of variant A did not process its timers after that stop, and whether a call that
-  wakes it, such as a datagram sent on return, closes it at once.
+- Why the connection of variant A did not process its timers after that stop, and whether a datagram
+  sent on return, or `close()`, gets rid of the stuck connection. The wake test did not meet one.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.

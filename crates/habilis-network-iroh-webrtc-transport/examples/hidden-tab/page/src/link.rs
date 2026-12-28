@@ -32,7 +32,7 @@ pub struct Link {
     remote: EndpointId,
     _signalling: Endpoint,
     _data: Endpoint,
-    _connection: Connection,
+    connection: Connection,
 }
 
 #[wasm_bindgen]
@@ -42,6 +42,27 @@ impl Link {
     #[must_use]
     pub fn peer_connection(&self) -> Option<web_sys::RtcPeerConnection> {
         self.hub.peer_connection(&self.remote)
+    }
+
+    /// Send 1 datagram, and say how that went. A send wakes the driver of the connection.
+    #[wasm_bindgen(js_name = "sendDatagram")]
+    #[must_use]
+    pub fn send_datagram(&self) -> String {
+        let sent = self.connection.send_datagram(vec![0].into());
+        sent.map_or_else(|error| error.to_string(), |()| "ok".to_owned())
+    }
+
+    /// Why the connection closed, or nothing.
+    #[wasm_bindgen(js_name = "closeReason")]
+    #[must_use]
+    pub fn close_reason(&self) -> Option<String> {
+        let reason: Option<ConnectionError> = self.connection.close_reason();
+        reason.map(|error| error.to_string())
+    }
+
+    /// Close the connection from this end.
+    pub fn close(&self) {
+        self.connection.close(1u32.into(), b"given up");
     }
 }
 
@@ -124,7 +145,7 @@ pub async fn join(
         remote,
         _signalling: signalling,
         _data: data,
-        _connection: connection,
+        connection,
     })
 }
 

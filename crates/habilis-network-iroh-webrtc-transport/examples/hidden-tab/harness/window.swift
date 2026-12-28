@@ -2,6 +2,9 @@
 //
 // window <url> <left> <bottom> <occlusion: default|off|restore>
 //
+// It quits on `quit`, when stdin closes, which happens when the harness dies, and at the latest 30
+// minutes after its start. macOS is told not to restore its window.
+//
 // `off` turns WebKit's occlusion detection off, with a private switch of our own view. With a locked
 // screen every window counts as covered, so that without the switch no page is ever visible.
 // `restore` is off while the window is shown and default while it is hidden: the page gets a visible
@@ -23,6 +26,7 @@ let window = NSWindow(
   styleMask: [.titled], backing: .buffered, defer: false)
 // A floating window stays on top, so that another window cannot cover it and make the page hidden.
 window.level = .floating
+window.isRestorable = false
 let web = WKWebView(frame: window.contentView!.bounds, configuration: configuration)
 func detectOcclusion(_ on: Bool) {
   let selector = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
@@ -35,6 +39,8 @@ if occlusion != "default" { detectOcclusion(false) }
 window.contentView!.addSubview(web)
 window.orderFrontRegardless()
 web.load(URLRequest(url: url))
+
+DispatchQueue.main.asyncAfter(deadline: .now() + 30 * 60) { exit(0) }
 
 DispatchQueue.global().async {
   while let line = readLine() {
