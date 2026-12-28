@@ -202,6 +202,12 @@ fn run(body: impl Future<Output = ()>) {
         "habilis_network=info,habilis_network::beacon=debug,habilis_network::lookup=debug",
     );
     relay_noise::allow_a_relay_client_that_left_mid_handshake();
+    // iroh gives a pong 3 round trips and at least 0.5 s, so on a local relay a pause of 0.5 s on a
+    // busy computer is enough. The asserts of the tests still judge the join.
+    habilis_network_test_tracing::allow_warn(
+        "iroh::socket::transports::relay::actor",
+        "Lost connection to relay server: Ping timeout",
+    );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = SERIAL.lock().await;
         habilis_network_test_tracing::clear_captured_logs();
