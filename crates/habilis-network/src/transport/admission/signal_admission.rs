@@ -377,7 +377,11 @@ impl SignalAdmission {
         handle: &Handle,
     ) {
         let mut inner = self.lock();
-        let Some(slot) = inner.slots.get_mut(&peer).filter(|slot| slot.epoch == round) else {
+        let Some(slot) = inner
+            .slots
+            .get_mut(&peer)
+            .filter(|slot| slot.epoch == round)
+        else {
             return;
         };
         let held = slot.state.is_held();

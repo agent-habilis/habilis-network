@@ -11,9 +11,9 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::RoundEpoch;
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
-use crate::transport::webrtc::{self, offer::Origin};
+use crate::transport::webrtc::offer::Origin;
+use crate::transport::{RoundEpoch, webrtc};
 use crate::util::clock::Instant;
 
 use crate::transport;

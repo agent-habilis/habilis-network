@@ -1,7 +1,6 @@
 //! Negotiating a `WebRTC` session through the rendezvous.
 
-use super::offer::Origin;
-use super::offer::Offer;
+use super::offer::{Offer, Origin};
 use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;

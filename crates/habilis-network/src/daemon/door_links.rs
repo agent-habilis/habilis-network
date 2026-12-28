@@ -10,9 +10,8 @@ use crate::daemon::handler_ctx::HandlerCtx;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
 use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::RoundEpoch;
-use crate::transport::webrtc::{self, offer::Origin};
-use crate::transport::{ANSWER_HOLDS, probe};
+use crate::transport::webrtc::offer::Origin;
+use crate::transport::{ANSWER_HOLDS, RoundEpoch, probe, webrtc};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::tuning::{
@@ -201,9 +200,7 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
             state.direct.remove(&peer);
         }
         if let (Some(round), Some(handle)) = (round, &state.webrtc) {
-            state
-                .webrtc_admission
-                .take_back_round(peer, round, handle);
+            state.webrtc_admission.take_back_round(peer, round, handle);
         }
         if fresh {
             // Ids are free: nothing of it may stay.
@@ -419,6 +416,8 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
+    use crate::transport::webrtc::offer::Origin;
+    use crate::transport::webrtc::tests::{SignalPeer, endpoint as endpoint_with_webrtc};
     use crate::transport::{
         ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
     };
@@ -427,8 +426,6 @@ mod tests {
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
         LANE_OFFERS_IN_FLIGHT,
     };
-    use crate::transport::webrtc::offer::Origin;
-    use crate::transport::webrtc::tests::{SignalPeer, endpoint as endpoint_with_webrtc};
     use crate::{beacon, lifecycle, lookup};
     use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 
@@ -1030,9 +1027,7 @@ mod tests {
     ) {
         state.relay_transport = PayloadPath::DirectOnly;
         state.webrtc = Some(webrtc.clone());
-        holder
-            .knocked(state, joiner, beacon::Lane::WebRtc, 8)
-            .await;
+        holder.knocked(state, joiner, beacon::Lane::WebRtc, 8).await;
         assert!(state.webrtc_admission.holds_round(joiner), "no round");
     }
 
@@ -1112,7 +1107,10 @@ mod tests {
     /// verdicts arrive.
     fn one_unit_lane(
         webrtc: &WebRtcHandle,
-    ) -> (EventLoopState, mpsc::UnboundedReceiver<probe::DirectOutcome>) {
+    ) -> (
+        EventLoopState,
+        mpsc::UnboundedReceiver<probe::DirectOutcome>,
+    ) {
         let mut state = testing::fresh_state();
         state.relay_transport = PayloadPath::DirectOnly;
         state.local_udp_transport = UdpTransport::Absent;
@@ -1153,7 +1151,10 @@ mod tests {
                 &address,
                 Origin::Door,
             );
-            assert!(matches!(ensured, probe::Ensured::Dialing(Some(_))), "{ensured:?}");
+            assert!(
+                matches!(ensured, probe::Ensured::Dialing(Some(_))),
+                "{ensured:?}"
+            );
             state.webrtc_admission.note_success(other.id());
 
             round_ends(&state, joiner.id()).await;
