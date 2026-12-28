@@ -26,7 +26,7 @@ mod goodbye_tally;
 mod native;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ use super::{Args, Skip, build};
 
 use habilis_network::net::test_relay;
 use habilis_network::runtime::BROWSER_HAS_NO_PATH;
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Runtime};
 use tokio::time::{Instant, Instant as tokio_Instant};
 
 pub(super) use bun_server::BunServer;
@@ -773,59 +773,15 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
             Err(CellFailure(reason)) => {
                 failures += 1;
                 output::failure("FAILED", &format!("{}  {reason}", cell.label()));
-                // The whole native log plus the browser's DOM state, to a
-                // file — twenty lines of tail answered nothing twice.
-                let logs = drain_logs();
-                let browser = [
-                    (
-                        "failed",
-                        "(document.getElementById('failed')||{}).textContent||''",
-                    ),
-                    (
-                        "peers",
-                        "(document.getElementById('peers')||{}).textContent||''",
-                    ),
-                    (
-                        "events",
-                        "(document.getElementById('events')||{}).textContent||''",
-                    ),
-                    (
-                        "messages",
-                        "(document.getElementById('messages')||{}).textContent||''",
-                    ),
-                    ("console", "(window.harnessLog||[]).join('\\n')"),
-                ]
-                .map(|(name, expr)| {
-                    format!(
-                        "\u{2500}\u{2500} browser {name} \u{2500}\u{2500}\n{}\n",
-                        page.evaluate(expr)
-                    )
-                });
-                let dump = target.join(format!(
-                    "mesh-cell-{}.log",
-                    cell.label().replace([' ', '/'], "_")
-                ));
-                let _ = fs::write(&dump, format!("{}\n{logs}", browser.join("\n")));
-                output::detail(&format!("full log: {}", dump.display()));
+                keep_the_logs(cell, &page, &target);
             }
         }
         output::detail(&page.version());
     }
 
     output::status("Goodbye", &goodbyes.to_string());
-    match freeze {
-        Some(Ok(())) => {
-            output::status("Running", freeze::LABEL);
-            match freeze::run(&runtime, relay_url.as_str(), &harness) {
-                Ok(detail) => output::status("ok", &format!("{}  {detail}", freeze::LABEL)),
-                Err(CellFailure(reason)) => {
-                    failures += 1;
-                    output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
-                }
-            }
-        }
-        Some(Err(reason)) => output::caution("skip", &format!("{}  {reason}", freeze::LABEL)),
-        None => {}
+    if let Some(plan) = freeze {
+        failures += run_freeze(plan, &runtime, relay_url.as_str(), &harness);
     }
 
     if failures > 0 {
@@ -845,6 +801,68 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         return Err(format!("{passed} mesh cell(s) passed, {expected} expected").into());
     }
     Ok(())
+}
+
+/// The logs of a failed cell, in a file under `target`.
+fn keep_the_logs(cell: &Cell, page: &Page, target: &Path) {
+    // The whole native log plus the browser's DOM state, to a
+    // file — twenty lines of tail answered nothing twice.
+    let logs = drain_logs();
+    let browser = [
+        (
+            "failed",
+            "(document.getElementById('failed')||{}).textContent||''",
+        ),
+        (
+            "peers",
+            "(document.getElementById('peers')||{}).textContent||''",
+        ),
+        (
+            "events",
+            "(document.getElementById('events')||{}).textContent||''",
+        ),
+        (
+            "messages",
+            "(document.getElementById('messages')||{}).textContent||''",
+        ),
+        ("console", "(window.harnessLog||[]).join('\\n')"),
+    ]
+    .map(|(name, expr)| {
+        format!(
+            "\u{2500}\u{2500} browser {name} \u{2500}\u{2500}\n{}\n",
+            page.evaluate(expr)
+        )
+    });
+    let dump = target.join(format!(
+        "mesh-cell-{}.log",
+        cell.label().replace([' ', '/'], "_")
+    ));
+    let _ = fs::write(&dump, format!("{}\n{logs}", browser.join("\n")));
+    output::detail(&format!("full log: {}", dump.display()));
+}
+
+/// The freeze cell, after the matrix. Returns how many cells it failed.
+fn run_freeze(
+    plan: Result<(), &'static str>,
+    runtime: &Runtime,
+    relay_url: &str,
+    harness: &BunServer,
+) -> usize {
+    if let Err(reason) = plan {
+        output::caution("skip", &format!("{}  {reason}", freeze::LABEL));
+        return 0;
+    }
+    output::status("Running", freeze::LABEL);
+    match freeze::run(runtime, relay_url, harness) {
+        Ok(detail) => {
+            output::status("ok", &format!("{}  {detail}", freeze::LABEL));
+            0
+        }
+        Err(CellFailure(reason)) => {
+            output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
+            1
+        }
+    }
 }
 
 pub(super) fn launch_page(only: &str) -> Result<Page, Skip> {
