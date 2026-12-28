@@ -58,8 +58,8 @@ impl JoinStall {
                  Check the network, the firewall and the relay address."
             }
             (Self::HolderFull, _) => {
-                "No link to a member yet: a member answered, and it has no free connection now. \
-                 This node keeps trying. There is nothing to check in the firewall."
+                "No link to a member yet: a member answered lately that it had no free connection. \
+                 This node keeps trying. If this stays, check the firewall and NAT too."
             }
             (Self::NoPath, _) => {
                 "No link to a member yet: a member answered, and no allowed path to it came up. \
@@ -248,12 +248,16 @@ mod tests {
     }
 
     #[test]
-    fn a_full_holder_asks_for_no_check_of_the_firewall() {
+    fn a_full_holder_is_an_old_report_that_rules_out_no_firewall() {
         for topic in [false, true] {
             let text = JoinStall::HolderFull.message(topic);
             assert!(
-                text.contains("nothing to check in the firewall"),
+                text.contains("check the firewall and NAT too"),
                 "{topic}: {text}"
+            );
+            assert!(
+                !text.contains(" now"),
+                "the report can be 60 s old, {topic}: {text}"
             );
         }
     }

@@ -617,7 +617,7 @@ The first cause that holds is the one that it gives:
 | Cause | When it holds | What to check |
 | --- | --- | --- |
 | `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
-| `HolderFull` | In the last 60 seconds a door answered (§5.4), and the last answer said that its holder is at its connection ceiling. | Nothing. The node keeps trying, and the firewall is not the cause. |
+| `HolderFull` | In the last 60 seconds a door answered (§5.4), and the last answer said that its holder was at its connection ceiling. | Nothing at first: the node keeps trying. If this stays, the firewall and NAT too, because a blocked path can hide behind an old report. |
 | `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
 | `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
 

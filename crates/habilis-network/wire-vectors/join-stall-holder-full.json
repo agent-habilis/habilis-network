@@ -1,1 +1,1 @@
-{"kind":"join_stalled","cause":"holder_full","text":"No link to a member yet: a member answered, and it has no free connection now. This node keeps trying. There is nothing to check in the firewall."}
+{"kind":"join_stalled","cause":"holder_full","text":"No link to a member yet: a member answered lately that it had no free connection. This node keeps trying. If this stays, check the firewall and NAT too."}
