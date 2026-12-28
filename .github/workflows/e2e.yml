@@ -17,6 +17,10 @@ concurrency:
   group: e2e-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# See ci.yml.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   # The stream end to end: the real `habilis-network-stream` binary against the real
   # stream page in a real browser, over a local relay, both directions. It is

@@ -21,6 +21,10 @@ concurrency:
   group: matrix-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# See ci.yml.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   matrix:
     name: Send ladder matrix and D11 gate

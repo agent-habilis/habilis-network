@@ -12,6 +12,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# rust-cache puts each `RUST*` variable in its key, but not `[profile.*]` of Cargo.toml. After a change
+# of a profile the old key still matches: each job rebuilds every dependency, and the new build is
+# never saved. So change this value with a profile, here and in the other workflows.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   # The split of the old `Check` job (35 steps in one serial job) into four that run side by
   # side. `lint` is everything that reads the host build without running a test: format,
