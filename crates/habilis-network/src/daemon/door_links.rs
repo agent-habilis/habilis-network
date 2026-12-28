@@ -220,6 +220,7 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         if fresh {
             // Ids are free: nothing of it may stay.
             state.door_links.booked.remove(&peer);
+            state.webrtc_admission.forget_refusal(peer);
             state.forget_endpoint_state(peer);
         } else {
             forget_address(state, peer);
@@ -1089,6 +1090,26 @@ mod tests {
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
 
             assert_eq!(state.direct.get(&joiner), None, "it is marked again");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free: the record of a round that failed must not outlive the joiner.
+    #[test]
+    fn the_deadline_forgets_the_failed_round_of_a_fresh_joiner() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            state.webrtc_admission.note_round_failed(joiner);
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            let failed = state.webrtc_admission.has_failed_round(&joiner);
+            assert!(!failed, "the id of the joiner stays");
             holder.endpoint.close().await;
         });
     }
