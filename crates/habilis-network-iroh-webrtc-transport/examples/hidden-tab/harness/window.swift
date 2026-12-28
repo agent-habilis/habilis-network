@@ -1,9 +1,11 @@
 // A WebKit window that the harness hides and shows with lines on stdin: `hide`, `show`, `quit`.
 //
-// window <url> <left> <bottom> <occlusion: default|off>
+// window <url> <left> <bottom> <occlusion: default|off|restore>
 //
 // `off` turns WebKit's occlusion detection off, with a private switch of our own view. With a locked
 // screen every window counts as covered, so that without the switch no page is ever visible.
+// `restore` is off while the window is shown and default while it is hidden: the page gets a visible
+// phase with a locked screen, and WebKit treats the hidden window as it would by itself.
 import Cocoa
 import WebKit
 
@@ -22,12 +24,14 @@ let window = NSWindow(
 // A floating window stays on top, so that another window cannot cover it and make the page hidden.
 window.level = .floating
 let web = WKWebView(frame: window.contentView!.bounds, configuration: configuration)
-if arguments[4] == "off" {
+func detectOcclusion(_ on: Bool) {
   let selector = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
   precondition(web.responds(to: selector), "this WebKit has no occlusion switch")
   typealias Switch = @convention(c) (AnyObject, Selector, Bool) -> Void
-  unsafeBitCast(web.method(for: selector), to: Switch.self)(web, selector, false)
+  unsafeBitCast(web.method(for: selector), to: Switch.self)(web, selector, on)
 }
+let occlusion = arguments[4]
+if occlusion != "default" { detectOcclusion(false) }
 window.contentView!.addSubview(web)
 window.orderFrontRegardless()
 web.load(URLRequest(url: url))
@@ -36,8 +40,12 @@ DispatchQueue.global().async {
   while let line = readLine() {
     DispatchQueue.main.async {
       switch line {
-      case "hide": window.orderOut(nil)
-      case "show": window.orderFrontRegardless()
+      case "hide":
+        if occlusion == "restore" { detectOcclusion(true) }
+        window.orderOut(nil)
+      case "show":
+        window.orderFrontRegardless()
+        if occlusion == "restore" { detectOcclusion(false) }
       case "dump": web.evaluateJavaScript("void window.handOver()")
       default: exit(0)
       }

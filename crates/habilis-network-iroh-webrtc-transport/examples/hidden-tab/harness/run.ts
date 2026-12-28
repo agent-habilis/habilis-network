@@ -2,6 +2,7 @@
 // 1 run of 1 cell: bun harness/run.ts --browser webkit --variant A --hidden 60 --run 1 --slot 0
 //
 // --occlusion off   preliminary runs with a locked screen: no window counts as covered
+// --occlusion restore   WebKit: off while the window is shown, default while it is hidden
 // --control true    the window stays shown for the whole time
 //
 // It starts its own native peer, web server and browser, hides the window for `--hidden` seconds,
