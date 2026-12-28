@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use iroh::address_lookup::memory;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -28,6 +29,9 @@ use crate::{daemon, testing};
 
 /// How long a door may take to open and to answer its first knock.
 pub(crate) const OPENS: Duration = Duration::from_secs(20);
+
+/// How long a second close would take to show.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// How long a knock at a door that is up may take.
 pub(crate) const ANSWERS: Duration = Duration::from_secs(5);
@@ -269,24 +273,23 @@ fn a_door_serves_16_connections_at_once() {
         let first = knock(&joiner, door.clone(), OPENS).await;
         assert_eq!(first, Some(holder), "the door is up");
 
-        let mut idle = Vec::new();
-        for _ in 0..DOOR_MAX_CONNECTIONS {
-            idle.push(
+        // The door counts a connection once the handshake has ended at its end, and those ends
+        // come in any order: the one that it closes is any of the 17.
+        let mut held = Vec::new();
+        for _ in 0..=DOOR_MAX_CONNECTIONS {
+            held.push(
                 connect(&joiner, door.clone(), ANSWERS)
                     .await
-                    .expect("under the cap"),
+                    .expect("the handshake ends before the door counts"),
             );
         }
-        let further = connect(&joiner, door.clone(), ANSWERS)
+        let mut closing: FuturesUnordered<_> = held.iter().map(Connection::closed).collect();
+        time::timeout(ANSWERS, closing.next())
             .await
-            .expect("the handshake ends before the door counts");
-        time::timeout(ANSWERS, further.closed())
-            .await
-            .expect("the further one is closed");
-        assert!(
-            idle.iter().all(|held| held.close_reason().is_none()),
-            "the 16 are held"
-        );
+            .expect("the door closes 1 of the 17");
+        let second = time::timeout(QUIET, closing.next()).await;
+        assert!(second.is_err(), "the door closed a second one");
+        drop(closing);
         joiner.close().await;
         beacon.shed_and_wait().await;
     });
