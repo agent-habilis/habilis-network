@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn later_knocks_do_not_take_the_address_of_a_member() {
         run(async {
-            let holder = Holder::new().await;
+            let mut holder = Holder::new().await;
             let mut state = testing::fresh_state();
             let member = SecretKey::generate().public();
             holder
@@ -860,11 +860,17 @@ mod tests {
 
             for _ in 0..DOOR_COOLDOWN_SLOTS {
                 let joiner = SecretKey::generate().public();
+                // A budget of its own for each: the bound of the book is what is under test.
+                holder.params.doors = beacon::DoorPlan::none();
                 holder
                     .knocked(&mut state, joiner, beacon::Lane::AsItIs, 1024)
                     .await;
             }
 
+            assert!(
+                !state.door_links.booked.contains(&member),
+                "no knock evicted the member from the record of the knocks"
+            );
             assert!(
                 state.address_book.get_endpoint_info(member).is_some(),
                 "the address of a member was evicted"
