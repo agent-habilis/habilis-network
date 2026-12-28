@@ -1,0 +1,37 @@
+// A WebKit window that the harness hides and shows with lines on stdin: `hide`, `show`, `quit`.
+import Cocoa
+import WebKit
+
+setbuf(stdout, nil)
+let arguments = CommandLine.arguments
+let url = URL(string: arguments[1])!
+let left = Double(arguments[2])!, bottom = Double(arguments[3])!
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let configuration = WKWebViewConfiguration()
+configuration.websiteDataStore = .nonPersistent()
+let window = NSWindow(
+  contentRect: NSRect(x: left, y: bottom, width: 420, height: 300),
+  styleMask: [.titled], backing: .buffered, defer: false)
+// A floating window stays on top, so that another window cannot cover it and make the page hidden.
+window.level = .floating
+let web = WKWebView(frame: window.contentView!.bounds, configuration: configuration)
+window.contentView!.addSubview(web)
+window.orderFrontRegardless()
+web.load(URLRequest(url: url))
+
+DispatchQueue.global().async {
+  while let line = readLine() {
+    DispatchQueue.main.async {
+      switch line {
+      case "hide": window.orderOut(nil)
+      case "show": window.orderFrontRegardless()
+      default: exit(0)
+      }
+      print("done \(line)")
+    }
+  }
+  exit(0)
+}
+app.run()

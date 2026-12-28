@@ -1,0 +1,215 @@
+#!/usr/bin/env bun
+// 1 run of 1 cell: bun harness/run.ts --browser webkit --variant A --hidden 60 --run 1 --slot 0
+//
+// It starts its own native peer, web server and browser, hides the window for `--hidden` seconds,
+// and writes page.json, peer.log and harness.json into out/<cell>/.
+
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { parseArgs } from 'node:util'
+
+const root = path.join(import.meta.dirname, '..')
+const { values } = parseArgs({
+  options: {
+    browser: { type: 'string', default: 'webkit' },
+    variant: { type: 'string', default: 'A' },
+    hidden: { type: 'string', default: '60' },
+    run: { type: 'string', default: '1' },
+    slot: { type: 'string', default: '0' },
+    out: { type: 'string', default: path.join(root, 'out') },
+  },
+})
+const browser = values.browser!
+const variant = values.variant!
+const hiddenSecs = Number(values.hidden)
+const slot = Number(values.slot)
+const cell = `${browser}-${variant}-${hiddenSecs}s-run${values.run}`
+const dir = path.join(values.out!, cell)
+mkdirSync(dir, { recursive: true })
+
+// Variant A is agent-tunnel: a 10 s idle timeout and a 2 s keep-alive in the page, and the native
+// defaults. Variant B is a 5 min idle timeout on both ends.
+const page = variant === 'A' ? { idle: 10_000, keepAlive: 2000 } : { idle: 300_000, keepAlive: 2000 }
+const peerArgs = variant === 'A' ? [] : ['--idle-secs', '300']
+
+const marks: Record<string, number | string> = { cell, hiddenSecs }
+const children: ChildProcess[] = []
+const cleanup: (() => void)[] = []
+
+const deferred = <T>() => Promise.withResolvers<T>()
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const within = <T>(ms: number, what: string, promise: Promise<T>): Promise<T> =>
+  Promise.race([
+    promise,
+    sleep(ms).then(() => {
+      throw new Error(`no ${what} within ${ms} ms`)
+    }),
+  ])
+
+function startPeer(): Promise<{ id: string; relay: string }> {
+  const binary = path.join(root, 'target/release/hidden-tab-peer')
+  const peer = spawn(binary, peerArgs, { stdio: ['ignore', 'pipe', 'pipe'] })
+  children.push(peer)
+  const log: Buffer[] = []
+  peer.stderr!.on('data', (chunk) => log.push(chunk))
+  cleanup.push(() => writeFileSync(path.join(dir, 'peer.log'), Buffer.concat(log)))
+  const ticket = deferred<{ id: string; relay: string }>()
+  peer.stdout!.on('data', (chunk) => {
+    const found = /ticket (\S+) (\S+)/.exec(String(chunk))
+    if (found) ticket.resolve({ id: found[1]!, relay: found[2]! })
+  })
+  return within(30_000, 'ticket', ticket.promise)
+}
+
+const ready = deferred<void>()
+const logged = deferred<string>()
+const server = Bun.serve({
+  port: 0,
+  async fetch(request) {
+    const { pathname } = new URL(request.url)
+    if (pathname === '/ready') {
+      ready.resolve()
+      return new Response('ok')
+    }
+    if (pathname === '/log') {
+      logged.resolve(await request.text())
+      return new Response('ok')
+    }
+    const relative = pathname === '/' ? 'index.html' : pathname.slice(1)
+    const base = relative.startsWith('pkg/')
+      ? 'page/dist'
+      : relative.endsWith('.js')
+        ? 'web/dist'
+        : 'web'
+    const file = Bun.file(path.join(root, base, relative.replace(/^pkg\//, '')))
+    return (await file.exists()) ? new Response(file) : new Response('no', { status: 404 })
+  },
+})
+
+interface Window {
+  hide(): Promise<void>
+  show(): Promise<void>
+}
+
+function webkit(url: string): Window {
+  const app = path.join(root, 'out/window.app')
+  const binary = path.join(app, 'Contents/MacOS/window')
+  if (!existsSync(binary)) throw new Error('run `bun build.ts` first')
+  const column = slot % 4
+  const child = spawn(binary, [url, String(20 + column * 440), '40'], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  children.push(child)
+  const say = (line: string) => {
+    child.stdin!.write(`${line}\n`)
+    return within(
+      5000,
+      `reply to ${line}`,
+      new Promise<void>((resolve) => child.stdout!.once('data', () => resolve())),
+    )
+  }
+  return { hide: () => say('hide'), show: () => say('show') }
+}
+
+async function chrome(url: string): Promise<Window> {
+  const profile = mkdtempSync(path.join(tmpdir(), 'hidden-tab-chrome-'))
+  const child = spawn(
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    [
+      `--user-data-dir=${profile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--use-mock-keychain',
+      '--remote-debugging-port=0',
+      // Another window over this one would hide the page in the visible phase. A tab in front
+      // still hides it, which is how the harness hides it.
+      '--disable-backgrounding-occluded-windows',
+      `--window-position=${20 + (slot % 4) * 440},420`,
+      '--window-size=420,340',
+      url,
+    ],
+    { stdio: 'ignore' },
+  )
+  children.push(child)
+  cleanup.push(() => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }))
+  const active = path.join(profile, 'DevToolsActivePort')
+  for (let waited = 0; !existsSync(active); waited += 100) {
+    if (waited > 15_000) throw new Error('Chrome gave no debugging port')
+    await sleep(100)
+  }
+  const [port, socketPath] = readFileSync(active, 'utf8').split('\n')
+  marks.chromeVersion = spawnSync(
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    ['--version'],
+    { encoding: 'utf8' },
+  ).stdout.trim()
+  // The browser target only: the harness never attaches to the page.
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${socketPath}`)
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve
+    socket.onerror = reject
+  })
+  let id = 0
+  const call = (method: string, params: object) => {
+    const mine = ++id
+    socket.send(JSON.stringify({ id: mine, method, params }))
+    return within(
+      5000,
+      method,
+      new Promise<{ targetId?: string }>((resolve) => {
+        const listen = (event: MessageEvent) => {
+          const reply = JSON.parse(String(event.data))
+          if (reply.id !== mine) return
+          socket.removeEventListener('message', listen)
+          resolve(reply.result ?? {})
+        }
+        socket.addEventListener('message', listen)
+      }),
+    )
+  }
+  let front = ''
+  return {
+    hide: async () => {
+      front = (await call('Target.createTarget', { url: 'about:blank' })).targetId!
+    },
+    show: async () => {
+      await call('Target.closeTarget', { targetId: front })
+    },
+  }
+}
+
+let failure: unknown
+try {
+  const ticket = await startPeer()
+  const hash = new URLSearchParams({
+    id: ticket.id,
+    relay: ticket.relay,
+    idle: String(page.idle),
+    keepAlive: String(page.keepAlive),
+  })
+  const url = `http://localhost:${server.port}/#${hash}`
+  const window = browser === 'webkit' ? webkit(url) : await chrome(url)
+  await within(90_000, 'visible page with data', ready.promise)
+  marks.ready = Date.now()
+  await sleep(10_000)
+  marks.hide = Date.now()
+  await window.hide()
+  await sleep(hiddenSecs * 1000)
+  marks.show = Date.now()
+  await window.show()
+  writeFileSync(path.join(dir, 'page.json'), await within(90_000, 'page log', logged.promise))
+} catch (error) {
+  failure = error
+  marks.failure = String(error)
+} finally {
+  for (const child of children) child.kill('SIGINT')
+  await sleep(1500)
+  for (const child of children) child.kill('SIGKILL')
+  for (const step of cleanup) step()
+  writeFileSync(path.join(dir, 'harness.json'), JSON.stringify(marks, null, 2))
+  server.stop(true)
+}
+console.log(cell, failure ? `FAILED ${failure}` : 'done')
+process.exit(failure ? 1 : 0)
