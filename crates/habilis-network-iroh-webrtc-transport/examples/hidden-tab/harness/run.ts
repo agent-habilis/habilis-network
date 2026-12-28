@@ -24,6 +24,7 @@ const { values } = parseArgs({
     slot: { type: 'string', default: '0' },
     occlusion: { type: 'string', default: 'default' },
     control: { type: 'string', default: 'false' },
+    'after-show': { type: 'string', default: '25' },
     out: { type: 'string', default: path.join(root, 'out') },
   },
 })
@@ -33,6 +34,7 @@ const hiddenSecs = Number(values.hidden)
 const slot = Number(values.slot)
 const occlusion = values.occlusion!
 const control = values.control === 'true'
+const afterShowSecs = Number(values['after-show'])
 const cell = `${browser}-${variant}-${hiddenSecs}s${control ? '-control' : ''}-run${values.run}`
 const dir = path.join(values.out!, cell)
 mkdirSync(dir, { recursive: true })
@@ -49,6 +51,7 @@ const screenLocked = () =>
 const marks: Record<string, number | string | boolean> = {
   cell,
   hiddenSecs,
+  afterShowSecs,
   occlusion,
   control,
   lockedAtStart: screenLocked(),
@@ -211,6 +214,7 @@ try {
     relay: ticket.relay,
     idle: String(page.idle),
     keepAlive: String(page.keepAlive),
+    afterShow: String(afterShowSecs * 1000),
     // In a control run the page is never hidden, and without a visible phase it never comes back to
     // view, so it hands its log over after this time.
     ...(control ? { handOver: String((10 + hiddenSecs) * 1000) } : {}),
@@ -226,12 +230,12 @@ try {
   await sleep(hiddenSecs * 1000)
   marks.show = Date.now()
   if (!control) await window.show()
-  const late = sleep(60_000).then(async () => {
+  const late = sleep((afterShowSecs + 35) * 1000).then(async () => {
     if (marks.failure !== undefined || !window.dump) return
     marks.askedForLog = Date.now()
     await window.dump()
   })
-  writeFileSync(path.join(dir, 'page.json'), await within(90_000, 'page log', logged.promise))
+  writeFileSync(path.join(dir, 'page.json'), await within((afterShowSecs + 65) * 1000, 'page log', logged.promise))
   void late
 } catch (error) {
   failure = error

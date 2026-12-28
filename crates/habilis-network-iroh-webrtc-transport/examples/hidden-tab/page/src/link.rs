@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use habilis_network_iroh_webrtc_transport::iroh::endpoint::{
-    Connection, IdleTimeout, QuicTransportConfig, presets,
+    Connection, ConnectionError, IdleTimeout, QuicTransportConfig, presets,
 };
 use habilis_network_iroh_webrtc_transport::iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
@@ -45,7 +45,8 @@ impl Link {
     }
 }
 
-/// Join the native peer. `on_event(kind, detail)` hears `datagram` and `closed`.
+/// Join the native peer. `on_event(kind, detail)` hears `datagram`, `closed` and, each second,
+/// `beat`.
 ///
 /// A timeout or interval of 0 leaves iroh's default.
 ///
@@ -127,11 +128,12 @@ pub async fn join(
     })
 }
 
-/// Report each datagram, and the reason that the connection closed for.
+/// Report each datagram, the reason that the connection closed for, and a beat each second.
 fn watch(connection: Connection, on_event: js_sys::Function) {
     let report = |on_event: &js_sys::Function, kind: &str, detail: &str| {
         let _ = on_event.call2(&JsValue::NULL, &kind.into(), &detail.into());
     };
+    beat(connection.clone(), on_event.clone());
     let reader = connection.clone();
     let on_datagram = on_event.clone();
     wasm_bindgen_futures::spawn_local(async move {
@@ -146,6 +148,30 @@ fn watch(connection: Connection, on_event: js_sys::Function) {
     wasm_bindgen_futures::spawn_local(async move {
         let reason = connection.closed().await;
         report(&on_event, "closed", &reason.to_string());
+    });
+}
+
+/// Each second, say what the connection counts and whether it is closed. It sleeps with
+/// `n0_future`, the timer that drives the `QUIC` connection, so that a beat that stops shows that
+/// this timer stopped. `close_reason` is read here, apart from the `closed` future.
+fn beat(connection: Connection, on_event: js_sys::Function) {
+    wasm_bindgen_futures::spawn_local(async move {
+        loop {
+            n0_future::time::sleep(Duration::from_secs(1)).await;
+            let stats = connection.stats();
+            let paths = connection.paths();
+            let round_trips = paths.iter().map(|path| path.rtt());
+            let rtt: Duration = round_trips.max().unwrap_or_default();
+            let reason: Option<ConnectionError> = connection.close_reason();
+            let closed: String = reason.map_or_else(|| "no".to_owned(), |error| error.to_string());
+            let detail = format!(
+                "tx={} rx={} rtt_ms={} closed={closed}",
+                stats.udp_tx.datagrams,
+                stats.udp_rx.datagrams,
+                rtt.as_millis(),
+            );
+            let _ = on_event.call2(&JsValue::NULL, &"beat".into(), &detail.into());
+        }
     });
 }
 

@@ -61,7 +61,7 @@ for (const name of readdirSync(out).sort()) {
   for (const line of readFileSync(path.join(dir, 'peer.log'), 'utf8').split('\n')) {
     const time = Date.parse(line.slice(0, 27))
     // The harness stops the browser and the peer after the page log, so later lines say nothing.
-    if (Number.isNaN(time) || time > (harness.control ? shown - 500 : shown + 24_000)) continue
+    if (Number.isNaN(time) || time > (harness.control ? shown - 500 : shown + (harness.afterShowSecs ?? 25) * 1000 - 1000)) continue
     const state = /State change \((.*)\): (\w+) -> (\w+)/.exec(line)
     const session = /webrtc session (closed|failed).*/.exec(line)
     const closed = /data connection closed reason=(.*)$/.exec(line)
@@ -87,7 +87,7 @@ for (const name of readdirSync(out).sort()) {
     `| ${name} | ${setup} | ${secs(shown - hidden)} | ${span(log.streams.timeout, hidden, shown)} | ${span(log.streams.channel, hidden, shown)} | ${span(log.worker, hidden, shown)} | ${span(log.streams.workerArrival, hidden, shown)} | ${span(log.streams.datagram, hidden, shown)} | ${harness.control ? '-' : resumed ? 'yes' : 'no'} | ${pageClosed ? `${at(pageClosed[0])}: ${pageClosed[3]}` : 'open'} | ${nativeClosed ? `${at(nativeClosed[0])}: ${nativeClosed[1].slice(13)}` : 'open'} | ${sessionEnd ? at(sessionEnd[0]) : '-'} | ${lastReceived ? at(Date.parse(lastReceived[1]!)) : '-'} | ${after && before ? secs(drift(after) - drift(before)) : '-'} |`,
   )
   const timeline = [
-    ...log.events.map((event): [number, string] => [event[0], `page ${event[2]} ${event[3]}`]),
+    ...log.events.filter((event) => event[2] !== 'beat').map((event): [number, string] => [event[0], `page ${event[2]} ${event[3]}`]),
     ...native.map(([time, what]): [number, string] => [time, `native ${what}`]),
   ]
     .filter(([time]) => time >= hidden - 1000)

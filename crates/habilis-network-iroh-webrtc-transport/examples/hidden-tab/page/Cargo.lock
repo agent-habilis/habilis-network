@@ -1058,6 +1058,7 @@ dependencies = [
  "getrandom 0.4.3",
  "habilis-network-iroh-webrtc-transport",
  "js-sys",
+ "n0-future",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",

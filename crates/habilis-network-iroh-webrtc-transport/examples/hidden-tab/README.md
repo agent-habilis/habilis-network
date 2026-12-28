@@ -17,7 +17,8 @@ This is a limit of the browser, and the library adds no keep-alive for it.
 - A longer QUIC idle timeout did not help (variant B): the native end ends the `WebRTC` session about
   33 s after the page stops. Longer ICE limits were not measured. Our judgement: longer limits would
   also keep the state of peers that are gone, and hide that they are dead.
-- The application has to connect again. The viewer of
+- The application has to connect again, and must not wait for `Connection::closed()` to tell it: after
+  the stop, the page saw no close for 180 s (see below). The viewer of
   [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) did so in 6 of 6 runs, 2.6 to 4.8 s
   after the window came back, with its content unchanged. In those runs `WebKit` had suspended the
   page 3 to 4 s after it was hidden, on a locked screen, so the page stayed `hidden` after the return.
@@ -51,7 +52,10 @@ Cells can run side by side with different `--slot` values (0 to 3).
 | B | idle 5 min, keep-alive 2 s | idle 5 min, keep-alive 5 s |
 
 A run waits for a visible page that receives data, waits 10 s more, hides the window, shows it
-again, and waits 25 s before the page hands its log over. The harness never asks a hidden page
+again, and waits 25 s before the page hands its log over (`--after-show <seconds>` changes that).
+The log also holds a beat each second: the UDP datagrams that the connection sent and received, its
+round-trip time, and `close_reason()`. The beat sleeps with `n0_future`, the timer of the `QUIC`
+connection. The harness never asks a hidden page
 anything, but if a `WebKit` page has handed nothing over 60 s after the show, it asks for the log.
 
 - **WebKit**: a floating `WKWebView` window, hidden with `orderOut`. It is not Safari.
@@ -116,15 +120,39 @@ and `disconnected` in the other 3 (run 3 of A turned `disconnected` 5 s after th
 
 The one close that the page saw (A, run 1) came from the stall below, not from the stop at 244 s. So
 after that stop the page saw no close in any run of A, up to 25 s after the return, where its log ends.
-Why is not known.
+
+### The missing close
+
+3 more runs of A, with the beat and 180 s from the return to the end of the log, on macOS 27.3.1 with
+the screen locked and `--occlusion restore`.
+
+| Run | After the return, for 180 s |
+|---|---|
+| 2 and 3 | the beat runs again; `close_reason()` stays empty; the sent and received datagram counts do not change; the round-trip time is 1 ms |
+| 1 | not comparable: the connection closed at 40 s after the hide, see below |
+
+In runs 2 and 3 the native end closed at 251 s. So:
+
+- In those 180 s no close came late, and none that `closed()` failed to deliver was there: the connection was
+  not closed at all.
+- The idle timeout was not moved far out by a late acknowledgement: nothing arrived, and the
+  round-trip time did not grow.
+- The connection sent nothing and did not close, although its idle timeout had passed and the
+  `n0_future` sleep of the beat fired. So its expired timers were not processed. Why is not known: the
+  driver of the connection may not have been woken, or the timer may not have been set. A read of the
+  code of `noq` says that it was set.
+
+In run 1 the page stalled for 13 s, about 11 s after the hide, and saw `timed out` 40 s after the hide.
+So a close is delivered while the page runs, and a hidden page can lose its connection well before
+244 s.
 
 - A worker does not keep the page alive: it stops with the page.
 - A long QUIC idle timeout is not enough: the native end ends the `WebRTC` session about 33 s after
   the page stops.
 - In the first pair of runs, side by side, page and worker also stalled once for about 15 s, from
   141 s to 156 s after the hide. That is longer than the 10 s idle timeout, so in run 1 of A the
-  native end closed QUIC at 154 s. Run 1 of B went through it. No other run, locked or unlocked, had
-  such a stall, and its cause is not known.
+  native end closed QUIC at 154 s. Run 1 of B went through it. Of the other runs, only run 1 of
+  the 3 runs below had such a stall, and the cause is not known.
 
 ### Screen locked, occlusion detection off
 
@@ -206,6 +234,7 @@ activity `Page updates its title`, and the suspended ones did not.
 - A hidden browser tab in `WebKit` that is the **provider**. If it stops, it may stop serving every
   peer.
 - Why `WebKit` stops a page after about 244 s.
-- Why the page of variant A saw no close after that stop, although its timers ran again.
+- Why the connection of variant A did not process its timers after that stop, and whether a call that
+  wakes it, such as a datagram sent on return, closes it at once.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.
