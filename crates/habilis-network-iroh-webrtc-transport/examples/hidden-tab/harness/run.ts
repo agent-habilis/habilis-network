@@ -1,6 +1,9 @@
 #!/usr/bin/env bun
 // 1 run of 1 cell: bun harness/run.ts --browser webkit --variant A --hidden 60 --run 1 --slot 0
 //
+// --occlusion off   preliminary runs with a locked screen: no window counts as covered
+// --control true    the window stays shown for the whole time
+//
 // It starts its own native peer, web server and browser, hides the window for `--hidden` seconds,
 // and writes page.json, peer.log and harness.json into out/<cell>/.
 
@@ -18,6 +21,8 @@ const { values } = parseArgs({
     hidden: { type: 'string', default: '60' },
     run: { type: 'string', default: '1' },
     slot: { type: 'string', default: '0' },
+    occlusion: { type: 'string', default: 'default' },
+    control: { type: 'string', default: 'false' },
     out: { type: 'string', default: path.join(root, 'out') },
   },
 })
@@ -25,7 +30,9 @@ const browser = values.browser!
 const variant = values.variant!
 const hiddenSecs = Number(values.hidden)
 const slot = Number(values.slot)
-const cell = `${browser}-${variant}-${hiddenSecs}s-run${values.run}`
+const occlusion = values.occlusion!
+const control = values.control === 'true'
+const cell = `${browser}-${variant}-${hiddenSecs}s${control ? '-control' : ''}-run${values.run}`
 const dir = path.join(values.out!, cell)
 mkdirSync(dir, { recursive: true })
 
@@ -34,7 +41,17 @@ mkdirSync(dir, { recursive: true })
 const page = variant === 'A' ? { idle: 10_000, keepAlive: 2000 } : { idle: 300_000, keepAlive: 2000 }
 const peerArgs = variant === 'A' ? [] : ['--idle-secs', '300']
 
-const marks: Record<string, number | string> = { cell, hiddenSecs }
+const screenLocked = () =>
+  spawnSync('ioreg', ['-n', 'Root', '-d1'], { encoding: 'utf8' }).stdout.includes(
+    '"CGSSessionScreenIsLocked"=Yes',
+  )
+const marks: Record<string, number | string | boolean> = {
+  cell,
+  hiddenSecs,
+  occlusion,
+  control,
+  lockedAtStart: screenLocked(),
+}
 const children: ChildProcess[] = []
 const cleanup: (() => void)[] = []
 
@@ -98,7 +115,7 @@ function webkit(url: string): Window {
   const binary = path.join(app, 'Contents/MacOS/window')
   if (!existsSync(binary)) throw new Error('run `bun build.ts` first')
   const column = slot % 4
-  const child = spawn(binary, [url, String(20 + column * 440), '40'], {
+  const child = spawn(binary, [url, String(20 + column * 440), '40', occlusion], {
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   children.push(child)
@@ -123,9 +140,9 @@ async function chrome(url: string): Promise<Window> {
       '--no-default-browser-check',
       '--use-mock-keychain',
       '--remote-debugging-port=0',
-      // Another window over this one would hide the page in the visible phase. A tab in front
-      // still hides it, which is how the harness hides it.
-      '--disable-backgrounding-occluded-windows',
+      // With the switch, no other window hides the page, not a locked screen either. A tab in
+      // front still hides it, which is how the harness hides it.
+      ...(occlusion === 'off' ? ['--disable-backgrounding-occluded-windows'] : []),
       `--window-position=${20 + (slot % 4) * 440},420`,
       '--window-size=420,340',
       url,
@@ -188,6 +205,8 @@ try {
     relay: ticket.relay,
     idle: String(page.idle),
     keepAlive: String(page.keepAlive),
+    // In a control run the page is never hidden, so it hands its log over after this time.
+    ...(control ? { handOver: String((10 + hiddenSecs) * 1000) } : {}),
   })
   const url = `http://localhost:${server.port}/#${hash}`
   const window = browser === 'webkit' ? webkit(url) : await chrome(url)
@@ -195,10 +214,10 @@ try {
   marks.ready = Date.now()
   await sleep(10_000)
   marks.hide = Date.now()
-  await window.hide()
+  if (!control) await window.hide()
   await sleep(hiddenSecs * 1000)
   marks.show = Date.now()
-  await window.show()
+  if (!control) await window.show()
   writeFileSync(path.join(dir, 'page.json'), await within(90_000, 'page log', logged.promise))
 } catch (error) {
   failure = error
@@ -208,6 +227,7 @@ try {
   await sleep(1500)
   for (const child of children) child.kill('SIGKILL')
   for (const step of cleanup) step()
+  marks.lockedAtEnd = screenLocked()
   writeFileSync(path.join(dir, 'harness.json'), JSON.stringify(marks, null, 2))
   server.stop(true)
 }

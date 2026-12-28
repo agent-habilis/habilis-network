@@ -41,12 +41,20 @@ for (const name of readdirSync(out).sort()) {
   }
   const log: Log = JSON.parse(readFileSync(path.join(dir, 'page.json'), 'utf8'))
   const visibility = log.events.filter((event) => event[2] === 'visibilitychange')
-  const hidden = visibility.find((event) => event[3] === 'hidden')?.[0]
-  const shown = visibility.find((event) => event[3] === 'visible' && event[0] > (hidden ?? 0))?.[0]
-  if (hidden === undefined || shown === undefined || log.events[0]?.[3] !== 'visible') {
-    rows.push(`| ${name} | does not count: no visible, hidden, visible sequence |`)
+  let hidden = visibility.find((event) => event[3] === 'hidden')?.[0]
+  let shown = visibility.find((event) => event[3] === 'visible' && event[0] > (hidden ?? 0))?.[0]
+  if (harness.control) {
+    // Never hidden: the span that the other runs were hidden for.
+    hidden = harness.hide
+    shown = harness.show
+  }
+  const lockChanged = harness.lockedAtStart !== harness.lockedAtEnd
+  if (hidden === undefined || shown === undefined || log.events[0]?.[3] !== 'visible' || lockChanged) {
+    const why = lockChanged ? 'the screen changed its lock' : 'no visible, hidden, visible sequence'
+    rows.push(`| ${name} | does not count: ${why} |`)
     continue
   }
+  const setup = `locked=${harness.lockedAtStart ?? '?'} occlusion=${harness.occlusion ?? '?'}`
   const at = (ms: number) => ((ms - hidden) / 1000).toFixed(1)
 
   const native: [number, string][] = []
@@ -76,7 +84,7 @@ for (const name of readdirSync(out).sort()) {
   const after = log.streams.timeout.find((stamp) => stamp[0] > shown)!
 
   rows.push(
-    `| ${name} | ${secs(shown - hidden)} | ${span(log.streams.timeout, hidden, shown)} | ${span(log.streams.channel, hidden, shown)} | ${span(log.worker, hidden, shown)} | ${span(log.streams.workerArrival, hidden, shown)} | ${span(log.streams.datagram, hidden, shown)} | ${resumed ? 'yes' : 'no'} | ${pageClosed ? `${at(pageClosed[0])}: ${pageClosed[3]}` : 'open'} | ${nativeClosed ? `${at(nativeClosed[0])}: ${nativeClosed[1].slice(13)}` : 'open'} | ${sessionEnd ? at(sessionEnd[0]) : '-'} | ${lastReceived ? at(Date.parse(lastReceived[1]!)) : '-'} | ${secs(drift(after) - drift(before))} |`,
+    `| ${name} | ${setup} | ${secs(shown - hidden)} | ${span(log.streams.timeout, hidden, shown)} | ${span(log.streams.channel, hidden, shown)} | ${span(log.worker, hidden, shown)} | ${span(log.streams.workerArrival, hidden, shown)} | ${span(log.streams.datagram, hidden, shown)} | ${resumed ? 'yes' : 'no'} | ${pageClosed ? `${at(pageClosed[0])}: ${pageClosed[3]}` : 'open'} | ${nativeClosed ? `${at(nativeClosed[0])}: ${nativeClosed[1].slice(13)}` : 'open'} | ${sessionEnd ? at(sessionEnd[0]) : '-'} | ${lastReceived ? at(Date.parse(lastReceived[1]!)) : '-'} | ${secs(drift(after) - drift(before))} |`,
   )
   const timeline = [
     ...log.events.map((event): [number, string] => [event[0], `page ${event[2]} ${event[3]}`]),
@@ -90,9 +98,9 @@ for (const name of readdirSync(out).sort()) {
 }
 
 console.log(
-  '| run | hidden s | page setTimeout n / max gap s | MessageChannel | worker own clock | worker ticks in page | datagrams in page | datagrams after return | page QUIC closed at | native QUIC closed at | native session end at | native last received at | clock drift s |',
+  '| run | setup | hidden s | page setTimeout n / max gap s | MessageChannel | worker own clock | worker ticks in page | datagrams in page | datagrams after return | page QUIC closed at | native QUIC closed at | native session end at | native last received at | clock drift s |',
 )
-console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+console.log('|---'.repeat(14) + '|')
 console.log(rows.join('\n'))
 console.log('')
 console.log(details.join('\n\n'))

@@ -105,5 +105,6 @@ const ready = setInterval(() => {
     announced = true
     void post('/ready', {})
     clearInterval(ready)
+    if (query.has('handOver')) setTimeout(handOver, Number(query.get('handOver')))
   }
 }, 500)

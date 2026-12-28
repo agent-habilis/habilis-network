@@ -1,4 +1,9 @@
 // A WebKit window that the harness hides and shows with lines on stdin: `hide`, `show`, `quit`.
+//
+// window <url> <left> <bottom> <occlusion: default|off>
+//
+// `off` turns WebKit's occlusion detection off, with a private switch of our own view. With a locked
+// screen every window counts as covered, so that without the switch no page is ever visible.
 import Cocoa
 import WebKit
 
@@ -17,6 +22,12 @@ let window = NSWindow(
 // A floating window stays on top, so that another window cannot cover it and make the page hidden.
 window.level = .floating
 let web = WKWebView(frame: window.contentView!.bounds, configuration: configuration)
+if arguments[4] == "off" {
+  let selector = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+  precondition(web.responds(to: selector), "this WebKit has no occlusion switch")
+  typealias Switch = @convention(c) (AnyObject, Selector, Bool) -> Void
+  unsafeBitCast(web.method(for: selector), to: Switch.self)(web, selector, false)
+}
 window.contentView!.addSubview(web)
 window.orderFrontRegardless()
 web.load(URLRequest(url: url))
