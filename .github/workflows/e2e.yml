@@ -36,7 +36,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
+          cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same rule as light-cycles (web) in ci.yml: the CLI's version is
       # read out of Cargo.lock, so the glue and the wasm cannot disagree. The
@@ -70,7 +73,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
+          cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The CLI's version is read out of Cargo.lock, as in the stream job.
       - name: Install wasm-bindgen-cli
