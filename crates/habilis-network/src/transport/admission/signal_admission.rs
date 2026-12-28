@@ -10,6 +10,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use n0_future::task::AbortHandle;
 
+use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 use crate::util::tuning;
@@ -95,6 +96,7 @@ impl SignalAdmission {
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
                 epoch_floor: RoundEpoch::FIRST,
+                given_up: BoundedFifoSet::new(tuning::GIVEN_UP_ROUNDS),
                 refused: RefusalBackoff::default(),
                 failed_rounds: HashSet::new(),
                 answered_at: None,
@@ -340,6 +342,7 @@ impl SignalAdmission {
         if let Some(abort) = task {
             abort.abort();
         }
+        inner.give_up_admitted(peer);
         true
     }
 
@@ -361,6 +364,7 @@ impl SignalAdmission {
         if let Some(abort) = slot.end_round() {
             abort.abort();
         }
+        inner.give_up_admitted(peer);
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
         self.freed.notify_one();
@@ -377,6 +381,8 @@ impl SignalAdmission {
         handle: &Handle,
     ) {
         let mut inner = self.lock();
+        // Also with no slot, or a later round in it: a success of this round can still wait.
+        inner.given_up.insert((peer, round));
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
@@ -716,6 +722,14 @@ impl SignalAdmission {
             .slots
             .get(&peer)
             .is_none_or(|slot| slot.epoch.holds(round))
+    }
+
+    /// Whether a success of the round `round` of `peer` that waits for the event loop is stale: the
+    /// round was given up, which also a slot that the sample dropped cannot hide, or it is not
+    /// live, see [`Self::is_live_round`].
+    pub(crate) fn is_stale_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let given_up = self.lock().given_up.contains(&(peer, round));
+        given_up || !self.is_live_round(peer, round)
     }
 
     /// Whether a signalling round with `peer` runs.

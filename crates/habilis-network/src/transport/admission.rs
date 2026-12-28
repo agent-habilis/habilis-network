@@ -608,6 +608,32 @@ mod tests {
         assert_eq!(admission.ledger().units, 1, "counted twice");
     }
 
+    /// A round can be taken back after the sample dropped its slot, and a round can be given up
+    /// for a new holder of the identity: in both, a success that waits is stale.
+    #[test]
+    fn a_round_that_was_given_up_stays_stale_after_the_sample() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let ended = admission.try_admit(peer(1), &hub).expect("a round");
+        let taken_back = ended.epoch();
+        drop(ended);
+        drop(admission.idle_sessions(Instant::now(), Duration::ZERO));
+        admission.take_back_round(peer(1), taken_back, &hub);
+        assert!(
+            admission.is_stale_round(peer(1), taken_back),
+            "taken back with no slot"
+        );
+
+        let running = admission.try_admit(peer(2), &hub).expect("a round");
+        assert!(admission.cancel_round(peer(2)), "a round was ended");
+        drop(admission.idle_sessions(Instant::now(), Duration::ZERO));
+        assert!(
+            admission.is_stale_round(peer(2), running.epoch()),
+            "cancelled"
+        );
+    }
+
     /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a
     /// third session is admitted, and the least recently used of the first two is detached.
     #[test]

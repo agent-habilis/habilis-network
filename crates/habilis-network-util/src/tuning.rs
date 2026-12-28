@@ -1161,6 +1161,11 @@ pub const DOOR_REFILL: Duration = Duration::from_secs(1);
 /// The budget lets fewer than this in during 1 cooldown.
 pub const DOOR_COOLDOWN_SLOTS: usize = 32;
 
+/// The most given-up signalling rounds that a node remembers, so that a success of one that waits
+/// for the event loop starts nothing. It waits for a short time only, in which the door budget
+/// lets fewer than this be dialled.
+pub const GIVEN_UP_ROUNDS: usize = 64;
+
 /// How long a joiner waits for 1 door to answer.
 pub const DOOR_ANSWER: Duration = Duration::from_secs(4);
 

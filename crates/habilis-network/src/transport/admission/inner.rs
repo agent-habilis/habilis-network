@@ -8,6 +8,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 use iroh::endpoint::WeakConnectionHandle;
 
+use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
@@ -24,6 +25,9 @@ pub(crate) struct Inner {
     /// The highest epoch of a slot that the sample dropped. A new slot starts at it, so that no
     /// round gets the number of a round before it.
     pub(crate) epoch_floor: RoundEpoch,
+    /// The rounds that were given up, by take-back, by the offer of the peer, or for a new holder of
+    /// its identity. A slot can be sampled away, and a success of such a round is still stale.
+    pub(crate) given_up: BoundedFifoSet<(EndpointId, RoundEpoch)>,
     /// Peers that refused us at their cap, each with its wait.
     pub(crate) refused: RefusalBackoff,
     /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
@@ -147,6 +151,13 @@ impl Inner {
             }
         }
         false
+    }
+
+    /// Remember the last round that was admitted to the slot of `peer` as given up.
+    pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
+        if let Some(slot) = self.slots.get(&peer) {
+            self.given_up.insert((peer, slot.admitted));
+        }
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {

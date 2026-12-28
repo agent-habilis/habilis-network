@@ -1168,6 +1168,75 @@ mod tests {
         });
     }
 
+    /// UDP took over the session while a probe of the pair still runs, which may then say no.
+    #[test]
+    fn a_success_whose_session_udp_replaced_is_grafted_while_a_probe_runs() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let peer = SecretKey::generate().public();
+            let ended = state.webrtc_admission.try_admit(peer, &webrtc);
+            let round = ended.expect("a round").epoch();
+            state.direct.insert(peer, DirectState::Direct);
+            // Arc: the state holds a `Weak` of it, the mark of a probe in flight.
+            let mark = Arc::new(());
+            state.direct_probes.insert(peer, Arc::downgrade(&mark));
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: None,
+                round: Some(round),
+            };
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            let grafted = state.relink_on_cooldown(peer, Instant::now());
+            assert!(grafted, "the graft is lost");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// No probe runs to give another verdict, and the sample dropped the slot.
+    #[test]
+    fn a_success_of_a_taken_back_round_leaves_a_relay_only_peer() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let peer = SecretKey::generate().public();
+            let ended = state.webrtc_admission.try_admit(peer, &webrtc);
+            let round = ended.expect("a round").epoch();
+            state.webrtc_admission.take_back_round(peer, round, &webrtc);
+            // The idle sweep samples, which drops the slot that nothing holds.
+            drop(
+                state
+                    .webrtc_admission
+                    .idle_sessions(Instant::now(), Duration::ZERO),
+            );
+            state.direct.insert(peer, DirectState::RelayOnly);
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: None,
+                round: Some(round),
+            };
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                Some(&DirectState::RelayOnly),
+                "a taken-back round grafted the peer"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
     /// The verdict of the knock's probe can wait in its channel when the deadline forgets the
     /// joiner.
     #[test]
