@@ -731,7 +731,7 @@ async fn spawn_ask(
         ready.iter().cloned().collect()
     };
     let (cancel, cancelled) = oneshot::channel();
-    let (closing, closed) = oneshot::channel::<()>();
+    let (closing, closed): (oneshot::Sender<()>, oneshot::Receiver<()>) = oneshot::channel();
     // The span names the member that probes, so the `connect-probe finished` line of `lookup`,
     // which knows only the throwaway prober, carries it too.
     let probe_span = tracing::info_span!(
@@ -758,7 +758,8 @@ async fn spawn_ask(
                 && let Some(prober_tx) = prober_tx
                 && let Some(bound) = prober.take()
             {
-                prober_tx.send((rung, bound)).err().map(|(_, bound)| bound)
+                let returned = prober_tx.send((rung, bound)).err();
+                returned.map(|(_, endpoint)| endpoint)
             } else {
                 prober.take()
             };

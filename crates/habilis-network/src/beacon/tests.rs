@@ -3829,7 +3829,11 @@ fn a_probe_answers_before_its_prober_is_closed() {
             let closed = probe.task.is_finished() || probe.endpoints[0].is_closed();
             probe.abort_and_close().await;
 
-            assert_eq!(answer, WhoAnswer::Unknown(Cause::NoConnection));
+            assert_eq!(
+                answer,
+                WhoAnswer::Unknown(Cause::NoConnection),
+                "nobody serves the id"
+            );
             assert!(!closed, "the answer waited for the close of the prober");
         },
     );
