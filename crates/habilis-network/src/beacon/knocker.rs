@@ -74,8 +74,9 @@ impl Knocker {
             let door = EndpointAddr::new(site.secret.public()).with_relay_url(site.relay.clone());
             let endpoint = endpoint.clone();
             self.round.spawn(async move {
-                let _mark = mark;
-                ask(&endpoint, door, lane, DOOR_ANSWER).await
+                let answer = ask(&endpoint, door, lane, DOOR_ANSWER).await;
+                drop(mark);
+                answer
             });
         }
     }
