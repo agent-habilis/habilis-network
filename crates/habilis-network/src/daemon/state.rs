@@ -840,7 +840,7 @@ mod tests {
             "a node with no member key answers no request"
         );
     }
-    use crate::util::clock::Instant;
+    use crate::util::clock::{Instant, SystemTime};
     use crate::util::jitter::Spread;
     use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
     use n0_future::time::Instant as TokioInstant;
@@ -937,7 +937,9 @@ mod tests {
         let signer = AuthorKey::from([9u8; 32]);
         let mut state = fresh_state();
         state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
-        state.takeover.wait_for_turn(now);
+        state
+            .takeover
+            .wait_for_turn(now, SystemTime::now(), Duration::ZERO);
 
         state.note_rival_beacon_flag(high, signer, low, held_flag(), now);
 
@@ -968,7 +970,9 @@ mod tests {
         let mut state = fresh_state();
         assert!(cohost_arm::may_probe_to_claim(&state), "nothing waits");
 
-        state.takeover.wait_for_turn(now);
+        state
+            .takeover
+            .wait_for_turn(now, SystemTime::now(), Duration::ZERO);
         assert!(!cohost_arm::may_probe_to_claim(&state), "its turn comes");
         state.forget_rendezvous_verdict();
         assert!(cohost_arm::may_probe_to_claim(&state), "a reopen ends it");

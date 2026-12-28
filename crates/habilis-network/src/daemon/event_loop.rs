@@ -53,7 +53,7 @@ use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
 use crate::protocol::{MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
-use crate::util::clock::{Instant, millis_saturating};
+use crate::util::clock::{Instant, SystemTime, millis_saturating};
 use crate::util::jitter::Spread;
 // The timer-driver clock, distinct from `clock::Instant` off wasm32 (there it is
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
@@ -1942,7 +1942,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         let probe = self.probe_reading(answer, now);
         // A refusal is no holder and no free reading, so it moves no wait of the back-off.
         if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
-            self.state.takeover.end_refusals();
             let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
             self.state
                 .probe_backoff
@@ -1964,6 +1963,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             Reading::NoneKept
         };
         let gate = ClaimGate::after(probe, before);
+        // A free reading alone does not end the refusals: the two in turn would never claim.
+        if matches!(gate, ClaimGate::StayPeer | ClaimGate::Claim) {
+            self.state.takeover.end_refusals();
+        }
         if gate.reading_after() == Reading::Free {
             self.state
                 .rendezvous_flags
@@ -2023,13 +2026,19 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             wait_ms = millis_saturating(wait),
             "rendezvous read free: a lower member claims first"
         );
-        self.state.takeover.wait_for_turn(now + wait);
+        self.state
+            .takeover
+            .wait_for_turn(now, SystemTime::now(), wait);
     }
 
     /// Something of the takeover is due: the probe after a refused one, or our turn to claim.
     async fn takeover_due(&mut self) {
         self.state.idle.ext.deadlines += 1;
-        match self.state.takeover.take_due(Instant::now()) {
+        match self
+            .state
+            .takeover
+            .take_due(Instant::now(), SystemTime::now())
+        {
             Some(Due::Turn) => {
                 if self.state.claims_are_held() || self.rendezvous.is_some() {
                     return;

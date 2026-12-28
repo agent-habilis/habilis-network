@@ -2,8 +2,43 @@
 
 use std::time::Duration;
 
-use crate::daemon::takeover;
-use crate::util::tuning::{CLAIM_TURN_RANKS, CLAIM_TURN_STEP};
+use crate::daemon::takeover::{self, Ended, Refusal, Refusals, Takeover, Turn};
+use crate::util::clock::SystemTime;
+use crate::util::moment::Moment;
+use crate::util::tuning::{CLAIM_TURN_RANKS, CLAIM_TURN_STEP, REFUSED_LONG_ENOUGH};
+
+/// A second on a clock that starts at zero, so a proof needs no `Instant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Second(u8);
+
+impl Moment for Second {
+    fn since(self, earlier: Self) -> Duration {
+        Duration::from_secs(u64::from(self.0.saturating_sub(earlier.0)))
+    }
+}
+
+/// Any second, or none.
+fn any_second() -> Option<Second> {
+    let is_set: bool = kani::any();
+    is_set.then(|| Second(kani::any()))
+}
+
+/// Any takeover, also one that the loop never makes.
+fn any_takeover() -> Takeover<Second> {
+    let since = any_second();
+    let last = Second(kani::any());
+    let came: bool = kani::any();
+    Takeover {
+        refusals: since.map(|since| Refusals { since, last }),
+        next_probe: any_second(),
+        turn: any_second().map(|at| Turn {
+            at,
+            began: SystemTime::UNIX_EPOCH,
+            wait: CLAIM_TURN_STEP,
+        }),
+        holder_came: came.then_some(Ended::NoTurn),
+    }
+}
 
 /// A draw of the spread, in whole milliseconds, also past the longest one that counts.
 fn any_spread() -> Duration {
@@ -48,4 +83,54 @@ fn two_members_below_the_last_turn_are_a_step_apart() {
         higher > CLAIM_TURN_RANKS,
         "the later one shares the last turn"
     );
+}
+
+/// A takeover never stalls: while no probe may start, the loop has a time to look again, and with
+/// no such time a probe may start.
+#[kani::proof]
+fn a_held_probe_always_has_a_time_to_look_again() {
+    let takeover = any_takeover();
+
+    assert_eq!(
+        takeover.holds_probe(),
+        takeover.due_at().is_some(),
+        "a probe is held only until a known time"
+    );
+    kani::cover!(takeover.holds_probe(), "a probe is held");
+    kani::cover!(!takeover.holds_probe(), "a probe may start");
+}
+
+/// A new holder leaves nothing of a claim, whatever this member had read.
+#[kani::proof]
+fn a_new_holder_leaves_nothing_of_a_claim() {
+    let mut takeover = any_takeover();
+    let had_turn = takeover.turn.is_some();
+
+    takeover.holder_came();
+
+    assert!(takeover.due_at().is_none(), "nothing is due");
+    assert!(takeover.refusals.is_none(), "the refusals start over");
+    assert!(
+        !had_turn || takeover.take_holder_came() == Some(Ended::Turn),
+        "the loop learns that a turn ended"
+    );
+    kani::cover!(had_turn, "a turn ended");
+}
+
+/// Refusals are enough only when the first one is older than the close of a beacon.
+#[kani::proof]
+fn refusals_are_enough_only_after_the_close_of_a_beacon() {
+    let mut takeover = any_takeover();
+    let since = takeover.refusals.map(|row| row.since);
+    let now = Second(kani::any());
+
+    let refusal = takeover.note_refusal(now);
+
+    assert!(
+        refusal == Refusal::TooEarly
+            || since.is_some_and(|since| now.since(since) >= REFUSED_LONG_ENOUGH),
+        "a quick row is never enough"
+    );
+    kani::cover!(refusal == Refusal::LongEnough, "a long row is enough");
+    kani::cover!(refusal == Refusal::TooEarly, "a quick row is not");
 }

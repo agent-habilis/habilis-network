@@ -11,10 +11,10 @@
 
 use std::time::Duration;
 
-use crate::util::clock::Instant;
+use crate::util::clock::{Instant, SystemTime};
 use crate::util::moment::Moment;
 use crate::util::tuning::{
-    CLAIM_TURN_RANKS, CLAIM_TURN_STEP, REFUSED_LONG_ENOUGH, REFUSED_PROBE_WAIT,
+    CLAIM_TURN_RANKS, CLAIM_TURN_STEP, REFUSED_LONG_ENOUGH, REFUSED_LONGEST_GAP, REFUSED_PROBE_WAIT,
 };
 
 /// How long a member waits before it claims, when `lower` live members have a lower id than its
@@ -56,15 +56,44 @@ pub(crate) enum Ended {
     NoTurn,
 }
 
+/// The refused dials of one row. A free reading between two of them does not end the row: the two
+/// answers in turn would else never lead to a claim.
+#[derive(Debug, Clone, Copy)]
+struct Refusals<Time> {
+    /// The first one.
+    since: Time,
+    /// The last one.
+    last: Time,
+}
+
+/// The turn of this member to claim.
+#[derive(Debug, Clone, Copy)]
+struct Turn<Time> {
+    /// The member claims then.
+    at: Time,
+    /// The wall clock when the wait began. The other clock can stand still while the host sleeps.
+    began: SystemTime,
+    /// The length of the wait.
+    wait: Duration,
+}
+
+impl<Time> Turn<Time> {
+    /// Whether the process slept through the wait: the readings behind the claim are too old then.
+    fn slept(&self, wall: SystemTime) -> bool {
+        let passed = wall.duration_since(self.began).unwrap_or_default();
+        passed > self.wait + CLAIM_TURN_STEP
+    }
+}
+
 /// The claim that this member works towards, if any.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Takeover<Time = Instant> {
-    /// The first of the refused dials in a row.
-    refused_since: Option<Time>,
+    /// The refused dials so far.
+    refusals: Option<Refusals<Time>>,
     /// No probe starts before this instant, and one is due at it.
     next_probe: Option<Time>,
     /// The turn of this member: it claims then, if nothing ended the claim.
-    turn: Option<Time>,
+    turn: Option<Turn<Time>>,
     /// A holder came, and the loop has not ended the probe that is out yet.
     holder_came: Option<Ended>,
 }
@@ -72,7 +101,7 @@ pub(crate) struct Takeover<Time = Instant> {
 impl<Time> Default for Takeover<Time> {
     fn default() -> Self {
         Self {
-            refused_since: None,
+            refusals: None,
             next_probe: None,
             turn: None,
             holder_came: None,
@@ -81,9 +110,13 @@ impl<Time> Default for Takeover<Time> {
 }
 
 impl<Time: Moment> Takeover<Time> {
-    /// A probe was refused at `now`.
+    /// A probe was refused at `now`. A refusal long after the last one starts a new row.
     pub(crate) fn note_refusal(&mut self, now: Time) -> Refusal {
-        let since = *self.refused_since.get_or_insert(now);
+        let since = self
+            .refusals
+            .filter(|row| now.since(row.last) <= REFUSED_LONGEST_GAP)
+            .map_or(now, |row| row.since);
+        self.refusals = Some(Refusals { since, last: now });
         if now.since(since) >= REFUSED_LONG_ENOUGH {
             self.end_refusals();
             Refusal::LongEnough
@@ -92,9 +125,9 @@ impl<Time: Moment> Takeover<Time> {
         }
     }
 
-    /// A probe had another answer than a refusal, or the refusals led to a claim.
+    /// A probe found a holder, or the readings led to a claim.
     pub(crate) fn end_refusals(&mut self) {
-        self.refused_since = None;
+        self.refusals = None;
         self.next_probe = None;
     }
 
@@ -102,6 +135,12 @@ impl<Time: Moment> Takeover<Time> {
     /// waits for its turn has read enough.
     pub(crate) fn holds_probe(&self) -> bool {
         self.next_probe.is_some() || self.turn.is_some()
+    }
+
+    /// When the loop must look again. While no probe may start ([`Self::holds_probe`]), this always
+    /// says when that ends, so a takeover never stalls.
+    pub(crate) fn due_at(&self) -> Option<Time> {
+        self.turn.map(|turn| turn.at).or(self.next_probe)
     }
 
     /// The arbitration was reopened or settled: nothing read before counts.
@@ -134,21 +173,22 @@ impl Takeover {
         self.next_probe = Some(now + REFUSED_PROBE_WAIT);
     }
 
-    /// Claim at `at`, unless something ends the claim before.
-    pub(crate) fn wait_for_turn(&mut self, at: Instant) {
-        self.turn = Some(at);
+    /// Claim one `wait` after `now`, unless something ends the claim before. `wall` is the same
+    /// moment on the wall clock.
+    pub(crate) fn wait_for_turn(&mut self, now: Instant, wall: SystemTime, wait: Duration) {
+        self.turn = Some(Turn {
+            at: now + wait,
+            began: wall,
+            wait,
+        });
     }
 
-    /// When the loop must look again.
-    pub(crate) fn due_at(&self) -> Option<Instant> {
-        self.turn.or(self.next_probe)
-    }
-
-    /// Take what is due at `now`.
-    pub(crate) fn take_due(&mut self, now: Instant) -> Option<Due> {
-        if self.turn.is_some_and(|at| at <= now) {
+    /// Take what is due at `now`, which is `wall` on the wall clock. A turn that the process slept
+    /// through is dropped: the next heal tick probes again.
+    pub(crate) fn take_due(&mut self, now: Instant, wall: SystemTime) -> Option<Due> {
+        if let Some(turn) = self.turn.filter(|turn| turn.at <= now) {
             self.turn = None;
-            return Some(Due::Turn);
+            return (!turn.slept(wall)).then_some(Due::Turn);
         }
         if self.next_probe.is_some_and(|at| at <= now) {
             self.next_probe = None;
@@ -165,9 +205,13 @@ mod proofs;
 mod tests {
     use std::time::Duration;
 
+    use crate::daemon::claim_gate::{ClaimGate, Probe, Reading};
+
     use super::{Due, Ended, Refusal, Takeover, turn_wait};
-    use crate::util::clock::Instant;
-    use crate::util::tuning::{REFUSED_LONG_ENOUGH, REFUSED_PROBE_WAIT};
+    use crate::util::clock::{Instant, SystemTime};
+    use crate::util::tuning::{
+        CLAIM_TURN_STEP, REFUSED_LONG_ENOUGH, REFUSED_LONGEST_GAP, REFUSED_PROBE_WAIT,
+    };
 
     #[test]
     fn each_next_member_waits_a_step_longer_and_the_lowest_does_not_wait() {
@@ -204,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn another_answer_starts_the_refusals_over() {
+    fn a_holder_starts_the_refusals_over() {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut takeover = Takeover::default();
@@ -217,6 +261,71 @@ mod tests {
         );
     }
 
+    /// A refusal drops the free reading before it, so refusals and free readings in turn never give
+    /// two free readings. The refusals go on through them.
+    #[test]
+    fn refusals_with_free_readings_between_them_still_lead_to_a_claim() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut takeover = Takeover::default();
+        let mut kept = Reading::NoneKept;
+        let mut claimed_after = None;
+        for second in 0..20 {
+            let now = start + Duration::from_secs(second);
+            let probe = if second % 2 == 1 {
+                Probe::ReadFree
+            } else if takeover.note_refusal(now) == Refusal::LongEnough {
+                Probe::RefusedLongEnough
+            } else {
+                Probe::Refused
+            };
+            let gate = ClaimGate::after(probe, kept);
+            kept = gate.reading_after();
+            if gate == ClaimGate::Claim {
+                claimed_after = Some(second);
+                break;
+            }
+        }
+        assert_eq!(claimed_after, Some(6), "the first refusal past 5 s claims");
+    }
+
+    #[test]
+    fn a_refusal_long_after_the_last_one_starts_a_new_row() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut takeover = Takeover::default();
+        takeover.note_refusal(start);
+        let later = start + REFUSED_LONGEST_GAP + Duration::from_secs(1);
+        assert_eq!(
+            takeover.note_refusal(later),
+            Refusal::TooEarly,
+            "one fresh refusal is no row"
+        );
+    }
+
+    /// The process slept through the wait, so the readings are from before the sleep. The clock of
+    /// the timers can stand still while the host sleeps: only the wall clock shows it.
+    #[test]
+    fn a_turn_that_the_process_slept_through_claims_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (start, wall) = (Instant::now(), SystemTime::now());
+        let wait = CLAIM_TURN_STEP;
+
+        let mut awake = Takeover::default();
+        awake.wait_for_turn(start, wall, wait);
+        assert_eq!(
+            awake.take_due(start + wait, wall + wait),
+            Some(Due::Turn),
+            "the turn of a member that was awake"
+        );
+
+        let mut slept = Takeover::default();
+        slept.wait_for_turn(start, wall, wait);
+        let woke = wall + Duration::from_hours(1);
+        assert_eq!(slept.take_due(start + wait, woke), None, "it slept");
+        assert!(!slept.holds_probe(), "the next tick probes again");
+    }
+
     #[test]
     fn the_probe_after_a_refusal_has_its_own_time() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -224,9 +333,10 @@ mod tests {
         let mut takeover = Takeover::default();
         takeover.probe_again_after(start);
         assert!(takeover.holds_probe(), "no tick starts one before");
-        assert_eq!(takeover.take_due(start), None, "it is not due yet");
+        let wall = SystemTime::now();
+        assert_eq!(takeover.take_due(start, wall), None, "it is not due yet");
         assert_eq!(
-            takeover.take_due(start + REFUSED_PROBE_WAIT),
+            takeover.take_due(start + REFUSED_PROBE_WAIT, wall),
             Some(Due::Probe),
             "it is due after the wait"
         );
@@ -238,9 +348,10 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut takeover = Takeover::default();
-        takeover.wait_for_turn(start);
+        let wall = SystemTime::now();
+        takeover.wait_for_turn(start, wall, Duration::ZERO);
         takeover.holder_came();
-        assert_eq!(takeover.take_due(start), None, "the turn is gone");
+        assert_eq!(takeover.take_due(start, wall), None, "the turn is gone");
         assert_eq!(
             takeover.take_holder_came(),
             Some(Ended::Turn),
