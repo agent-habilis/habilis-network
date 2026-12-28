@@ -385,7 +385,8 @@ impl SignalAdmission {
             return;
         };
         let held = slot.state.is_held();
-        if held && let Some(abort) = slot.end_round() {
+        // Also for a round that ended: its epoch is stale from here on.
+        if let Some(abort) = slot.end_round() {
             abort.abort();
         }
         // An aborted round never reaches its error branch, so this records no wait of its own.
@@ -441,6 +442,7 @@ impl SignalAdmission {
 
     /// A round with `peer` ended in a session: it is no longer refusing us, so
     /// its wait starts over.
+    #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
@@ -449,6 +451,22 @@ impl SignalAdmission {
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
         victims.end();
+    }
+
+    /// [`Self::note_success`] for the session that the round `round` attached, only while that
+    /// round holds the slot. Returns whether it did, see [`Inner::holds_or_drops`].
+    pub(crate) fn note_success_of_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let mut inner = self.lock();
+        if !inner.holds_or_drops(peer, round) {
+            return false;
+        }
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let victims = inner.take_victims(&evictions, "a session");
+        drop(inner);
+        victims.end();
+        true
     }
 
     /// Drop the wait that `peer`'s refusals earned, because the peer at that
@@ -839,8 +857,15 @@ impl SignalAdmission {
     /// returns whether it did. The check and the registration are under one lock. The caller
     /// detaches a session that did not fit.
     #[must_use]
-    pub(crate) fn note_success_without_eviction(&self, peer: EndpointId) -> bool {
+    pub(crate) fn note_success_without_eviction(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+    ) -> bool {
         let mut inner = self.lock();
+        if !inner.holds_or_drops(peer, round) {
+            return false;
+        }
         inner.refused.forget(&peer);
         inner.failed_rounds.remove(&peer);
         // A session that ended holds its unit until a sample reaps it.

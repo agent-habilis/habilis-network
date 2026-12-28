@@ -2,7 +2,7 @@
 
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::transport::{AdmissionGuard, SignalAdmission};
+use crate::transport::{AdmissionGuard, RoundEpoch, SignalAdmission};
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::{EndpointAddr, EndpointId};
@@ -108,7 +108,7 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            if !registers(&admission, &handle, peer, origin) {
+            if !registers(&admission, &handle, peer, origin, epoch) {
                 return;
             }
             let _ = proven.send(probe::DirectOutcome {
@@ -120,7 +120,7 @@ pub(crate) fn spawn_offer_round(
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        if !registers(&admission, &handle, peer, origin) {
+        if !registers(&admission, &handle, peer, origin, epoch) {
             return;
         }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
@@ -152,14 +152,12 @@ fn registers(
     handle: &WebRtcHandle,
     peer: EndpointId,
     origin: Origin,
+    epoch: RoundEpoch,
 ) -> bool {
     match origin {
-        Origin::Member => {
-            admission.note_success(peer);
-            true
-        }
+        Origin::Member => admission.note_success_of_round(peer, epoch),
         Origin::Door => {
-            let fits = admission.note_success_without_eviction(peer);
+            let fits = admission.note_success_without_eviction(peer, epoch);
             if !fits {
                 let _ = handle.detach(&peer);
                 tracing::debug!(target: LOG_TARGET, %peer, "no room for the session of a knock: detached");

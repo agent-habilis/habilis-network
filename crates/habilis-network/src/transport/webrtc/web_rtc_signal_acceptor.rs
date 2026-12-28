@@ -290,7 +290,10 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    admission.note_success(remote);
+                    if !admission.note_success_of_round(remote, epoch) {
+                        connection.close(SIGNAL_ABORTED.into(), b"round given up");
+                        return;
+                    }
                     admission.report_answered(remote);
                     register_session_addr(&book, remote);
                     connection.close(0u32.into(), b"jsep done");

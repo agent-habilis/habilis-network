@@ -557,6 +557,44 @@ mod tests {
         }
     }
 
+    /// `abort` does not stop a poll that runs already, so a round that was taken back can still
+    /// attach: its session is not registered, and goes.
+    #[test]
+    fn a_round_that_was_taken_back_registers_no_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        hub.attach(peer(1));
+
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
+
+        assert!(!kept, "the round was taken back");
+        assert!(!hub.has_session(&peer(1)), "its session stays attached");
+        assert_eq!(admission.direct_units(), 0, "a unit was taken for it");
+    }
+
+    #[test]
+    fn a_stale_round_leaves_the_session_of_a_later_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        let later = admission.try_admit(peer(1), &hub).expect("a later round");
+        hub.attach(peer(1));
+
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        assert!(!kept, "a stale round registered");
+        assert!(
+            hub.has_session(&peer(1)),
+            "the later round lost its session"
+        );
+        let kept = admission.note_success_of_round(peer(1), later.epoch());
+        assert!(kept, "the later round is refused");
+    }
+
     /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a
     /// third session is admitted, and the least recently used of the first two is detached.
     #[test]

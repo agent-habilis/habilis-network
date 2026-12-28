@@ -127,6 +127,24 @@ impl Inner {
             .or_insert_with(|| Slot::starting_at(floor))
     }
 
+    /// Whether the round `round` of `peer` still holds the slot, for what it attached. `abort`
+    /// does not stop a poll that runs already, so a round that was given up can still attach a
+    /// session: it is detached here, under the lock, unless a later round was admitted, whose
+    /// session it can be.
+    pub(crate) fn holds_or_drops(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        let slot = self.slots.get(&peer);
+        if slot.is_some_and(|slot| slot.epoch.holds(round)) {
+            return true;
+        }
+        if slot.is_none_or(|slot| slot.admitted <= round)
+            && let Some(hub) = &self.hub
+        {
+            // The lock of the transport is a leaf.
+            let _ = hub.detach(&peer);
+        }
+        false
+    }
+
     pub(crate) fn rounds_in_flight(&self) -> usize {
         self.slots
             .values()
