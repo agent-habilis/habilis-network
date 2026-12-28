@@ -134,7 +134,7 @@ async fn holder_of_doors(
 
 /// As [`holder_of_doors`], with a plan that the test keeps, to take from its limits as the loop
 /// does when a dial starts.
-async fn holder_with_plan(plan: &DoorPlan, holder: EndpointId) -> Rendezvous {
+pub(crate) async fn holder_with_plan(plan: &DoorPlan, holder: EndpointId) -> Rendezvous {
     let endpoint = lookup::build_endpoint(
         &LookupOpts::loopback(),
         None,

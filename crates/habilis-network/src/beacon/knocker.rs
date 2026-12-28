@@ -1,8 +1,9 @@
 //! The joiner side of the doors: a knock on every door at once, off the event loop.
 
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::task::JoinSet;
 use n0_future::time;
 
@@ -25,8 +26,10 @@ const _: () = assert!(
 /// The rounds of knocks of a member with no link to another one.
 #[derive(Debug, Default)]
 pub(crate) struct Knocker {
-    /// The knocks of the round that runs. Dropped, it ends them.
+    /// The knocks that run. Dropped, it ends them.
     round: JoinSet<Option<DoorAnswer>>,
+    /// The doors with an open request, each with the mark that its request holds to its end.
+    open: Vec<(EndpointId, Weak<()>)>,
     last: Option<Instant>,
     /// How long the next round waits after the last one.
     spacing: Duration,
@@ -35,10 +38,12 @@ pub(crate) struct Knocker {
 }
 
 impl Knocker {
-    /// Knock on every door of `sites` from `endpoint`, if a round is due: none runs, and the last
-    /// one is old enough. A member that stays alone knocks less and less often, but while the
+    /// Knock on the doors of `sites` from `endpoint`, if a round is due: the last one is old
+    /// enough, and none runs. A member that stays alone knocks less and less often, but while the
     /// answer of a door holds its claim (`held`) the rounds stay [`DOOR_KNOCK_SPACING`] apart: the
-    /// holder may have no room for it yet.
+    /// holder may have no room for it yet. A held round does not wait for the earlier ones, since a
+    /// silent door would delay the next ask of the one that answered. It passes over each door with
+    /// an open request.
     pub(crate) fn knock(
         &mut self,
         endpoint: &Endpoint,
@@ -46,15 +51,32 @@ impl Knocker {
         lane: Lane,
         held: bool,
     ) {
-        if !self.round.is_empty() || sites.is_empty() || !self.start_round(Instant::now(), held) {
+        if !held && !self.round.is_empty() {
             return;
         }
-        for site in sites {
+        self.open.retain(|(_, mark)| mark.strong_count() > 0);
+        let free: Vec<&DoorSite> = sites
+            .iter()
+            .filter(|site| {
+                let door = site.secret.public();
+                self.open.iter().all(|(asked, _)| *asked != door)
+            })
+            .collect();
+        // A round with no door to ask would only put off the next one.
+        if free.is_empty() || !self.start_round(Instant::now(), held) {
+            return;
+        }
+        for site in free {
+            let mark = Arc::new(()); // Its task holds it, and `open` sees when the task ends.
+            self.open
+                .push((site.secret.public(), Arc::downgrade(&mark)));
             // The address is given to the dial and not added to the book: a door is no peer.
             let door = EndpointAddr::new(site.secret.public()).with_relay_url(site.relay.clone());
             let endpoint = endpoint.clone();
-            self.round
-                .spawn(async move { ask(&endpoint, door, lane, DOOR_ANSWER).await });
+            self.round.spawn(async move {
+                let _mark = mark;
+                ask(&endpoint, door, lane, DOOR_ANSWER).await
+            });
         }
     }
 
@@ -82,12 +104,14 @@ impl Knocker {
         true
     }
 
-    /// End the round that runs. The waits start short again, and the next round is still
+    /// End the knocks that run. The waits start short again, and the next round is still
     /// [`DOOR_KNOCK_SPACING`] after the last one, so a link that comes and goes gives no burst.
     pub(crate) fn stop(&mut self) {
         if !self.round.is_empty() {
             self.round = JoinSet::new();
         }
+        // An aborted task may hold its mark for a moment yet.
+        self.open.clear();
         self.spacing = self.spacing.min(DOOR_KNOCK_SPACING);
         self.backoff = None;
     }
@@ -134,7 +158,14 @@ async fn ask(
 mod tests {
     use std::time::Duration;
 
+    use iroh::SecretKey;
+    use n0_future::time;
+    use tokio::sync::mpsc;
+
     use super::Knocker;
+    use crate::beacon::door_tests::{OPENS, client, holder_with_plan, knock, mesh_with, relays};
+    use crate::beacon::knock::Lane;
+    use crate::beacon::{DoorPlan, DoorSite};
     use crate::transport::ANSWER_HOLDS;
     use crate::util::clock::Instant;
     use crate::util::tuning::{DOOR_ANSWER, HEAL_INTERVAL};
@@ -203,6 +234,63 @@ mod tests {
             Duration::from_secs(3),
             "a new loss starts short"
         );
+    }
+
+    #[test]
+    fn a_silent_door_does_not_hold_back_the_retry_of_the_one_that_answered() {
+        let guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+            let (urls, _servers) = relays(2).await;
+            let mesh = mesh_with(&urls);
+            let holder = SecretKey::generate().public();
+            let (knocks, _queue) = mpsc::channel(8);
+            let plan = DoorPlan::of(&mesh, knocks);
+            let beacon = holder_with_plan(&plan, holder).await;
+            let joiner = client(&urls[0]).await;
+            let open = plan.sites()[0].clone();
+            // No endpoint has this identity, so a knock on it gets no answer.
+            let silent = DoorSite {
+                relay: urls[1].clone(),
+                secret: SecretKey::generate(),
+            };
+            let door =
+                iroh::EndpointAddr::new(open.secret.public()).with_relay_url(open.relay.clone());
+            assert_eq!(
+                knock(&joiner, door, OPENS).await,
+                Some(holder),
+                "the door is up"
+            );
+            let sites = [open, silent];
+            let mut knocker = Knocker::default();
+            knocker.knock(&joiner, &sites, Lane::AsItIs, true);
+            let first = time::timeout(OPENS, knocker.answer())
+                .await
+                .expect("1 knock ends");
+            assert_eq!(first.map(|answer| answer.holder), Some(holder));
+
+            // 3 s later, with the request of the silent door still open.
+            knocker.last = knocker
+                .last
+                .and_then(|at| at.checked_sub(Duration::from_secs(3)));
+            knocker.knock(&joiner, &sites, Lane::AsItIs, true);
+
+            assert_eq!(
+                knocker.round.len(),
+                2,
+                "1 new request to the door that answered, and still 1 to the silent one"
+            );
+            let again = time::timeout(OPENS, knocker.answer())
+                .await
+                .expect("1 knock ends");
+            assert_eq!(
+                again.map(|answer| answer.holder),
+                Some(holder),
+                "asked again"
+            );
+            knocker.stop();
+            joiner.close().await;
+            beacon.shed_and_wait().await;
+        });
     }
 
     #[test]
