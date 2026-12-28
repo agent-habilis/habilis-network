@@ -26,4 +26,10 @@ pub(crate) fn allow_a_relay_client_that_left_mid_handshake() {
         "iroh_relay::server::streams",
         "Failed to set TCP socket to NO_DELAY",
     );
+    // The same at the other end: the server closed before the HTTPS probe of a relay set the
+    // option. A raw listener that resets each connection gets it.
+    habilis_network_test_tracing::allow_warn(
+        "hyper_util::client::legacy::connect::http",
+        "tcp set_nodelay error: Invalid argument",
+    );
 }
