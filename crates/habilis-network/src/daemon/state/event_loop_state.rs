@@ -2261,8 +2261,15 @@ impl EventLoopState {
     /// stays. It describes the pooled unicast connection, which outlives the
     /// link; erasing it parked every directed frame on a link flap until the
     /// alive tick re-probed (about 40 s with the relink cooldown).
+    ///
+    /// An endpoint that nothing names is the exception: nothing else would ever drop its records,
+    /// and ids are free. The sweep drops them, unless a nickname binds it by then.
     pub(crate) fn unlink(&mut self, peer: EndpointId) {
         self.linked_endpoints.remove(&peer);
+        let named = self.endpoint_is_bound(peer) || self.member_address_of(peer).is_some();
+        if !named && self.rendezvous_id != Some(peer) {
+            self.insert_orphan(peer);
+        }
         if self.linked_endpoints.is_empty() {
             self.zero_links_since.get_or_insert_with(Instant::now);
         }
