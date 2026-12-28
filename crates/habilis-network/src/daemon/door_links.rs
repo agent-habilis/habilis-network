@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::mem;
 
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -223,7 +223,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
             state.door_links.booked.remove(&peer);
             state.webrtc_admission.forget_refusal(peer);
             state.forget_endpoint_state(peer);
-        } else {
+        } else if !(holds_its_own && session_published_address(state, peer)) {
+            // The entry goes as a whole. One that a session of it published stays, and keeps its
+            // place of the book, which bounds it.
             forget_address(state, peer);
         }
     }
@@ -236,6 +238,19 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
 fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
     let named = state.member_address_of(peer).is_some() || state.endpoint_is_bound(peer);
     state.holder_is_in_mesh(peer) || named || state.later_rungs.join_wanted.contains(&peer)
+}
+
+/// Whether the book holds an address of `peer` that a session with it published.
+fn session_published_address(state: &EventLoopState, peer: EndpointId) -> bool {
+    state
+        .address_book
+        .get_endpoint_info(peer)
+        .is_some_and(|info| {
+            info.into_endpoint_addr()
+                .addrs
+                .iter()
+                .any(TransportAddr::is_custom)
+        })
 }
 
 /// Take the address of `joiner` out of the book, if a knock put it there.
@@ -440,6 +455,7 @@ mod tests {
     use crate::testing::{self, endpoint_id};
     use crate::transport::webrtc::offer::Origin;
     use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
+    use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{
         ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
     };
@@ -833,6 +849,34 @@ mod tests {
             assert!(!in_book(booked[0]), "the book grew past its places");
             assert!(in_book(booked[1]), "more than the oldest went");
             assert!(in_book(joiner), "the joiner has no address");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The answer to a round of the joiner put the address of its session in the book.
+    #[test]
+    fn the_deadline_keeps_the_address_that_a_session_of_the_joiner_published() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            let own = state.webrtc_admission.try_admit(joiner, &webrtc);
+            let _own = own.expect("the round of the joiner");
+            web_rtc_signal_acceptor::register_session_addr(&state.address_book, joiner);
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            let kept = state.address_book.get_endpoint_info(joiner);
+            assert!(kept.is_some(), "the address of its session is gone");
+            assert!(
+                state.door_links.booked.contains(&joiner),
+                "no place of the book bounds it"
+            );
             holder.endpoint.close().await;
         });
     }
