@@ -425,7 +425,8 @@ fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
     run(async {
         let relays = relays().await;
         // A topic is 1 mesh for all who name it, so each run has its own.
-        let topic = format!("habilis-network-door-topic-{:x}", rand::random::<u64>());
+        let run_number: u64 = rand::random();
+        let topic = format!("habilis-network-door-topic-{run_number:x}");
         let on_topic = |nick: &str| {
             let options = created(nick, &relays.ladder);
             options.topic(Some(topic.clone()))

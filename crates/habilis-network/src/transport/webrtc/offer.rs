@@ -46,6 +46,13 @@ pub(crate) enum Origin {
     Member,
 }
 
+/// A round that was admitted: the slot that it holds, what it is for and who asked for it.
+pub(crate) struct Admitted {
+    pub(crate) guard: AdmissionGuard,
+    pub(crate) offer: Offer,
+    pub(crate) origin: Origin,
+}
+
 /// The shared tail of every offer: hold the admission slot in a spawned
 /// task (released by `Drop`, so the slot comes back whether the task
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
@@ -61,10 +68,13 @@ pub(crate) fn spawn_offer_round(
     peer: EndpointId,
     address: EndpointAddr,
     handle: WebRtcHandle,
-    guard: AdmissionGuard,
-    offer: Offer,
-    origin: Origin,
+    round: Admitted,
 ) {
+    let Admitted {
+        guard,
+        offer,
+        origin,
+    } = round;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
     let admission = state.webrtc_admission.clone();

@@ -1,6 +1,6 @@
 //! Negotiating a `WebRTC` session through the rendezvous.
 
-use super::offer::{Offer, Origin};
+use super::offer::{Admitted, Offer, Origin};
 use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;
@@ -194,9 +194,11 @@ pub(crate) fn offer_to_rendezvous(
         rendezvous,
         target,
         handle,
-        guard,
-        offer,
-        Origin::Member,
+        Admitted {
+            guard,
+            offer,
+            origin: Origin::Member,
+        },
     );
 }
 

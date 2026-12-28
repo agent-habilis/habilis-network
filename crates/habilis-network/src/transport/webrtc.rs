@@ -44,6 +44,8 @@ pub(crate) mod rendezvous;
 pub(crate) mod retry;
 pub(crate) mod session_policy;
 pub(crate) mod signal_deadlines;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod signal_peer;
 pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
@@ -70,7 +72,7 @@ use backend_web::{build_answer, build_offer};
 // hands envelopes over in memory, and `agent-share`'s tests exercise the
 // *share's* signal ALPN, not this one.
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) mod tests {
+mod tests {
     use crate::daemon::state::RendezvousFlag;
     use crate::transport::webrtc::session_policy::Role;
     use std::time::Duration;
@@ -383,7 +385,7 @@ pub(crate) mod tests {
 
     /// Short enough that a test finishes, long enough that a loopback dial and
     /// a QUIC handshake comfortably fit inside it.
-    fn quick() -> SignalDeadlines {
+    pub(super) fn quick() -> SignalDeadlines {
         SignalDeadlines {
             exchange: Duration::from_millis(400),
             round: Duration::from_millis(900),
@@ -391,7 +393,7 @@ pub(crate) mod tests {
     }
 
     /// Offline: loopback only, no relay, no address lookup.
-    pub(crate) async fn endpoint() -> (Endpoint, WebRtcHandle) {
+    pub(super) async fn endpoint() -> (Endpoint, WebRtcHandle) {
         let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
@@ -419,7 +421,11 @@ pub(crate) mod tests {
         (endpoint, handle)
     }
 
-    fn serve(endpoint: &Endpoint, handle: &WebRtcHandle, admission: &SignalAdmission) -> Router {
+    pub(super) fn serve(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+    ) -> Router {
         let book = lookup::address_book(&endpoint.clone());
         let signal: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
             handle.clone(),
@@ -435,55 +441,6 @@ pub(crate) mod tests {
         let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
         let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
         router.spawn()
-    }
-
-    /// A peer that serves the signal, for a test outside this module that needs a real session.
-    pub(crate) struct SignalPeer {
-        endpoint: Endpoint,
-        router: Router,
-        _hub: WebRtcHandle,
-    }
-
-    impl SignalPeer {
-        pub(crate) async fn new() -> Self {
-            let (server, hub) = endpoint().await;
-            let router = serve(&server, &hub, &SignalAdmission::new(8));
-            Self {
-                endpoint: server,
-                router,
-                _hub: hub,
-            }
-        }
-
-        pub(crate) fn id(&self) -> EndpointId {
-            self.endpoint.id()
-        }
-
-        pub(crate) fn address(&self) -> EndpointAddr {
-            self.endpoint.addr()
-        }
-
-        pub(crate) async fn close(self) {
-            self.router.shutdown().await.expect("shutdown");
-            self.endpoint.close().await;
-        }
-
-        /// Attach a session with this peer to `handle`, as a round of the node does.
-        pub(crate) async fn attach_to(&self, handle: &WebRtcHandle) {
-            let (dialer, _) = endpoint().await;
-            dial_signal::dial_signal_with(
-                &dialer,
-                &lookup::address_book(&dialer),
-                self.endpoint.addr(),
-                handle,
-                quick(),
-                IceProfile { host_only: true },
-            )
-            .await
-            .expect("a signalling round");
-            assert!(handle.has_session(&self.id()), "no session");
-            dialer.close().await;
-        }
     }
 
     /// Wait for `check` to hold, or give up. Polling beats a fixed sleep: the

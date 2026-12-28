@@ -417,7 +417,7 @@ mod tests {
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
     use crate::transport::webrtc::offer::Origin;
-    use crate::transport::webrtc::tests::{SignalPeer, endpoint as endpoint_with_webrtc};
+    use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
     use crate::transport::{
         ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
     };
@@ -517,8 +517,12 @@ mod tests {
         links.wait_for(endpoint_id(2), start, false, Made::default());
 
         let late = links.take_late(start + DOOR_LINK_DEADLINE);
-        let kept = late.first().map(|(_, made)| (made.fresh, made.round));
-        assert_eq!(kept, Some((true, Some(guard.epoch()))));
+        let kept = late.first().map(|(_, taken)| (taken.fresh, taken.round));
+        assert_eq!(
+            kept,
+            Some((true, Some(guard.epoch()))),
+            "the later knock forgot what the earlier one made"
+        );
     }
 
     #[test]
@@ -956,7 +960,7 @@ mod tests {
                 .knocked(&mut state, own, beacon::Lane::AsItIs, 8)
                 .await;
 
-            assert_eq!(state.idle.ext.other, 1);
+            assert_eq!(state.idle.ext.other, 1, "a dropped knock");
             holder.endpoint.close().await;
         });
     }
@@ -1039,7 +1043,10 @@ mod tests {
             let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
             let mut state = testing::fresh_state();
             knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
-            assert!(state.webrtc_admission.preempt_offer(joiner.id()));
+            assert!(
+                state.webrtc_admission.preempt_offer(joiner.id()),
+                "our round was not given up"
+            );
             let _inbound = state
                 .webrtc_admission
                 .try_admit(joiner.id(), &webrtc)
@@ -1161,7 +1168,8 @@ mod tests {
 
             assert_eq!(
                 state.webrtc_admission.ledger().session_peers,
-                vec![other.id()]
+                vec![other.id()],
+                "the other peer lost its unit"
             );
             assert!(webrtc.has_session(&other.id()), "its session is gone");
             assert!(!webrtc.has_session(&joiner.id()), "the session stays");
@@ -1192,7 +1200,8 @@ mod tests {
 
             assert_eq!(
                 state.webrtc_admission.ledger().session_peers,
-                vec![joiner.id()]
+                vec![joiner.id()],
+                "the session took no unit"
             );
             assert!(webrtc.has_session(&joiner.id()), "no session");
             assert!(verdicts.try_recv().is_ok(), "no verdict");

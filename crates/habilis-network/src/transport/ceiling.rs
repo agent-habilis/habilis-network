@@ -388,9 +388,8 @@ impl Ceiling {
     /// Whether a new session with `peer` registers with no eviction: a unit is free for it, and
     /// the connection that it adds stays within `2C`, so that no extra is trimmed for it.
     pub(crate) fn registers_without_eviction(&self, peer: EndpointId) -> bool {
-        self.has_room(peer)
-            && (self.entries.get(&peer).is_some_and(Entry::held)
-                || self.connections() < self.total_cap())
+        let counted_already = self.entries.get(&peer).is_some_and(Entry::held);
+        self.has_room(peer) && (counted_already || self.connections() < self.total_cap())
     }
 
     /// A session to `peer` is open.

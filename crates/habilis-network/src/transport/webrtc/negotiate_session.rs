@@ -142,6 +142,11 @@ pub(crate) fn negotiate_session_from(
     };
 
     let round = guard.epoch();
-    offer::spawn_offer_round(state, context, peer, address, handle, guard, offer, origin);
+    let admitted = offer::Admitted {
+        guard,
+        offer,
+        origin,
+    };
+    offer::spawn_offer_round(state, context, peer, address, handle, admitted);
     Some(round)
 }

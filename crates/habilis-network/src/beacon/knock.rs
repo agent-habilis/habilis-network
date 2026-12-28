@@ -130,7 +130,7 @@ pub(super) struct DoorHandler {
     /// The reading of the event loop, at the time of each answer.
     pub(super) room: Arc<watch::Sender<HolderRoom>>,
     pub(super) knocks: mpsc::Sender<Knock>,
-    /// How long the handshake and the knock of 1 connection have together: [`DOOR_KNOCK`] out of
+    /// How long the handshake and the knock of 1 connection have together: `crate::util::tuning::DOOR_KNOCK` out of
     /// tests.
     pub(super) lifetime: Duration,
 }

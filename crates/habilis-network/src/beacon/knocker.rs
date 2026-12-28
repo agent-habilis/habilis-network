@@ -267,7 +267,11 @@ mod tests {
             let first = time::timeout(OPENS, knocker.answer())
                 .await
                 .expect("1 knock ends");
-            assert_eq!(first.map(|answer| answer.holder), Some(holder));
+            assert_eq!(
+                first.map(|answer| answer.holder),
+                Some(holder),
+                "the first answer is the one of the holder"
+            );
 
             // 3 s later, with the request of the silent door still open.
             knocker.last = knocker
