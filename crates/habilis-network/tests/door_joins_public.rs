@@ -424,9 +424,11 @@ fn a_joiner_takes_over_when_the_holder_dies_after_its_answer() {
 fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
     run(async {
         let relays = relays().await;
+        // A topic is 1 mesh for all who name it, so each run has its own.
+        let topic = format!("habilis-network-door-topic-{:x}", rand::random::<u64>());
         let on_topic = |nick: &str| {
             let options = created(nick, &relays.ladder);
-            options.topic(Some("habilis-network-door-topic".to_owned()))
+            options.topic(Some(topic.clone()))
         };
         let creator = Member::open(on_topic("creator")).await;
         holds_the_beacon(&creator).await;
