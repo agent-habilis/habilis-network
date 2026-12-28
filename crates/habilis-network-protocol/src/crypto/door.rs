@@ -28,5 +28,12 @@ fn canonical_relay(relay: &RelayUrl) -> String {
         .query()
         .map(|query| format!("?{query}"))
         .unwrap_or_default();
-    format!("{}://{host}:{port}{}{query}", relay.scheme(), relay.path())
+    // iroh 1.7 adds a slash to a path that ends without one, and iroh 1.0.3 does not. A peer on
+    // either version has to hash the same text, so the slash after a path is no part of it.
+    let path = relay.path();
+    let path = path
+        .strip_suffix('/')
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(path);
+    format!("{}://{host}:{port}{path}{query}", relay.scheme())
 }
