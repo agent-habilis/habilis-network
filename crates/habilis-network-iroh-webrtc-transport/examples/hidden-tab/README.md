@@ -133,8 +133,8 @@ the screen locked and `--occlusion restore`.
 
 In runs 2 and 3 the native end closed at 251 s. So:
 
-- In those 180 s no close came late, and none that `closed()` failed to deliver was there: the connection was
-  not closed at all.
+- The connection was not closed: no close came late in those 180 s, and `close_reason()` showed none
+  that `closed()` had failed to deliver.
 - The idle timeout was not moved far out by a late acknowledgement: nothing arrived, and the
   round-trip time did not grow.
 - The connection sent nothing and did not close, although its idle timeout had passed and the
