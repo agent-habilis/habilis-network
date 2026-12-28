@@ -357,9 +357,6 @@ lto = "thin"
 codegen-units = 16
 strip = "debuginfo"
 
-[profile.release.build-override]
-opt-level = 3
-
 # `strip` above makes the macOS **cdylib** impossible to `dlopen`: dyld refuses
 # it with `mis-aligned LINKEDIT string pool`, which names no cause and no cure.
 # Nothing noticed until `packages/habilis-network-ffi` existed, because the C consumer links the
