@@ -39,6 +39,9 @@ pub const STREAM_ALPN: &[u8] = b"habilis-network/stream/1";
 /// [`Refused`].
 pub(crate) mod code {
     pub(crate) const DONE: u32 = 0;
+    /// The reason that goes with [`DONE`]. A connection that loses its last handle closes with the code 0 too, but with
+    /// no reason.
+    pub(crate) const DONE_REASON: &[u8] = b"done";
     pub(crate) const UNKNOWN: u32 = 1;
     pub(crate) const TAKEN: u32 = 2;
     pub(crate) const RELAY_REFUSED: u32 = 3;

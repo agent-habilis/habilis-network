@@ -19,12 +19,25 @@ fn alpn_and_close_codes() -> String {
     )
 }
 
+/// The close of a reader that read each byte and the end: the code and the reason together.
+fn end_mark() -> String {
+    let reason = str::from_utf8(code::DONE_REASON).expect("the reason is text");
+    format!("code\t{}\nreason\t{reason}", code::DONE)
+}
+
 /// The tables of names and codes.
-const TABLES: &[Row<String>] = &[Row {
-    file: "stream-alpn-and-close-codes.txt",
-    text: include_str!("../wire-vectors/stream-alpn-and-close-codes.txt"),
-    value: alpn_and_close_codes,
-}];
+const TABLES: &[Row<String>] = &[
+    Row {
+        file: "stream-alpn-and-close-codes.txt",
+        text: include_str!("../wire-vectors/stream-alpn-and-close-codes.txt"),
+        value: alpn_and_close_codes,
+    },
+    Row {
+        file: "stream-end-mark.txt",
+        text: include_str!("../wire-vectors/stream-end-mark.txt"),
+        value: end_mark,
+    },
+];
 
 #[test]
 fn the_tables_are_written_as_their_fixtures() {

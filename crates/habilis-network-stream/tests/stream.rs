@@ -3,6 +3,8 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use habilis_network::net::test_relay;
@@ -15,7 +17,8 @@ use habilis_network::iroh;
 use habilis_network::iroh::endpoint::presets;
 use habilis_network::net::direct;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::{io, time};
+use tokio::sync::oneshot;
+use tokio::{io, runtime, task, time};
 /// Generous: a relay dial, a JSEP round and a hole punch all fit inside it.
 const BUDGET: Duration = Duration::from_mins(1);
 
@@ -89,6 +92,230 @@ fn ten_megabytes_arrive_complete_and_in_order() {
         assert!(got == sent, "bytes differ");
         producer_node.close().await;
         consumer_node.close().await;
+    });
+}
+
+/// Run `work` on a thread and a runtime of its own. A consumer there stops its transport too when it blocks its thread.
+fn on_a_thread_of_its_own<F>(work: F) -> thread::JoinHandle<F::Output>
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    thread::spawn(move || {
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(work)
+    })
+}
+
+/// A consumer that attaches, and then stands still until `goes_on` says so: it reads nothing and acknowledges nothing.
+async fn stand_still(
+    hash: StreamHash,
+    (attached, stops): (oneshot::Receiver<()>, oneshot::Sender<()>),
+    goes_on: impl FnOnce(),
+) -> (StreamNode, Reader) {
+    let node = loopback().await;
+    let reader = node.open(&hash).await.expect("open");
+    attached.await.expect("the producer is attached");
+    stops.send(()).expect("the test waits for it");
+    goes_on();
+    (node, reader)
+}
+
+/// Write `sent` to a consumer that stands still, and end the stream while the bytes are on their way.
+async fn write_and_close(
+    mut producer: Producer,
+    (attach, stopped): (oneshot::Sender<()>, oneshot::Receiver<()>),
+    sent: &[u8],
+) -> (Result<(), StreamError>, Duration) {
+    producer.attached().await.expect("the consumer attaches");
+    attach.send(()).expect("the consumer waits for it");
+    stopped.await.expect("the consumer stops");
+    producer.write(sent).await.expect("write");
+    let started = Instant::now();
+    let closed = producer.close().await;
+    (closed, started.elapsed())
+}
+
+/// **The end of a stream waits for its last bytes, however long they travel.**
+#[test]
+fn a_consumer_that_stands_still_after_the_attach_reads_each_byte() {
+    const STANDS_STILL: Duration = Duration::from_secs(6);
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let producer_node = loopback().await;
+        let producer = producer_node.create().await;
+        let hash = producer.hash().clone();
+        let (attach, attached) = oneshot::channel();
+        let (stops, stopped) = oneshot::channel();
+        let consumer = on_a_thread_of_its_own(async move {
+            let goes_on = || thread::sleep(STANDS_STILL);
+            let (node, mut reader) = stand_still(hash, (attached, stops), goes_on).await;
+            let mut got = Vec::new();
+            let end = loop {
+                match reader.read().await {
+                    Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                }
+            };
+            node.close().await;
+            (got, end)
+        });
+
+        let sent = payload(64 * 1024);
+        let (closed, took) = write_and_close(producer, (attach, stopped), &sent).await;
+        let joined = task::spawn_blocking(|| consumer.join());
+        let (got, end) = joined.await.expect("a thread").expect("the consumer");
+        println!(
+            "ROW stands still | read {} of {} | the close took {took:?} and gave {closed:?} | the reader ended with {end:?}",
+            got.len(),
+            sent.len()
+        );
+        assert!(closed.is_ok(), "the consumer is there: {closed:?}");
+        assert!(got == sent, "read {} of {} bytes", got.len(), sent.len());
+        assert!(
+            end.is_ok(),
+            "the stream has an end for its consumer: {end:?}"
+        );
+        assert!(
+            took > STANDS_STILL / 2,
+            "the bytes were on their way: {took:?}"
+        );
+        producer_node.close().await;
+    });
+}
+
+/// **A stream whose consumer is gone does not end as a success.**
+#[test]
+fn a_consumer_that_is_gone_with_bytes_on_the_way_ends_the_close_with_an_error() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let producer_node = loopback().await;
+        let producer = producer_node.create().await;
+        let hash = producer.hash().clone();
+        let (attach, attached) = oneshot::channel();
+        let (stops, stopped) = oneshot::channel();
+        let (test_ends, gone_until) = mpsc::channel();
+        let consumer = on_a_thread_of_its_own(async move {
+            let goes_on = move || gone_until.recv().expect("the test ends");
+            let (node, _reader) = stand_still(hash, (attached, stops), goes_on).await;
+            node.close().await;
+        });
+
+        let sent = payload(64 * 1024);
+        let (closed, took) = write_and_close(producer, (attach, stopped), &sent).await;
+        println!("ROW gone | the close took {took:?} and gave {closed:?}");
+        test_ends.send(()).expect("the consumer waits for it");
+        let joined = task::spawn_blocking(|| consumer.join());
+        joined.await.expect("a thread").expect("the consumer");
+        assert!(
+            matches!(closed, Err(StreamError::ConsumerGone(_))),
+            "the consumer has no end of the stream: {closed:?}"
+        );
+        producer_node.close().await;
+    });
+}
+
+/// **A consumer that leaves in the middle does not end the stream as a success.**
+#[test]
+fn a_consumer_that_drops_its_reader_with_bytes_on_the_way_ends_the_close_with_an_error() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let producer_node = loopback().await;
+        let producer = producer_node.create().await;
+        let hash = producer.hash().clone();
+        let (attach, attached) = oneshot::channel();
+        let (stops, stopped) = oneshot::channel();
+        let consumer = on_a_thread_of_its_own(async move {
+            let goes_on = || thread::sleep(Duration::from_secs(1));
+            let (node, reader) = stand_still(hash, (attached, stops), goes_on).await;
+            drop(reader);
+            node.close().await;
+        });
+
+        let sent = payload(64 * 1024);
+        let (closed, took) = write_and_close(producer, (attach, stopped), &sent).await;
+        println!("ROW dropped | the close took {took:?} and gave {closed:?}");
+        let joined = task::spawn_blocking(|| consumer.join());
+        joined.await.expect("a thread").expect("the consumer");
+        assert!(
+            matches!(closed, Err(StreamError::ConsumerGone(_))),
+            "the consumer left in the middle: {closed:?}"
+        );
+        producer_node.close().await;
+    });
+}
+
+/// The close of the node ends the wait for a silent consumer.
+#[test]
+fn a_node_that_closes_ends_the_wait_of_a_close() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let producer_node = loopback().await;
+        let producer = producer_node.create().await;
+        let hash = producer.hash().clone();
+        let (attach, attached) = oneshot::channel();
+        let (stops, stopped) = oneshot::channel();
+        let (test_ends, silent_until) = mpsc::channel();
+        let consumer = on_a_thread_of_its_own(async move {
+            let goes_on = move || silent_until.recv().expect("the test ends");
+            let (node, _reader) = stand_still(hash, (attached, stops), goes_on).await;
+            node.close().await;
+        });
+
+        let sent = payload(64 * 1024);
+        let ending = write_and_close(producer, (attach, stopped), &sent);
+        let node_closes = async {
+            time::sleep(Duration::from_secs(1)).await;
+            producer_node.close().await;
+        };
+        let ((closed, took), ()) = tokio::join!(ending, node_closes);
+        println!("ROW node closes | the close took {took:?} and gave {closed:?}");
+        test_ends.send(()).expect("the consumer waits for it");
+        let joined = task::spawn_blocking(|| consumer.join());
+        joined.await.expect("a thread").expect("the consumer");
+        assert!(
+            matches!(closed, Err(StreamError::ConsumerGone(_))),
+            "the consumer has no end of the stream: {closed:?}"
+        );
+        assert!(
+            took < Duration::from_secs(4),
+            "the node closed after 1 s: {took:?}"
+        );
+    });
+}
+
+/// A consumer that has the end of the stream closes the connection at once, and its node too. That is a good end.
+#[test]
+fn a_consumer_that_leaves_at_the_end_of_the_stream_is_a_good_end() {
+    const ROUNDS: usize = 100;
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let producer_node = loopback().await;
+        for size in [0, 1024, 1024 * 1024] {
+            let sent = payload(size);
+            for round in 0..ROUNDS {
+                let consumer_node = loopback().await;
+                let mut producer = producer_node.create().await;
+                let hash = producer.hash().clone();
+                let consumer = task::spawn(async move {
+                    let mut reader = consumer_node.open(&hash).await.expect("open");
+                    let got = read_all(&mut reader).await;
+                    drop(reader);
+                    consumer_node.close().await;
+                    got
+                });
+                producer.write(&sent).await.expect("write");
+                let closed = producer.close().await;
+                let got = consumer.await.expect("the consumer").expect("an end");
+                assert!(got == sent, "read {} of {size} bytes", got.len());
+                assert!(closed.is_ok(), "round {round}, {size} bytes: {closed:?}");
+            }
+        }
+        println!("ROW good end | {ROUNDS} rounds of 3 sizes");
+        producer_node.close().await;
     });
 }
 

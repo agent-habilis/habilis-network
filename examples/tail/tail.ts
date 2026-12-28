@@ -77,8 +77,8 @@ streamPid = stream.pid;
 
 // Ctrl-C, SIGTERM or SIGHUP to this script ends the input, so a reader gets the end of the
 // stream. habilis-network-stream reads its input only once a reader attaches, so with none yet
-// it would wait forever: it gets 10 s, more than its own graceful close takes (a 5 s drain,
-// then the node close), and is then stopped.
+// it would wait forever: it gets 10 s to bring the rest to its reader,
+// and is then stopped.
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;

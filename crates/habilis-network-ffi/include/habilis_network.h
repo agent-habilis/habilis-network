@@ -230,6 +230,9 @@ int habilis_network_stream_write(habilis_network_producer *producer, const uint8
  * End the stream and free the producer. With a consumer attached, it reads
  * everything written and then the end of stream; with none, the stream is
  * abandoned and a later consumer is refused. Freed even on -1.
+ * 0 says that the consumer has each byte and the end. The call blocks until
+ * then, and with a silent consumer until the idle timeout of the connection.
+ * A `habilis_network_streams_close` on another thread ends the wait.
  */
 int habilis_network_stream_close(habilis_network_producer *producer);
 

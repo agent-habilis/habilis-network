@@ -1,19 +1,14 @@
 //! One stream's writing end: the [`Producer`].
 
 use std::sync::Arc;
-use std::time::Duration;
 
+use habilis_network::iroh::endpoint::{ApplicationClose, ConnectionError, StoppedError, VarInt};
 use tokio::sync::oneshot;
 
 use super::registry::{Link, Registry};
 use crate::code;
 use crate::error::StreamError;
 use crate::hash::StreamHash;
-
-use n0_future::time;
-/// How long `close` waits for the consumer to acknowledge the last bytes.
-/// Closing the connection before that can cut the tail of the stream.
-const DRAIN: Duration = Duration::from_secs(5);
 
 /// One stream's writing end. It admits exactly one consumer.
 ///
@@ -103,7 +98,9 @@ impl Producer {
     /// stream. Waits for a consumer if none has attached yet, so an empty
     /// stream still reaches one.
     ///
-    /// # Errors
+    /// It succeeds when the consumer acknowledged each byte and the end, or when its close says that it read them. The
+    /// wait has no limit of its own: with a silent consumer, it lasts as long as the idle timeout of the connection.
+    ///
     /// # Errors
     /// [`StreamError::NodeClosed`] or [`StreamError::Closed`] as for
     /// [`attached`](Self::attached), or [`StreamError::ConsumerGone`] when the consumer went away.
@@ -113,10 +110,10 @@ impl Producer {
         link.send
             .finish()
             .map_err(|error| StreamError::ConsumerGone(error.into()))?;
-        let _ = time::timeout(DRAIN, link.send.stopped()).await;
-        link.connection.close(code::DONE.into(), b"done");
+        let end = link.send.stopped().await;
+        link.connection.close(code::DONE.into(), code::DONE_REASON);
         self.closed = true;
-        Ok(())
+        delivered(end)
     }
 }
 
@@ -135,6 +132,33 @@ impl Producer {
         self.close().await
     }
 }
+
+/// The end of the stream: a success if the consumer acknowledged each byte and the end, or if it closed with its end
+/// mark. The mark can come without the last acknowledgment.
+fn delivered(end: Result<Option<VarInt>, StoppedError>) -> Result<(), StreamError> {
+    match end {
+        Ok(None) => Ok(()),
+        Ok(Some(code)) => Err(StreamError::ConsumerGone(
+            format!("the consumer stopped the stream with code {code}").into(),
+        )),
+        Err(StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(close)))
+            if is_end_mark(&close) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(StreamError::ConsumerGone(error.into())),
+    }
+}
+
+/// Whether a close of the consumer says that it read each byte and the end. Only
+/// [`Reader::read`](crate::Reader::read) sends it. An [`ApplicationClose`] comes from the other side: the producer hears
+/// its own close as [`ConnectionError::LocallyClosed`].
+fn is_end_mark(close: &ApplicationClose) -> bool {
+    close.error_code == code::DONE.into() && close.reason == code::DONE_REASON
+}
+
+#[cfg(test)]
+mod tests;
 
 impl Drop for Producer {
     fn drop(&mut self) {

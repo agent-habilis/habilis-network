@@ -1116,12 +1116,16 @@ The relay policy comes from the hash.
 With a policy that has no `relay` transport, the producer refuses a consumer whose only path is the relay.
 When one end has no IP path, the consumer negotiates the WebRTC lane over the relay before it connects, because iroh does not move a live connection onto a transport added later.
 QUIC flow control paces the producer to the consumer.
+The close of a producer succeeds when the consumer acknowledged each byte and the end of the stream, or when the consumer closes with `DONE` and the reason `done`.
+A reader sends that reason only after it read the end.
+The close fails when the connection ends in another way.
+The wait has no limit of its own: a silent consumer ends it at the idle timeout of the connection.
 
 Either end closes the connection with one of five codes. The reader sends `DONE` at the end of the stream, and a consumer whose own probe finds only the relay sends `RELAY_REFUSED`:
 
 | Code | Meaning |
 |---|---|
-| 0 `DONE` | The stream ended normally. |
+| 0 `DONE` | With the reason `done`: the stream ended normally. With no reason: the consumer dropped its reader. |
 | 1 `UNKNOWN` | No open stream has this hash: never created, closed, or abandoned. |
 | 2 `TAKEN` | Another consumer holds the stream. |
 | 3 `RELAY_REFUSED` | The only path is the relay, and the policy refuses it. |
