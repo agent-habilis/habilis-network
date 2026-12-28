@@ -16,6 +16,10 @@ concurrency:
   group: nightly-${{ github.ref }}
   cancel-in-progress: true
 
+# See ci.yml.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   mesh:
     name: e2e (mesh, every cell)
@@ -29,7 +33,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
+          cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The CLI's version is read out of Cargo.lock, as in `e2e.yml`.
       - name: Install wasm-bindgen-cli
