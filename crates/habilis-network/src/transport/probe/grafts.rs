@@ -248,7 +248,10 @@ pub(crate) async fn on_outcome(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    if outcome.of_a_session_that_is_gone(state) || !outcome.applies(state, Instant::now()) {
+    if outcome.of_a_probe_that_is_gone(state)
+        || outcome.of_a_session_that_is_gone(state)
+        || !outcome.applies(state, Instant::now())
+    {
         return;
     }
     let DirectOutcome { peer, direct, .. } = outcome;

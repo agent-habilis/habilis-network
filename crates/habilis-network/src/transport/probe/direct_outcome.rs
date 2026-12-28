@@ -1,6 +1,6 @@
 //! The outcome of a direct probe of one peer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use iroh::EndpointId;
 
@@ -28,6 +28,16 @@ impl DirectOutcome {
     /// the attach to be flushed.
     pub(crate) fn applies(&self, state: &EventLoopState, now: Instant) -> bool {
         !self.answered || state.lane_session_wanted(self.peer, now)
+    }
+
+    /// Whether this is the verdict of a probe whose mark the state holds no more: the peer was
+    /// forgotten, or a later probe of it started, between the queueing and the read.
+    pub(crate) fn of_a_probe_that_is_gone(&self, state: &EventLoopState) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        let live = state.direct_probes.get(&self.peer).and_then(Weak::upgrade);
+        !live.is_some_and(|live| Arc::ptr_eq(&live, running))
     }
 
     /// Whether this is the success of a session of this node's own offer that is not attached any

@@ -1927,6 +1927,8 @@ impl EventLoopState {
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
         self.direct.remove(&endpoint);
+        // The verdict of a probe that runs or waits is of no peer any more.
+        self.direct_probes.remove(&endpoint);
         self.path_watchers.remove(&endpoint);
         self.path_kinds.remove(&endpoint);
         self.unicast_pool.forget_addr(endpoint);

@@ -215,6 +215,7 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         let fresh = fresh && !holds_its_own;
         if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
             state.direct.remove(&peer);
+            state.direct_probes.remove(&peer);
         }
         if fresh {
             // Ids are free: nothing of it may stay.
@@ -411,7 +412,7 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
     use std::time::Duration;
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -1002,6 +1003,34 @@ mod tests {
                 Some(&DirectState::Pending),
                 "the pair was marked direct with no session"
             );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The verdict of the knock's probe can wait in its channel when the deadline forgets the
+    /// joiner.
+    #[test]
+    fn a_probe_verdict_queued_before_the_deadline_starts_nothing() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            let mark = state.direct_probes.get(&joiner).and_then(Weak::upgrade);
+            assert!(mark.is_some(), "no probe started");
+            let queued = probe::DirectOutcome {
+                peer: joiner,
+                direct: true,
+                answered: false,
+                running: mark,
+            };
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(state.direct.get(&joiner), None, "it is marked again");
             holder.endpoint.close().await;
         });
     }
