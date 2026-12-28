@@ -815,6 +815,35 @@ mod tests {
         });
     }
 
+    /// The joiner offered first, and its round holds the pair: the knock starts nothing.
+    #[test]
+    fn a_knock_of_a_joiner_that_an_inbound_round_holds_costs_nothing() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let joiner = SecretKey::generate().public();
+            let _inbound = state
+                .webrtc_admission
+                .try_admit(joiner, &webrtc)
+                .expect("the round of the joiner");
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 0)
+                .await;
+
+            assert!(holder.params.doors.may_pass(joiner), "it took the cooldown");
+            assert!(
+                state.door_links.join_allowed(Instant::now()),
+                "it took the Join of the interval"
+            );
+            assert!(state.door_links.waiting.is_empty(), "it set a deadline");
+            holder.endpoint.close().await;
+        });
+    }
+
     /// Ids are free, so the book has a bound, but it never costs a member its address.
     #[test]
     fn later_knocks_do_not_take_the_address_of_a_member() {

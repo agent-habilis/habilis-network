@@ -3,6 +3,7 @@
 use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
+use crate::transport::admission::RoundEpoch;
 
 use iroh::{EndpointAddr, EndpointId};
 
@@ -13,15 +14,17 @@ use crate::daemon::state::DirectState;
 use crate::util::clock;
 
 use n0_future::task;
+/// Offer a session to `peer`, if the pair needs one and nothing holds it back. Returns the epoch of
+/// the round that this call admitted, or `None` if it admitted none.
 pub(crate) fn negotiate_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     address: EndpointAddr,
-) {
+) -> Option<RoundEpoch> {
     let Some(handle) = state.webrtc.clone() else {
         // No transport registered: the beacon, or a multihop peer.
-        return;
+        return None;
     };
     // The facts are read once, and the plan is the whole decision of the gates that read no shared
     // state: a pinned peer rides multihop and nothing else; a cold pair stays where it is until the next
@@ -62,11 +65,11 @@ pub(crate) fn negotiate_session(
     let (offer, demote, nudge) = match session_policy::session_plan(facts) {
         SessionPlan::Leave(Leave::Pinned) => {
             tracing::debug!(target: LOG_TARGET, %peer, "pinned to multihop; no session");
-            return;
+            return None;
         }
         SessionPlan::Leave(Leave::HeldBack) => {
             tracing::debug!(target: LOG_TARGET, %peer, "no send yet; leaving this pair alone");
-            return;
+            return None;
         }
         SessionPlan::Leave(Leave::ProvenDirect) => {
             tracing::debug!(
@@ -75,9 +78,9 @@ pub(crate) fn negotiate_session(
                 ?kind,
                 "pair proven direct; leaving it on iroh's own transports"
             );
-            return;
+            return None;
         }
-        SessionPlan::Leave(Leave::WaitsForTheOffer) => return,
+        SessionPlan::Leave(Leave::WaitsForTheOffer) => return None,
         SessionPlan::LeaveUnderUdp => {
             if !session_policy::detach_session_under_udp(state, peer, needs_lane) {
                 tracing::debug!(
@@ -86,7 +89,7 @@ pub(crate) fn negotiate_session(
                     "udp already selected; leaving this pair on iroh's own transports"
                 );
             }
-            return;
+            return None;
         }
         SessionPlan::Offer {
             offer,
@@ -122,9 +125,11 @@ pub(crate) fn negotiate_session(
         Ok(guard) => guard,
         Err(reason) => {
             tracing::debug!(target: LOG_TARGET, %peer, ?reason, "not negotiating");
-            return;
+            return None;
         }
     };
 
+    let round = guard.epoch();
     offer::spawn_offer_round(state, context, peer, address, handle, guard, offer);
+    Some(round)
 }

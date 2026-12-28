@@ -156,22 +156,20 @@ pub(crate) fn ensure_direct(
             state.direct.entry(peer).or_insert(DirectState::Pending);
             if want_session {
                 state.want_lane_session(peer, Instant::now());
-                webrtc::negotiate_session::negotiate_session(
+                let admitted = webrtc::negotiate_session::negotiate_session(
                     state,
                     context,
                     peer,
                     peer_addr.clone(),
                 );
-                // A round can be refused: at the cap, or cooling off. A session that attached in the
-                // meantime refuses it too, and its attach grafts.
-                // The round is read first: one that ends between the 2 reads has attached its
-                // session by then.
-                let in_round = state.webrtc_admission.holds_round(peer);
+                // A round can be refused: at the cap, cooling off, or a round that holds the pair
+                // already, such as the offer of the peer. A session that attached in the meantime
+                // refuses it too, and its attach grafts.
                 let attached = state
                     .webrtc
                     .as_ref()
                     .is_some_and(|handle| handle.has_session(&peer));
-                return if in_round || attached {
+                return if admitted.is_some() || attached {
                     Ensured::Dialing
                 } else {
                     Ensured::Nothing
