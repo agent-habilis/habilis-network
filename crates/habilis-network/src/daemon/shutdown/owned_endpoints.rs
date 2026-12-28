@@ -83,8 +83,8 @@ impl OwnedEndpoints {
     /// the application has ended, or after a hold of half of `bounds.router`, whichever is first.
     /// Its router then gets what is left of `bounds.router`, counted from the start of the hold, so
     /// the whole close stays within `bounds.router + bounds.endpoint`, and `NODE_LEAVE` counts no
-    /// more. What is left is about half when the timer of the hold fires in time. A late timer takes
-    /// from the share of the underlay, not from the total.
+    /// more. When the hold ran out, what is left is about half, if its timer fires in time. A late
+    /// timer takes from the share of the underlay, not from the total.
     ///
     /// The limit of the hold: when the close of the application takes longer than the hold, or
     /// hangs, the underlay starts to close at the hold. A close that the application sends after
