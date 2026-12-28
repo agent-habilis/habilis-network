@@ -635,24 +635,28 @@ mod tests {
                 multihop: Some(handle.clone()),
             };
 
-            // Router 4 s and endpoint 1 s: the hold is 2 s, and the whole close 5 s.
+            // Router 8 s and endpoint 1 s: the hold is 4 s, and the whole close 9 s. The upper
+            // limits leave 3 s for a loaded computer. They stay under the 8 s at which an underlay
+            // that waits for the application would begin, and under the 13 s of a close in which
+            // the underlay got the whole bound after the hold.
             let started = Instant::now();
             let leave = tokio::spawn(owned.close_within(CloseBounds {
-                router: Duration::from_secs(4),
+                router: Duration::from_secs(8),
                 endpoint: Duration::from_secs(1),
             }));
-            let underlay_began = time::timeout(Duration::from_secs(3), began.notified()).await;
-            let left = Duration::from_secs(6).saturating_sub(started.elapsed());
+            let underlay_began = time::timeout(Duration::from_secs(7), began.notified()).await;
+            underlay_began.expect("the hung application held the underlay past the hold");
+            let began_after = started.elapsed();
+            let left = Duration::from_secs(12).saturating_sub(began_after);
             let ended = time::timeout(left, leave).await;
 
             assert!(
-                underlay_began.is_ok(),
-                "the hung application held the underlay past the hold"
+                began_after >= Duration::from_secs(1),
+                "the underlay did not wait for the application: it began after {began_after:?}"
             );
-            assert!(
-                ended.is_ok(),
-                "the whole close passed the bound of 1 router and 1 endpoint"
-            );
+            ended
+                .expect("the whole close passed the bound of 1 router and 1 endpoint")
+                .expect("the leave does not panic");
             assert!(
                 endpoint.is_closed(),
                 "the endpoint of the application was left open"
