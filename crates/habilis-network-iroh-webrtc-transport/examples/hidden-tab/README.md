@@ -51,12 +51,42 @@ close reason, and each second how many UDP datagrams arrived.
 
 ## Results
 
-Measured on 2026-12-28, macOS 27.2.1, Chrome 159, the system WebKit, both ends on 1 Mac. The screen
-was locked for every run, so none of this is the normal case yet. **Preliminary.**
+Measured on 2026-12-28, Chrome 159, the system WebKit, both ends on 1 Mac.
+
+### Screen unlocked, default settings
+
+The normal case: macOS 27.3.1, no switch on Chrome or WebKit, and the screen unlocked at the start and
+the end of every run. Up to 4 test windows ran at once.
+
+| Browser | Variant | Hidden | Runs | Connection after return | What stopped |
+|---|---|---|---|---|---|
+| Chrome | A and B | 60 s | 6 | kept, 6 of 6 | nothing: `setTimeout` at 1 Hz, datagrams at 1 Hz |
+| Chrome | A and B | 5 min | 2 | kept, 2 of 2 | nothing: longest gap of datagrams 1.2 s |
+| WebKit | A and B | 60 s | 6 | kept, 6 of 6 | nothing: `setTimeout` at 1 Hz, datagrams at 1 Hz |
+| WebKit | A | 5 min | 3 | lost, 3 of 3 | page and worker stopped about 244 s after the hide, until shown |
+| WebKit | B | 5 min | 3 | lost, 3 of 3 | page and worker stopped about 244 s after the hide, until shown |
+
+In both controls (WebKit and Chrome, shown for 60 s) the connection stayed open.
+
+The lost WebKit runs, in seconds after the page reports itself hidden:
+
+| | A (QUIC idle 10 s) | B (QUIC idle 5 min) |
+|---|---|---|
+| The page and its worker stop | 244 | 244 |
+| The native end: QUIC times out | 251 (runs 2, 3), 154 (run 1) | stays open |
+| The native end: `WebRTC` session ends (ICE `Disconnected` + 10 s grace) | 277 to 278 | 277 |
+
+- A worker does not keep the page alive: it stops with the page.
+- A long QUIC idle timeout is not enough: the native end ends the `WebRTC` session about 33 s after
+  the page stops.
+- In the first pair of runs, side by side, page and worker also stalled once for about 15 s, from
+  141 s to 156 s after the hide. That is longer than the 10 s idle timeout, so in run 1 of A the
+  native end closed QUIC at 154 s. Run 1 of B went through it. No other run, locked or unlocked, had
+  such a stall, and its cause is not known.
 
 ### Screen locked, occlusion detection off
 
-The page had a real visible phase, then was hidden. Chrome ran with
+Earlier runs, on macOS 27.2.1. The page had a real visible phase, then was hidden. Chrome ran with
 `--disable-backgrounding-occluded-windows`, WebKit with the view's occlusion detection switched off.
 
 | Browser | Variant | Hidden | Runs | Connection after return | What stopped |
@@ -101,18 +131,19 @@ say nothing about a connection.
 
 ### Which row of the issue's table
 
+From the unlocked runs.
+
 | Browser | 60 s hidden | 5 min hidden |
 |---|---|---|
 | Chrome | the connection survived | the connection survived (1 run per variant) |
-| WebKit | the connection survived | the page ran nothing from about 244 s, so longer limits (1 run per case) |
+| WebKit | the connection survived | the page ran nothing from about 244 s, so longer limits (3 runs per variant) |
 
 The loss after 28 to 36 s that the issue reports did **not** happen in any run here.
 
 ### Not measured
 
-- An unlocked screen, so the normal case.
 - Safari, iOS, a Mac that sleeps.
-- A page hidden for between 60 s and 5 min: where exactly WebKit stops it, and whether that is fixed.
+- A page hidden for between 60 s and 5 min, or for more than 5 min.
 - Both ends in hidden tabs, and a download in flight.
 - Why WebKit stopped the page. It may be the suspension of a hidden web view in this small app, which
   Safari may do differently.
