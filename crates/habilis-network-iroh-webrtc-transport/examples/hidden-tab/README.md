@@ -1,0 +1,120 @@
+# hidden-tab
+
+Why does a browser tab that is out of view lose its QUIC connection
+([habilis-network#160](https://github.com/agent-habilis/habilis-network/issues/160))? This example is
+the diagnosis: a page and a native peer with 1 QUIC connection that only a `WebRTC` data channel
+carries. A relay is used to swap the JSEP offer and answer, and for nothing else.
+
+## Run it
+
+macOS, with Homebrew `llvm`, `wasm-bindgen`, `bun` and Google Chrome.
+
+```sh
+bun build.ts
+bun harness/run.ts --browser webkit --variant A --hidden 60 --run 1 --slot 0 --out out/first
+bun harness/analyze.ts out/first
+```
+
+The screen must be unlocked and awake: with a locked screen no window has a visible phase.
+Cells can run side by side with different `--slot` values (0 to 3).
+
+| Variant | Page | Native peer |
+|---|---|---|
+| A | idle 10 s, keep-alive 2 s (agent-tunnel) | iroh's defaults: idle 30 s, keep-alive 5 s |
+| B | idle 5 min, keep-alive 2 s | idle 5 min, keep-alive 5 s |
+
+A run waits for a visible page that receives data, waits 10 s more, hides the window, shows it
+again, and waits 25 s before the page hands its log over. The harness never asks a hidden page
+anything.
+
+- **WebKit**: a floating `WKWebView` window, hidden with `orderOut`. It is not Safari.
+- **Chrome**: a real window with its own temporary profile, hidden by a new tab in front, opened
+  over the browser's debugging socket. The harness never attaches to the page. Chrome runs with
+  `--disable-backgrounding-occluded-windows`, so that another window over this one does not hide the
+  page in the visible phase.
+
+## What the page logs
+
+Each entry has `Date.now()` and `performance.now()`. It stays in memory until the page is back.
+
+- `setTimeout` every 100 ms, chained.
+- A `MessageChannel` message every 100 ms, sent by a worker that blocks between 2 sends, so no timer
+  paces it.
+- A worker's own `setInterval` of 100 ms, by the worker's clock, and the time each tick reaches the
+  page.
+- A QUIC datagram per second from the native peer.
+- `visibilitychange`, `freeze`, `resume`, `pagehide`, `pageshow`, the `RTCPeerConnection`
+  `connectionState` and `iceConnectionState`, and the reason that the connection closed for.
+
+The native peer logs ICE state changes, the end of the `WebRTC` session and its reason, the QUIC
+close reason, and each second how many UDP datagrams arrived.
+
+## Results
+
+Measured on 2026-12-28, macOS 27.2.1, Chrome 159, the system WebKit, both ends on 1 Mac. The screen
+was locked for every run, so none of this is the normal case yet. **Preliminary.**
+
+### Screen locked, occlusion detection off
+
+The page had a real visible phase, then was hidden. Chrome ran with
+`--disable-backgrounding-occluded-windows`, WebKit with the view's occlusion detection switched off.
+
+| Browser | Variant | Hidden | Runs | Connection after return | What stopped |
+|---|---|---|---|---|---|
+| Chrome | A and B | 60 s | 6 | kept, 6 of 6 | nothing: `setTimeout` at 1 Hz, datagrams at 1 Hz |
+| Chrome | A and B | 5 min | 2 | kept, 2 of 2 | nothing |
+| WebKit | A and B | 60 s | 6 | kept, 6 of 6 | nothing: `setTimeout` at 1 Hz, datagrams at 1 Hz |
+| WebKit | A | 5 min | 1 | lost | page and worker stopped 244 s after the hide, until shown |
+| WebKit | B | 5 min | 1 | lost | page and worker stopped 244 s after the hide, until shown |
+
+In both controls (WebKit and Chrome, shown for 60 s) the timers ran at 10 Hz.
+
+The 2 lost WebKit runs, in seconds after the hide:
+
+| | A (QUIC idle 10 s) | B (QUIC idle 5 min) |
+|---|---|---|
+| The page and its worker stop | 244 | 244 |
+| The native end: QUIC times out | 250 | stays open |
+| The native end: ICE `Disconnected` | 267 | 267 |
+| The native end: `WebRTC` session ends (10 s grace) | 277 | 277 |
+| The page is shown: ICE `failed`, connection `closed` | 300 | 300 |
+
+So in these runs:
+
+- A worker does not keep the page alive: it stops with the page.
+- A long QUIC idle timeout is not enough: the native end gives up on ICE about 33 s after the page
+  stops, and ends the session.
+
+### Screen locked, occlusion detection back on while hidden
+
+`--occlusion restore`, WebKit, variant A: the switch is off while the window is shown and back on from
+the hide, so the hidden phase is what WebKit does by itself.
+
+| Hidden | Runs | Connection after return | What stopped |
+|---|---|---|---|
+| 60 s | 3 | kept, 3 of 3 | nothing: longest gap of `setTimeout` 1.2 s |
+| 5 min | 1 | lost | page and worker stopped about 244 s after the hide: QUIC timed out at 251 s, the native session ended at 277 s |
+
+With the detection at its default from the load on, the page is hidden from the start with a locked
+screen. 4 of 4 runs never joined within 90 s (the native end timed out the JSEP round), so those runs
+say nothing about a connection.
+
+### Which row of the issue's table
+
+| Browser | 60 s hidden | 5 min hidden |
+|---|---|---|
+| Chrome | the connection survived | the connection survived (1 run per variant) |
+| WebKit | the connection survived | the page ran nothing from about 244 s, so longer limits (1 run per case) |
+
+The loss after 28 to 36 s that the issue reports did **not** happen in any run here.
+
+### Not measured
+
+- An unlocked screen, so the normal case.
+- Safari, iOS, a Mac that sleeps.
+- A page hidden for between 60 s and 5 min: where exactly WebKit stops it, and whether that is fixed.
+- Both ends in hidden tabs, and a download in flight.
+- Why WebKit stopped the page. It may be the suspension of a hidden web view in this small app, which
+  Safari may do differently.
+
+The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.
