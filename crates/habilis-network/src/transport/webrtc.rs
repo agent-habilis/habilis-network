@@ -805,6 +805,40 @@ mod tests {
         (endpoint, handle)
     }
 
+    /// A gossip gate that keeps what became of each connection that reached it, for the text of a
+    /// failed test.
+    #[derive(Debug, Clone)]
+    struct WatchedGate<Gate> {
+        gate: Gate,
+        seen: Arc<std_Mutex<Vec<String>>>,
+    }
+
+    impl<Gate: ProtocolHandler> ProtocolHandler for WatchedGate<Gate> {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let index = {
+                let mut seen = self.seen.lock().expect("no poison");
+                seen.push("held by the gate".to_owned());
+                seen.len() - 1
+            };
+            let watched = connection.clone();
+            let outcome = self.gate.accept(connection).await;
+            let state = watched
+                .close_reason()
+                .map_or_else(|| "open".to_owned(), |reason| format!("closed: {reason:?}"));
+            let paths: Vec<String> = watched
+                .paths()
+                .iter()
+                .map(|path| format!("{:?} selected: {}", path.remote_addr(), path.is_selected()))
+                .collect();
+            self.seen.lock().expect("no poison")[index] = format!("{state}, paths {paths:?}");
+            outcome
+        }
+
+        async fn shutdown(&self) {
+            self.gate.shutdown().await;
+        }
+    }
+
     /// The selected path of `connection`, read until it is the session or 2 s are over.
     async fn session_or_other_path(connection: &Connection) -> PathKind {
         let deadline = time::Instant::now() + Duration::from_secs(2);
@@ -1026,15 +1060,18 @@ mod tests {
                 let router = Router::builder(server.clone());
                 let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
                 let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
-                let router = router.accept(
-                    GOSSIP_ALPN,
-                    super::super::DirectOnlyGossip::new(
-                        server_gossip.clone(),
-                        PayloadPath::DirectOnly,
-                        None,
-                        super::super::PathGate::SelectedOnly,
-                    ),
+                let gate = super::super::DirectOnlyGossip::new(
+                    server_gossip.clone(),
+                    PayloadPath::DirectOnly,
+                    None,
+                    super::super::PathGate::SelectedOnly,
                 );
+                let gate = WatchedGate {
+                    gate,
+                    seen: Arc::default(),
+                };
+                let at_the_gate = Arc::clone(&gate.seen);
+                let router = router.accept(GOSSIP_ALPN, gate);
                 let router: Router = router.spawn();
 
                 let (client, client_hub) = endpoint_that_selects_no_ip().await;
@@ -1065,6 +1102,8 @@ mod tests {
                     .await
                     .expect("client subscribes and grafts by bare id");
 
+                // The first events of each side. A stream that ended gives `None` at once, again and again.
+                let mut events = Vec::new();
                 let linked = time::timeout(Duration::from_secs(20), async {
                     loop {
                         tokio::select! {
@@ -1075,17 +1114,36 @@ mod tests {
                                 ) {
                                     return;
                                 }
+                                if let Some(event) = event && events.len() < 16 {
+                                    events.push(format!("client: {event:?}"));
+                                }
                             }
                             event = server_topic.next() => {
-                                let _ = event;
+                                if let Some(event) = event && events.len() < 16 {
+                                    events.push(format!("server: {event:?}"));
+                                }
                             }
                         }
                     }
                 })
                 .await;
+                let at_the_gate = at_the_gate.lock().expect("no poison").clone();
+                let at_the_server = server_hub.has_session(&client.id());
+                let at_the_client = client_hub.has_session(&server.id());
+                let case = if !(at_the_server && at_the_client) {
+                    "(c) a session ended"
+                } else if at_the_gate.is_empty() {
+                    "(a) no dial reached the gate"
+                } else if !at_the_gate.iter().any(|seen| seen.starts_with("open")) {
+                    "(b) the gate let no dial through"
+                } else {
+                    "(d) a dial is through and no neighbour came"
+                };
                 assert!(
                     linked.is_ok(),
-                    "the graft dial must ride the attached session through the lookup-only gate"
+                    "{case}: the graft dial must ride the attached session through the lookup-only \
+                     gate. A session at the server: {at_the_server}, at the client: {at_the_client}. \
+                     The gossip connections at the gate: {at_the_gate:?}. The events: {events:?}"
                 );
 
                 router.shutdown().await.expect("shutdown");
