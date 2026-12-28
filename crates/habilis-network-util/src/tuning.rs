@@ -1246,8 +1246,9 @@ pub const REFUSED_LONG_ENOUGH: Duration = RENDEZVOUS_CLOSE.saturating_add(Durati
 /// endpoint and registers at the relay, and a refusal costs it no time.
 pub const REFUSED_PROBE_WAIT: Duration = Duration::from_secs(1);
 
-/// The longest time between two refused dials of one row. A probe that reaches nobody takes
-/// [`HEAL_PROBE`] and the heal tick starts one every 15 s, so a row that goes on has shorter gaps.
+/// The longest time between two refused dials of one row. With one free reading between them, the
+/// next refusal comes after two heal ticks (30 s) and at most two probes ([`HEAL_PROBE`], 5 s each):
+/// 40 s, and 5 s of margin.
 pub const REFUSED_LONGEST_GAP: Duration = Duration::from_secs(45);
 
 /// How far apart the members claim a free rendezvous (`daemon::takeover`). The claim of one must

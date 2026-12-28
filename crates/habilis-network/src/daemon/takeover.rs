@@ -79,6 +79,8 @@ struct Turn<Time> {
 
 impl<Time> Turn<Time> {
     /// Whether the process slept through the wait: the readings behind the claim are too old then.
+    /// A wall clock that was set forward and a loop that runs late look the same. Both are
+    /// harmless: the member probes again and claims later.
     fn slept(&self, wall: SystemTime) -> bool {
         let passed = wall.duration_since(self.began).unwrap_or_default();
         passed > self.wait + CLAIM_TURN_STEP
@@ -188,7 +190,11 @@ impl Takeover {
     pub(crate) fn take_due(&mut self, now: Instant, wall: SystemTime) -> Option<Due> {
         if let Some(turn) = self.turn.filter(|turn| turn.at <= now) {
             self.turn = None;
-            return (!turn.slept(wall)).then_some(Due::Turn);
+            if turn.slept(wall) {
+                tracing::debug!(target: "habilis_network::beacon", "slept through the turn to claim: dropped");
+                return None;
+            }
+            return Some(Due::Turn);
         }
         if self.next_probe.is_some_and(|at| at <= now) {
             self.next_probe = None;
