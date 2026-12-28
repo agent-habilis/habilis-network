@@ -141,8 +141,6 @@ mod tests {
         iroh::SecretKey::from_bytes(&[byte; 32]).public()
     }
 
-    /// The first turn-away as not a neighbor in a row is a race that the next offer wins, so the
-    /// peer is offered again at once; a second one in a row is a refusal and waits.
     /// A holder of an epoch can outlive the slot of the peer, which the sample drops while it is empty.
     #[test]
     fn a_round_after_the_sample_dropped_the_slot_has_a_new_number() {
@@ -158,6 +156,8 @@ mod tests {
         assert_ne!(second.epoch(), epoch, "2 rounds have 1 number");
     }
 
+    /// The first turn-away as not a neighbor in a row is a race that the next offer wins, so the
+    /// peer is offered again at once; a second one in a row is a refusal and waits.
     #[test]
     fn two_turn_aways_in_a_row_make_the_peer_wait_and_one_does_not() {
         let _guard = ::habilis_network_test_tracing::init();
