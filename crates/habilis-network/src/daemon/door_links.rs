@@ -229,8 +229,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
 }
 
 /// Whether `peer` is held by more than a knock of it, so that nothing of it is a knock's alone to
-/// take back: it is in our mesh, a dial hint of a nickname names it, it is a member of the roster (one that knocked after it lost its
-/// links, whose directed messages can ride its session with us), or a later rung waits to join it.
+/// take back: it is in our mesh, a dial hint of a nickname names it, it is a member of the roster
+/// (one that knocked after it lost its links, whose directed messages can ride its session with
+/// us), or a later rung waits to join it.
 fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
     let named = state.member_address_of(peer).is_some() || state.endpoint_is_bound(peer);
     state.holder_is_in_mesh(peer) || named || state.later_rungs.join_wanted.contains(&peer)
