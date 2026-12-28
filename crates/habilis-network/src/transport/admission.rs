@@ -122,6 +122,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
     use crate::testing::FakeHub;
+    use crate::transport::admission::RoundEpoch;
     use crate::transport::ceiling::DialPlan;
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
@@ -811,6 +812,47 @@ mod tests {
     ) -> bool {
         let at = started + Duration::from_secs(seconds);
         admission.try_admit_offer_at(peer(1), hub, at).is_ok()
+    }
+
+    /// After a failed round, a session that `register` puts in the ledger and that lived long
+    /// enough ends the row of offers: the next wait is the first one again.
+    fn assert_a_session_that_worked_ends_the_row(
+        register: fn(&SignalAdmission, EndpointId, RoundEpoch) -> bool,
+    ) {
+        let admission = SignalAdmission::new(4);
+        let hub = FakeHub::default();
+        let started = Instant::now();
+        let failed = admission
+            .try_admit_offer_at(peer(1), &hub, started)
+            .expect("the first offer");
+        admission.note_round_failed_of(peer(1), failed.epoch());
+        drop(failed);
+
+        let taken = admission
+            .try_admit_offer_at(peer(1), &hub, started + Duration::from_secs(2))
+            .expect("the second offer");
+        hub.attach(peer(1));
+        assert!(register(&admission, peer(1), taken.epoch()), "registered");
+        drop(taken);
+        hub.detach(&peer(1));
+
+        assert!(offers_at(&admission, &hub, started, 22), "the loss");
+        assert!(
+            offers_at(&admission, &hub, started, 24),
+            "the next wait is the first one"
+        );
+    }
+
+    #[test]
+    fn a_session_of_a_round_that_worked_ends_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_a_session_that_worked_ends_the_row(SignalAdmission::note_success_of_round);
+    }
+
+    #[test]
+    fn a_session_of_a_knock_that_worked_ends_the_row_of_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert_a_session_that_worked_ends_the_row(SignalAdmission::note_success_without_eviction);
     }
 
     #[test]
