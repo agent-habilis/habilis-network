@@ -954,8 +954,10 @@ fn the_underlay_of_a_node_that_binds_loopback_binds_loopback_too() {
     );
 }
 
+/// A listener that serves no protocol of the dial is another service, also on the identity that was
+/// asked for: the router of a rendezvous sets its protocols before its first accept.
 #[test]
-fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
+fn a_listener_that_serves_no_protocol_is_not_a_rendezvous() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use std::net::SocketAddr;
 
@@ -1000,15 +1002,10 @@ fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
         prober.close().await;
         holder.close().await;
         task.abort();
-        assert_ne!(
+        assert_eq!(
             answer,
             ProbeAnswer::Foreign,
-            "a holder of our mesh that has no ALPN yet is not another mesh"
-        );
-        assert_ne!(
-            answer,
-            ProbeAnswer::Ours,
-            "a dial that failed on the ALPN did not open"
+            "no rendezvous refuses the protocol of the dial"
         );
     });
 }
@@ -1312,10 +1309,10 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
     });
 }
 
-/// What each way a dial can end proves: only the verdict of our verifier on the key is another
-/// mesh. An alert that is sent before a certificate (`no_application_protocol`, from a holder
-/// of our own mesh whose router has not set its ALPN yet), a close, a reset and a version
-/// mismatch say nothing of the identity; a local failure says nothing.
+/// What each way a dial can end proves: the verdict of our verifier on the key, and the close of a
+/// listener without our protocol, are another service. Another close, a reset, a version mismatch
+/// and an alert of our own that is not about the key say nothing of the identity; a local failure
+/// says nothing.
 #[test]
 fn every_way_a_dial_ends_is_read_by_what_it_proves() {
     use iroh::endpoint::{ConnectionError, TransportError, TransportErrorCode};
@@ -1336,6 +1333,14 @@ fn every_way_a_dial_ends_is_read_by_what_it_proves() {
         answer_of_connection_error(&unknown_ca),
         ProbeAnswer::Foreign,
         "the verifier rejected the key"
+    );
+    let listener_without_our_protocol = ConnectionError::ConnectionClosed(
+        TransportError::new(TransportErrorCode::crypto(120), String::new()).into(),
+    );
+    assert_eq!(
+        answer_of_connection_error(&listener_without_our_protocol),
+        ProbeAnswer::Foreign,
+        "no rendezvous sends this, so this listener is not one"
     );
     for refused in [
         no_application_protocol,

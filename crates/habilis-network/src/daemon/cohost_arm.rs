@@ -3920,12 +3920,6 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use habilis_network_test_tracing;
 
-            // The stalled beacon serves no protocol, so each check that dials it is refused with
-            // alert 120 and the router of the beacon logs it: the stall causes this WARN.
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::protocol",
-                "peer doesn't support any known protocol",
-            );
             let mut holder = HolderOnTheSecondRung::new().await;
             holder
                 .rendezvous
@@ -4171,6 +4165,45 @@ mod tests {
             assert_eq!(
                 after, at_the_end_of_the_watch,
                 "a reclaim tick after the window re-grafts"
+            );
+        });
+    }
+
+    /// An endpoint that refuses our protocol is another service: the next rung is claimed at its
+    /// first answer.
+    #[test]
+    fn a_rung_that_refuses_our_protocol_is_passed_at_its_first_answer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let port = testing::free_rung_port();
+            let other = lookup::build_endpoint(
+                &meshes::LookupOpts::loopback(),
+                None,
+                Some(port),
+                vec![b"habilis-mesh/other/1".to_vec()],
+                lookup::TransportHandles::default(),
+            )
+            .await
+            .expect("an endpoint of another service");
+            let accepting = other.clone();
+            let accept = task::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    if let Ok(accepted) = incoming.accept() {
+                        let _ = accepted.await;
+                    }
+                }
+            });
+            let mut joiner = LoneOnALadder::new(port).await;
+            joiner.member.state.arm_reclaim(clock::Instant::now());
+            Box::pin(joiner.turn(None)).await;
+            Box::pin(joiner.apply_next_report()).await;
+
+            let claimed = joiner.member.rendezvous.is_some();
+            Box::pin(joiner.close()).await;
+            other.close().await;
+            let _ = accept.await;
+            assert!(
+                claimed,
+                "another service holds the first rung, and the member did not claim the second at once"
             );
         });
     }

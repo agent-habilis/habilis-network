@@ -100,6 +100,8 @@ pub(crate) use probe_answer::{ProbeAnswer, probe_answer};
 pub use endpoint::build_endpoint;
 
 pub(crate) use build_mesh::build_mesh;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub(crate) use build_mesh::stall_router;
 pub(crate) use gate_policy::GatePolicy;
 
 pub use address_book::{AddressBook, add_peer_addr, address_book};

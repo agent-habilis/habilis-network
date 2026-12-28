@@ -13,15 +13,13 @@ use n0_future::time;
 pub(crate) enum ProbeAnswer {
     /// The connection opened: the listener presented the identity that was asked for.
     Ours,
-    /// The handshake failed on the identity: our own verifier rejected the key that the listener
-    /// presented ([`CERTIFICATE_ALERTS`]), or iroh could not read an identity from it. This, and
-    /// only this, proves that what answers is not the mesh that was asked for.
+    /// What answers is not the mesh that was asked for: our own verifier rejected the key that the
+    /// listener presented ([`CERTIFICATE_ALERTS`]), iroh could not read an identity from it, or it
+    /// serves none of the protocols of the dial ([`NO_APPLICATION_PROTOCOL`]).
     Foreign,
     /// A listener answered and ended the dial without proving an identity: a close, a refusal, a
-    /// reset, a version mismatch, an alert that is not about the key (a holder of our own mesh
-    /// that is bound and not serving yet answers `no_application_protocol`, which the server
-    /// sends before its certificate), or a transport error. A busy, closing or starting holder
-    /// of our own mesh sends these, so they say nothing about the mesh: a caller reads them as
+    /// reset, a version mismatch, another alert or a transport error. A busy or closing holder of
+    /// our own mesh sends these, so they say nothing about the mesh: a caller reads them as
     /// silence.
     Refused,
     /// Nothing answered inside the timeout, or there was nothing to dial. A port that nobody is
@@ -85,9 +83,13 @@ pub(crate) async fn probe_answer(
 /// `From<CertificateError> for AlertDescription`). The others are the alerts of the same verifier family: `bad_certificate`
 /// 42 (`NotValidForName`), `unsupported_certificate` 43, `certificate_revoked` 44,
 /// `certificate_expired` 45, `certificate_unknown` 46 and `decrypt_error` 51 (a bad signature).
-/// Every other alert, `no_application_protocol` 120 included, is sent before a certificate is
-/// seen and proves nothing about the identity.
+/// Another alert of our own is raised before a certificate is seen and proves nothing about the identity.
 const CERTIFICATE_ALERTS: [u8; 7] = [48, 42, 43, 44, 45, 46, 51];
+
+/// The TLS alert of a listener that serves none of the protocols of the dial: it reaches the dialer
+/// as the close of the listener. Only the router of a rendezvous accepts on it, and the router sets
+/// its protocols before its first accept, so this listener is not a rendezvous.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 /// A dial that ended in an error: a handshake that failed on the identity is
 /// [`ProbeAnswer::Foreign`], a listener that closed or refused is [`ProbeAnswer::Refused`], and
@@ -129,19 +131,24 @@ fn answer_of_connect_error(error: &endpoint::ConnectError) -> ProbeAnswer {
     }
 }
 
-/// A connection error, during the handshake or after it. Only a certificate alert that our own
-/// verifier raises about the key is [`ProbeAnswer::Foreign`]. A close, a reset, a refusal and
-/// any other alert are [`ProbeAnswer::Refused`]. A timeout, a close of ours and exhausted
+/// A connection error, during the handshake or after it. A certificate alert that our own
+/// verifier raises about the key, and the close of a listener without our protocol, are
+/// [`ProbeAnswer::Foreign`]. A close, a reset, a refusal and any other alert are
+/// [`ProbeAnswer::Refused`]. A timeout, a close of ours and exhausted
 /// connection ids say nothing.
 pub(crate) fn answer_of_connection_error(error: &endpoint::ConnectionError) -> ProbeAnswer {
     use iroh::endpoint::{ConnectionError, TransportErrorCode};
 
     match error {
-        // Foreign is what our own verifier said about the key of the peer, nothing else.
         ConnectionError::TransportError(failure)
             if CERTIFICATE_ALERTS
                 .iter()
                 .any(|&alert| failure.code == TransportErrorCode::crypto(alert)) =>
+        {
+            ProbeAnswer::Foreign
+        }
+        ConnectionError::ConnectionClosed(close)
+            if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL) =>
         {
             ProbeAnswer::Foreign
         }

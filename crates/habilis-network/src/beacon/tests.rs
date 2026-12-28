@@ -6,7 +6,7 @@ use crate::transport::BeaconBegun;
 use iroh::address_lookup::{AddressLookup, EndpointData, Error as LookupError, Item};
 use iroh::address_lookup::{AddressLookupServices, EndpointInfo};
 use iroh::endpoint::Connection;
-use iroh::protocol::{AcceptError, ProtocolHandler};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId};
 #[cfg(all(feature = "host", feature = "dht"))]
 use n0_future::boxed::BoxStream;
@@ -19,6 +19,7 @@ use super::{
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
+use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 use iroh_gossip::proto::TopicId;
 use tokio::sync::oneshot;
 
@@ -4381,4 +4382,65 @@ fn a_pending_rendezvous_bind_finishes_off_loop_and_aborts_cleanly_on_teardown() 
         !errors.contains("Endpoint dropped without calling"),
         "a pending rendezvous bind reached runtime drop with an open endpoint:\n{errors}"
     );
+}
+
+/// A dial that reaches a rendezvous before its router runs waits for it, and does not read as
+/// another service.
+#[test]
+fn a_dial_that_comes_before_the_router_is_answered_after_it() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let port = testing::free_rung_port();
+        let params = RendezvousParams {
+            bind_ports: vec![port],
+            ..public_params()
+        };
+        let peer = lookup::build_endpoint(
+            &LookupOpts::loopback(),
+            None,
+            None,
+            Vec::new(),
+            lookup::TransportHandles::default(),
+        )
+        .await
+        .expect("a member endpoint");
+        let walk = super::rendezvous_bind::build_rendezvous_endpoint(
+            &params,
+            &peer,
+            &lookup::address_book(&peer),
+            &mut super::RungWatch::detached(),
+        )
+        .await;
+        let super::Walk::Bound(endpoint, _) = walk else {
+            panic!("the walk binds the free rung");
+        };
+        let prober = lookup::build_endpoint(
+            &LookupOpts::loopback(),
+            None,
+            None,
+            Vec::new(),
+            lookup::TransportHandles::default(),
+        )
+        .await
+        .expect("a prober");
+        let address = iroh::EndpointAddr::new(params.id)
+            .with_ip_addr((net::Ipv4Addr::LOCALHOST, port).into());
+        let dialer = prober.clone();
+        let dial = task::spawn(async move {
+            lookup::probe_answer(&dialer, address, std_Duration::from_secs(10)).await
+        });
+        tokio_time::sleep(std_Duration::from_millis(300)).await;
+        let router: Router = Router::builder(endpoint.clone())
+            .accept(GOSSIP_ALPN, Gossip::builder().spawn(endpoint))
+            .spawn();
+
+        let answer = dial.await.expect("the dial ends");
+        let _ = router.shutdown().await;
+        prober.close().await;
+        peer.close().await;
+        assert_eq!(
+            answer,
+            lookup::ProbeAnswer::Ours,
+            "the dial waited for the router and met our protocol"
+        );
+    });
 }

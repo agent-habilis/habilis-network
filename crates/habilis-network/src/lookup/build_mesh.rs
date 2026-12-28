@@ -12,6 +12,48 @@ use iroh_gossip::proto::HyparviewConfig;
 use crate::transport::PayloadPath;
 
 use crate::transport;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use iroh::endpoint::Incoming;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use iroh::protocol::{IncomingFilter, IncomingFilterOutcome};
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use std::collections::BTreeSet;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use std::net::SocketAddr;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use std::sync::{self, Arc};
+/// Tests only: the sockets of the routers that a test stalls.
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+static STALLED: sync::Mutex<BTreeSet<SocketAddr>> = sync::Mutex::new(BTreeSet::new());
+
+/// Tests only: let the router of `endpoint` ignore each knock from now on, as a stopped process does.
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub(crate) fn stall_router(endpoint: &Endpoint) {
+    STALLED
+        .lock()
+        .expect("no poison")
+        .extend(endpoint.bound_sockets());
+}
+
+/// Tests only: the router of `sockets` ignores a knock while they are stalled. A new router on the
+/// sockets starts with no stall.
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+fn stall_filter(sockets: Vec<SocketAddr>) -> IncomingFilter {
+    STALLED
+        .lock()
+        .expect("no poison")
+        .retain(|socket| !sockets.contains(socket));
+    // `Router` takes its filter as a shared handle.
+    Arc::new(move |_: &Incoming| {
+        let stalled = STALLED.lock().expect("no poison");
+        if sockets.iter().any(|socket| stalled.contains(socket)) {
+            IncomingFilterOutcome::Ignore
+        } else {
+            IncomingFilterOutcome::Accept
+        }
+    })
+}
+
 /// How many events of a topic the gossip keeps for a reader that is not scheduled yet. A join wave of N peers
 /// puts about four topic frames per peer into the burst: presence, the proof, and the two slices. So 1024
 /// covers a wave of about 250 peers. The digest round sends its roots to neighbours, not on the topic, so the
@@ -85,9 +127,15 @@ pub(crate) fn build_mesh(
         gate,
     )
     .local(local);
+    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    let filter = stall_filter(endpoint.bound_sockets());
     let mut builder = Router::builder(endpoint)
         .accept(GOSSIP_ALPN, gossip_acceptor)
         .accept(webrtc::NUDGE_ALPN, webrtc::NudgeAcceptor);
+    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    {
+        builder = builder.incoming_filter(filter);
+    }
     // A peer also accepts inbound unicast; the rendezvous/beacon endpoint
     // passes `None` (it is not a peer and carries no unicast traffic).
     if let Some(acceptor) = unicast {

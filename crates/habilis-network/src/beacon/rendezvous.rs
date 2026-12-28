@@ -84,10 +84,10 @@ impl Rendezvous {
 
     /// Tests only: make this beacon stop answering and keep its rung. The endpoint stays bound and
     /// the co-host task stays alive, as a stopped process or a wedged accept loop leaves them;
-    /// no connection of the gossip ALPN is taken.
+    /// a dial gets no answer.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) fn stall(&self) {
-        self.endpoint.set_alpns(Vec::new());
+        lookup::stall_router(&self.endpoint);
     }
 
     /// Publish the record of the rendezvous again from this endpoint.
