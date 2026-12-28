@@ -37,6 +37,13 @@ const LINK_DEADLINE: Duration = Duration::from_secs(20);
 /// The same, when the first relay stops: well before the beacon moves to another relay.
 const DOWN_LINK_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long each member has to name its home, after the mesh formed. The walk that names it runs
+/// off the event loop, so on a busy computer its line comes after the roster.
+const HOME_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many times the setup is made until both members have their home on the first relay.
+const SETUPS: u32 = 3;
+
 /// The quiet moment before the holders are counted: the close of a shed beacon is done by then.
 const QUIET: Duration = Duration::from_secs(3);
 
@@ -287,15 +294,83 @@ async fn take_out(first: FirstRelay) -> Option<Server> {
     }
 }
 
-/// Whether the `members` members of this process so far all chose `relay` as their home.
-fn all_home_on(relay: &RelayUrl, members: usize) -> bool {
-    let logs = habilis_network_test_tracing::captured_logs();
-    let homes: Vec<&str> = logs
-        .lines()
-        .filter(|line| line.contains("selected bootstrap relay rung"))
-        .collect();
-    let relay = relay.to_string();
-    homes.len() == members && homes.iter().all(|line| line.contains(&relay))
+/// The home that each member of this process named, once `members` lines are there or at
+/// [`HOME_DEADLINE`].
+async fn home_lines(members: usize) -> Vec<String> {
+    let end = Instant::now() + HOME_DEADLINE;
+    loop {
+        let logs = habilis_network_test_tracing::captured_logs();
+        let named = logs
+            .lines()
+            .filter(|line| line.contains("selected bootstrap relay rung"));
+        let lines: Vec<String> = named.map(str::to_owned).collect();
+        if lines.len() >= members || Instant::now() >= end {
+            return lines;
+        }
+        time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The mesh of 2 members before the first relay goes out, and the relays of its list.
+struct Formed {
+    state: FirstRelay,
+    _second_server: Server,
+    _third_server: Server,
+    creator: Member,
+    early: Member,
+    mesh: String,
+    creator_id: String,
+}
+
+/// Form the mesh with both members at home on the first relay. The outage needs that, and the test
+/// does not prove it: the first relay of the list is the home only when it answers in time, which
+/// a busy computer does not promise. A setup with another home is closed and made again.
+async fn form_on_the_first_relay(outage: Outage) -> Formed {
+    for setup in 1..=SETUPS {
+        habilis_network_test_tracing::clear_captured_logs();
+        let (first, state) = first_relay(outage).await;
+        let (second, second_server) = test_relay::spawn_plain().await.expect("local relay");
+        let (third, third_server) = test_relay::spawn_plain().await.expect("local relay");
+
+        let ladder = [first.clone(), second, third];
+        let creator = Member::create("creator", &ladder).await;
+        let mesh = creator.membership.node.mesh_id().to_string();
+        let creator_id = creator.short_id();
+        let holds = wait_for_line(&creator_id, "beacon assumed", FORM_DEADLINE).await;
+        assert!(holds, "the creator never held the rendezvous");
+        let early = Member::join_mesh("early", &mesh).await;
+        let mut most_beacons = 0;
+        let pair = [&creator, &early];
+        let now = Instant::now();
+        let formed = wait_for_roster(&pair, 2, now, FORM_DEADLINE, &mut most_beacons).await;
+        assert!(formed, "the mesh never formed on the first relay");
+        // The holder reads its own rung as its own: the first relay serves its beacon.
+        let serves = wait_for_line(&creator_id, "holder probe: ours", FORM_DEADLINE).await;
+        assert!(serves, "the holder never read its own rung");
+
+        let homes = home_lines(pair.len()).await;
+        assert!(
+            homes.len() <= pair.len(),
+            "a member named its home again: {homes:#?}"
+        );
+        let url = first.to_string();
+        let on_first = homes.iter().all(|line| line.contains(&url));
+        if homes.len() == pair.len() && on_first {
+            return Formed {
+                state,
+                _second_server: second_server,
+                _third_server: third_server,
+                creator,
+                early,
+                mesh,
+                creator_id,
+            };
+        }
+        println!("setup {setup} of {SETUPS}: not both members at home on {first}: {homes:#?}");
+        let _ = early.membership.node.leave().await;
+        let _ = creator.membership.node.leave().await;
+    }
+    panic!("no setup of {SETUPS} had both members at home on the first relay");
 }
 
 /// Whether a node of this process started the LAN or the DHT lookup.
@@ -311,29 +386,15 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     if matches!(outage, Outage::Full) {
         habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     }
-    let (first, state) = first_relay(outage).await;
-    let (second, _second_server) = test_relay::spawn_plain().await.expect("local relay");
-    let (third, _third_server) = test_relay::spawn_plain().await.expect("local relay");
-
-    let ladder = [first.clone(), second, third];
-    let creator = Member::create("creator", &ladder).await;
-    let mesh = creator.membership.node.mesh_id().to_string();
-    let creator_id = creator.short_id();
-    let holds = wait_for_line(&creator_id, "beacon assumed", FORM_DEADLINE).await;
-    assert!(holds, "the creator never held the rendezvous");
-    let early = Member::join_mesh("early", &mesh).await;
-    let mut most_beacons = 0;
-    let pair = [&creator, &early];
-    let now = Instant::now();
-    let formed = wait_for_roster(&pair, 2, now, FORM_DEADLINE, &mut most_beacons).await;
-    assert!(formed, "the mesh never formed on the first relay");
-    // The holder reads its own rung as its own: the first relay serves its beacon.
-    let serves = wait_for_line(&creator_id, "holder probe: ours", FORM_DEADLINE).await;
-    assert!(serves, "the holder never read its own rung");
-    assert!(
-        all_home_on(&first, 2),
-        "the home of both members is the first relay"
-    );
+    let Formed {
+        state,
+        _second_server,
+        _third_server,
+        creator,
+        early,
+        mesh,
+        creator_id,
+    } = form_on_the_first_relay(outage).await;
     let _first_server = take_out(state).await;
 
     let deadline = if matches!(outage, Outage::Down) {
@@ -341,7 +402,7 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     } else {
         LINK_DEADLINE
     };
-    most_beacons = 0;
+    let mut most_beacons = 0;
     let started = Instant::now();
     let late = Member::join_mesh("late", &mesh).await;
     let members = [&creator, &early, &late];
