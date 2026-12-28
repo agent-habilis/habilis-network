@@ -13,8 +13,7 @@ use std::{process, thread};
 use habilis_network::embed::SilentSink;
 use habilis_network::protocol::{AuthorKey, LookupOpts, Nickname};
 use habilis_network::runtime::{
-    EventLoopConfig, Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with,
-    setup_mesh,
+    EventLoopConfig, Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh,
 };
 use habilis_network_netplay::{Config, Lobby, MeshTransport, Outbound, RollbackDriver, Tick};
 use serde::{Deserialize, Serialize};
@@ -68,7 +67,7 @@ async fn spawn_player(topic: &str, name: &str) -> Player {
     let nickname = Nickname::try_new(name).expect("valid nickname");
     let config = node_config(topic, name).await;
     let (driver, pending): (RollbackDriver<Game>, _) = RollbackDriver::new();
-    let node: Node<RollbackDriver<Game>> = Node::spawn(config, driver, None, SignalHandling::Leave);
+    let node: Node<RollbackDriver<Game>> = Node::spawn(config, driver, None);
     let transport = pending.connect(node.sender());
     Player {
         node,

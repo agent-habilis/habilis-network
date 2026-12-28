@@ -18,7 +18,7 @@ use habilis_network::net::Bind;
 use habilis_network::protocol::messages::{Authored, MessageBody};
 use habilis_network::protocol::{AppFrameParams, AppTag, Message, Nickname};
 use habilis_network::runtime::{
-    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, SignalHandling, setup_mesh,
+    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, setup_mesh,
 };
 use habilis_network::util::tuning::{self, Tuning};
 use habilis_network::{membership, ops};
@@ -187,14 +187,14 @@ async fn setup(
 }
 
 fn spawn(config: EventLoopConfig) -> Node<TestApp> {
-    Node::spawn(config, TestApp::default(), None, SignalHandling::Leave)
+    Node::spawn(config, TestApp::default(), None)
 }
 
 /// [`spawn`] with the count of the periodic work that the run does.
 fn spawn_counted(config: EventLoopConfig) -> (Node<TestApp>, TickCount) {
     let app = TestApp::default();
     let ticks = Arc::clone(&app.ticks);
-    (Node::spawn(config, app, None, SignalHandling::Leave), ticks)
+    (Node::spawn(config, app, None), ticks)
 }
 
 /// The start of another run on the mesh `mesh`.

@@ -787,7 +787,7 @@ mod node_tests {
 
     use super::UnderlayWebRtc;
     use crate::daemon::config::EventLoopConfig;
-    use crate::daemon::node::{Node, SignalHandling};
+    use crate::daemon::node::Node;
     use crate::daemon::setup::{SetupParams, setup_mesh};
     use crate::embed::SilentSink;
     use crate::lookup::{Bind, TransportOpts, test_relay};
@@ -810,7 +810,7 @@ mod node_tests {
     fn spawn(config: EventLoopConfig) -> Node<MembershipApp> {
         let (inbound, _) = mpsc::channel(1);
         let app = MembershipApp::new(inbound);
-        Node::spawn(config, app, None, SignalHandling::Leave)
+        Node::spawn(config, app, None)
     }
 
     /// **A peer that refuses the underlay offers rests between them.** The table of the answerer denies the offerer, so it

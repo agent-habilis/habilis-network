@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1569,6 +1569,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1580,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-bench-wasm"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network-iroh-webrtc-transport",
@@ -1592,14 +1593,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "habilis-network-test-tracing",
@@ -1613,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1627,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-ffi"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1640,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1665,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "habilis-network-test-tracing",
  "iroh",
@@ -1674,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1707,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-test-tracing",
@@ -1718,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1734,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1760,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "habilis-network",
@@ -1776,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-stream-cli"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1791,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1802,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "habilis-network-test-tracing",
  "libc",
@@ -1817,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-wasm"
-version = "0.10.7"
+version = "0.11.0"
 dependencies = [
  "console_error_panic_hook",
  "habilis-network",
@@ -4294,6 +4295,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4616,7 +4627,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

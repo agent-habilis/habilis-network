@@ -10,6 +10,8 @@ use std::mem;
 #[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
+#[cfg(all(unix, feature = "host"))]
+mod default_after_run;
 mod owned_endpoints;
 mod owned_files;
 #[cfg(feature = "host")]
@@ -46,6 +48,8 @@ use std::process as std_process;
 #[cfg(unix)]
 use tokio::signal::unix;
 
+#[cfg(all(unix, feature = "host"))]
+pub(super) use default_after_run::{DefaultAfterRun, hold_off};
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
 #[cfg(feature = "host")]
@@ -149,6 +153,9 @@ pub(super) async fn announce_departure<Driver: NodeDriver>(
 /// signal that comes before the registration takes the default action, which ends the process
 /// and leaves the state file.
 ///
+/// A handler stays for the rest of the process: tokio never restores the default action. The
+/// [`DefaultAfterRun`] of the run gives the signals their default action back once it is over.
+///
 /// # Errors
 /// A unix handler cannot be registered.
 #[cfg(feature = "host")]
@@ -190,6 +197,8 @@ pub(super) fn spawn_quit_signal_tasks(
     if exit_on_quit {
         runtime_watch::spawn(quit_tx.clone());
         spawn_orphan_watch(quit_tx, owner);
+        // After every handler is in, so that a signal before them took the default action.
+        hold_off();
     }
     Ok(quit_rx)
 }
@@ -314,6 +323,7 @@ mod tests {
     use std::process::{Child, Command, ExitStatus, Output};
     use std::time::Duration;
 
+    use signal_hook::consts;
     use tokio::sync::mpsc;
 
     use super::{Owner, orphan_watch_warranted, parent_lost, validate_owner_pid, watch_owner};
@@ -564,28 +574,108 @@ mod tests {
     /// in this variable.
     const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
 
+    /// A command that runs `test` of this test binary again, alone. `ignored` names a signal that the process starts
+    /// with as ignored, as `trap` knows it.
+    fn run_again(test: &str, ignored: Option<&str>) -> Command {
+        let binary = env::current_exe().expect("the test binary");
+        let mut command = match ignored {
+            Some(signal) => {
+                let mut shell = Command::new("sh");
+                shell
+                    .arg("-c")
+                    .arg(format!("trap '' {signal}; exec \"$0\" \"$@\""))
+                    .arg(binary);
+                shell
+            }
+            None => Command::new(binary),
+        };
+        command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+        command
+    }
+
     /// Runs the test below again with `signal` to send, and gives the output of that run. `ignored` starts it with
     /// SIGHUP ignored, as `nohup` does.
     fn signal_child(signal: &str, ignored: bool) -> Output {
-        let binary = env::current_exe().expect("the test binary");
-        let mut command = if ignored {
-            let mut shell = Command::new("sh");
-            shell
-                .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
-                .arg(binary);
-            shell
-        } else {
-            Command::new(binary)
-        };
-        command
-            .args([
-                "--exact",
-                "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(SIGNAL_CHILD, signal);
-        command.output().expect("run the test binary")
+        run_again(
+            "daemon::shutdown::tests::each_signal_right_after_the_handlers_are_spawned_reaches_the_quit_channel",
+            ignored.then_some("HUP"),
+        )
+        .env(SIGNAL_CHILD, signal)
+        .output()
+        .expect("run the test binary")
+    }
+
+    /// The signal that the child of the test below starts with as ignored.
+    const IGNORED_CHILD: &str = "HABILIS_TEST_IGNORED_SIGNAL_CHILD";
+
+    /// Sends `signal` to this process, and blocks until it has had the time to land.
+    fn signal_self(signal: &str) {
+        let sent: ExitStatus = Command::new("kill")
+            .args([&format!("-{signal}"), &process::id().to_string()])
+            .status()
+            .expect("kill can be run");
+        assert!(sent.success(), "kill could not signal this process");
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    /// A CLI run in the order of `run`: the guard first, then the quit handlers, then the end of the run. A signal
+    /// that the process started with as ignored ends it at no point of that order, and an ignored hangup does not
+    /// reach the quit channel either. A child, because the default action ends the process.
+    #[test]
+    fn a_run_keeps_a_signal_that_its_process_started_with_ignored() {
+        if let Ok(signal) = env::var(IGNORED_CHILD) {
+            ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+                let guard = super::DefaultAfterRun::arm(true);
+                signal_self(&signal);
+                println!("ALIVE at_start");
+                let mut quit_rx = super::spawn_quit_signal_tasks(true, None)
+                    .expect("the handlers can be registered");
+                signal_self(&signal);
+                let quit = time::timeout(Duration::from_secs(1), quit_rx.recv()).await;
+                let number = match signal.as_str() {
+                    "HUP" => consts::SIGHUP,
+                    "INT" => consts::SIGINT,
+                    "QUIT" => consts::SIGQUIT,
+                    _ => consts::SIGTERM,
+                };
+                // The quit handlers of INT, QUIT and TERM replace the ignore: what the process started with stays known.
+                let kept = util::process::ignored_at_start().contains(&number);
+                println!(
+                    "ALIVE in_run quit={} kept={kept}",
+                    matches!(quit, Ok(Some(())))
+                );
+                drop(guard);
+                signal_self(&signal);
+                println!("ALIVE after_run");
+            });
+            return;
+        }
+        for (signal, quits) in [
+            ("HUP", false),
+            ("INT", true),
+            ("QUIT", true),
+            ("TERM", true),
+        ] {
+            let output: Output = run_again(
+                "daemon::shutdown::tests::a_run_keeps_a_signal_that_its_process_started_with_ignored",
+                Some(signal),
+            )
+            .env(IGNORED_CHILD, signal)
+            .output()
+            .expect("run the test binary");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let expected = [
+                "ALIVE at_start".to_owned(),
+                format!("ALIVE in_run quit={quits} kept=true"),
+                "ALIVE after_run".to_owned(),
+            ];
+            let seen: bool = expected.iter().all(|line| stdout.contains(line.as_str()));
+            assert!(
+                seen && output.status.success(),
+                "SIG{signal}, ignored at start (child {}): {stdout}",
+                output.status
+            );
+        }
     }
 
     /// Each termination signal that comes right after the handlers are spawned reaches the quit

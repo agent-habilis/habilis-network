@@ -78,7 +78,7 @@ impl<T: Config> RollbackDriver<T> {
     ///
     /// ```ignore
     /// let (driver, pending) = RollbackDriver::<MyGame>::new();
-    /// let node = Node::spawn(config, driver, None, SignalHandling::Leave);
+    /// let node = Node::spawn(config, driver, None);
     /// let transport = pending.connect(node.sender());
     /// ```
     ///
