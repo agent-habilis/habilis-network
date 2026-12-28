@@ -255,13 +255,15 @@ fn a_knock_that_is_not_1_known_byte_gets_no_answer() {
 }
 
 #[test]
-fn a_door_serves_16_connections_and_closes_each_after_3_s() {
+fn a_door_serves_16_connections_at_once() {
     run(async {
         let (urls, _servers) = relays(2).await;
         let mesh = mesh_with(&urls);
         let holder = member();
         let (knocks, _queue) = mpsc::channel(32);
-        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        // No connection ends by its age while a loaded host sets up the 16.
+        let plan = DoorPlan::of(&mesh, knocks).with_lifetime(Duration::from_secs(600));
+        let beacon = holder_with_plan(&plan, holder).await;
         let joiner = client(&urls[0]).await;
         let door = door_of(&mesh, &urls[0]);
         let first = knock(&joiner, door.clone(), OPENS).await;
@@ -278,18 +280,41 @@ fn a_door_serves_16_connections_and_closes_each_after_3_s() {
         let further = connect(&joiner, door.clone(), ANSWERS)
             .await
             .expect("the handshake ends before the door counts");
-        time::timeout(DOOR_KNOCK / 2, further.closed())
+        time::timeout(ANSWERS, further.closed())
             .await
-            .expect("the further one is closed at once");
+            .expect("the further one is closed");
         assert!(
             idle.iter().all(|held| held.close_reason().is_none()),
             "the 16 are held"
         );
-        for held in &idle {
-            time::timeout(DOOR_KNOCK * 2, held.closed())
-                .await
-                .expect("an idle knock is closed");
-        }
+        joiner.close().await;
+        beacon.shed_and_wait().await;
+    });
+}
+
+#[test]
+fn a_door_closes_an_idle_connection_after_3_s() {
+    run(async {
+        let (urls, _servers) = relays(2).await;
+        let mesh = mesh_with(&urls);
+        let holder = member();
+        let (knocks, _queue) = mpsc::channel(8);
+        let beacon = holder_of_doors(&mesh, holder, knocks).await;
+        let joiner = client(&urls[0]).await;
+        let door = door_of(&mesh, &urls[0]);
+        let first = knock(&joiner, door.clone(), OPENS).await;
+        assert_eq!(first, Some(holder), "the door is up");
+
+        // The door counts from its end of the handshake, which comes after this.
+        let started = time::Instant::now();
+        let idle = connect(&joiner, door.clone(), ANSWERS)
+            .await
+            .expect("under the cap");
+        time::timeout(DOOR_KNOCK * 2, idle.closed())
+            .await
+            .expect("an idle knock is closed");
+
+        assert!(started.elapsed() >= DOOR_KNOCK, "{:?}", started.elapsed());
         joiner.close().await;
         beacon.shed_and_wait().await;
     });

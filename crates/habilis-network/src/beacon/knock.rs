@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use iroh::endpoint::{Connection, Incoming};
 use iroh::{EndpointId, RelayUrl};
@@ -14,7 +15,7 @@ use n0_future::time;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::util::clock::Instant;
-use crate::util::tuning::{DOOR_KNOCK, DOOR_LINGER};
+use crate::util::tuning::DOOR_LINGER;
 
 use super::SharedKnockLimits;
 
@@ -129,6 +130,9 @@ pub(super) struct DoorHandler {
     /// The reading of the event loop, at the time of each answer.
     pub(super) room: Arc<watch::Sender<HolderRoom>>,
     pub(super) knocks: mpsc::Sender<Knock>,
+    /// How long the handshake and the knock of 1 connection have together: [`DOOR_KNOCK`] out of
+    /// tests.
+    pub(super) lifetime: Duration,
 }
 
 impl fmt::Debug for DoorHandler {
@@ -141,20 +145,20 @@ impl fmt::Debug for DoorHandler {
 }
 
 impl DoorHandler {
-    /// Serve 1 attempt to connect: the handshake and the knock have [`DOOR_KNOCK`] together.
+    /// Serve 1 attempt to connect: the handshake and the knock have `lifetime` together.
     pub(super) async fn take(&self, incoming: Incoming) {
         let started = Instant::now();
         let Ok(accepting) = incoming.accept() else {
             return;
         };
-        let Ok(Ok(connection)) = time::timeout(DOOR_KNOCK, accepting).await else {
+        let Ok(Ok(connection)) = time::timeout(self.lifetime, accepting).await else {
             return;
         };
         let Ok(_slot) = self.slots.try_acquire() else {
             connection.close(1u32.into(), b"door full");
             return;
         };
-        let left = DOOR_KNOCK.saturating_sub(started.elapsed());
+        let left = self.lifetime.saturating_sub(started.elapsed());
         let _ = time::timeout(left, self.serve(&connection)).await;
         connection.close(0u32.into(), b"door");
     }

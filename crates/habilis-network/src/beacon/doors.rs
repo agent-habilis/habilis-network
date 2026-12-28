@@ -4,7 +4,6 @@ use std::mem;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
 use std::time::Duration;
 
 use futures_util::future;
@@ -17,7 +16,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::lookup::{self, EndpointRole, StoppableTask, TransportHandles, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, Mesh, RelayChoice};
 use crate::util::clock::Instant;
-use crate::util::tuning::{DOOR_MAX_CONNECTIONS, DOOR_MAX_PENDING, DOOR_RETRY_MAX, DOOR_RETRY_MIN};
+use crate::util::tuning::{
+    DOOR_KNOCK, DOOR_MAX_CONNECTIONS, DOOR_MAX_PENDING, DOOR_RETRY_MAX, DOOR_RETRY_MIN,
+};
 
 use super::knock::{DOOR_ALPN, DoorHandler, HolderRoom};
 use super::{Knock, KnockLimits};
@@ -42,6 +43,8 @@ pub(crate) struct DoorPlan {
     room: Arc<watch::Sender<HolderRoom>>,
     /// The cap of attempts of each door.
     pending: usize,
+    /// How long each door gives 1 connection.
+    lifetime: Duration,
     /// How many sets of doors this plan opened. The clones of the plan count together.
     #[cfg(test)]
     opened: Arc<AtomicUsize>, // Shared with the clones, which count together.
@@ -77,6 +80,7 @@ impl DoorPlan {
             knocks,
             room: Arc::default(),
             pending: DOOR_MAX_PENDING,
+            lifetime: DOOR_KNOCK,
             #[cfg(test)]
             opened: Arc::default(),
         }
@@ -92,6 +96,7 @@ impl DoorPlan {
             knocks: mpsc::channel(1).0,
             room: Arc::default(),
             pending: DOOR_MAX_PENDING,
+            lifetime: DOOR_KNOCK,
             opened: Arc::default(),
         }
     }
@@ -100,6 +105,13 @@ impl DoorPlan {
     #[cfg(test)]
     pub(crate) fn with_pending(mut self, pending: usize) -> Self {
         self.pending = pending;
+        self
+    }
+
+    /// Doors that give each connection `lifetime`.
+    #[cfg(test)]
+    pub(crate) fn with_lifetime(mut self, lifetime: Duration) -> Self {
+        self.lifetime = lifetime;
         self
     }
 
@@ -150,6 +162,7 @@ impl DoorPlan {
                     limits: Arc::clone(&self.limits),
                     knocks: self.knocks.clone(),
                     room: Arc::clone(&self.room),
+                    lifetime: self.lifetime,
                 };
                 (site.secret.clone(), handler)
             })
