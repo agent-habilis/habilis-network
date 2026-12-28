@@ -27,9 +27,12 @@
 //!   unrelated mesh that derived the same port) ⇒ skip to the next
 //!   rung; *no answer* ⇒ wait, and bind the rung only once it has been
 //!   silent for the whole reclaim window. A listener that refuses,
-//!   closes or fails before a certificate (a busy or starting beacon of
-//!   the same mesh) is read as no answer: only a key that the verifier
-//!   rejects, or an identity that iroh reads as another, is *foreign*.
+//!   closes or fails before a certificate (a busy or closing beacon of
+//!   the same mesh) is read as no answer. A rung is *foreign* on a key
+//!   that the verifier rejects, on an identity that iroh reads as
+//!   another, and on a close that says that the listener serves no
+//!   protocol of the dial: the router of a beacon sets its protocols
+//!   before its first accept.
 //!   So independent private meshes
 //!   on one host never hijack each other. A second same-identity
 //!   co-host can still stand up when a host is too loaded to answer: a

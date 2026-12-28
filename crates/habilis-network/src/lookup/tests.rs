@@ -760,11 +760,6 @@ fn an_injected_multihop_handle_must_obey_the_mesh_relay_rule() {
     });
 }
 
-/// The window of a starting holder: the rung is bound with an empty ALPN list and its router
-/// has not set `GOSSIP_ALPN` yet (`build_endpoint` gives a rung exactly this before
-/// `Router::spawn`). A dial on `GOSSIP_ALPN` then fails on the ALPN, which a listener sends
-/// before any certificate: it proves nothing about the identity, so the probe must not
-/// answer `Foreign`, which makes a walk bind a second rung.
 /// **The endpoint of a loopback mesh listens on loopback sockets only, the `IPv6` ones included.** A
 /// bind address replaces the default of its own family and no other, so the default `[::]`, which
 /// listens on every interface, stayed beside the loopback `127.0.0.1` that the branch bound: the mesh

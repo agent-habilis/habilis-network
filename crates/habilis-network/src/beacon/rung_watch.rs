@@ -117,9 +117,10 @@ pub(crate) struct RungWatch {
     /// A reading expires after a heal tick, this does not: the book must not take such a rung
     /// back each time the rendezvous is registered again.
     pub(crate) foreign: BTreeSet<u16>,
-    /// The rungs whose last probe was answered and ended without an identity: a refusal, a close,
-    /// an alert that is not about the key. A busy, closing or starting beacon of our own mesh does
-    /// that, and so does a listener of another program, so the answer cannot tell them apart. A
+    /// The rungs whose last probe was answered and ended without an identity and without a proof of
+    /// another service: a refusal, another close, an alert that is not about the key. A busy or
+    /// closing beacon of our own mesh does that, and so can a listener of another program, so the
+    /// answer cannot tell them apart. A
     /// dial of the rendezvous id tries every address of the id, and such a listener fails the dial
     /// as a whole, so the rung stays out of the book until it answers as ours. Silence is not
     /// here: a host too loaded to answer reads the same, so a silent rung is asked again, and it
