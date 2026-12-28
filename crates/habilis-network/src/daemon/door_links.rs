@@ -229,12 +229,11 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
 }
 
 /// Whether `peer` is held by more than a knock of it, so that nothing of it is a knock's alone to
-/// take back: it is in our mesh, it is a member of the roster (one that knocked after it lost its
+/// take back: it is in our mesh, a dial hint of a nickname names it, it is a member of the roster (one that knocked after it lost its
 /// links, whose directed messages can ride its session with us), or a later rung waits to join it.
 fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
-    state.holder_is_in_mesh(peer)
-        || state.member_address_of(peer).is_some()
-        || state.later_rungs.join_wanted.contains(&peer)
+    let named = state.member_address_of(peer).is_some() || state.endpoint_is_bound(peer);
+    state.holder_is_in_mesh(peer) || named || state.later_rungs.join_wanted.contains(&peer)
 }
 
 /// Take the address of `joiner` out of the book, if a knock put it there.
@@ -1110,6 +1109,29 @@ mod tests {
 
             let failed = state.webrtc_admission.has_failed_round(&joiner);
             assert!(!failed, "the id of the joiner stays");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A dial hint of a refused nickname binds the endpoint, and it is no member address.
+    #[test]
+    fn a_fresh_joiner_that_is_bound_but_no_member_keeps_its_pool_entry() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            let author = testing::test_key("refused");
+            state.retain_refused_endpoint(author, EndpointAddr::new(joiner));
+            state.unicast_pool.note_addr(&EndpointAddr::new(joiner));
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+            lifecycle::end_pending_endpoints(&mut state).await;
+
+            let kept = state.unicast_pool.has_addr(joiner);
+            assert!(kept, "a bound endpoint lost its entry of the pool");
             holder.endpoint.close().await;
         });
     }
