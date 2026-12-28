@@ -63,7 +63,7 @@ mod mesh_sender;
 mod send;
 
 pub use admission::SignalAdmission;
-pub(crate) use admission::{ANSWER_HOLDS, BeaconBegun, LedgerView};
+pub(crate) use admission::{ANSWER_HOLDS, BeaconBegun, LedgerView, RoundEpoch};
 pub(crate) use chunk_acceptor::{CHUNKS_ALPN, ChunkAcceptor, ChunkAsk};
 pub(crate) use direct_only_gossip::DirectOnlyGossip;
 pub use mesh_sender::MeshSender;

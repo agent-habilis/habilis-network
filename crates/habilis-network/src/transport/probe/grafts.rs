@@ -11,6 +11,7 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
+use crate::transport::RoundEpoch;
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
@@ -110,8 +111,9 @@ pub(crate) fn direct_plan(facts: PeerFacts, room: impl FnOnce() -> bool) -> Dire
 pub(crate) enum Ensured {
     /// The peer may be grafted now.
     Graft,
-    /// A probe or a `WebRTC` round runs: the loop grafts on what follows it.
-    Dialing,
+    /// A probe or a `WebRTC` round runs: the loop grafts on what follows it. Carries the epoch of
+    /// the round that this call admitted, if it admitted one.
+    Dialing(Option<RoundEpoch>),
     /// Nothing was dialled. The alive tick may try later.
     Nothing,
 }
@@ -170,12 +172,12 @@ pub(crate) fn ensure_direct(
                     .as_ref()
                     .is_some_and(|handle| handle.has_session(&peer));
                 return if admitted.is_some() || attached {
-                    Ensured::Dialing
+                    Ensured::Dialing(admitted)
                 } else {
                     Ensured::Nothing
                 };
             }
-            return Ensured::Dialing;
+            return Ensured::Dialing(None);
         }
         DirectPlan::NoLane => {
             tracing::debug!(
@@ -223,7 +225,7 @@ pub(crate) fn ensure_direct(
             running: Some(running),
         });
     });
-    Ensured::Dialing
+    Ensured::Dialing(None)
 }
 
 /// Apply a probe's verdict: a proven peer is grafted, an unproven one is

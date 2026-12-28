@@ -10,6 +10,7 @@ use crate::daemon::handler_ctx::HandlerCtx;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
 use crate::daemon::state::{DirectState, EventLoopState};
+use crate::transport::RoundEpoch;
 use crate::transport::{ANSWER_HOLDS, probe, webrtc};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
@@ -21,14 +22,22 @@ use crate::{beacon, lookup};
 
 use super::cohost_arm;
 
+/// What the knocks of a joiner made, which is what its deadline takes back.
+#[derive(Debug, Clone, Copy, Default)]
+struct Made {
+    /// The node knew nothing of the joiner before the knock: all that it holds of it goes.
+    fresh: bool,
+    /// The `WebRTC` round that a knock started.
+    round: Option<RoundEpoch>,
+}
+
 /// What a knock waits for.
 #[derive(Debug)]
 struct Waiting {
     deadline: Instant,
     /// The link is a `Join` past the ceiling, and the graft has not taken it.
     join: bool,
-    /// The node knew nothing of the joiner before the knock: all that it holds of it goes.
-    fresh: bool,
+    made: Made,
 }
 
 /// The state of both sides of the doors.
@@ -110,22 +119,29 @@ impl DoorLinks {
     }
 
     /// A knock dials `peer` from `now`.
-    fn wait_for(&mut self, peer: EndpointId, now: Instant, join: bool, fresh: bool) {
+    fn wait_for(&mut self, peer: EndpointId, now: Instant, join: bool, made: Made) {
         let deadline = now + DOOR_LINK_DEADLINE;
         // What an earlier knock of it made is still the knock's.
-        let fresh = fresh || self.waiting.get(&peer).is_some_and(|waiting| waiting.fresh);
+        let earlier = self
+            .waiting
+            .get(&peer)
+            .map_or_else(Made::default, |waiting| waiting.made);
+        let made = Made {
+            fresh: made.fresh || earlier.fresh,
+            round: made.round.or(earlier.round),
+        };
         let waiting = Waiting {
             deadline,
             join,
-            fresh,
+            made,
         };
         self.waiting.insert(peer, waiting);
     }
 
     /// The link to `peer` is a `Join` from `now`, and the next one waits.
-    fn start_join(&mut self, peer: EndpointId, now: Instant, fresh: bool) {
+    fn start_join(&mut self, peer: EndpointId, now: Instant, made: Made) {
         self.last_join = Some(now);
-        self.wait_for(peer, now, true, fresh);
+        self.wait_for(peer, now, true, made);
     }
 
     /// Whether the link to `peer` is a `Join` that still waits.
@@ -153,14 +169,14 @@ impl DoorLinks {
         self.booked.remove(&peer);
     }
 
-    /// The joiners whose link did not come in time, out of the record, each with whether the
-    /// node knew nothing of it before its knock.
-    fn take_late(&mut self, now: Instant) -> Vec<(EndpointId, bool)> {
-        let late: Vec<(EndpointId, bool)> = self
+    /// The joiners whose link did not come in time, out of the record, each with what its
+    /// knocks made.
+    fn take_late(&mut self, now: Instant) -> Vec<(EndpointId, Made)> {
+        let late: Vec<(EndpointId, Made)> = self
             .waiting
             .iter()
             .filter(|(_, waiting)| now >= waiting.deadline)
-            .map(|(peer, waiting)| (*peer, waiting.fresh))
+            .map(|(peer, waiting)| (*peer, waiting.made))
             .collect();
         for (peer, _) in &late {
             self.waiting.remove(peer);
@@ -175,17 +191,18 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         // The claim that waited goes on now, not at a heal tick.
         state.arm_reclaim(now);
     }
-    for (peer, fresh) in state.door_links.take_late(now) {
+    for (peer, made) in state.door_links.take_late(now) {
+        let Made { fresh, round } = made;
         if is_more_than_a_joiner(state, peer) {
             continue;
         }
         if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
             state.direct.remove(&peer);
         }
-        state.webrtc_admission.cancel_round(peer);
-        if let Some(handle) = &state.webrtc {
-            // No session is one answer too.
-            let _ = handle.detach(&peer);
+        if let (Some(round), Some(handle)) = (round, &state.webrtc) {
+            state
+                .webrtc_admission
+                .take_back_round(peer, round, handle);
         }
         if fresh {
             // Ids are free: nothing of it may stay.
@@ -365,10 +382,15 @@ pub(super) async fn answer_knock(
     }
     params.doors.take(joiner);
     state.keep_from_teardown(joiner);
+    let round = match ensured {
+        probe::Ensured::Dialing(round) => round,
+        probe::Ensured::Graft | probe::Ensured::Nothing => None,
+    };
+    let made = Made { fresh, round };
     if at_ceiling {
-        state.door_links.start_join(joiner, now, fresh);
+        state.door_links.start_join(joiner, now, made);
     } else {
-        state.door_links.wait_for(joiner, now, false, fresh);
+        state.door_links.wait_for(joiner, now, false, made);
     }
     if ensured == probe::Ensured::Graft {
         probe::graft_proven(state, context, joiner).await;
@@ -386,7 +408,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        DoorLinks, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
+        DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
     };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState};
@@ -395,13 +417,17 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
-    use crate::transport::{ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, probe};
+    use crate::transport::{
+        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, probe,
+    };
     use crate::util::clock::Instant;
     use crate::util::tuning::{
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
         LANE_OFFERS_IN_FLIGHT,
     };
+    use crate::transport::webrtc::tests::SignalPeer;
     use crate::{beacon, lifecycle, lookup};
+    use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 
     #[test]
     fn a_holder_holds_the_claim_back_once() {
@@ -463,13 +489,36 @@ mod tests {
         let mut links = DoorLinks::default();
 
         assert!(links.join_allowed(start), "the first");
-        links.start_join(endpoint_id(2), start, true);
+        links.start_join(endpoint_id(2), start, Made::default());
         let early = start + DOOR_JOIN_INTERVAL.saturating_sub(Duration::from_millis(1));
         assert!(!links.join_allowed(early), "inside the interval");
         assert!(links.join_allowed(start + DOOR_JOIN_INTERVAL), "after it");
         assert!(links.join_waits(endpoint_id(2)), "the Join waits");
         assert!(links.take_join(endpoint_id(2)), "the graft takes it");
         assert!(!links.take_join(endpoint_id(2)), "once");
+    }
+
+    #[test]
+    fn a_later_knock_keeps_what_an_earlier_one_made() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut links = DoorLinks::default();
+        let admission = SignalAdmission::new(8);
+        let handle = lookup::build_webrtc_handle(endpoint_id(9));
+        let guard = admission
+            .try_admit(endpoint_id(2), &handle)
+            .expect("a round");
+        let made = Made {
+            fresh: true,
+            round: Some(guard.epoch()),
+        };
+        links.wait_for(endpoint_id(2), start, false, made);
+
+        links.wait_for(endpoint_id(2), start, false, Made::default());
+
+        let late = links.take_late(start + DOOR_LINK_DEADLINE);
+        let kept = late.first().map(|(_, made)| (made.fresh, made.round));
+        assert_eq!(kept, Some((true, Some(guard.epoch()))));
     }
 
     #[test]
@@ -960,6 +1009,93 @@ mod tests {
                 state.unicast_pool.has_addr(joiner),
                 "the teardown of the first knock took the entry of the second"
             );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A joiner that a knock dials for a lane: the round of the knock holds its slot.
+    async fn knocked_for_a_lane(
+        holder: &Holder,
+        state: &mut EventLoopState,
+        webrtc: &WebRtcHandle,
+        joiner: EndpointId,
+    ) {
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.webrtc = Some(webrtc.clone());
+        holder
+            .knocked(state, joiner, beacon::Lane::WebRtc, 8)
+            .await;
+        assert!(state.webrtc_admission.holds_round(joiner), "no round");
+    }
+
+    #[test]
+    fn a_round_of_the_joiner_that_replaced_ours_survives_the_deadline() {
+        run(async {
+            let holder = Holder::new().await;
+            let joiner = SignalPeer::new().await;
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            let mut state = testing::fresh_state();
+            knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
+            assert!(state.webrtc_admission.preempt_offer(joiner.id()));
+            let _inbound = state
+                .webrtc_admission
+                .try_admit(joiner.id(), &webrtc)
+                .expect("the round of the joiner");
+            joiner.attach_to(&webrtc).await;
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                state.webrtc_admission.holds_round(joiner.id()),
+                "its round was cancelled"
+            );
+            assert!(webrtc.has_session(&joiner.id()), "its session was detached");
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn the_late_round_and_session_of_a_knock_are_taken_back() {
+        run(async {
+            let holder = Holder::new().await;
+            let joiner = SignalPeer::new().await;
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            let mut state = testing::fresh_state();
+            knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
+            joiner.attach_to(&webrtc).await;
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(
+                !state.webrtc_admission.holds_round(joiner.id()),
+                "the round goes on"
+            );
+            assert!(!webrtc.has_session(&joiner.id()), "the session stays");
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The knock started a probe of IP: a session of the joiner is none of its own.
+    #[test]
+    fn a_knock_that_started_no_round_takes_no_session_back() {
+        run(async {
+            let holder = Holder::new().await;
+            let joiner = SignalPeer::new().await;
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(webrtc.clone());
+            holder
+                .knocked(&mut state, joiner.id(), beacon::Lane::AsItIs, 8)
+                .await;
+            assert!(!state.webrtc_admission.holds_round(joiner.id()), "a round");
+            joiner.attach_to(&webrtc).await;
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(webrtc.has_session(&joiner.id()), "its session was detached");
+            joiner.close().await;
             holder.endpoint.close().await;
         });
     }

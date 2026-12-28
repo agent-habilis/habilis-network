@@ -367,6 +367,34 @@ impl SignalAdmission {
         true
     }
 
+    /// Take back the round `round` of `peer`: cancel it if it still runs, and detach the session of
+    /// the peer, which it attached. Does nothing once a later round took the slot, or the round was
+    /// given up: what the peer holds now is not of this round.
+    pub(crate) fn take_back_round<Handle: Sessions>(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+        handle: &Handle,
+    ) {
+        let mut inner = self.lock();
+        let Some(slot) = inner.slots.get_mut(&peer).filter(|slot| slot.epoch == round) else {
+            return;
+        };
+        let held = slot.state.is_held();
+        if held && let Some(abort) = slot.end_round() {
+            abort.abort();
+        }
+        // An aborted round never reaches its error branch, so this records no wait of its own.
+        inner.refused.forget(&peer);
+        // Under the lock, so that no round is admitted between the check and this. The lock of the
+        // transport is a leaf.
+        let _ = handle.detach(&peer);
+        drop(inner);
+        if held {
+            self.freed.notify_one();
+        }
+    }
+
     /// Record the task holding `peer`'s slot, so shutdown can cancel it.
     ///
     /// Separate from `try_admit` because the slot must be claimed *before* the
