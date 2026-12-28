@@ -112,7 +112,7 @@ The lost WebKit runs, in seconds after the page reports itself hidden:
 | The page: QUIC close seen | run 1 only; runs 2 and 3 none within 25 s of the return | none |
 
 At the return, the page's ICE state was `failed` (and the connection `closed`) in 3 of the 6 lost runs,
-and `disconnected` in the other 3, in run 3 of A only 5 s after the return.
+and `disconnected` in the other 3 (run 3 of A turned `disconnected` 5 s after the return).
 
 The one close that the page saw (A, run 1) came from the stall below, not from the stop at 244 s. So
 after that stop the page saw no close in any run of A, up to 25 s after the return, where its log ends.
