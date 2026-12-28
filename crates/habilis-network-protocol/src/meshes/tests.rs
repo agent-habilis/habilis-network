@@ -942,6 +942,31 @@ fn two_spellings_of_1_relay_url_name_1_door() {
     );
 }
 
+/// The door on a relay with a path is the one that iroh 1.0.3 computes, with and without the final
+/// slash that a `RelayUrl` of iroh 1.7 gives both.
+#[test]
+fn a_door_id_keeps_the_final_slash_of_a_named_path() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for (named, door) in [
+        (
+            "https://host.example/path",
+            "0721c185d4d531efd6ede440cb7d49b95cf485e4a0b319b2c8690c6674966104",
+        ),
+        (
+            "https://host.example/path/",
+            "d5b844cc142441446e3725da60865ff193d2e8813d41f5e37f803013ca67e865",
+        ),
+    ] {
+        let relay = named.parse().expect("the literal is a valid URL");
+        let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay]));
+        let transport = MeshConfig::default_transport(&lookups);
+        let config = MeshConfig::new(lookups, None, None, transport);
+        let mesh = Mesh::try_new(dummy_seed(), dummy_name(), config).expect("an open mesh");
+
+        assert_eq!(door_id(&mesh, named).to_string(), door, "{named}");
+    }
+}
+
 #[test]
 fn a_door_id_follows_the_query_of_the_relay_url() {
     let _guard = ::habilis_network_test_tracing::init();
