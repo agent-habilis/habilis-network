@@ -1270,6 +1270,34 @@ mod tests {
         });
     }
 
+    /// The answering side detaches its session when UDP won: the pair is direct, and the frame that
+    /// is held for it waits for this outcome.
+    #[test]
+    fn an_answered_outcome_flushes_also_when_its_session_is_gone() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(lookup::build_webrtc_handle(holder.endpoint.id()));
+            let peer = SecretKey::generate().public();
+            state.want_lane_session(peer, Instant::now());
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: true,
+                running: None,
+            };
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                Some(&DirectState::Direct),
+                "the outcome was dropped"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
     /// Ids are free, so the book has a bound, but it never costs a member its address.
     #[test]
     fn later_knocks_do_not_take_the_address_of_a_member() {
