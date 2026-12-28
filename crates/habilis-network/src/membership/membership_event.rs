@@ -287,6 +287,7 @@ mod tests {
     fn each_cause_of_a_stalled_join_is_queued_as_json() {
         for (cause, name) in [
             (JoinStall::NoRelay, "no_relay"),
+            (JoinStall::HolderFull, "holder_full"),
             (JoinStall::NobodyAnswered, "nobody_answered"),
             (JoinStall::NoPath, "no_path"),
         ] {

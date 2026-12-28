@@ -18,6 +18,8 @@ pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle, Failure
     pub(crate) conns: Vec<Conn>,
     /// Which round holds the slot: a guard releases the slot only if its round still does.
     pub(crate) epoch: RoundEpoch,
+    /// The epoch of the last round that was admitted to this slot.
+    pub(crate) admitted: RoundEpoch,
     /// Whether the offer that holds the slot reached the peer: its signal connection came up.
     pub(crate) reached: bool,
     /// Where the callers that wait for the round read why it failed. A round that fails takes it along, see
@@ -46,11 +48,18 @@ pub(crate) enum Preempted<Abort> {
 }
 
 impl<Abort, Conn, Failure: Default> Slot<Abort, Conn, Failure> {
+    #[cfg(any(kani, test))]
     pub(crate) fn new() -> Self {
+        Self::starting_at(RoundEpoch::FIRST)
+    }
+
+    /// A slot with no round, whose first round gets the number after `epoch`.
+    pub(crate) fn starting_at(epoch: RoundEpoch) -> Self {
         Self {
             state: RoundState::Free,
             conns: Vec::new(),
-            epoch: RoundEpoch::FIRST,
+            epoch,
+            admitted: RoundEpoch::FIRST,
             reached: false,
             failure: Failure::default(),
         }
@@ -61,11 +70,12 @@ impl<Abort, Conn, Failure: Default> Slot<Abort, Conn, Failure> {
         self.state = RoundState::admitted(side);
         self.reached = false;
         self.epoch = self.epoch.next();
+        self.admitted = self.epoch;
         self.epoch
     }
 
-    /// The round ends, or is given up: the slot has no round, and the next epoch, so that the guard of the round
-    /// that went holds nothing. Gives the handle of its task if it was running, for a caller that cancels it.
+    /// The round is given up: the slot has no round, and the next epoch, so that the guard of the round that
+    /// went holds nothing. Gives the handle of its task if it was running, for the caller to cancel.
     pub(crate) fn end_round(&mut self) -> Option<Abort> {
         let running = match mem::replace(&mut self.state, RoundState::Free) {
             RoundState::Offering(Round::Running(abort))
@@ -136,15 +146,16 @@ impl<Abort, Conn, Failure: Default> Slot<Abort, Conn, Failure> {
 
     /// Whether the round `epoch` still holds the slot: it did not end, and no one gave it up.
     pub(crate) fn holds(&self, epoch: RoundEpoch) -> bool {
-        self.epoch.holds(epoch)
+        self.state.is_held() && self.epoch.holds(epoch)
     }
 
-    /// The guard of the round `epoch` lets go: the slot has no round, only if that round still holds it. Gives
-    /// whether it did.
+    /// The guard of the round `epoch` lets go: the slot has no round, only if that round still holds it. The slot keeps
+    /// the epoch of a round that ended by itself, so that what the round made counts until a later round, or a
+    /// take-back. Gives whether it held the slot.
     pub(crate) fn release(&mut self, epoch: RoundEpoch) -> bool {
         let holds = self.holds(epoch);
         if holds {
-            self.end_round();
+            self.state = RoundState::Free;
         }
         holds
     }

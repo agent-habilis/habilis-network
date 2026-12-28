@@ -1,8 +1,10 @@
 //! Negotiating one `WebRTC` session with a peer.
 
+use super::offer::Origin;
 use super::session_policy::{self, Gate, Leave, PairFacts, Role, Session, SessionPlan};
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
+use crate::transport::admission::RoundEpoch;
 
 use iroh::{EndpointAddr, EndpointId};
 
@@ -71,24 +73,35 @@ pub(crate) fn take_proof_back(state: &mut state::EventLoopState, peer: EndpointI
     );
 }
 
+/// Offer a session to `peer`, if the pair needs one and nothing holds it back. Returns the epoch of
+/// the round that this call admitted, or `None` if it admitted none.
 pub(crate) fn negotiate_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     address: EndpointAddr,
-) {
-    let (Some(handle), Some(facts)) = (state.webrtc.clone(), facts_of(state, context, &address))
-    else {
-        return;
-    };
+) -> Option<RoundEpoch> {
+    negotiate_session_from(state, context, peer, address, Origin::Member)
+}
+
+/// [`negotiate_session`] for a round that `origin` asks for.
+pub(crate) fn negotiate_session_from(
+    state: &mut state::EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    address: EndpointAddr,
+    origin: Origin,
+) -> Option<RoundEpoch> {
+    let handle = state.webrtc.clone()?;
+    let facts = facts_of(state, context, &address)?;
     let (offer, demote, nudge) = match session_policy::session_plan(facts) {
         SessionPlan::Leave(Leave::Pinned) => {
             tracing::debug!(target: LOG_TARGET, %peer, "pinned to multihop; no session");
-            return;
+            return None;
         }
         SessionPlan::Leave(Leave::HeldBack) => {
             tracing::debug!(target: LOG_TARGET, %peer, "no send yet; leaving this pair alone");
-            return;
+            return None;
         }
         SessionPlan::Leave(Leave::ProvenDirect) => {
             tracing::debug!(
@@ -97,9 +110,9 @@ pub(crate) fn negotiate_session(
                 kind = ?facts.kind,
                 "pair proven direct; leaving it on iroh's own transports"
             );
-            return;
+            return None;
         }
-        SessionPlan::Leave(Leave::WaitsForTheOffer) => return,
+        SessionPlan::Leave(Leave::WaitsForTheOffer) => return None,
         SessionPlan::LeaveUnderUdp => {
             if !session_policy::detach_session_under_udp(state, peer, facts.needs_lane) {
                 tracing::debug!(
@@ -108,7 +121,7 @@ pub(crate) fn negotiate_session(
                     "udp already selected; leaving this pair on iroh's own transports"
                 );
             }
-            return;
+            return None;
         }
         SessionPlan::Offer {
             offer,
@@ -131,7 +144,7 @@ pub(crate) fn negotiate_session(
     // A record with no address holds nothing to dial. The frame that brings the address comes back here.
     if address.is_empty() {
         tracing::debug!(target: LOG_TARGET, %peer, "no address yet; no offer");
-        return;
+        return None;
     }
     // Every other gate — already have a session, already negotiating, at the
     // cap, cooling off after a refusal — is one synchronous decision under one
@@ -143,7 +156,7 @@ pub(crate) fn negotiate_session(
         Ok(guard) => guard,
         Err(reason) => {
             tracing::debug!(target: LOG_TARGET, %peer, ?reason, "not negotiating");
-            return;
+            return None;
         }
     };
 
@@ -156,5 +169,13 @@ pub(crate) fn negotiate_session(
     } else {
         DialReason::Unprompted
     };
-    offer::spawn_offer_round(state, context, address, handle, guard, offer, reason);
+    let round = guard.epoch();
+    let admitted = offer::Admitted {
+        guard,
+        offer,
+        origin,
+        reason,
+    };
+    offer::spawn_offer_round(state, context, address, handle, admitted);
+    Some(round)
 }

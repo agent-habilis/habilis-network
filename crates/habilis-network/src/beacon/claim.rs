@@ -9,8 +9,8 @@ use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
 #[cfg(test)]
 use super::{Ask, RivalProbe, walk_ladder};
 use super::{
-    BEACON_WHO_ALPN, BeaconWho, Held, HolderContest, Rendezvous, RendezvousLane, RendezvousParams,
-    RungWatch, Walk, rendezvous_bind,
+    BEACON_WHO_ALPN, BeaconWho, Doors, Held, HolderContest, Rendezvous, RendezvousLane,
+    RendezvousParams, RungWatch, Walk, rendezvous_bind,
 };
 
 use crate::{lookup, transport};
@@ -101,8 +101,13 @@ pub(crate) async fn claim_again(
     rungs: &mut RungWatch,
     closing: &mut Option<oneshot::Receiver<()>>,
 ) -> Held {
-    let old = current.take();
-    let held = claim_holder(params, peer, peer_book, current, rungs).await;
+    let mut old = current.take();
+    let mut doors = old.as_mut().and_then(|old| old.doors.take());
+    let held = claim_holder_keeping(params, peer, peer_book, current, rungs, &mut doors).await;
+    if let Some(old) = old.as_mut() {
+        // A claim that failed gives the doors back to the beacon that stays.
+        old.doors = doors;
+    }
     let claimed = held == Held::Claimed;
     if let (Some(new), Some(old)) = (current.as_mut(), old.as_ref()) {
         new.contest = HolderContest::carried_from(&old.contest);
@@ -128,6 +133,19 @@ pub(crate) async fn claim_holder(
     peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
+) -> Held {
+    claim_holder_keeping(params, peer, peer_book, current, rungs, &mut None).await
+}
+
+/// [`claim_holder`], with the doors of a beacon that this one takes over. They are taken out of
+/// `kept` only when the claim binds.
+async fn claim_holder_keeping(
+    params: &RendezvousParams,
+    peer: &Endpoint,
+    peer_book: &AddressBook,
+    current: &mut Option<Rendezvous>,
+    rungs: &mut RungWatch,
+    kept: &mut Option<Doors>,
 ) -> Held {
     let (endpoint, lane) =
         match rendezvous_bind::build_rendezvous_endpoint(params, peer, peer_book, rungs).await {
@@ -156,7 +174,10 @@ pub(crate) async fn claim_holder(
             holder_entry(endpoint.addr(), params, &rungs.offered_rungs()),
         ),
     }
-    *current = Some(stand_up_rendezvous(params, peer, peer_book, endpoint, lane));
+    let doors = kept.take();
+    *current = Some(stand_up_rendezvous(
+        params, peer, peer_book, endpoint, lane, doors,
+    ));
     Held::Claimed
 }
 
@@ -169,12 +190,13 @@ pub(crate) fn finish_public_claim(
     rungs: &RungWatch,
     endpoint: Endpoint,
     lane: RendezvousLane,
+    kept: Option<Doors>,
 ) -> Rendezvous {
     replace_peer_addr(
         peer_book,
         holder_entry(endpoint.addr(), params, &rungs.offered_rungs()),
     );
-    stand_up_rendezvous(params, peer, peer_book, endpoint, lane)
+    stand_up_rendezvous(params, peer, peer_book, endpoint, lane, kept)
 }
 
 /// Wire gossip, router, address book, and relay monitor onto an already-bound rendezvous endpoint.
@@ -184,8 +206,10 @@ fn stand_up_rendezvous(
     peer_book: &AddressBook,
     endpoint: Endpoint,
     lane: RendezvousLane,
+    kept: Option<Doors>,
 ) -> Rendezvous {
     let table = lane.as_ref().map(|(_, admission)| admission.clone());
+    let doors = kept.or_else(|| params.doors.open(peer.id(), params.bind_options));
     let (gossip, router, book) = build_mesh(
         endpoint.clone(),
         tuning::MAX_CONNECTIONS,
@@ -269,5 +293,6 @@ fn stand_up_rendezvous(
         republished: 0,
         contest: HolderContest::default(),
         generation,
+        doors,
     }
 }

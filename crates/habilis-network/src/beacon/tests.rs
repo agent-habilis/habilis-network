@@ -14,8 +14,8 @@ use n0_future::boxed::BoxStream;
 use n0_future::stream;
 
 use super::{
-    Cause, Contest, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer, claim,
-    releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
+    Cause, Contest, DoorPlan, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer,
+    claim, releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
@@ -983,6 +983,7 @@ async fn dead_beacon(endpoint: Endpoint) -> Rendezvous {
         republished: 0,
         contest: super::HolderContest::default(),
         generation: lookup::Generation::next(),
+        doors: None,
     }
 }
 
@@ -993,6 +994,7 @@ fn public_params() -> RendezvousParams {
     let secret = SecretKey::generate();
     let id = secret.public();
     RendezvousParams {
+        doors: DoorPlan::none(),
         topic_id: TopicId::from_bytes([7u8; 32]),
         secret,
         bind_ports: Vec::new(),
@@ -1598,6 +1600,7 @@ fn shed_and_wait_mid_rewalk_closes_the_monitor_probe_endpoint() {
             republished: 0,
             contest: super::HolderContest::default(),
             generation: lookup::Generation::next(),
+            doors: None,
         };
 
         rendezvous.shed_and_wait().await;
@@ -3591,6 +3594,7 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             republished: 0,
             contest: super::HolderContest::default(),
             generation: lookup::Generation::next(),
+            doors: None,
         });
 
         assert!(!releasable(&mut slot), "a live beacon is not releasable");
@@ -3860,7 +3864,7 @@ fn the_rendezvous_reaches_each_member_that_its_holder_knows() {
                 .await
                 .expect("bind a public rendezvous");
         let rungs = RungWatch::new(mpsc::unbounded_channel().0);
-        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane, None);
         lookup::add_peer_addr(&book, member.addr());
         book.forget(dropped);
         let in_session = testing::endpoint_id(10);
@@ -3913,7 +3917,7 @@ fn a_beacon_that_ends_ends_its_sessions() {
                 .await
                 .expect("bind a public rendezvous");
         let rungs = RungWatch::new(mpsc::unbounded_channel().0);
-        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+        let held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane, None);
 
         let member = loopback_endpoint().await;
         let sessions = lookup::build_webrtc_handle(member.id());
@@ -3988,7 +3992,8 @@ fn a_full_rendezvous_keeps_its_links_and_takes_the_place_of_a_member_that_left()
             .clone();
         let book = lookup::address_book(&peer);
         let rungs = RungWatch::new(mpsc::unbounded_channel().0);
-        let mut held = claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane);
+        let mut held =
+            claim::finish_public_claim(&params, &peer, &book, &rungs, endpoint, lane, None);
 
         sender
             .join_peers(vec![params.id])

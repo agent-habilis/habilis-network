@@ -46,6 +46,8 @@ pub(crate) mod retry;
 mod round_connection;
 pub(crate) mod session_policy;
 pub(crate) mod signal_deadlines;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod signal_peer;
 pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
@@ -389,7 +391,7 @@ mod tests {
 
     /// Short enough that a test finishes, long enough that a loopback dial and
     /// a QUIC handshake comfortably fit inside it.
-    fn quick() -> SignalDeadlines {
+    pub(super) fn quick() -> SignalDeadlines {
         SignalDeadlines {
             exchange: Duration::from_millis(400),
             round: Duration::from_millis(900),
@@ -397,7 +399,7 @@ mod tests {
     }
 
     /// Offline: loopback only, no relay, no address lookup.
-    async fn endpoint() -> (Endpoint, WebRtcHandle) {
+    pub(super) async fn endpoint() -> (Endpoint, WebRtcHandle) {
         let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
@@ -425,7 +427,11 @@ mod tests {
         (endpoint, handle)
     }
 
-    fn serve(endpoint: &Endpoint, handle: &WebRtcHandle, admission: &SignalAdmission) -> Router {
+    pub(super) fn serve(
+        endpoint: &Endpoint,
+        handle: &WebRtcHandle,
+        admission: &SignalAdmission,
+    ) -> Router {
         serve_within(endpoint, handle, admission, quick())
     }
 
@@ -2853,7 +2859,8 @@ mod tests {
                 probe::is_lane_offer(&state, &bare),
                 "the retry pass offers the pair"
             );
-            let joins = probe::ensure_direct(&mut state, &context, peer, &bare);
+            let joins =
+                probe::ensure_direct(&mut state, &context, peer, &bare) == probe::Ensured::Graft;
 
             assert!(!joins, "nothing is proven yet");
             assert!(
@@ -3738,7 +3745,8 @@ mod tests {
                     "cold: nothing asks for the session yet"
                 );
 
-                let grafted = probe::ensure_direct(&mut state, &context, peer, &address);
+                let grafted = probe::ensure_direct(&mut state, &context, peer, &address)
+                    == probe::Ensured::Graft;
                 assert!(!grafted, "the graft waits for the session");
                 assert!(
                     !retry::held_back(&state, &address),
@@ -3957,8 +3965,9 @@ mod tests {
                 state.webrtc_admission.note_connection(&victim_connection);
                 let units_start = state.webrtc_admission.direct_units();
 
-                let grafted: bool =
+                let ensured: probe::Ensured =
                     probe::ensure_direct(&mut state, &context, server.id(), &server.addr());
+                let grafted = ensured == probe::Ensured::Graft;
                 reached.await.expect("server accepted the signal offer");
 
                 state
@@ -5047,9 +5056,8 @@ mod tests {
     fn session_lived_and_ended(node: &mut state::EventLoopState, peer: EndpointId) {
         let hub = node.webrtc.as_ref().expect("the node has a hub");
         let round = node.webrtc_admission.try_admit_offer(peer, hub);
-        round
-            .expect("the round starts")
-            .note_session_for(DialReason::Demand);
+        let round = round.expect("the round starts");
+        assert!(round.note_session_for(DialReason::Demand), "it is ours");
         node.webrtc_admission
             .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
         assert!(
@@ -5264,9 +5272,8 @@ mod tests {
     fn end_a_short_session(node: &state::EventLoopState, peer: EndpointId) {
         let hub = node.webrtc.as_ref().expect("the node has a hub");
         let round = node.webrtc_admission.try_admit_offer(peer, hub);
-        round
-            .expect("the round starts")
-            .note_session_for(DialReason::Demand);
+        let round = round.expect("the round starts");
+        assert!(round.note_session_for(DialReason::Demand), "it is ours");
         node.webrtc_admission
             .note_ended_sessions(clock::Instant::now());
     }
@@ -6061,9 +6068,8 @@ mod tests {
                     lower.id(),
                     "the answering side reports the attach with the lower peer's id"
                 );
-                assert_eq!(
-                    outcome.news,
-                    PathNews::Answered,
+                assert!(
+                    matches!(outcome.news, PathNews::Answered(_)),
                     "the answering side reports an answered attach"
                 );
 
@@ -6085,11 +6091,11 @@ mod tests {
         let mut state = testing::fresh_state();
         let answered = DirectOutcome {
             peer,
-            news: PathNews::Answered,
+            news: PathNews::Answered(transport::RoundEpoch::FIRST),
         };
         let offered = DirectOutcome {
             peer,
-            news: PathNews::Offered,
+            news: PathNews::Offered(transport::RoundEpoch::FIRST),
         };
 
         assert!(

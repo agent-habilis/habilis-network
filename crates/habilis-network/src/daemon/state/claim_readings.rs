@@ -6,8 +6,9 @@ use crate::lookup::Generation;
 /// The readings of the asks before a claim, in one arbitration of the rendezvous.
 ///
 /// Every reopen or settle of the rendezvous identity starts a new arbitration, with new readings
-/// (`EventLoopState::forget_rendezvous_verdict`, `EventLoopState::note_known_holder`). The answer of an
-/// ask that ran before is no reading of the new one.
+/// (`EventLoopState::forget_rendezvous_verdict`, `EventLoopState::note_known_holder`), and so does the
+/// answer of a door that holds the claim back (`daemon/door_links.rs`). The answer of an ask that ran
+/// before is no reading of the new one.
 #[derive(Debug)]
 pub(crate) struct ClaimReadings {
     generation: Generation,

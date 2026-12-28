@@ -116,6 +116,7 @@ fn expected(event: &MembershipEvent) -> Value {
                 JoinStall::NoRelay => "no_relay",
                 JoinStall::NobodyAnswered => "nobody_answered",
                 JoinStall::NoPath => "no_path",
+                JoinStall::HolderFull => "holder_full",
             };
             json!({"kind": "join_stalled", "cause": cause, "text": text})
         }
@@ -155,6 +156,10 @@ fn each_event_encodes_to_its_fixture() {
 fn each_cause_of_a_stalled_join_keeps_its_line() {
     let _guard = ::habilis_network_test_tracing::init();
     let lines = [
+        (
+            JoinStall::HolderFull,
+            include_str!("../../../wire-vectors/join-stall-holder-full.json"),
+        ),
         (
             JoinStall::NoPath,
             include_str!("../../../wire-vectors/join-stall-no-path.json"),

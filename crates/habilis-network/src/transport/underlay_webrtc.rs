@@ -51,6 +51,7 @@ mod tests {
     use crate::{lookup, testing};
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint;
+    use std::cell::Cell;
     use std::collections::{BTreeSet, HashSet};
     use std::sync::Arc;
     use std::time::{Duration, Duration as std_Duration};
@@ -295,6 +296,29 @@ mod tests {
             vec![neighbors[0].clone()],
             "a denied member is not a neighbor of the underlay"
         );
+    }
+
+    /// **A nudge is a dial, so only the session of its own round gets one.** A round that was given up has no session.
+    #[test]
+    fn a_round_that_was_given_up_nudges_nobody() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let peer = testing::endpoint_id(1);
+            for given_up in [false, true] {
+                let admission = SignalAdmission::new(4);
+                let hub = testing::FakeHub::default();
+                let round = admission.try_admit_offer(peer, &hub).expect("a free slot");
+                if given_up {
+                    admission.take_back_round(peer, round.epoch(), &hub);
+                }
+                hub.attach(peer);
+                let nudges = Cell::new(0_usize);
+
+                tick::after_attach(&round, async { nudges.set(nudges.get() + 1) }).await;
+
+                let expected = usize::from(!given_up);
+                assert_eq!(nudges.get(), expected, "given up {given_up}: the nudges");
+            }
+        });
     }
 
     /// A neighbor whose path is not read for the moment (an idle connection of the
@@ -604,9 +628,8 @@ mod tests {
             tick::tick_now(&state);
             let underlay = alice.underlay_addr().id;
             let round = leg.admission.try_admit_offer(underlay, &leg.handle);
-            round
-                .expect("a round starts")
-                .note_session_for(DialReason::Demand);
+            let round = round.expect("a round starts");
+            assert!(round.note_session_for(DialReason::Demand), "it is ours");
 
             tick::tick_now(&state);
 

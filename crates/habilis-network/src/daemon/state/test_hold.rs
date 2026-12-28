@@ -16,4 +16,8 @@ pub(crate) enum TestHold {
     /// The beacon stops answering at the top of the next turn of the loop (`Beacons::StallBeacon`).
     /// The loop takes the hold, so it is set once per stall.
     Stall,
+    /// While held, the beacon of this node has no doors (`Beacons::CloseDoors`).
+    NoDoors,
+    /// While held, a knock is answered at its door and nothing more (`Beacons::DropKnocks`).
+    DropKnocks,
 }

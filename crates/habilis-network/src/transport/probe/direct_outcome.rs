@@ -4,6 +4,7 @@ use iroh::EndpointId;
 use tokio::sync::mpsc;
 
 use crate::daemon::state::{DirectState, EventLoopState, ProbeId};
+use crate::transport::RoundEpoch;
 use crate::util::clock::Instant;
 
 /// News of the direct path to a peer, reported back to the event loop.
@@ -23,25 +24,30 @@ pub(crate) enum PathNews {
         /// Whether it saw a direct path.
         direct: bool,
     },
-    /// A session that this node offered attached.
-    Offered,
-    /// A session that the peer offered attached. The answerer grafts and flushes only when a frame is held for the
-    /// peer, see [`DirectOutcome::applies`].
-    Answered,
+    /// The session of this round, which this node offered, attached.
+    Offered(RoundEpoch),
+    /// The session of this round, which the peer offered, attached. The answerer grafts and flushes only when a frame
+    /// is held for the peer, see [`DirectOutcome::applies`].
+    Answered(RoundEpoch),
 }
 
 impl DirectOutcome {
     /// Whether the loop acts on this outcome at `now`. The result of a probe counts only while the mark of that probe
     /// is there: a peer that a link proved meanwhile, that left, or that an outage gave a new probe, keeps what it
-    /// has. An answered session matters only when a frame is held for the peer, which waits for the attach to be
-    /// flushed.
+    /// has. The session of a round counts only while the round is not stale: it was not given up, and no later round
+    /// took its slot. A round that ended by itself is live, also when its session went before this read (UDP took over,
+    /// the ceiling or the idle sweep took it): the peer is still grafted. An answered session matters only when a frame
+    /// is held for the peer, which waits for the attach to be flushed.
     pub(crate) fn applies(self, state: &EventLoopState, now: Instant) -> bool {
         match self.news {
             PathNews::ProbeEnded { probe, .. } => {
                 state.direct.get(&self.peer) == Some(&DirectState::Pending(probe))
             }
-            PathNews::Offered => true,
-            PathNews::Answered => state.lane_session_wanted(self.peer, now),
+            PathNews::Offered(round) => !state.webrtc_admission.is_stale_round(self.peer, round),
+            PathNews::Answered(round) => {
+                !state.webrtc_admission.is_stale_round(self.peer, round)
+                    && state.lane_session_wanted(self.peer, now)
+            }
         }
     }
 }
@@ -139,6 +145,32 @@ mod tests {
             !ended(new, false).applies(&state, now),
             "a link proved the peer while the probe ran"
         );
+    }
+
+    /// **The session of an answer counts until its round is stale.** A frame waits for the peer in both cases.
+    #[test]
+    fn a_session_of_an_answer_that_was_given_up_settles_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let peer = testing::endpoint_id(1);
+        let now = Instant::now();
+        let mut state = testing::fresh_state();
+        state.want_lane_session(peer, now);
+        let hub = testing::FakeHub::default();
+        let round = state
+            .webrtc_admission
+            .try_admit(peer, &hub)
+            .expect("a free slot");
+        let answered = DirectOutcome {
+            peer,
+            news: PathNews::Answered(round.epoch()),
+        };
+        assert!(answered.applies(&state, now), "the session of the round");
+
+        state
+            .webrtc_admission
+            .take_back_round(peer, round.epoch(), &hub);
+
+        assert!(!answered.applies(&state, now), "the round was given up");
     }
 
     /// **A mark never outlives its probe.** The task of a probe that ends early sends the result too.

@@ -518,6 +518,18 @@ pub(super) async fn wait_for_shed_close(state: &mut EventLoopState) {
     if let Some(closed) = state.beacon_closing.take() {
         let _ = closed.await;
     }
+    for closed in mem::take(&mut state.doors_closing) {
+        let _ = closed.await;
+    }
+}
+
+/// Close the doors of a beacon that is about to be shed, and keep the close for the end of the run.
+pub(super) fn close_the_doors(state: &mut EventLoopState, held: &mut beacon::Rendezvous) {
+    // The closes that ended are dropped here, so that the list does not grow.
+    state
+        .doors_closing
+        .retain_mut(|closed| matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    state.doors_closing.extend(held.close_doors_beside());
 }
 
 /// Waits for the closes of the endpoints that read the busy rungs at setup, so that the run does
@@ -537,9 +549,10 @@ fn shed_beacon(
     params: &beacon::RendezvousParams,
     rendezvous: &mut Option<beacon::Rendezvous>,
 ) {
-    let Some(held) = rendezvous.take() else {
+    let Some(mut held) = rendezvous.take() else {
         return;
     };
+    close_the_doors(state, &mut held);
     tracing::info!(
         target: "habilis_network::gossip",
         "beacon shed: a lower rung of the ladder answers as our mesh"
@@ -664,9 +677,10 @@ pub(super) fn cohost_after_a_yield(policy: CoHostPolicy) -> CoHostPolicy {
 }
 /// Whether a member that does not hold the rendezvous may probe it in order to claim it. Not
 /// while it knows a holder: its own shed makes the shared id read free for a moment, and a claim
-/// on that reading stands up the second holder again.
+/// on that reading stands up the second holder again. And not while the answer of a door holds the
+/// claim back: the holder that it names is on its way.
 pub(super) fn may_probe_to_claim(state: &EventLoopState, now: Instant) -> bool {
-    !state.rival_holder_known(now)
+    !state.rival_holder_known(now) && !state.door_links.holds_claim(now)
 }
 
 /// A probe that was already in flight when a holder became known must not decide a claim.
@@ -831,6 +845,30 @@ fn address_on_every_relay(holder: EndpointId, ladder: &[RelayUrl]) -> EndpointAd
         .fold(bare, EndpointAddr::with_relay_url)
 }
 
+/// The address to link `peer` by, when all that is known of it is that it is on one of the relays
+/// of `relayed`.
+///
+/// An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this one
+/// says nothing about the peer. So the peer is first one of unknown transports, which is probed
+/// over UDP. When that found no direct path, the peer can be a browser, so the next ask hands over
+/// the relays, and the plan offers a session. With no `WebRTC` handle there is no session to offer,
+/// so the next ask probes again.
+pub(super) fn address_to_try(
+    state: &mut EventLoopState,
+    peer: EndpointId,
+    relayed: EndpointAddr,
+) -> EndpointAddr {
+    let probed_in_vain = state.direct.get(&peer) == Some(&DirectState::RelayOnly);
+    if probed_in_vain {
+        state.direct.remove(&peer);
+    }
+    if probed_in_vain && state.webrtc.is_some() {
+        relayed
+    } else {
+        EndpointAddr::new(peer)
+    }
+}
+
 /// The answer of the ask on a later rung. A holder there that is not in our mesh has a group of its
 /// own, so we link to it, and the two groups are one mesh. Both holders stay: a joiner that our
 /// relay refuses needs the one on the later rung. The link is a `Join`, which a member with a full
@@ -864,27 +902,15 @@ pub(super) async fn apply_later_rung_answer(
     );
     let address = address_on_every_relay(holder, state.later_rungs.ladder());
     lookup::add_peer_addr(&state.address_book, address.clone());
-    // An address with relays and no IP address reads as a browser (`needs_webrtc_lane`), and this
-    // one says nothing about the holder. So the holder is first one of unknown transports, which is
-    // probed over UDP. When that found no direct path, the holder can be a browser, so the next
-    // answer hands over the relays, and the plan offers a session. With no `WebRTC` handle there is
-    // no session to offer, so the next answer probes again.
-    let probed_in_vain = state.direct.get(&holder) == Some(&DirectState::RelayOnly);
-    if probed_in_vain {
-        state.direct.remove(&holder);
-    }
-    let known = if probed_in_vain && state.webrtc.is_some() {
-        address
-    } else {
-        EndpointAddr::new(holder)
-    };
+    let known = address_to_try(state, holder, address);
     // A session round writes no mark on the holder, so for the bare address the plan says to probe
     // beside a round that runs. That probe ends the wait for the `Join` when it finds no path
     // (`probe::on_outcome`), while the round can still bring one. Only this caller holds the probe
     // back: the others ask for members of the mesh, and no `Join` waits for those.
     let round_runs =
         state.webrtc_admission.negotiating(holder) && probe::would_probe(state, holder, &known);
-    let joins = !round_runs && probe::ensure_direct(state, context, holder, &known);
+    let joins = !round_runs
+        && probe::ensure_direct(state, context, holder, &known) == probe::Ensured::Graft;
     if !joins {
         // Only a path that is waited for keeps the `Join`: with no room and no lane, nothing does. A
         // session that is wanted counts here before its round starts.
@@ -1009,7 +1035,9 @@ pub(super) fn apply_bind_outcome(
     let discarded = outcome.stale
         || state.claims_are_held()
         || match outcome.kind {
-            beacon::BindKind::Claim => !beacon::releasable(rendezvous),
+            beacon::BindKind::Claim => {
+                state.door_links.holds_claim(Instant::now()) || !beacon::releasable(rendezvous)
+            }
             beacon::BindKind::Rebind => rendezvous.is_none(),
         };
     let Some((endpoint, lane)) = outcome.built else {
@@ -1022,6 +1050,11 @@ pub(super) fn apply_bind_outcome(
         prober_closes.push(beacon::spawn_bounded_endpoint_close(endpoint));
         return;
     }
+    let doors = match outcome.kind {
+        beacon::BindKind::Claim => None,
+        // The new beacon takes the doors of the one that it replaces, open as they are.
+        beacon::BindKind::Rebind => rendezvous.as_mut().and_then(|old| old.doors.take()),
+    };
     let mut built = beacon::claim::finish_public_claim(
         arm.params,
         context.endpoint,
@@ -1029,6 +1062,7 @@ pub(super) fn apply_bind_outcome(
         &state.rungs,
         endpoint,
         lane,
+        doors,
     );
     match outcome.kind {
         beacon::BindKind::Claim => {
@@ -1115,7 +1149,8 @@ fn release_to_rival(
     // timeout — the zombie both stalls the post-shed re-graft and leaves
     // a poisoned pool entry under the shared id.
     let mut released: Option<u16> = None;
-    if let Some(held) = rendezvous.take() {
+    if let Some(mut held) = rendezvous.take() {
+        close_the_doors(state, &mut held);
         released = held
             .rung_in(&arm.params.bind_ports)
             .map(|index| arm.params.bind_ports[index]);
@@ -1158,7 +1193,7 @@ mod tests {
     use crate::daemon::cohost_arm::{LadderFacts, StartupWait};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, HealAnchor};
-    use crate::daemon::{cohost_arm, config, state};
+    use crate::daemon::{cohost_arm, config, door_links, state};
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
@@ -1331,6 +1366,7 @@ mod tests {
     fn public_params() -> beacon::RendezvousParams {
         let secret = iroh::SecretKey::generate();
         beacon::RendezvousParams {
+            doors: beacon::DoorPlan::none(),
             topic_id: proto::TopicId::from_bytes([7u8; 32]),
             id: secret.public(),
             secret,
@@ -1619,6 +1655,41 @@ mod tests {
             .await
         }
 
+        /// The end of a bind off the loop, given as the loop gives it.
+        async fn finish_bind(
+            &mut self,
+            params: &beacon::RendezvousParams,
+            outcome: beacon::BindOutcome,
+        ) {
+            let context = HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: &self.identity,
+                our_pubkey: self.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: params.id,
+                external_msg_tx: None,
+                sink: &self.sink,
+            };
+            let arm = super::CohostArm {
+                policy: CoHostPolicy::Eager,
+                params,
+                started: clock::Instant::now(),
+            };
+            let mut closes = Vec::new();
+            super::apply_bind_outcome(
+                &mut self.state,
+                &context,
+                &arm,
+                &mut self.rendezvous,
+                &mut closes,
+                outcome,
+            );
+            super::wait_for_prober_closes(closes).await;
+        }
+
         fn sockets(&self) -> Vec<net::SocketAddr> {
             self.rendezvous
                 .as_ref()
@@ -1756,6 +1827,103 @@ mod tests {
             );
             let held = holder.rendezvous.take().expect("the beacon");
             held.shed_and_wait().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// **A claim whose bind ends while the answer of a door holds it is dropped.** The holder that the door named is
+    /// on its way.
+    #[test]
+    fn a_claim_that_binds_in_the_hold_of_a_door_makes_no_beacon() {
+        use crate::lookup::test_relay;
+        use crate::protocol::meshes::{LookupOpts, RelayChoice};
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay);
+            for holds in [false, true] {
+                let mut member = Member::new(&params).await;
+                if holds {
+                    a_door_names_a_holder(&mut member.state);
+                }
+                let built =
+                    beacon::build_public_rendezvous_endpoint(&params, member.endpoint.id()).await;
+                assert!(built.is_some(), "the bind ends");
+                let outcome = beacon::BindOutcome {
+                    kind: beacon::BindKind::Claim,
+                    built,
+                    stale: false,
+                };
+
+                member.finish_bind(&params, outcome).await;
+
+                assert_eq!(
+                    member.rendezvous.is_none(),
+                    holds,
+                    "held by a door {holds}: no beacon"
+                );
+                if let Some(beacon) = member.rendezvous.take() {
+                    beacon.shed_and_wait().await;
+                }
+                member.endpoint.close().await;
+            }
+        });
+    }
+
+    /// **A rebind that the loop finishes keeps the doors of the beacon, and opens no second set.**
+    #[test]
+    fn a_rebind_that_the_loop_finishes_keeps_the_doors() {
+        use crate::beacon::door_tests::{
+            ANSWERS, OPENS, client, connect, door_of, knock, mesh_with, relays,
+        };
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (urls, _servers) = relays(2).await;
+            let mesh = mesh_with(&urls);
+            let (knocks, _queue) = mpsc::channel(32);
+            let mut params = public_params();
+            params.doors = beacon::DoorPlan::of(&mesh, knocks);
+            let mut holder = Member::new(&params).await;
+            holder.claim(&params).await;
+            let joiner = client(&urls[0], &urls).await;
+            let holder_id = holder.endpoint.id();
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), OPENS).await;
+                assert_eq!(answer, Some(holder_id), "up on {url}");
+            }
+            // A door that closed and opened again would have closed these.
+            let mut held = Vec::new();
+            for url in &urls {
+                let connection = connect(&joiner, door_of(&mesh, url), ANSWERS).await;
+                held.push(connection.expect("a connection that the door holds"));
+            }
+            let before = holder.sockets();
+
+            let built = beacon::build_public_rendezvous_endpoint(&params, holder_id).await;
+            let outcome = beacon::BindOutcome {
+                kind: beacon::BindKind::Rebind,
+                built,
+                stale: false,
+            };
+            holder.finish_bind(&params, outcome).await;
+
+            assert_ne!(before, holder.sockets(), "the beacon is a new one");
+            super::wait_for_shed_close(&mut holder.state).await;
+            assert!(
+                held.iter()
+                    .all(|connection| connection.close_reason().is_none()),
+                "no door was closed"
+            );
+            for url in &urls {
+                let answer = knock(&joiner, door_of(&mesh, url), ANSWERS).await;
+                assert_eq!(answer, Some(holder_id), "answers on {url} after the rebind");
+            }
+            assert_eq!(params.doors.opened(), 1, "no second set was opened");
+            joiner.close().await;
+            let beacon = holder.rendezvous.take().expect("the beacon");
+            beacon.shed_and_wait().await;
             holder.endpoint.close().await;
         });
     }
@@ -2490,6 +2658,36 @@ mod tests {
         );
     }
 
+    /// A door names a holder outside of the mesh of `state`, and the answer holds the claim.
+    fn a_door_names_a_holder(state: &mut state::EventLoopState) {
+        let answer = beacon::DoorAnswer {
+            holder: testing::endpoint_id(2),
+            room: beacon::HolderRoom::Free,
+        };
+        door_links::take_door_answer(state, testing::endpoint_id(9), false, None, Some(answer));
+        let now = clock::Instant::now();
+        assert!(state.door_links.holds_claim(now), "no hold");
+    }
+
+    /// The holder that a door named is on its way, so the member does not probe to claim until the hold ends.
+    #[test]
+    fn the_answer_of_a_door_keeps_us_from_probing_to_claim() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let before = clock::Instant::now();
+        assert!(
+            super::may_probe_to_claim(&state, before),
+            "before the answer"
+        );
+
+        a_door_names_a_holder(&mut state);
+
+        let now = clock::Instant::now();
+        assert!(!super::may_probe_to_claim(&state, now), "in the hold");
+        let after = now + tuning::DOOR_CLAIM_HOLD;
+        assert!(super::may_probe_to_claim(&state, after), "after the hold");
+    }
+
     /// A probe that was already out when the holder became known reads the id as free. It must
     /// not decide a claim.
     #[test]
@@ -3022,6 +3220,7 @@ mod tests {
             let port = testing::free_rung_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,
@@ -3118,6 +3317,7 @@ mod tests {
         let port = testing::free_rung_port();
         let secret = iroh::SecretKey::generate();
         let params = beacon::RendezvousParams {
+            doors: beacon::DoorPlan::none(),
             topic_id: proto::TopicId::from_bytes([6u8; 32]),
             id: secret.public(),
             secret,
@@ -3305,6 +3505,7 @@ mod tests {
             let params_of = |seed: u8| {
                 let secret = iroh::SecretKey::generate();
                 beacon::RendezvousParams {
+                    doors: beacon::DoorPlan::none(),
                     topic_id: proto::TopicId::from_bytes([seed; 32]),
                     id: secret.public(),
                     secret,
@@ -3432,6 +3633,7 @@ mod tests {
             let (first_port, second_port) = (free_port(), free_port());
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([8u8; 32]),
                 id: secret.public(),
                 secret,
@@ -3447,6 +3649,7 @@ mod tests {
             // binds the second.
             let other_secret = iroh::SecretKey::generate();
             let other = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([9u8; 32]),
                 id: other_secret.public(),
                 secret: other_secret,
@@ -3948,6 +4151,7 @@ mod tests {
             let port = testing::free_rung_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,
@@ -4056,6 +4260,7 @@ mod tests {
                 .port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
                 topic_id: proto::TopicId::from_bytes([5u8; 32]),
                 id: secret.public(),
                 secret,

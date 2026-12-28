@@ -100,7 +100,7 @@ pub(crate) async fn retry_one(
     if distrust_links {
         state.direct.remove(&address.id);
     }
-    if grafts::ensure_direct(state, context, address.id, &address) {
+    if grafts::ensure_direct(state, context, address.id, &address) == grafts::Ensured::Graft {
         grafts::graft_proven(state, context, address.id).await;
     }
 }
@@ -427,9 +427,8 @@ mod tests {
             for address in lanes::plan_lane_offers(&admission, vec![member.clone()]) {
                 offers.push(started.elapsed().as_secs());
                 let round = admission.try_admit_offer(address.id, &hub);
-                round
-                    .expect("the planner picks a member that a round can start with")
-                    .note_session_for(DialReason::Unprompted);
+                let round = round.expect("the planner picks a member that a round can start with");
+                assert!(round.note_session_for(DialReason::Unprompted), "it is ours");
             }
         }
         offers
@@ -468,9 +467,8 @@ mod tests {
                     "the offers after {sessions} sessions that lived"
                 );
                 let round = admission.try_admit_offer(member.id, &hub);
-                round
-                    .expect("the round starts")
-                    .note_session_for(DialReason::Unprompted);
+                let round = round.expect("the round starts");
+                assert!(round.note_session_for(DialReason::Unprompted), "it is ours");
                 admission.note_ended_sessions(Instant::now() + tuning::SESSION_LIVED_AFTER);
             }
         });

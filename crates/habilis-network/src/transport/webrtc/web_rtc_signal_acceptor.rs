@@ -16,7 +16,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
-use crate::transport::admission::{Refusal, SignalAdmission};
+use crate::transport::admission::{AdmissionGuard, Refusal, SignalAdmission};
 use crate::transport::ceiling::DialReason;
 
 use crate::lookup::EndpointError;
@@ -45,6 +45,23 @@ pub(crate) fn register_session_addr(book: &AddressBook, remote: EndpointId) {
     );
     lookup::add_peer_addr(book, address);
     tracing::debug!(target: LOG_TARGET, %remote, "registered the webrtc transport address");
+}
+
+/// The answer to `remote` attached a session. The loop hears of it and the book gets its address only when it is the
+/// session of the round of `guard`. Returns whether it is.
+#[must_use = "a round that was given up tells its peer so"]
+fn note_answered(
+    guard: &AdmissionGuard,
+    admission: &SignalAdmission,
+    book: &AddressBook,
+    remote: EndpointId,
+) -> bool {
+    let attached = guard.note_session_for(DialReason::Unprompted);
+    if attached {
+        admission.report_answered(remote, guard.epoch());
+        register_session_addr(book, remote);
+    }
+    attached
 }
 
 /// The peer refused us: it is at its direct-peer ceiling. We back off for a
@@ -283,9 +300,10 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    guard.note_session_for(DialReason::Unprompted);
-                    admission.report_answered(remote);
-                    register_session_addr(&book, remote);
+                    if !note_answered(&guard, &admission, &book, remote) {
+                        signal.close(SIGNAL_ABORTED.into(), b"round given up");
+                        return;
+                    }
                     signal.close(0u32.into(), b"jsep done");
                     // A connection that we dialed before the attach moves onto the
                     // session only after a path event of our own endpoint, and the
@@ -404,11 +422,52 @@ pub(crate) async fn answer_one(
 #[cfg(test)]
 mod tests {
     use super::super::web_rtc_signal_acceptor;
+    use crate::lookup::AddressBook;
+    use crate::testing::{self, FakeHub};
+    use crate::transport::admission::SignalAdmission;
+    use crate::transport::probe;
 
     use iroh::endpoint::{ConnectionError, StoppedError};
     use std::future;
     use std::time::Duration;
+    use tokio::sync::mpsc;
     use tokio::time;
+
+    /// **The session of an answer that was given up is no news.** The loop hears nothing, and the book gets no address
+    /// that no session serves.
+    #[test]
+    fn an_answer_that_was_given_up_reports_no_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let peer = testing::endpoint_id(1);
+        for given_up in [false, true] {
+            let admission = SignalAdmission::new(4);
+            let hub = FakeHub::default();
+            let book = AddressBook::default();
+            let (sink, mut news) = mpsc::unbounded_channel();
+            admission.set_proven_sink(sink);
+            let round = admission.try_admit(peer, &hub).expect("a free slot");
+            if given_up {
+                admission.take_back_round(peer, round.epoch(), &hub);
+            }
+            hub.attach(peer);
+
+            let kept = web_rtc_signal_acceptor::note_answered(&round, &admission, &book, peer);
+
+            assert_eq!(kept, !given_up, "given up {given_up}: the session stays");
+            let told = news.try_recv().ok().map(|outcome| outcome.news);
+            let answered = probe::PathNews::Answered(round.epoch());
+            assert_eq!(
+                told,
+                (!given_up).then_some(answered),
+                "given up {given_up}: what the loop hears"
+            );
+            assert_eq!(
+                book.info_of(peer).is_some(),
+                !given_up,
+                "given up {given_up}: the address of the session"
+            );
+        }
+    }
 
     /// **A stop of the stream is no acknowledgment.** The peer took the answer only when it acknowledged each byte.
     #[test]

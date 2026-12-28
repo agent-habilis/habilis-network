@@ -1,6 +1,7 @@
 //! The tick of the `WebRTC` underlay: one pass that dials, keeps and reports underlays.
 
 use std::collections::HashSet;
+use std::future::Future;
 
 use super::plan;
 use super::plan::Plan;
@@ -170,13 +171,13 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             .await
             {
                 Ok(()) => {
-                    guard.note_session_for(DialReason::Demand);
                     // The acceptor of the other side nudges when it takes the
                     // session; the dialer must too. An underlay connection that
                     // was dialed before the session learns the address of the
                     // session only from a dial that names it, and iroh does not
                     // ask the lookup again for a remote it already knows.
-                    webrtc::nudge_acceptor::nudge_session(&endpoint, peer).await;
+                    let nudge = webrtc::nudge_acceptor::nudge_session(&endpoint, peer);
+                    after_attach(&guard, nudge).await;
                 }
                 Err(error) => {
                     tracing::debug!(target: LOG_TARGET, %peer, %error, "underlay webrtc offer failed");
@@ -190,6 +191,13 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             }
         });
         underlay.admission.track(peer, epoch, task.abort_handle());
+    }
+}
+
+/// An offered session attached. The `nudge` runs only when the session is the one of the round of `guard`.
+pub(super) async fn after_attach(guard: &AdmissionGuard, nudge: impl Future<Output = ()>) {
+    if guard.note_session_for(DialReason::Demand) {
+        nudge.await;
     }
 }
 

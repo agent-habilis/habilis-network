@@ -22,7 +22,7 @@ pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx
         state.note_relink(peer, Instant::now());
         let address = state.register_addresses(peer);
         tracing::debug!(target: transport::LOG_TARGET, %peer, "the link went down: grafting the proven peer again");
-        if grafts::ensure_direct(state, context, peer, &address) {
+        if grafts::ensure_direct(state, context, peer, &address) == grafts::Ensured::Graft {
             grafts::graft_proven(state, context, peer).await;
         }
     }
@@ -242,7 +242,7 @@ pub(crate) async fn graft_one(
     state.note_relink(peer, now);
     let address = state.register_addresses(peer);
     tracing::debug!(target: transport::LOG_TARGET, %peer, linked = state.linked_endpoints.len(), "filling the active view");
-    if grafts::ensure_direct(state, context, peer, &address) {
+    if grafts::ensure_direct(state, context, peer, &address) == grafts::Ensured::Graft {
         grafts::graft_proven(state, context, peer).await;
     }
 }

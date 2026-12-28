@@ -463,6 +463,23 @@ mod tests {
     }
 
     #[test]
+    fn redeemed_invite_derives_the_creators_door() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = creator();
+        let redeemed = minted(&mesh, Some(Duration::from_hours(1)), None)
+            .redeem(None)
+            .expect("the ticket is minted for this mesh and not yet expired, so it redeems");
+        let relay = "https://relay.example/?token=t"
+            .parse()
+            .expect("the literal is a valid relay URL");
+        assert_eq!(
+            redeemed.door_secret(&relay).public(),
+            mesh.door_secret(&relay).public(),
+            "the joiner knocks on the door that the creator holds"
+        );
+    }
+
+    #[test]
     fn redeemed_invite_derives_the_creators_topic() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();

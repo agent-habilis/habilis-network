@@ -72,11 +72,21 @@ impl AdmissionGuard {
     }
 
     /// This round ended in a session: the peer is not refusing us any more, so its wait starts over, and the session
-    /// takes its place in the ledger. The session is there also when the round was given up meanwhile. The `reason` says
-    /// whether it evicts at the ceiling.
-    pub(crate) fn note_session_for(&self, reason: DialReason) {
-        self.while_held(|refused, now| refused.note_session(self.peer, now));
-        self.admission.register_session_for(self.peer, reason);
+    /// takes its place in the ledger. The `reason` says whether it evicts at the ceiling. Returns whether the session
+    /// is the one of this round. `abort` does not stop a task that is past its last await, so a round that was given up
+    /// can still attach a session: the table detaches it, or leaves it to the later round that holds the slot.
+    #[must_use = "a round that was given up has no session to go on with"]
+    pub(crate) fn note_session_for(&self, reason: DialReason) -> bool {
+        self.admission
+            .note_success_of_round(self.peer, self.epoch, reason)
+    }
+
+    /// [`Self::note_session_for`] for the round of a door: its session evicts nobody, and with no free unit the table
+    /// detaches it. Returns whether the session stays.
+    #[must_use = "a session that found no unit is gone"]
+    pub(crate) fn note_session_of_door(&self) -> bool {
+        self.admission
+            .note_success_without_eviction(self.peer, self.epoch)
     }
 
     /// The pair has a direct path with no session, so what the rounds with the peer said counts no more.

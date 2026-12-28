@@ -39,6 +39,24 @@ pub(crate) enum Offer {
     AfterLoss,
 }
 
+/// Who asked for a round, which decides how its session takes its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A knock on a door: a stranger asks, so its session evicts nobody.
+    Door,
+    /// Any other reason: the session registers as every session does, and can evict.
+    Member,
+}
+
+/// A round that was admitted: the slot that it holds, what it is for and who asked for it.
+pub(crate) struct Admitted {
+    pub(crate) guard: AdmissionGuard,
+    pub(crate) offer: Offer,
+    pub(crate) origin: Origin,
+    /// Whether the session evicts at the ceiling, when `origin` lets it.
+    pub(crate) reason: DialReason,
+}
+
 /// Note what a lane round that ended with `error` says about the peer. A peer that turns us away as a stranger counts
 /// as a failure too. The underlay offers again soon after such an answer, because its link vector is on the way, and a
 /// lane has no such reason.
@@ -63,10 +81,14 @@ pub(crate) fn spawn_offer_round(
     context: &HandlerCtx<'_>,
     address: EndpointAddr,
     handle: WebRtcHandle,
-    guard: AdmissionGuard,
-    offer: Offer,
-    reason: DialReason,
+    round: Admitted,
 ) {
+    let Admitted {
+        guard,
+        offer,
+        origin,
+        reason,
+    } = round;
     state.idle.offers += 1;
     let peer = address.id;
     let endpoint = context.endpoint.clone();
@@ -106,14 +128,19 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            guard.note_session_for(reason);
+            if !registers(&guard, origin, reason) {
+                return;
+            }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                news: probe::PathNews::Offered,
+                news: probe::PathNews::Offered(epoch),
             });
             return;
         }
-        guard.note_session_for(reason);
+        // The peer took the round: it is not refusing us, so its wait starts over.
+        if !registers(&guard, origin, reason) {
+            return;
+        }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }
@@ -125,7 +152,7 @@ pub(crate) fn spawn_offer_round(
             }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                news: probe::PathNews::Offered,
+                news: probe::PathNews::Offered(epoch),
             });
         }
     });
@@ -134,11 +161,23 @@ pub(crate) fn spawn_offer_round(
         .track(peer, epoch, task.abort_handle());
 }
 
+/// Put the session of a round of `origin` in the ledger. Returns whether it stays: the admission
+/// table detaches one that does not, and a session of a door evicts nobody.
+fn registers(guard: &AdmissionGuard, origin: Origin, reason: DialReason) -> bool {
+    match origin {
+        Origin::Member => guard.note_session_for(reason),
+        Origin::Door => guard.note_session_of_door(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{Origin, registers};
     use crate::lookup::EndpointError;
-    use crate::testing;
+    use crate::testing::{self, FakeHub};
+    use crate::transport::Sessions;
     use crate::transport::admission::SignalAdmission;
+    use crate::transport::ceiling::DialReason;
 
     use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
     use std::io;
@@ -175,5 +214,41 @@ mod tests {
                 assert_eq!(admission.is_resting(&remote), rests, "{error}");
             }
         });
+    }
+
+    #[test]
+    fn a_stale_door_round_keeps_the_session_of_a_later_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let first = admission.try_admit(joiner, &hub).expect("a round");
+        admission.take_back_round(joiner, first.epoch(), &hub);
+        let _later = admission.try_admit(joiner, &hub).expect("a later round");
+        hub.attach(joiner);
+
+        let kept = registers(&first, Origin::Door, DialReason::Unprompted);
+
+        assert!(!kept, "a stale round registered");
+        assert!(hub.has_session(&joiner), "the later round lost its session");
+    }
+
+    #[test]
+    fn a_door_round_with_no_room_loses_its_own_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let round = admission.try_admit(joiner, &hub).expect("a round");
+        for byte in [2, 3] {
+            hub.attach(testing::endpoint_id(byte));
+            admission.note_success(testing::endpoint_id(byte));
+        }
+        hub.attach(joiner);
+
+        let kept = registers(&round, Origin::Door, DialReason::Unprompted);
+
+        assert!(!kept, "a session fitted over the cap");
+        assert!(!hub.has_session(&joiner), "the session stays attached");
     }
 }

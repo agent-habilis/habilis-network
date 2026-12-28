@@ -10,7 +10,8 @@ use iroh::EndpointId;
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
-use crate::transport::webrtc;
+use crate::transport::webrtc::offer::Origin;
+use crate::transport::{RoundEpoch, webrtc};
 use crate::util::clock::Instant;
 
 use crate::transport;
@@ -125,20 +126,42 @@ pub(crate) fn would_probe(
     direct_plan(peer_facts(state, peer, peer_addr)) == DirectPlan::Probe
 }
 
-/// Whether `peer` may be grafted right now. `false` means a probe is in
-/// flight or a `WebRTC` session is still being negotiated; the loop grafts on
-/// the [`DirectOutcome`] that follows, or the alive tick retries.
+/// What [`ensure_direct`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ensured {
+    /// The peer may be grafted now.
+    Graft,
+    /// A probe or a `WebRTC` round runs: the loop grafts on what follows it. Carries the epoch of
+    /// the round that this call admitted, if it admitted one.
+    Dialing(Option<RoundEpoch>),
+    /// Nothing was dialled. The alive tick may try later.
+    Nothing,
+}
+
+/// Get `peer` ready for its graft. Anything but [`Ensured::Graft`] means that it may not be grafted
+/// now; the loop grafts on the [`DirectOutcome`] that follows, or the alive tick retries.
 pub(crate) fn ensure_direct(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
-) -> bool {
+) -> Ensured {
+    ensure_direct_from(state, context, peer, peer_addr, Origin::Member)
+}
+
+/// [`ensure_direct`] for a `peer` that `origin` asks for: a round that it starts keeps the origin.
+pub(crate) fn ensure_direct_from(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    peer_addr: &iroh::EndpointAddr,
+    origin: Origin,
+) -> Ensured {
     match direct_plan(peer_facts(state, peer, peer_addr)) {
-        DirectPlan::GraftOnRelay => return true,
+        DirectPlan::GraftOnRelay => return Ensured::Graft,
         DirectPlan::GraftProven => {
             state.direct.insert(peer, DirectState::Direct);
-            return true;
+            return Ensured::Graft;
         }
         DirectPlan::Wait { want_session } => {
             // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
@@ -161,16 +184,29 @@ pub(crate) fn ensure_direct(
                         holders = %state.webrtc_admission.holders(),
                         "no place for a session"
                     );
-                    return false;
+                    return Ensured::Nothing;
                 }
-                webrtc::negotiate_session::negotiate_session(
+                let admitted = webrtc::negotiate_session::negotiate_session_from(
                     state,
                     context,
                     peer,
                     peer_addr.clone(),
+                    origin,
                 );
+                // A round can be refused: at the cap, cooling off, or a round that holds the pair
+                // already, such as the offer of the peer. A session that attached in the meantime
+                // refuses it too, and its attach grafts.
+                let attached = state
+                    .webrtc
+                    .as_ref()
+                    .is_some_and(|handle| handle.has_session(&peer));
+                return if admitted.is_some() || attached {
+                    Ensured::Dialing(admitted)
+                } else {
+                    Ensured::Nothing
+                };
             }
-            return false;
+            return Ensured::Dialing(None);
         }
         DirectPlan::NoLane => {
             tracing::debug!(
@@ -178,7 +214,7 @@ pub(crate) fn ensure_direct(
                 %peer,
                 "a pair that needs the lane has no WebRTC handle to serve it: left alone"
             );
-            return false;
+            return Ensured::Nothing;
         }
         DirectPlan::Probe => {}
     }
@@ -192,7 +228,7 @@ pub(crate) fn ensure_direct(
             holders = %state.unicast_pool.unit_holders(),
             "no place for a probe"
         );
-        return false;
+        return Ensured::Nothing;
     };
     let probe = state.start_probe(peer);
     let report = ProbeReport::new(peer, probe, state.direct_proven.clone());
@@ -210,7 +246,7 @@ pub(crate) fn ensure_direct(
         pool.probe_done(peer).await;
         report.end(direct);
     });
-    false
+    Ensured::Dialing(None)
 }
 
 /// Apply news of a direct path: a proven peer is grafted, and a peer whose probe saw no direct path is
@@ -229,6 +265,7 @@ pub(crate) async fn on_outcome(
         state.direct.insert(peer, DirectState::RelayOnly);
         // No path to wait for: a `Join` of this peer waits no longer.
         state.later_rungs.join_wanted.remove(&peer);
+        state.door_links.take_join(peer);
         tracing::info!(target: transport::LOG_TARGET, %peer, "no direct path within the probe deadline; peer stays relay-only");
         return;
     }
@@ -292,7 +329,8 @@ pub(crate) async fn graft_proven(
     // A `Join` that waited for its path goes out at the cap too: a member with a full view accepts
     // a `Join`, and without it the two groups stay apart.
     let room = state.linked_endpoints.len() < context.max_connections
-        || state.later_rungs.join_wanted.contains(&peer);
+        || state.later_rungs.join_wanted.contains(&peer)
+        || state.door_links.join_waits(peer);
     if !state.linked_endpoints.contains(&peer) && (peer == context.rendezvous_id || room) {
         state.note_relink(peer, Instant::now());
         if let Err(error) = request_graft(state, context, peer, true).await {

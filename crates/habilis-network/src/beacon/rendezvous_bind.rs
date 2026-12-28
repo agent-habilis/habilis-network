@@ -316,6 +316,8 @@ pub(crate) async fn bind_outcome(pending: &mut Option<RendezvousBind>) -> BindOu
 #[cfg(all(test, feature = "host"))]
 mod tests {
     #[cfg(feature = "iroh-test-utils")]
+    use crate::beacon::DoorPlan;
+    #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::AddressBook;
     use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
@@ -357,6 +359,7 @@ mod tests {
     fn params_on_loopback() -> super::RendezvousParams {
         let secret = SecretKey::generate();
         super::RendezvousParams {
+            doors: DoorPlan::none(),
             topic_id: TopicId::from_bytes([7u8; 32]),
             id: secret.public(),
             secret,
