@@ -880,8 +880,8 @@ impl SignalAdmission {
     }
 
     /// [`Self::note_success_of_round`] for a session that may evict nobody: registers it only if it fits, and
-    /// returns whether it did. The check and the registration are under one lock. The caller
-    /// detaches a session that did not fit.
+    /// returns whether it did. The check and the registration are under one lock, and so is the
+    /// detach of a session that did not fit. A stale round is [`Inner::holds_or_drops`]'s to drop.
     #[must_use]
     pub(crate) fn note_success_without_eviction(
         &self,
@@ -899,6 +899,12 @@ impl SignalAdmission {
             inner.sample();
         }
         if !inner.ceiling.registers_without_eviction(peer) {
+            // Under the lock, so that it is this round's session. The lock of the transport is a
+            // leaf.
+            if let Some(hub) = &inner.hub {
+                let _ = hub.detach(&peer);
+            }
+            tracing::debug!(target: transport::LOG_TARGET, %peer, "no room for the session of a knock: detached");
             return false;
         }
         let evictions = inner.ceiling.register_session(peer, Instant::now());

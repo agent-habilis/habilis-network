@@ -110,7 +110,7 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            if !registers(&admission, &handle, peer, origin, epoch) {
+            if !registers(&admission, peer, origin, epoch) {
                 return;
             }
             let _ = proven.send(probe::DirectOutcome {
@@ -123,7 +123,7 @@ pub(crate) fn spawn_offer_round(
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        if !registers(&admission, &handle, peer, origin, epoch) {
+        if !registers(&admission, peer, origin, epoch) {
             return;
         }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
@@ -149,24 +149,59 @@ pub(crate) fn spawn_offer_round(
         .track(peer, epoch, task.abort_handle());
 }
 
-/// Put the session of a round of `origin` in the ledger. Returns whether it stays: a session of a
-/// door that finds no room is detached here, and nobody is evicted for it.
+/// Put the session of a round of `origin` in the ledger. Returns whether it stays: the admission
+/// table detaches one that does not, and a session of a door evicts nobody.
 fn registers(
     admission: &SignalAdmission,
-    handle: &WebRtcHandle,
     peer: EndpointId,
     origin: Origin,
     epoch: RoundEpoch,
 ) -> bool {
     match origin {
         Origin::Member => admission.note_success_of_round(peer, epoch),
-        Origin::Door => {
-            let fits = admission.note_success_without_eviction(peer, epoch);
-            if !fits {
-                let _ = handle.detach(&peer);
-                tracing::debug!(target: LOG_TARGET, %peer, "no room for the session of a knock: detached");
-            }
-            fits
+        Origin::Door => admission.note_success_without_eviction(peer, epoch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Origin, SignalAdmission, registers};
+    use crate::testing::{self, FakeHub};
+    use crate::transport::Sessions;
+
+    #[test]
+    fn a_stale_door_round_keeps_the_session_of_a_later_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let first = admission.try_admit(joiner, &hub).expect("a round");
+        admission.take_back_round(joiner, first.epoch(), &hub);
+        let _later = admission.try_admit(joiner, &hub).expect("a later round");
+        hub.attach(joiner);
+
+        let kept = registers(&admission, joiner, Origin::Door, first.epoch());
+
+        assert!(!kept, "a stale round registered");
+        assert!(hub.has_session(&joiner), "the later round lost its session");
+    }
+
+    #[test]
+    fn a_door_round_with_no_room_loses_its_own_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let joiner = testing::endpoint_id(1);
+        let round = admission.try_admit(joiner, &hub).expect("a round");
+        for byte in [2, 3] {
+            hub.attach(testing::endpoint_id(byte));
+            admission.note_success(testing::endpoint_id(byte));
         }
+        hub.attach(joiner);
+
+        let kept = registers(&admission, joiner, Origin::Door, round.epoch());
+
+        assert!(!kept, "a session fitted over the cap");
+        assert!(!hub.has_session(&joiner), "the session stays attached");
     }
 }

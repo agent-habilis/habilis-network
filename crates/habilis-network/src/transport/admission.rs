@@ -99,7 +99,7 @@ mod tests {
 
     #[cfg(feature = "iroh-test-utils")]
     use super::ConnectionHook;
-    use std::sync::{Arc, Mutex};
+
     use std::time::Duration;
 
     use iroh::EndpointId;
@@ -119,6 +119,7 @@ mod tests {
     use super::{Refusal, RefusalBackoff, Sessions, SignalAdmission};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
+    use crate::testing::FakeHub;
     use crate::transport::ceiling::DialPlan;
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
@@ -525,36 +526,6 @@ mod tests {
                 "an aborted round must release its slot"
             );
         });
-    }
-
-    /// Sessions a test can hold without a negotiation. Clones share the set.
-    #[derive(Debug, Clone, Default)]
-    // the fake hub is shared by its handles
-    struct FakeHub(Arc<Mutex<HashSet<EndpointId>>>);
-
-    impl FakeHub {
-        fn attach(&self, peer: EndpointId) {
-            self.0.lock().expect("fake hub").insert(peer);
-        }
-
-        fn detach(&self, peer: &EndpointId) {
-            self.0.lock().expect("fake hub").remove(peer);
-        }
-    }
-
-    impl Sessions for FakeHub {
-        fn has_session(&self, peer: &EndpointId) -> bool {
-            self.0.lock().expect("fake hub").contains(peer)
-        }
-
-        fn live_peers(&self) -> Vec<EndpointId> {
-            let live = self.0.lock().expect("fake hub");
-            live.iter().copied().collect()
-        }
-
-        fn detach(&self, peer: &EndpointId) -> bool {
-            self.0.lock().expect("fake hub").remove(peer)
-        }
     }
 
     /// `abort` does not stop a poll that runs already, so a round that was taken back can still
