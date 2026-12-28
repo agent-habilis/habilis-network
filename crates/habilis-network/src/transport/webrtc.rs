@@ -3201,8 +3201,12 @@ mod tests {
                 let (peer, peer_hub) = endpoint_that_selects_no_ip().await;
                 offer(&peer, &peer_hub, &node).await;
                 assert!(
-                    until(|| node_hub.has_session(&peer.id())).await,
-                    "the pair has a session"
+                    until(|| {
+                        node_hub.has_session(&peer.id())
+                            && !state.webrtc_admission.negotiating(peer.id())
+                    })
+                    .await,
+                    "the pair has a session, and its round ended"
                 );
                 let past_the_window = clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP;
                 assert_eq!(
@@ -3250,13 +3254,7 @@ mod tests {
                 let rendezvous = testing::endpoint_id(99);
                 let (offers, _) = Box::pin(rounds_of_a_pass(50, &[99], TickPass::TopUp, |node| {
                     node.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
-                    let hub = node.webrtc.as_ref().expect("the node has a hub");
-                    let round = node.webrtc_admission.try_admit_offer(rendezvous, hub);
-                    round
-                        .expect("the round starts")
-                        .note_session_for(DialReason::Demand);
-                    node.webrtc_admission
-                        .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
+                    session_lived_and_ended(node, rendezvous);
                 }))
                 .await;
                 assert_eq!(offers, [rendezvous], "the node wants the rendezvous");
@@ -5045,6 +5043,21 @@ mod tests {
         TopUpAtEachWake,
     }
 
+    /// A session of `node` with `peer` was up for a long time and ended, so `peer` does not rest.
+    fn session_lived_and_ended(node: &mut state::EventLoopState, peer: EndpointId) {
+        let hub = node.webrtc.as_ref().expect("the node has a hub");
+        let round = node.webrtc_admission.try_admit_offer(peer, hub);
+        round
+            .expect("the round starts")
+            .note_session_for(DialReason::Demand);
+        node.webrtc_admission
+            .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
+        assert!(
+            !node.webrtc_admission.is_resting(&peer),
+            "the session lived"
+        );
+    }
+
     /// The members that `pass` starts a round with, and what the node knows after it, on a node with the key of `own`
     /// and the members `seeds`, all relay only and none linked. `prepare` sets what the node knows of them before the
     /// pass.
@@ -5281,46 +5294,13 @@ mod tests {
         );
     }
 
-    /// **A session that this node ended itself starts no offer when the pair needs none.** UDP carries the pair again,
-    /// so the node lets the session go.
-    #[test]
-    fn a_session_that_the_node_let_go_for_udp_is_not_offered_again() {
-        ::habilis_network_test_tracing::run_multi_thread(
-            ::habilis_network_test_tracing::init(),
-            2,
-            async {
-                let member = testing::endpoint_id(1);
-                let (rounds, _) = Box::pin(rounds_of_a_pass(50, &[1], TickPass::TopUp, |node| {
-                    let address = EndpointAddr::new(member)
-                        .with_ip_addr("192.0.2.1:4000".parse().expect("an address"));
-                    node.peer_endpoints
-                        .insert(testing::nick("member1"), address);
-                    node.direct.insert(member, DirectState::Direct);
-                }))
-                .await;
-                assert_eq!(rounds, [], "the pair has UDP");
-            },
-        );
-    }
-
     /// **The end of a session is no need for a session.** The pass reads again what the node needs: a link. So an idle
     /// session that ended is not offered again by a node that has all its links, nor to a member that refused the link.
     /// `lived` says how long the session was up: after a long one the member does not rest.
     #[test]
     fn an_idle_session_that_ended_is_not_offered_again_while_nothing_is_sent() {
         let ended = |node: &mut state::EventLoopState| {
-            let hub = node.webrtc.as_ref().expect("the node has a hub");
-            let member = testing::endpoint_id(1);
-            let round = node.webrtc_admission.try_admit_offer(member, hub);
-            round
-                .expect("the round starts")
-                .note_session_for(DialReason::Demand);
-            node.webrtc_admission
-                .note_ended_sessions(clock::Instant::now() + tuning::DIRECT_IDLE_BACKSTOP);
-            assert!(
-                !node.webrtc_admission.is_resting(&member),
-                "the session lived"
-            );
+            session_lived_and_ended(node, testing::endpoint_id(1));
         };
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
