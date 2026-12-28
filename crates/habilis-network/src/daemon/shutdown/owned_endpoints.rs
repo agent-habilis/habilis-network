@@ -639,11 +639,12 @@ mod tests {
             // limits leave 3 s for a loaded computer. They stay under the 8 s at which an underlay
             // that waits for the application would begin, and under the 13 s of a close in which
             // the underlay got the whole bound after the hold.
-            let started = Instant::now();
-            let leave = tokio::spawn(owned.close_within(CloseBounds {
+            let bounds = CloseBounds {
                 router: Duration::from_secs(8),
                 endpoint: Duration::from_secs(1),
-            }));
+            };
+            let started = Instant::now();
+            let leave = tokio::spawn(owned.close_within(bounds));
             let underlay_began = time::timeout(Duration::from_secs(7), began.notified()).await;
             underlay_began.expect("the hung application held the underlay past the hold");
             let began_after = started.elapsed();
@@ -651,7 +652,7 @@ mod tests {
             let ended = time::timeout(left, leave).await;
 
             assert!(
-                began_after >= Duration::from_secs(1),
+                began_after >= bounds.router / 2,
                 "the underlay did not wait for the application: it began after {began_after:?}"
             );
             ended
