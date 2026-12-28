@@ -1219,7 +1219,8 @@ struct EventLoop<Driver: NodeDriver> {
     knock_rx: mpsc::Receiver<beacon::Knock>,
     /// The startup probe behind `rung_rx`, released with the rendezvous.
     rung_probe: Option<lookup::StoppableTask>,
-    /// The closes of the endpoints that read the busy rungs at setup.
+    /// The closes of the probers that no slot holds any more: those that read the busy rungs at
+    /// setup, and those of a probe that gave its answer.
     prober_closes: Vec<oneshot::Receiver<()>>,
     /// What the probe tasks of the private ladder found, and the walk that asked for it.
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
@@ -2455,7 +2456,7 @@ async fn run_loop<Driver: NodeDriver>(
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
             Some(knock) = lp.knock_rx.recv() => { lp.knocked(knock).await; },
             answer = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(answer); },
-            (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe) => { lp.probe_answer(purpose, answer).await; },
+            (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe, &mut lp.prober_closes) => { lp.probe_answer(purpose, answer).await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },

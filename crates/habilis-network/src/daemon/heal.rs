@@ -720,7 +720,7 @@ mod tests {
                 super::run_heal(woke, state, context, params, &mut unread).await;
                 let read = time::timeout(
                     Duration::from_millis(500),
-                    beacon::probe_outcome(&mut unread),
+                    beacon::probe_outcome_closed(&mut unread),
                 )
                 .await;
                 assert!(read.is_err(), "nothing reads its verdict");
@@ -750,6 +750,7 @@ mod tests {
             cancel: Some(cancel),
             purpose: beacon::ProbePurpose::BeforeClaim,
             void: false,
+            closed: None,
         }
     }
 

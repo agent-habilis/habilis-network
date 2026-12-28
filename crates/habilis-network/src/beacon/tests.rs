@@ -946,6 +946,7 @@ async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
         cancel: None,
         purpose: ProbePurpose::BeforeClaim,
         void: false,
+        closed: None,
     };
     (probe, endpoint)
 }
@@ -1211,7 +1212,7 @@ async fn answer_of_a_record_read_after(delay: std_Duration) -> (ProbePurpose, Wh
     let probe = super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
         .await
         .expect("a probe");
-    super::probe_outcome(&mut Some(probe)).await
+    super::probe_outcome_closed(&mut Some(probe)).await
 }
 
 /// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
@@ -1307,7 +1308,7 @@ fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
                 .await
                 .expect("a probe");
 
-        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
+        let (purpose, answer) = super::probe_outcome_closed(&mut Some(probe)).await;
 
         assert_eq!(
             purpose,
@@ -1528,6 +1529,7 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             cancel: None,
             purpose: ProbePurpose::BeforeClaim,
             void: false,
+            closed: None,
         };
 
         probe.abort_and_close().await;
@@ -3801,6 +3803,38 @@ fn a_holder_prober_reuses_one_endpoint_across_probes_and_closes_on_retire() {
     );
 }
 
+/// **A probe answers at once, and closes its prober after that.** Nobody serves the id on the relay, so the
+/// close of the prober waits for a peer that is not there. A member that got the answer after that close
+/// claimed on a reading some seconds old, beside another member that had claimed by then.
+#[cfg(feature = "host")]
+#[test]
+fn a_probe_answers_before_its_prober_is_closed() {
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay);
+            let node = SecretKey::generate().public();
+
+            let mut probe = spawn_rival_probe(&params, node)
+                .await
+                .expect("the prober binds");
+            let answer = (&mut probe.rx).await.expect("the probe answers");
+            let closed = probe.task.is_finished() || probe.endpoints[0].is_closed();
+            probe.abort_and_close().await;
+
+            assert_eq!(answer, WhoAnswer::Unknown(Cause::NoConnection));
+            assert!(!closed, "the answer waited for the close of the prober");
+        },
+    );
+}
+
 /// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
 /// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
 /// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
@@ -3852,7 +3886,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_1),
             )
             .await;
-            let (_, answer_1) = super::probe_outcome(&mut probe_1).await;
+            let (_, answer_1) = super::probe_outcome_closed(&mut probe_1).await;
             assert_eq!(answer_1, WhoAnswer::Ours, "probe 1 sees beacon A as Ours");
             holder_prober.accept_pending(params.bootstrap_relay.as_ref(), &mut closes);
             assert!(
@@ -3886,7 +3920,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_2),
             )
             .await;
-            let (_, answer_2) = super::probe_outcome(&mut probe_2).await;
+            let (_, answer_2) = super::probe_outcome_closed(&mut probe_2).await;
 
             holder_prober.close().await;
             for closed in closes {

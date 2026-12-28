@@ -233,6 +233,9 @@ pub(crate) struct RivalProbe {
     pub(crate) purpose: ProbePurpose,
     /// Nobody reads the answer ([`Self::void`]).
     pub(crate) void: bool,
+    /// Ends when the task has closed its prober, which can be after the answer. `None` when the
+    /// close, if there is one, comes before the answer.
+    pub(crate) closed: Option<oneshot::Receiver<()>>,
 }
 
 impl RivalProbe {
@@ -292,7 +295,12 @@ impl Drop for RivalProbe {
 /// claiming blind is the one outcome the probe exists to prevent.
 ///
 /// [`recv_opt`]: crate::daemon::event_loop
-pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpose, WhoAnswer) {
+/// The prober can still be closing when the answer is there. Its close goes to `closes`, which a
+/// departure waits for.
+pub(crate) async fn probe_outcome(
+    probe: &mut Option<RivalProbe>,
+    closes: &mut Vec<oneshot::Receiver<()>>,
+) -> (ProbePurpose, WhoAnswer) {
     let Some(active) = probe.as_mut() else {
         return future::pending().await;
     };
@@ -301,6 +309,8 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpo
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
     let void = active.void;
+    prune_finished_closes(closes);
+    closes.extend(active.closed.take());
     *probe = None;
     if void {
         // The free slot is all that comes of it.
@@ -309,10 +319,23 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpo
     (purpose, answer)
 }
 
+/// [`probe_outcome`] for a test that has no loop: it waits for the close of the prober too.
+#[cfg(test)]
+pub(crate) async fn probe_outcome_closed(
+    probe: &mut Option<RivalProbe>,
+) -> (ProbePurpose, WhoAnswer) {
+    let mut closes = Vec::new();
+    let outcome = probe_outcome(probe, &mut closes).await;
+    for closed in closes {
+        let _ = closed.await;
+    }
+    outcome
+}
+
 /// [`probe_outcome`] for a probe before a claim: whether a holder serves the id.
 #[cfg(test)]
 pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
-    holder_is_there(probe_outcome(probe).await.1)
+    holder_is_there(probe_outcome_closed(probe).await.1)
 }
 
 /// Whether the answer of the ask says that a holder serves the id. A node that holds nothing reads
@@ -393,6 +416,7 @@ pub(crate) async fn spawn_rival_probe(
                 cancel: None,
                 purpose: ProbePurpose::BeforeClaim,
                 void: false,
+                closed: None,
             });
         }
     };
@@ -707,6 +731,7 @@ async fn spawn_ask(
         ready.iter().cloned().collect()
     };
     let (cancel, cancelled) = oneshot::channel();
+    let (closing, closed) = oneshot::channel::<()>();
     // The span names the member that probes, so the `connect-probe finished` line of `lookup`,
     // which knows only the throwaway prober, carries it too.
     let probe_span = tracing::info_span!(
@@ -723,25 +748,30 @@ async fn spawn_ask(
                 // must still close below.
                 _ = cancelled => (WhoAnswer::Reached(Cause::Cancelled), true),
             };
-            if is_reused {
+            // An endpoint that nobody takes over closes below.
+            let unowned = if is_reused {
                 // Owned by `HolderProber` on the event loop; leave open.
+                None
             } else if !was_cancelled
                 && purpose == ProbePurpose::OfHolder
                 && answer == WhoAnswer::Ours
                 && let Some(prober_tx) = prober_tx
                 && let Some(bound) = prober.take()
             {
-                if let Err((_, bound)) = prober_tx.send((rung, bound)) {
-                    bound.close().await;
-                }
-            } else if let Some(bound) = prober.take() {
-                bound.close().await;
-            }
-            // The slot of the probe stays taken until the verdict is read, so any close comes first:
-            // no second throwaway endpoint lives beside one that is still closing.
+                prober_tx.send((rung, bound)).err().map(|(_, bound)| bound)
+            } else {
+                prober.take()
+            };
+            // The answer goes out before the close, which takes some seconds when the dial reached
+            // nobody. A member that waits for it claims on an old reading, beside a member that
+            // claimed meanwhile.
             // A closed receiver means the loop moved on (departure, or the
             // beacon arrived another way); the verdict is simply stale.
             let _ = tx.send(answer);
+            if let Some(bound) = unowned {
+                bound.close().await;
+            }
+            drop(closing);
         }
         .instrument(probe_span),
     );
@@ -752,6 +782,7 @@ async fn spawn_ask(
         cancel: Some(cancel),
         purpose,
         void: false,
+        closed: Some(closed),
     })
 }
 
@@ -779,6 +810,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             cancel: None,
             purpose: ProbePurpose::BeforeClaim,
             void: false,
+            closed: None,
         });
     }
     let lookups = beacon_lookups(params);
@@ -848,6 +880,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         cancel: Some(cancel),
         purpose: ProbePurpose::BeforeClaim,
         void: false,
+        closed: None,
     })
 }
 
