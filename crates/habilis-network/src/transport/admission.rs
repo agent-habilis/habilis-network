@@ -576,6 +576,20 @@ mod tests {
     }
 
     #[test]
+    fn the_failure_of_a_round_that_was_taken_back_is_not_recorded() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+
+        admission.note_round_failed_of(peer(1), first.epoch());
+
+        let failed = admission.has_failed_round(&peer(1));
+        assert!(!failed, "the id of a stale round is recorded");
+    }
+
+    #[test]
     fn a_stale_round_leaves_the_session_of_a_later_one() {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::new(2);

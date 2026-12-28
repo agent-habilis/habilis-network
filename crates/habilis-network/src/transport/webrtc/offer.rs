@@ -88,10 +88,12 @@ pub(crate) fn spawn_offer_round(
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
         if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
-            if matches!(error, EndpointError::CapRefused { .. }) {
+            if matches!(error, EndpointError::CapRefused { .. })
+                && admission.is_live_round(peer, epoch)
+            {
                 admission.note_refused(peer);
             }
-            admission.note_round_failed(peer);
+            admission.note_round_failed_of(peer, epoch);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }

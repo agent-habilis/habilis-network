@@ -498,8 +498,22 @@ impl SignalAdmission {
     }
 
     /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
         self.lock().failed_rounds.insert(peer);
+    }
+
+    /// [`Self::note_round_failed`] for the round `round`, only while it holds the slot: the record
+    /// of a round that was given up would stay, and ids are free.
+    pub(crate) fn note_round_failed_of(&self, peer: EndpointId, round: RoundEpoch) {
+        let mut inner = self.lock();
+        if inner
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.epoch.holds(round))
+        {
+            inner.failed_rounds.insert(peer);
+        }
     }
 
     /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
