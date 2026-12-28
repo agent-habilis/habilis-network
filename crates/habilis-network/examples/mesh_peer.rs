@@ -31,7 +31,7 @@ use habilis_network::protocol::{
     DirectorySelection, JoinTarget, LookupOpts, MeshConfig, MeshName, TransportPolicy,
 };
 use habilis_network::runtime::{
-    CreateParams, JoinParams, LiveCount, Node, Resolved, SetupParams, SignalHandling, setup_mesh,
+    CreateParams, JoinParams, LiveCount, Node, Resolved, SetupParams, setup_mesh,
 };
 
 use habilis_network::protocol::RelayChoice;
@@ -89,13 +89,13 @@ async fn main() -> anyhow::Result<()> {
 
     // A topic mesh, for pairing with a browser peer: the harness page joins
     // by topic, so the two sides meet on one string. `MESH_RELAY_URLS`
-    // (comma-separated) swaps the default ladder — with a topic it is part
+    // (comma-separated) swaps the default list — with a topic it is part
     // of the derived id, so both sides must pass the same list.
     let relay_urls = env::var("MESH_RELAY_URLS")
         .ok()
         .filter(|urls| !urls.is_empty());
     if let Ok(topic) = env::var("MESH_TOPIC") {
-        let ladder = match &relay_urls {
+        let list = match &relay_urls {
             Some(urls) => {
                 let fields = urls.split(',');
                 let parsed: Result<Vec<iroh::RelayUrl>, _> =
@@ -110,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
         let mesh: protocol::Mesh = runtime::derive_topic_mesh_config(
             &topic,
             MeshConfig::new(
-                LookupOpts::new(ladder).mdns(true).dht(true),
+                LookupOpts::new(list).mdns(true).dht(true),
                 None,
                 None,
                 transport,
@@ -144,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
         None => CreateParams::new(
             MeshName::random(),
             None,
-            // Public preset: mDNS + DHT + the pinned relay ladder. The relay
+            // Public preset: mDNS + DHT + the pinned relay list. The relay
             // rung is the part that matters here — it is the only leg a browser
             // peer has, and the rendezvous homes on it.
             MeshConfig::new(LookupOpts::public_preset(), None, None, create_transport),
@@ -176,10 +176,8 @@ async fn run_peer(kind: SetupKind, author: protocol::Nickname) -> anyhow::Result
     println!("mesh    {}", config.mesh_id().as_str());
     println!("nick    {author}");
 
-    // `handle_signals: false` — registering tokio's signal handlers suppresses
-    // the OS default-terminate for the whole process, permanently. This example
-    // wants ctrl-c to keep working.
-    let node: Node<Probe> = Node::spawn(config, Probe, None, SignalHandling::Leave);
+    // A node registers no signal handler, so ctrl-c keeps its default action here.
+    let node: Node<Probe> = Node::spawn(config, Probe, None);
 
     let ticker = async {
         loop {

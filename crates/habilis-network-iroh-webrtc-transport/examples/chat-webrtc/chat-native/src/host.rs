@@ -41,7 +41,7 @@ pub async fn run(
 
     let relay_mode = match relay {
         Some(url) => RelayMode::custom([url]),
-        None => habilis_network_iroh_webrtc_transport::default_relay_mode(),
+        None => RelayMode::custom(chat_proto::default_relays()),
     };
 
     let transport = handle.transport();

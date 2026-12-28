@@ -103,6 +103,7 @@ host = [
     "multihop",
     "dep:interprocess",
     "dep:rustix",
+    "dep:signal-hook",
     # Base tokio is the portable floor (`sync`, `macros`, `time`, `rt`); these
     # are the pieces with no wasm32 equivalent. `net` in particular drags in
     # `mio`, which refuses to build for wasm32 at all.
@@ -115,7 +116,6 @@ host = [
 ]
 
 [dependencies]
-tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot = "0.12"
@@ -179,8 +179,12 @@ habilis-network-iroh-multihop-transport = { workspace = true, features = ["test-
 # build still wants str0m, not the browser hub.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
+# A CLI run gives a signal back its default action once the run is over: tokio never removes a
+# handler, and the default action has to be taken inside the handler, where no runtime is needed.
+signal-hook = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native"] }
 # iroh's own defaults, re-added by name because the workspace entry turns them
 # off for the browser's sake. `unstable-net-report` is what 1.0.0 gated
@@ -203,6 +207,7 @@ iroh-relay = { workspace = true, optional = true }
 # iroh's defaults (portmapper, fast-apple-datapath, metrics) are host-only and
 # drag `tokio/net` -> `mio`, which refuses to build for wasm32.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+habilis-network-browser-tokio = { workspace = true }
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["web"] }
 iroh.workspace = true
 iroh-gossip.workspace = true
@@ -216,7 +221,7 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 # The unit tests of the daemon setup bind on a relay of this machine (`test_relay::spawn_plain`)
 # with no `iroh-test-utils`: a test must not reach the real relay and its DNS.
 iroh-relay = { workspace = true, features = ["server"] }
-# The seam that lets a test make the loopback relay one of ours (`test_override`), with no `iroh-test-utils`.
+# The test seam of the client identity: a test sets it for its own thread.
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native", "test-hooks"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

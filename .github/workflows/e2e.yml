@@ -17,6 +17,10 @@ concurrency:
   group: e2e-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# See ci.yml.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   # The stream end to end: the real `habilis-network-stream` binary against the real
   # stream page in a real browser, over a local relay, both directions. It is
@@ -36,7 +40,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
+          cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same rule as light-cycles (web) in ci.yml: the CLI's version is
       # read out of Cargo.lock, so the glue and the wasm cannot disagree. The
@@ -64,23 +71,28 @@ jobs:
           path: target/stream-e2e.log
           if-no-files-found: warn
 
-  # The mesh matrix: a real tab and a native peer, 18 cells. It is the only run in which a tab
-  # accepts a direct message. No retry: a retry would hide a fault.
+  # The engine in a tab against a native peer over a local relay: broadcasts,
+  # directed messages and state, both ways. A wasm32 check cannot see a call
+  # that panics in a browser; a cell fails when its page panicked. `--quick` is
+  # the four cells that cover every mechanism once. `nightly.yml` runs all of
+  # them. A browser that does not start fails its cell, so this cannot pass
+  # without Chrome.
   mesh:
     name: e2e (mesh)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v6
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
+          cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The same rule as light-cycles (web) in ci.yml: the CLI's version is
-      # read out of Cargo.lock, so the glue and the wasm cannot disagree. The
-      # CLI also brings `wasm-bindgen-test-runner`, which the runner checks for.
+      # The CLI's version is read out of Cargo.lock, as in the stream job.
       - name: Install wasm-bindgen-cli
         run: |
           version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
@@ -91,11 +103,8 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
-      # The step limit is under the job limit: a run that hangs fails the step, and the
-      # next step still keeps the logs. A job that hits its own limit is cancelled, and no
-      # step of it keeps anything.
-      - name: Mesh suite
-        run: cargo task e2e --suite mesh --only cft
+      - name: Mesh suite (quick)
+        run: cargo task e2e --suite mesh --quick --only cft
         timeout-minutes: 33
 
       # A failed cell writes the console of the tab and the log of the native peer.

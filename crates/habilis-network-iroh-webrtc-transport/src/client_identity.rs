@@ -1,30 +1,111 @@
-//! The identity that a process sends to our own relays. This crate owns the rule beside the relay
-//! ladder, so an app that builds its own endpoint takes the same rule as the engine: the
-//! allowlist exists once.
+//! What a process tells our own relays about itself: the app, and the habilis-network version under
+//! it. This crate owns the rule, so an app that builds its own endpoint takes the same rule as the
+//! engine: the allowlist exists once.
+//!
+//! It goes as the auth token of the relay connection, which `iroh` sends as a header, and as a
+//! query parameter from a browser. The token is not a secret and gives no access: our relays count
+//! their clients with it.
 
+mod invalid_client_identity;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_override;
 
+use std::fmt;
 use std::sync::OnceLock;
 
-pub use iroh::ClientIdentity;
-use iroh::endpoint::Builder;
-use iroh::endpoint::presets::Preset;
-use iroh::{Endpoint, RelayUrl};
+use iroh::{RelayConfig, RelayUrl};
 
-/// The domain of the relays that carry our identity. A host matches when it is this domain or a
-/// subdomain of it. No other relay gets the identity, n0's included.
+pub use invalid_client_identity::InvalidClientIdentity;
+
+/// The domain of the relays that get the token. A host matches when it is this domain or a
+/// subdomain of it. No other relay gets the token, n0's included.
 const OUR_RELAY_DOMAIN: &str = "agent-habilis.com";
+
+/// The product name of the engine in the token.
+const ENGINE: &str = "habilis-network";
+
+/// The version of the engine in the token. Every crate of the workspace has the same one.
+const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Longest name of an app, in bytes.
+const MAX_NAME_LEN: usize = 32;
+
+/// Longest `<name>/<version>`, in bytes.
+const MAX_LEN: usize = 64;
 
 /// The identity that the app set, once.
 static CLIENT_IDENTITY: OnceLock<ClientIdentity> = OnceLock::new();
 
-/// Set the identity that this process sends to our own relays, as `User-Agent: <name>/<version>`
-/// on the `WebSocket` upgrade of each relay connection. Call it once at startup, before the first
-/// endpoint is built. A second call keeps the first identity.
+/// The name and the version of an app, as our relays count it: `<name>/<X.Y.Z>`.
 ///
-/// A relay that is not under `agent-habilis.com` never gets the identity, so a custom relay and
-/// the n0 relays see no header.
+/// # Examples
+///
+/// ```
+/// use habilis_network_iroh_webrtc_transport::ClientIdentity;
+///
+/// let identity = ClientIdentity::new("agent-gossip", "0.21.0")?;
+/// assert_eq!(identity.to_string(), "agent-gossip/0.21.0");
+/// assert!(ClientIdentity::new("agent-gossip", "0.22.0-rc.1").is_err());
+/// # Ok::<(), habilis_network_iroh_webrtc_transport::InvalidClientIdentity>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClientIdentity(String);
+
+impl ClientIdentity {
+    /// The identity of the app `name` at `version`.
+    ///
+    /// # Errors
+    ///
+    /// - [`InvalidClientIdentity::Name`] when `name` does not match `^[a-z][a-z0-9-]{0,31}$`.
+    /// - [`InvalidClientIdentity::Version`] when `version` is not `X.Y.Z` of decimal numbers with no
+    ///   leading zero, so a prerelease has no identity.
+    /// - [`InvalidClientIdentity::TooLong`] when both together pass 64 bytes.
+    pub fn new(name: &str, version: &str) -> Result<Self, InvalidClientIdentity> {
+        if !is_valid_name(name) {
+            return Err(InvalidClientIdentity::Name);
+        }
+        if !is_valid_version(version) {
+            return Err(InvalidClientIdentity::Version);
+        }
+        let identity = format!("{name}/{version}");
+        if identity.len() > MAX_LEN {
+            return Err(InvalidClientIdentity::TooLong);
+        }
+        Ok(Self(identity))
+    }
+
+    /// The token of this app on this engine.
+    fn token(&self) -> String {
+        format!("{self} {ENGINE}/{ENGINE_VERSION}")
+    }
+}
+
+impl fmt::Display for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn is_valid_name(name: &str) -> bool {
+    let is_name_byte = |byte: u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
+    let starts_with_letter = name.starts_with(|first: char| first.is_ascii_lowercase());
+    name.len() <= MAX_NAME_LEN && starts_with_letter && name.bytes().all(is_name_byte)
+}
+
+fn is_valid_version(version: &str) -> bool {
+    let is_number = |part: &str| {
+        let has_leading_zero = part.len() > 1 && part.starts_with('0');
+        let is_decimal = part.bytes().all(|byte| byte.is_ascii_digit());
+        !part.is_empty() && is_decimal && !has_leading_zero
+    };
+    version.split('.').count() == 3 && version.split('.').all(is_number)
+}
+
+/// Set the identity that this process sends to our own relays. Call it once at startup, before the
+/// first endpoint is built. A second call keeps the first identity.
+///
+/// The engine adds its own version, so a relay sees `agent-gossip/0.21.0 habilis-network/0.9.5`. A
+/// relay that is not under `agent-habilis.com` never gets it, n0's and a custom one included.
 ///
 /// # Examples
 ///
@@ -44,56 +125,34 @@ pub fn set_client_identity(identity: ClientIdentity) {
     }
 }
 
-/// The identity of the process for a dial to `url`: the one the app set, when `url` is one of our
-/// relays, else none.
-fn identity_for(url: &RelayUrl) -> Option<ClientIdentity> {
-    identity().filter(|_| is_our_relay(url))
-}
-
-/// Make `builder` send the identity of the process to each relay of ours that the endpoint
-/// connects to, mapped or not. A dial to a relay that the address of a peer names but the relay
-/// map does not hold goes through the same rule as a relay of the map.
+/// `config`, with the identity of the process as its auth token when it is one of our relays.
 ///
-/// **Every endpoint that can reach a relay must be built with this function**, or from
-/// [`endpoint_builder`]. An endpoint built without it sends no identity, whatever
-/// [`set_client_identity`] was given: the setter only stores the identity, and this function is
-/// what hands it to the endpoint. An app that builds its own endpoint, with its own preset and its
-/// own transports, calls it on its builder.
+/// **Every relay config that an endpoint gets goes through this function**: `iroh` reads the token
+/// from the relay map. The engine does it for its own endpoints, and an app that builds its own
+/// endpoint does it for each relay of its map. A dial to the relay of a peer that the map does not
+/// hold carries no token.
 ///
 /// # Examples
 ///
 /// ```
-/// use habilis_network_iroh_webrtc_transport::iroh::Endpoint;
-/// use habilis_network_iroh_webrtc_transport::iroh::endpoint::presets;
+/// use habilis_network_iroh_webrtc_transport::iroh::{RelayConfig, RelayMode, RelayUrl};
 /// use habilis_network_iroh_webrtc_transport::with_client_identity;
 ///
-/// let builder = with_client_identity(Endpoint::builder(presets::Minimal));
-/// # let _ = builder;
+/// let relay: RelayUrl = "https://nyc-relay1.agent-habilis.com/".parse()?;
+/// let mode = RelayMode::Custom([with_client_identity(RelayConfig::from(relay))].into_iter().collect());
+/// # let _ = mode;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn with_client_identity(builder: Builder) -> Builder {
-    builder.relay_client_identity_fn(identity_for)
-}
-
-/// The endpoint builder of a member: `Endpoint::builder(preset)` with [`with_client_identity`]
-/// applied. **Every endpoint that can reach a relay is built with this function**, or with
-/// [`with_client_identity`] on a builder that the caller assembled. The engine starts each of its
-/// endpoints here, so a new one cannot forget the identity.
-///
-/// # Examples
-///
-/// ```
-/// use habilis_network_iroh_webrtc_transport::endpoint_builder;
-/// use habilis_network_iroh_webrtc_transport::iroh::endpoint::presets;
-///
-/// let builder = endpoint_builder(presets::Minimal);
-/// # let _ = builder;
-/// ```
-pub fn endpoint_builder(preset: impl Preset) -> Builder {
-    with_client_identity(Endpoint::builder(preset))
+#[must_use]
+pub fn with_client_identity(config: RelayConfig) -> RelayConfig {
+    match identity() {
+        Some(identity) if is_our_relay(&config.url) => config.with_auth_token(identity.token()),
+        Some(_) | None => config,
+    }
 }
 
 /// Whether `url` is an `https` URL whose host is `agent-habilis.com` or one of its subdomains. A
-/// trailing dot and the case of the host do not matter. An `http` URL never counts: the header
+/// trailing dot and the case of the host do not matter. An `http` URL never counts: the token
 /// would cross the network in clear text.
 fn is_our_relay(url: &RelayUrl) -> bool {
     let Some(host) = url.host_str() else {
@@ -123,10 +182,11 @@ fn identity() -> Option<ClientIdentity> {
 
 #[cfg(test)]
 mod tests {
-    use iroh::RelayUrl;
+    use iroh::{RelayConfig, RelayUrl};
 
-    use super::{ClientIdentity, identity_for, is_our_relay, test_override};
-    use crate::RENDEZVOUS_RELAY_LADDER;
+    use super::{
+        ClientIdentity, InvalidClientIdentity, is_our_relay, test_override, with_client_identity,
+    };
 
     fn identity() -> ClientIdentity {
         ClientIdentity::new("agent-gossip", "0.21.0").expect("a valid identity")
@@ -136,44 +196,75 @@ mod tests {
         raw.parse().expect("a literal relay URL parses")
     }
 
-    fn rungs() -> Vec<RelayUrl> {
-        RENDEZVOUS_RELAY_LADDER
-            .iter()
-            .map(|rung| url(rung.url()))
-            .collect()
+    fn token_for(raw: &str) -> Option<String> {
+        with_client_identity(RelayConfig::from(url(raw))).auth_token
+    }
+
+    #[test]
+    fn a_name_and_a_version_outside_the_format_are_refused() {
+        let long = "a".repeat(33);
+        for name in [
+            "",
+            "Agent",
+            "1agent",
+            "-agent",
+            "agent gossip",
+            "agent/gossip",
+            "agént",
+            &long,
+        ] {
+            assert_eq!(
+                ClientIdentity::new(name, "1.0.0"),
+                Err(InvalidClientIdentity::Name),
+                "{name:?}"
+            );
+        }
+        for version in [
+            "",
+            "1.0",
+            "1.0.0.0",
+            "01.0.0",
+            "1.0.",
+            "1.0.0-rc1",
+            "v1.0.0",
+            "1.0.0 ",
+            "1.0.0\r\n",
+        ] {
+            assert_eq!(
+                ClientIdentity::new("agent", version),
+                Err(InvalidClientIdentity::Version),
+                "{version:?}"
+            );
+        }
+        assert_eq!(
+            ClientIdentity::new("agent", &format!("1.0.{}", "1".repeat(64))),
+            Err(InvalidClientIdentity::TooLong),
+            "the whole identity is bounded too"
+        );
     }
 
     /// **Only the `https` hosts under `agent-habilis.com` are ours.**
     #[test]
     fn the_allowlist_takes_our_hosts_and_nothing_else() {
-        let ours = [
+        for raw in [
             "https://agent-habilis.com/",
             "https://nyc-relay1.agent-habilis.com/",
             "https://nyc-relay1.agent-habilis.com./",
             "https://NYC-RELAY1.Agent-Habilis.COM/",
             "https://a.b.agent-habilis.com:8443/relay",
-        ];
-        for raw in ours {
+        ] {
             assert!(is_our_relay(&url(raw)), "{raw} is one of our relays");
         }
-        let rungs = rungs();
-        for rung in &rungs[..3] {
-            assert!(is_our_relay(rung), "{rung} is a rung of our fleet");
-        }
-        let theirs = [
+        for raw in [
             "https://evil-agent-habilis.com/",
             "https://agent-habilis.com.evil.com/",
-            "https://relay.habilis.network/",
+            "https://use1-1.relay.n0.iroh.link/",
             "https://example.com/",
             "http://127.0.0.1:3340/",
             "http://nyc-relay1.agent-habilis.com/",
             "http://agent-habilis.com:3340/",
-        ];
-        for raw in theirs {
+        ] {
             assert!(!is_our_relay(&url(raw)), "{raw} is not ours");
-        }
-        for rung in &rungs[3..] {
-            assert!(!is_our_relay(rung), "{rung} is a relay of n0");
         }
     }
 
@@ -189,35 +280,22 @@ mod tests {
         assert!(!is_our_relay(&loopback), "the seam ends with its guard");
     }
 
-    /// **The identity goes to our relays and to no other, and only once it is set.**
+    /// **The token names the app and the engine, and it goes to our relays only, once it is set.**
     #[test]
-    fn the_identity_is_for_our_relays_only_and_only_once_it_is_set() {
-        let rungs = rungs();
+    fn the_token_is_for_our_relays_only_and_only_once_it_is_set() {
+        let ours = "https://nyc-relay1.agent-habilis.com/";
         {
             let _unset = test_override::set(None);
-            for rung in &rungs {
-                assert_eq!(
-                    identity_for(rung),
-                    None,
-                    "{rung} gets none while it is unset"
-                );
-            }
+            assert_eq!(token_for(ours), None, "nothing is sent while it is unset");
         }
         let _set = test_override::set(Some(identity()));
-        let numbered = rungs.iter().enumerate();
-        for (index, rung) in numbered {
-            let expected = (index < 3).then(identity);
-            assert_eq!(identity_for(rung), expected, "rung {index}: {rung}");
+        let expected = format!(
+            "agent-gossip/0.21.0 habilis-network/{}",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(token_for(ours), Some(expected), "our relay gets the token");
+        for other in ["https://use1-1.relay.n0.iroh.link/", "https://example.com/"] {
+            assert_eq!(token_for(other), None, "{other} gets none");
         }
-        assert_eq!(
-            identity_for(&url("https://example.com/")),
-            None,
-            "a custom relay of another domain gets none"
-        );
-        assert_eq!(
-            identity_for(&url("https://custom.agent-habilis.com/")),
-            Some(identity()),
-            "a custom relay under our domain gets it"
-        );
     }
 }

@@ -8,6 +8,10 @@
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+// A browser has no Tokio runtime: on wasm32, `tokio` is only the part of it that works there.
+#[cfg(target_arch = "wasm32")]
+extern crate habilis_network_browser_tokio as tokio;
+
 // ── Role-based public facade ──────────────────────────────────────────────
 //
 // The modules below are grouped by what a consumer needs, not by the engine's
@@ -66,7 +70,7 @@ pub mod protocol {
         IdError, Identity, InviteTicket, JoinTarget, JoinTargetError, LockedMesh, Lookup,
         LookupOpts, LookupSet, Mesh, MeshConfig, MeshId, MeshIdError, MeshName, Message,
         MessageBody, MessageId, MessageKind, NameError, Nickname, NicknameError, OptFlag, Password,
-        PresenceSubtype, Proof, RelayChoice, RelayLadder, RelayLadderError, RelaySelection, Seed,
+        PresenceSubtype, Proof, RelayChoice, RelayList, RelayListError, RelaySelection, Seed,
         Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
         TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
         encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages, nickname_error,
@@ -119,10 +123,12 @@ pub mod util {
     // `line_read` is gated on `habilis-network-util`'s `async-io`, which this crate
     // turns on unconditionally in its manifest — so it is always here, and a
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
-    // does not have and silently never fire. `process` is gated on `host`,
+    // does not have and silently never fire. It is not in a browser, where the
+    // IPC that reads through it does not exist. `process` is gated on `host`,
     // which both crates do have, and this one forwards.
     #[cfg(all(unix, feature = "host"))]
     pub use habilis_network_util::end_signals;
+    #[cfg(not(target_arch = "wasm32"))]
     pub use habilis_network_util::line_read;
     #[cfg(feature = "host")]
     pub use habilis_network_util::process;
@@ -148,15 +154,15 @@ pub mod util {
 // reach the build version stamp as `crate::VERSION`.
 pub use util::version::VERSION;
 
-/// The relay ladder, re-exported so consumers resolve `Pinned` to the **same**
+/// The relay list, re-exported so consumers resolve `Pinned` to the **same**
 /// rungs this crate's gossip does.
 ///
 /// `lookup` is `pub(crate)`, so without this agent-share had to keep its own
 /// copy of the list — two constants that must agree, with nothing to make them.
 /// A share and the mesh derived from it should home on one relay, not two.
 pub use lookup::{
-    ClientIdentity, DefaultRung, RENDEZVOUS_RELAY_LADDER, RungPath, endpoint_builder,
-    set_client_identity, with_client_identity,
+    ClientIdentity, DEFAULT_RELAY_LIST, DefaultRelay, InvalidClientIdentity, RelayPath,
+    set_client_identity,
 };
 
 // The `NodeApp` / `NodeDriver` seams are `#[async_trait]`, so any consumer

@@ -220,7 +220,7 @@ describe('wire opts', () => {
     }
   })
 
-  test('relay ladder and transport policy', () => {
+  test('relay list and transport policy', () => {
     expect(joinWire({ topic: 't', transport: ['webrtc', 'relay'], relayUrls: ['http://a/', 'http://b/'] })).toMatchObject({
       lookup: null,
       transport: 'webrtc,relay',

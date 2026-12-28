@@ -7,7 +7,7 @@ use crate::lookup::await_close;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
 use n0_future::task;
-/// A task that walks the relay ladder, held so its owner can stop it and wait
+/// A task that walks the relay list, held so its owner can stop it and wait
 /// for it on the way out. It is never aborted: the walk probes each rung on an
 /// endpoint of its own, and an abort mid-walk drops that endpoint open.
 /// Dropped without [`Self::stop_and_wait`], the task still stops and closes
@@ -38,6 +38,6 @@ impl StoppableTask {
     pub(crate) async fn stop_and_wait(self) {
         let Self { task, stop } = self;
         drop(stop);
-        await_close(RENDEZVOUS_CLOSE, "relay ladder walk", task).await;
+        await_close(RENDEZVOUS_CLOSE, "relay list walk", task).await;
     }
 }

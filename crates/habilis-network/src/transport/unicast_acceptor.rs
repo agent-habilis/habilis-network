@@ -237,6 +237,7 @@ impl ProtocolHandler for UnicastAcceptor {
         // a frame before the next keeps its order.
         let mut streams: JoinSet<()> = JoinSet::new();
         loop {
+            // The browser's `JoinSet` has no `try_join_next`: one poll reaps what is done.
             while poll_once(streams.join_next()).await.flatten().is_some() {}
             let idle = self.idle_for(connection.remote_id());
             if streams.len() >= MAX_HELD_FRAMES {

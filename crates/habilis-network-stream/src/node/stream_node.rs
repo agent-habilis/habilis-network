@@ -12,12 +12,13 @@ use habilis_network::net::direct::{
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
-    LookupOpts, MeshConfig, RelayChoice, RelayLadder, RelayLadderError, Transport, TransportPolicy,
+    LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
+use habilis_network::util::tuning::MINT_ONLINE_WAIT;
 use zeroize::Zeroizing;
 
+use super::StreamOpts;
 use super::open_plan::{LanePlan, LaneState, OpenFacts, OpenPlan};
-use super::{ONLINE_WAIT, StreamOpts};
 use crate::code;
 use crate::error::StreamError;
 use crate::hash::{ID_LEN, SECRET_LEN, StreamHash, StreamId, StreamSecret};
@@ -82,7 +83,7 @@ impl StreamNode {
             &options.transport
         };
         let relays =
-            relay_ladder(&options.relay_urls).map_err(StreamError::bind("parse the relay list"))?;
+            relay_list(&options.relay_urls).map_err(StreamError::bind("parse the relay list"))?;
         let config = MeshConfig::resolve(&options.lookup, relays, list)
             .map_err(StreamError::bind("resolve the mesh config"))?;
         let transports = TransportOpts::default().within(&config.transport);
@@ -153,7 +154,7 @@ impl StreamNode {
     /// Open a new stream and return its writing end. Hand its
     /// [`hash`](Producer::hash) to the one consumer.
     ///
-    /// With a relay lookup, it first waits (at most `ONLINE_WAIT`, once) for
+    /// With a relay lookup, it first waits (at most `MINT_ONLINE_WAIT`, once) for
     /// the endpoint to reach its home relay, so the hash carries it. Here and
     /// not in `bind`: a node that only reads never pays for it.
     pub async fn create(&self) -> Producer {
@@ -161,7 +162,7 @@ impl StreamNode {
         // `online` resolves only once a home relay is reached, so without a
         // relay lookup it would cost the whole wait.
         if self.lookups.relay_lookup != RelayChoice::Disabled {
-            let _ = time::timeout(ONLINE_WAIT, self.endpoint.online()).await;
+            let _ = time::timeout(MINT_ONLINE_WAIT, self.endpoint.online()).await;
         }
         let mut id = [0; ID_LEN];
         let mut secret = Zeroizing::new([0; SECRET_LEN]);
@@ -267,12 +268,12 @@ impl StreamNode {
     }
 }
 
-/// The ladder `urls` name, or `None` for the default. Parsed as one list, so an
-/// empty or bad entry is an error rather than a shrunk ladder.
-fn relay_ladder(urls: &[String]) -> Result<Option<RelayLadder>, RelayLadderError> {
+/// The list `urls` name, or `None` for the default. Parsed as one list, so an
+/// empty or bad entry is an error rather than a shrunk list.
+fn relay_list(urls: &[String]) -> Result<Option<RelayList>, RelayListError> {
     if urls.is_empty() {
         return Ok(None);
     }
-    let ladder: Result<RelayLadder, _> = urls.join(",").parse();
-    ladder.map(Some)
+    let list: Result<RelayList, _> = urls.join(",").parse();
+    list.map(Some)
 }

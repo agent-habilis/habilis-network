@@ -17,6 +17,8 @@ use std::{fs, io, sync::OnceLock};
 #[cfg(all(feature = "host", not(unix)))]
 use tokio::signal;
 
+#[cfg(all(unix, feature = "host"))]
+mod default_after_run;
 mod owned_endpoints;
 mod owned_files;
 #[cfg(feature = "host")]
@@ -50,6 +52,8 @@ use n0_future::time as n0future_time;
 #[cfg(feature = "host")]
 use std::process as std_process;
 
+#[cfg(all(unix, feature = "host"))]
+pub(super) use default_after_run::{DefaultAfterRun, hold_off};
 pub(super) use owned_endpoints::OwnedEndpoints;
 pub(super) use owned_files::OwnedFiles;
 #[cfg(feature = "host")]
@@ -197,6 +201,9 @@ pub(super) fn limit_exit() {
 /// signal that comes before the registration takes the default action, which ends the process
 /// and leaves the state file.
 ///
+/// A handler stays for the rest of the process: tokio never restores the default action. The
+/// [`DefaultAfterRun`] of the run gives the signals their default action back once it is over.
+///
 /// # Errors
 /// A unix handler cannot be registered.
 #[cfg(feature = "host")]
@@ -242,7 +249,10 @@ pub(super) fn spawn_quit_signal_tasks(
     // on a host reparent.
     #[cfg(unix)]
     let run_guard = if exit_on_quit {
-        spawn_orphan_watch(quit_tx, owner, exit_when_owner_lost)?
+        let run_guard = spawn_orphan_watch(quit_tx, owner, exit_when_owner_lost)?;
+        // After every handler is in, so that a signal before them took the default action.
+        hold_off();
+        run_guard
     } else {
         None
     };

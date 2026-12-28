@@ -185,10 +185,10 @@ pub(crate) struct RendezvousConfig {
     /// the backgrounded startup probe and the beacon's liveness
     /// self-monitor (`rendezvous_params.rung_tx` is the sending half). On
     /// a change the loop re-registers the rendezvous and re-homes the
-    /// beacon, so the ladder walk never runs on the sole loop.
+    /// beacon, so the list walk never runs on the sole loop.
     pub(crate) rung_rx: mpsc::UnboundedReceiver<lookup::RungDecision>,
     /// The backgrounded startup probe behind `rung_rx`, released on the way
-    /// out with the rendezvous. `None` for an empty ladder.
+    /// out with the rendezvous. `None` for an empty list.
     pub(crate) rung_probe: Option<lookup::StoppableTask>,
     /// The closes of the endpoints that read the busy rungs at setup, each bounded. The end of
     /// the run waits for them: a close that a runtime drop cut off leaves its endpoint open.

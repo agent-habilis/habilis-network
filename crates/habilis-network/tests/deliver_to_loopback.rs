@@ -20,9 +20,7 @@ use habilis_network::protocol::{
     AppFrameParams, AppTag, AuthorKey, LookupOpts, Message, MessageBody, MessageKind, Nickname,
     PresenceSubtype, Shard, ShardGroup, Verified,
 };
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{self, Instant};
 
@@ -204,7 +202,7 @@ impl Member {
             received: Arc::clone(&received),
         };
         Self {
-            node: Node::spawn(config, app, None, SignalHandling::Leave),
+            node: Node::spawn(config, app, None),
             saw,
             received,
         }

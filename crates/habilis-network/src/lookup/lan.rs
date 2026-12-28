@@ -90,6 +90,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     transports: super::TransportHandles,
 ) -> Result<(Endpoint, Option<super::MdnsHandle>)> {
     let role = transports.role;
+    let home = transports.home;
     let network = lookups.network_label();
     let mut homing = None;
     let mut builder = if lookups.is_loopback() {
@@ -110,7 +111,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // `bind_port` is the deterministic rendezvous port when
         // co-hosting the beacon, else 0 (ephemeral).
         {
-            let builder = super::relay::endpoint_builder(presets::Minimal);
+            let builder = Endpoint::builder(presets::Minimal);
             #[cfg(feature = "host")]
             let builder =
                 habilis_network_iroh_transport_util::loopback(builder, bind_port.unwrap_or(0))
@@ -119,14 +120,14 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         }
     } else {
         // `Minimal` (not `presets::N0`): N0-DNS is intentionally not
-        // wired (the relay ladder is the fast path; DHT is the
+        // wired (the relay list is the fast path; DHT is the
         // operator-free eternal backstop). `Minimal` still sets the
         // rustls crypto provider. The mDNS / DHT address-lookups are
         // wired **after** bind (below) — in iroh 1.0 they live in
         // companion crates and need the bound endpoint's id.
         let (mode, followed) = super::relay::peer_relay_mode(&lookups.relay_lookup);
         homing = followed;
-        super::relay::endpoint_builder(presets::Minimal).relay_mode(mode)
+        Endpoint::builder(presets::Minimal).relay_mode(mode)
     };
 
     #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
@@ -219,7 +220,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // caller treats that as "someone else is the beacon" and retries.
     let endpoint = builder.bind().await.context("failed to bind endpoint")?;
     if let Some(homing) = homing {
-        homing.follow(endpoint.clone());
+        homing.follow(endpoint.clone(), home);
     }
     // Post-bind address-lookup wiring: in iroh 1.0 the mDNS / mainline-DHT
     // providers are companion crates built from the bound endpoint's id and

@@ -225,7 +225,7 @@ The first network contact is the relay registration.
 ```mermaid
 sequenceDiagram
     participant J as Joiner
-    participant R as Relay (ladder rung)
+    participant R as Relay (list rung)
     participant B as Beacon (a member)
     participant M as Mesh
     J->>J: decode join id, derive topic and rendezvous
@@ -251,24 +251,79 @@ Each flood draws a random factor between 1.0 and 1.5 that lengthens the next per
 The factor is never below 1.0, so the whole mesh sends at most 1 refresh per 5 seconds, whatever its size.
 A lost `PeerInfo` is back within one period, that is within 7.5 minutes for a mesh of up to 60 members.
 
-### 5.3 The relay ladder
+### 5.3 The relay list
 
-`RENDEZVOUS_RELAY_LADDER` is a 7-rung list of `DefaultRung` values: 3 rungs of the project relays (`nyc-relay1`, `nyc-relay2`, and `slz-relay1`, all on `agent-habilis.com`), then the 4 n0 rungs.
+`DEFAULT_RELAY_LIST` is a list of `DefaultRelay` values. Each one is a relay of the project, and it has 3 rungs now, in this order: `nyc-relay1`, `ams-relay1` and `sfo-relay1`, all direct.
+The public relays of n0 are not on it.
 Each URL reaches its own relay process.
 A relay drops the older session of an endpoint id, so 2 URLs of one process make an endpoint drop its own session.
 
-Each rung has a `RungPath`: direct or tunnel.
+Each rung has a `RelayPath`: direct or tunnel.
 A direct rung faces the internet and answers QUIC address discovery (QAD) on a UDP port.
 A member homed on a direct rung learns its public address.
 A tunnel rung is behind an HTTP tunnel, which carries no UDP, so it answers no QAD.
-Rung 0 is direct, rungs 1 and 2 are tunnels, and the n0 rungs are direct.
-A tunnel host has no direct name: each relay host and path has 1 URL on the ladder.
+A tunnel host has no direct name: each relay host and path has 1 URL on the list.
 The relay config of a rung asks for QAD only on a direct rung.
 An endpoint that asks a tunnel rung for QAD waits 3 s for its first net report, and has no home relay until then.
 The QAD setting follows the URL.
-Thus a beacon that homes on a default rung through a one-rung custom ladder gets it too.
-A custom ladder is URLs only, on the wire and in the API.
+Thus a beacon that homes on a default rung through a one-rung custom list gets it too.
+A custom list is URLs only, on the wire and in the API.
 A custom `https` rung asks for QAD on port 7842, and a custom `http` rung asks for none.
+
+The list has two uses, and they pick a rung in different ways:
+
+- **The rendezvous**: the beacon takes the first rung of the shared order that answers, so that a joiner that knows only the mesh id finds it.
+- **The home of a member** is the fastest rung that accepts that member. Its address names its home, so members on different rungs reach each other.
+
+A member with 2 rungs or more binds with no relay, and chooses its home before it connects to one.
+It times a relay connection to every rung at once, takes the fastest that accepts it, and puts that relay alone in its relay map.
+So the endpoint is online only once it is on the relay that it stays on, and an address that is read then, as for a ticket, names that relay.
+A kept result serves at once.
+A kept result can be minutes old, so an endpoint that takes its first home from one also probes that relay, beside the connect (`RELAY_KEPT_PROBE`, 2 s, no QUIC address discovery, so blocked UDP does not slow it).
+A probe that the relay accepts changes nothing, however long the connect takes.
+A probe that the relay refuses, or does not answer in time, changes nothing either when the endpoint is connected already: a full relay refuses a new client and holds its member.
+Otherwise the relay leaves the map before anything can name it, the result serves nobody else, and the endpoint measures again.
+With none, the member gets its relay at most 1 s after the first answer, plus the connection to the relay that it chose: in a test with relays that take some hundred milliseconds, about 0.8 s later than a connection to the first one, and 1.4 s with a silent relay on the list.
+If no relay answers, the member takes the first rung of the list and goes on as after a failure.
+One process measures a list once: the member, the blob endpoint and the endpoint of each blob fetch share the result for 5 minutes (`RELAY_SPEED_MAX_AGE`), and they wait for a measurement that is running.
+A result in which no relay answered is not kept.
+The first measurement and the one after a failure stop 1 s after the first answer (`RELAY_SPEED_GRACE`), so that the home does not wait.
+The periodic one waits for each relay up to the whole probe, so a slow home has a time and is left for a clearly faster relay.
+A periodic measurement is served by another full one only, kept or running: a short one has no time for a slow relay.
+The other two take either kept result, and they do not wait for a running full one.
+Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
+A tunnel rung comes later because it answers no QAD.
+The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+A full relay refuses the connection, so it counts as a rung that did not answer.
+The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
+A custom list works the same way.
+
+When an endpoint leaves its home depends on who learns its address (`HomePolicy`, in `TransportHandles::home`).
+By default an endpoint keeps its home until it fails (`KeepUntilFailed`): `build_peer_endpoint`, stream nodes, blob servers and blob fetches.
+Its address is handed out once, as in a ticket, and nobody tells the holder that the home moved.
+The endpoint of a mesh member also moves to a clearly faster relay (`FollowFastest`), because its peers learn the new address.
+Its multihop underlay does not: peers hold the underlay address of the last link vector, and an open forwarder never learns another one.
+
+An endpoint measures again when its relay failed, and a kept result serves then only if it is newer than the failure.
+A `FollowFastest` one also measures every 5 minutes, plus or minus a fifth (`RELAY_SPEED_JITTER`), new for each period, so that members that start together do not measure together.
+A failure is 2 failed reads in a row, and the first measurement after it starts a random 0 to 2 s later (`RELAY_FAILURE_JITTER`), so that the members that lose one relay together do not either.
+The reads of the home go on while a measurement runs.
+
+A live home, one whose reads have not failed, is not left for a silent probe.
+The probe is a new client, so a relay that is almost full refuses it and still holds the member.
+A member leaves a live home only for a relay that is clearly faster than the time that the home took.
+A failed home has no claim: the member takes the first answer of its order.
+If no relay answers, the member stays where it is.
+While such measurements move nothing, the waits between them are 40, 80, 120, 120 s and so on (`RELAY_FAILURE_BACKOFF_MAX` is the 2 minutes), and a live read of the home resets them.
+Each of these waits varies by a fifth, so that the members that lost every relay together spread out.
+The cap is well under the 5 minutes of a period, because a member with a dead home has no relay, and another relay can come back.
+A member has no return rounds and does not walk the list.
+
+This has 2 limits.
+The age of a result is read from a clock that stops while a macOS machine sleeps, so a result can count as fresh for up to 5 minutes of awake time after a sleep.
+A member that no relay accepts has no relay, so it has mDNS and the DHT only.
+A failure of the home does not wait for a running periodic measurement: the next one starts beside it.
+A measurement that is not done after 3 probe windows (`RELAY_MEASUREMENT_WINDOWS`) ends with no speeds, so that a probe that hangs does not keep the member on a failed home.
 
 The beacon homes on the first reachable rung, and the joiner pre-registers at the same rung.
 These two choices must agree, or the bootstrap dial finds nothing.
@@ -281,29 +336,29 @@ A healthy rung answers in 0.3 to 0.5 s, so a healthy rung 0 answers before rung 
 Then the later rungs see no probe.
 A rung wins only when every rung below it said no, so every member picks the same rung.
 A lower rung that answers late still wins over a higher rung that answers early.
-A ladder of silent rungs costs one probe window plus the staggers, not one window for each rung.
+A list of silent rungs costs one probe window plus the staggers, not one window for each rung.
 When the walk decides, it starts no more probes and stops the probes that are left.
 Each probe closes its endpoint before the walk returns.
 
-The peer endpoint and the beacon follow their rung with one loop.
+The peer endpoint and the beacon watch their rung with one loop.
 A rung is alive when the relay status says that the relay connection is up, and the net report has a preferred relay.
-After 2 failed reads in a row, the member walks the ladder.
-A walk that finds no rung keeps the member on its rung, the beacon too, and the next failed reads walk again.
+After 2 failed reads in a row, a member measures the list again, and the beacon walks it.
+A walk that finds no rung keeps the beacon on its rung, and the next failed reads walk again.
 A walk that stays on the rung starts the waits of the lower rungs over, because the rung failed.
 After a move, the failed reads of the old rung do not count, and the next read comes one read interval after the move.
-The beacon is not demoted to no relay by a short full outage, because the peers are not.
+The beacon is not demoted to no relay by a short full outage, because the members are not.
 A peer endpoint moves its relay map in place.
 The beacon publishes the new rung through the watch channel, and the event loop re-homes the beacon on it.
 
-A member on a later rung returns to a lower rung when that rung comes back.
-Each minute, the member probes every rung below its rung, in a task beside the liveness reads.
+A beacon on a later rung returns to a lower rung when that rung comes back.
+Each minute, the beacon probes every rung below its rung, in a task beside the liveness reads.
 Each lower rung keeps the time since which it answered every round.
-When a lower rung answered every round for 3 minutes, the member moves to the lowest such rung.
+When a lower rung answered every round for 3 minutes, the beacon moves to the lowest such rung.
 A rung that flaps restarts only its own wait, so it does not hold back a steady rung above it.
 A round that comes later than its wait plus a read interval and a probe starts every wait again, because no round probed the rungs in the gap.
-The hold keeps a relay that restarts or flaps from moving every member back and forth.
+The hold keeps a relay that restarts or flaps from moving the beacon back and forth.
 A round that finds no lower rung doubles the wait to the next round, up to 5 minutes.
-A walk after a failure can pick a healthy lower rung with no hold, because the member must leave its rung anyway.
+A walk after a failure can pick a healthy lower rung with no hold, because the beacon must leave its rung anyway.
 The rendezvous address names every rung, so a joiner still reaches the beacon while it moves.
 
 ### 5.4 Rendezvous and beacon
@@ -334,12 +389,42 @@ Three answers of `Reached` or `Unknown` in a row also make it claim again.
 Two answers of `Ours` in a row end a contest.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
+
+**A holder also looks at the later relays of the relay list.**
+A relay that is full keeps its clients and refuses new ones.
+Its clients stay on it, and the beacon too.
+A joiner that it refuses takes the next relay of the list that accepts it, finds nobody there, and claims the rendezvous on that relay.
+The joiner cannot reach the first relay, so only the holder on that relay can find the joiner.
+At most once a minute, a holder asks one later relay which member serves the id there (`beacon/later_rungs.rs`).
+The relay after the one of its beacon gets every other ask, and the relays after that one take turns on the asks between.
+With only one relay after its own, every ask goes to that one.
+A holder on the last relay of the list asks nobody.
+A holder never asks an earlier relay, because a beacon on a later relay returns to an earlier one by itself (section 5.3).
+When the answer is a member outside the mesh, the holder links to it, and the two groups are one mesh.
+The answer names that member and no address.
+Its beacon is on the relay that was asked, and the member itself homes on its fastest relay, which can be another one, so the holder dials it with every relay of the list, which the members of a mesh share: iroh sends the first packets of a connection to each of them.
+The link is a `Join`, which a member with a full view accepts too.
+On a mesh whose relay carries no payload, the link waits for a direct path.
+The holder probes the member over UDP first, and when that finds no direct path, the member can be a browser, so the next answer about it offers a `WebRTC` session.
+An offer that fails is followed by a probe again at the answer after it, so probes and offers take turns.
+With no `WebRTC` on the holder, every answer probes.
+The first ask comes at least 60 s after the holder claimed: the wait starts at its first reclaim tick, and a probe that still runs delays the ask.
+A first probe that misses waits for the next ask of the same relay.
+That ask comes at least 2 minutes later for the relay after its own, at least 1 minute later when it is the only later relay, and later still for the others when there are 3 or more later relays.
+The probe has 3 s to connect, and it can fail on a path that works: in the tests, the sends of a member that a full relay refuses were held while it dialled that relay, and the dial over the second relay took 13 s.
+So on such a mesh no time is promised for the link.
+A node at its connection ceiling starts no probe there.
+A probe that started before can still end well, and then the `Join` that waits for it goes out, also at a full view.
+The ask, and every `Join` that waits for it, end where the holder lets go of its beacon.
+The relays of the list also stay in its address book for that holder.
+This is no contest: both holders stay, because the next joiner that the full relay refuses needs the one on the later relay.
+When the full relay has room again, the beacon on the later relay returns to it, and the contest leaves one holder.
 A sign of a second group brings the next ask to now too.
 Two things are a sign: a member that links to the beacon and that the holder does not know, and a LAN member that the holder is not linked to.
 Flags and signs share one limit: the ask moves once per heal interval, so a burst of arrivals does not ask again and again.
 A flag never makes a holder yield by itself: the answer of the ask decides.
-A holder on another rung than the rival reads `Ours` and stays.
-The ladder rule above then brings the higher rung down, and the two holders meet on one rung.
+A holder on another relay than the rival reads `Ours` and stays.
+The return of a beacon (section 5.3) then brings the later one back, and the two holders meet on one relay.
 A loopback mesh has no ask armed, so a sign changes nothing for it. The creator of a public mesh asks like every other holder: it is the oldest holder, so it is the one that can read a joiner that claimed after it. A creator that yielded probes before its next claim, as any claimant does.
 The ask costs one throwaway endpoint for each heal interval (240 an hour), and it never rebinds the beacon.
 The old rule shed and rebound the beacon on a timer, and a rebind is the suspected road into a `recvmsg` spin.
@@ -443,8 +528,9 @@ Topic setup makes the first peer claim the beacon eagerly, because a topic mesh 
 ### 6.2 Driver modes
 
 `DriverMode` is the single branch between the two ways to drive a node.
-`Cli` binds the control socket and exits the process on quit.
+`Cli` binds the control socket, registers the termination signal handlers, and exits the process on quit.
 `InProcess` takes typed requests over channels and returns cleanly.
+It registers no signal handler: the program that embeds the node owns the signals of its process, and calls `Node::leave` when it wants a graceful leave.
 A browser node and an embedded node are always `InProcess`.
 
 ### 6.3 The event loop
@@ -479,6 +565,18 @@ flowchart LR
 
 Gossip frames and unicast frames funnel into the same ingest path, so validation is identical on both planes.
 Each loop iteration ends with a drain of surfaced app events.
+**Repair between heal ticks.**
+The heal tick runs every 15 s.
+A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`).
+The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
+The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
+Claims after a wake stay on the heal tick, and the verdict of a probe before a claim that was in flight through the freeze is not read.
+A link that is lost after the wake opens a claim window, as at any other time.
+A member that never linked has no link to lose, so after that first window of a start or a wake it tries the rendezvous again after about 1, 2, 4 and 8 s, each wait with a random spread of a fifth either way (`daemon/join_retry.rs`).
+A try grafts the rendezvous as the heal tick does, and claims nothing.
+It offers a WebRTC session only where the member already offers off the heal tick and holds none: a try never reads a session as stale and never arms the offer fallback.
+The 4 tries end at the first link, the one to the rendezvous included, and do not repeat by themselves, so a member that stays alone does 4 tries more for each start or wake, and no more work after them.
+
 On exit the loop sheds the rendezvous endpoint with an orderly QUIC close.
 Peers then see an immediate neighbor-down event instead of an idle timeout.
 
@@ -490,6 +588,37 @@ Peers then see an immediate neighbor-down event instead of an idle timeout.
 - **Membership layer** — the roster, keyed by author key, with the nickname of each key, last-seen times and self-advertised endpoints. A member key binds the nickname that it proved (section 7.7). A nickname that no member key proved is a label, so two live keys can use it.
 - **Heartbeat layer** — the quiet set for peers past the keepalive window.
 - **Presentation layer** — the surfaced subset of the roster, behind the join-horizon gate.
+
+### 6.5 A joiner that has no link
+
+A node that joins by id, by invite or by topic says why when it has no link to a member 20 seconds after its start.
+The sink gets `NodeEvent::JoinStalled` with a `JoinStall` cause.
+A link to the rendezvous is not a link to a member.
+
+The first cause that holds is the one that it gives:
+
+| Cause | When it holds | What to check |
+| --- | --- | --- |
+| `NoRelay` | The mesh looks for members through a relay, and this node has no relay connection. | The network, the firewall and the relay address. |
+| `NoPath` | In the last 60 seconds a remote endpoint proved itself: a handshake with it completed, in either direction, whatever closed the connection after it. A link to the beacon of another holder also counts, while it lasts. Once this node has begun to bind a beacon, the rendezvous identity no longer counts in either way. | The firewall and NAT, or let the relay carry data. |
+| `NobodyAnswered` | Neither of the above. | That a member is online, and that the id or the topic is right. On a topic this is normal, because the node can be the first one. |
+
+Two limits of the hint are known.
+An endpoint outside the mesh that completes a handshake counts too, and a peer that refuses the protocol during the handshake does not.
+
+The node reads the cause again 5 seconds later and then every 15 seconds, and it sends the event again only when the cause changes.
+The first link to a member ends the watch, and a linked node does not wake for it.
+The creator of a room, a loopback mesh and a directory mesh have no watch.
+A user does not join a directory, and an empty one is normal.
+The event changes nothing else: the node joins and retries as before.
+
+The membership API carries it as JSON, so the `wasm` package shows it too:
+
+```json
+{"kind":"join_stalled","cause":"no_relay","text":"No link to a member yet: this node has no relay connection. Check the network, the firewall and the relay address."}
+```
+
+The C ABI has no event channel, so a C caller does not get it.
 
 ## 7. Message plane
 
@@ -810,8 +939,8 @@ A mesh with no relay lookup (`dht` alone, or `dht` with `mdns`) has no relay URL
 `transport` (`--transport udp,webrtc,multihop,relay`, `transport: ['udp', 'webrtc', 'multihop', 'relay']`) says what payload may ride; it needs `udp` or `webrtc`, `multihop` needs one of the two next to it, and `udp,webrtc,multihop,relay` is the default (`relay` is dropped from the default when there is no relay lookup).
 `relay_urls` (`--relay-url`, `relayUrls`) says which relay, and nothing about its role.
 `habilis_network_protocol::Lookup` and `Transport` are the entries of the first two lists, and `MeshConfig::resolve` is the one place that knows all three.
-The two rules that need two of them live there and nowhere else: a ladder needs `relay` among the lookups, and so does letting the relay carry payload.
-A config that breaks either is rejected before any network, along with a custom ladder that would not survive the wire (`MeshConfig::validate`).
+The two rules that need two of them live there and nowhere else: a list needs `relay` among the lookups, and so does letting the relay carry payload.
+A config that breaks either is rejected before any network, along with a custom list that would not survive the wire (`MeshConfig::validate`).
 Per-node capability is a different thing and stays out of the id: `TransportOpts` in the engine, `paths` on a create surface, says whether *this* node has IP, WebRTC or a relay transport at all.
 The policy is validated end to end by `cargo task e2e --suite mesh`: a real native peer and a real browser tab on a local relay, swept over the policy, the native transport set, and the join mode.
 
@@ -868,7 +997,7 @@ Without the custom selector, the connection settles on the relay for its whole l
 
 `habilis-network-iroh-multihop-transport` reaches peers through relaying peers when no direct path exists.
 Each node broadcasts a link vector, and every node folds the freshest vectors into one metric-weighted graph.
-A node sends its vector every link-state tick (`LINKSTATE_INTERVAL`, 15 s), and at once when its links change: a gossip link that comes up or goes, an underlay session that attaches or ends, and a hop that becomes stuck or is admitted again.
+A node sends its vector every link-state tick (`LINKSTATE_INTERVAL`, 15 s), and at once when the relay of its underlay is another than in the last vector, or when its links change: a gossip link that comes up or goes, an underlay session that attaches or ends, and a hop that becomes stuck or is admitted again.
 An early vector goes out only when the set of links is another one than the last vector had, and at most one goes out per `EARLY_VECTOR_GAP` (1 s): a change inside the gap goes out at its end with the set as it stands, so a link that came and went inside it sends nothing.
 Only a node with a multihop handle sends vectors, so on any other node the tick does not run and no early vector is ever due.
 Measured on loopback (`habilis-network/tests/link_loss_advertised_loopback.rs`): a hop that became stuck left the graph of a third member 0 to 126 ms after, against 6.9 to 10.1 s when the node waited for its next tick.

@@ -98,6 +98,7 @@ pub(crate) fn spawn_offer_round(
                 peer,
                 direct: true,
                 answered: false,
+                running: None,
             });
             return;
         }
@@ -121,6 +122,7 @@ pub(crate) fn spawn_offer_round(
                 peer,
                 direct: true,
                 answered: false,
+                running: None,
             });
         }
     });

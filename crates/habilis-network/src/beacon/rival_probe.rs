@@ -47,6 +47,19 @@ pub(crate) enum ProbePurpose {
     BeforeClaim,
     /// The holder asks who serves its own rung, and reads whether a rival serves it.
     OfHolder,
+    /// The holder asks who serves a later rung of the relay ladder ([`super::LaterRungs`]), and
+    /// links to the holder there. It is no contest: each of the two keeps its rung.
+    OfLaterRung,
+}
+
+impl ProbePurpose {
+    /// Whether the probe asks at an address that it names, from a holder.
+    fn is_ask_of_holder(self) -> bool {
+        match self {
+            Self::BeforeClaim => false,
+            Self::OfHolder | Self::OfLaterRung => true,
+        }
+    }
 }
 
 /// A single long-lived dialer endpoint reused across steady-state [`ProbePurpose::OfHolder`]
@@ -218,9 +231,21 @@ pub(crate) struct RivalProbe {
     pub(crate) cancel: Option<oneshot::Sender<()>>,
     /// Who asked, and so who reads the answer.
     pub(crate) purpose: ProbePurpose,
+    /// Nobody reads the answer ([`Self::void`]).
+    pub(crate) void: bool,
 }
 
 impl RivalProbe {
+    /// The answer is worth nothing any more: the dial is cancelled and [`probe_outcome`] gives no
+    /// verdict. The probe keeps its slot until its task ends, so that a departure still waits for
+    /// the close of its endpoint.
+    pub(crate) fn void(&mut self) {
+        self.void = true;
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+
     /// Stop the probe and wait for its endpoint to close gracefully — the
     /// departure counterpart to letting the task finish, and the same bounded
     /// shape as `Rendezvous::shed_and_wait` for the same reason.
@@ -250,6 +275,8 @@ impl Drop for RivalProbe {
     fn drop(&mut self) {
         match self.cancel.take() {
             Some(_cancel) => {}
+            // A void probe was cancelled already, and its task may be closing.
+            None if self.void => {}
             None => self.task.abort(),
         }
     }
@@ -273,7 +300,12 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> (ProbePurpo
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
+    let void = active.void;
     *probe = None;
+    if void {
+        // The free slot is all that comes of it.
+        return future::pending().await;
+    }
     (purpose, answer)
 }
 
@@ -360,6 +392,7 @@ pub(crate) async fn spawn_rival_probe(
                 endpoints: Vec::new(),
                 cancel: None,
                 purpose: ProbePurpose::BeforeClaim,
+                void: false,
             });
         }
     };
@@ -455,7 +488,7 @@ impl ProberSpec {
         // A holder probe on a relay rung must traverse the relay on every probe: keeping IP
         // transports enabled lets `MagicSock` cache our own beacon's local UDP address via
         // `ADD_ADDRESS` during probe 1, blinding subsequent reused probes to a rival on the relay.
-        if purpose == ProbePurpose::OfHolder && params.bootstrap_relay.is_some() {
+        if purpose.is_ask_of_holder() && params.bootstrap_relay.is_some() {
             options.udp = false;
         }
         Self {
@@ -586,12 +619,35 @@ pub(crate) async fn spawn_holder_probe_with(
     .await
 }
 
+/// Start the ask of a holder on `rung`, a later rung of the relay ladder than its own. The prober is
+/// homed on `rung`, as a holder that is there is.
+pub(crate) async fn spawn_later_rung_probe(
+    params: &RendezvousParams,
+    node: EndpointId,
+    rung: RelayUrl,
+) -> Option<RivalProbe> {
+    let target = EndpointAddr::new(params.id).with_relay_url(rung.clone());
+    let there = RendezvousParams {
+        bootstrap_relay: Some(rung),
+        ..params.clone()
+    };
+    spawn_ask(
+        &there,
+        node,
+        Dial::At(target),
+        ProbePurpose::OfLaterRung,
+        None,
+        None,
+    )
+    .await
+}
+
 /// The role of the prober of a probe. A probe of a holder dials an address that it names, so its prober
 /// resolves nothing and wires no lookup: a DHT client for each ask is a bootstrap of the public DHT
 /// every 15 s. A probe before a claim has no address to dial, so its prober keeps the lookups of the
 /// mesh and resolves the id. The reach of the socket comes from the lookups of the mesh in both.
 pub(crate) fn prober_role(purpose: ProbePurpose) -> EndpointRole {
-    if purpose == ProbePurpose::OfHolder {
+    if purpose.is_ask_of_holder() {
         EndpointRole::Dialer
     } else {
         EndpointRole::Peer
@@ -621,11 +677,12 @@ async fn spawn_ask(
     let rung = params.bootstrap_relay.clone();
     let is_reused = reused.is_some();
     // When reusing a holder prober, no endpoint is bound here. For a fresh `OfHolder` probe, bind
-    // lazily inside the spawned task so the event loop never stalls on endpoint bind. For a
+    // lazily inside the spawned task so the event loop never stalls on endpoint bind, and so does an
+    // `OfLaterRung` probe. For a
     // `BeforeClaim` probe with `Dial::At`, keep binding here so `endpoints` holds it for drop/close.
     let ready = if let Some(endpoint) = reused {
         Some(endpoint)
-    } else if purpose == ProbePurpose::OfHolder {
+    } else if purpose.is_ask_of_holder() {
         None
     } else {
         match dial {
@@ -694,6 +751,7 @@ async fn spawn_ask(
         endpoints,
         cancel: Some(cancel),
         purpose,
+        void: false,
     })
 }
 
@@ -720,6 +778,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             endpoints: Vec::new(),
             cancel: None,
             purpose: ProbePurpose::BeforeClaim,
+            void: false,
         });
     }
     let lookups = beacon_lookups(params);
@@ -788,6 +847,7 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         endpoints,
         cancel: Some(cancel),
         purpose: ProbePurpose::BeforeClaim,
+        void: false,
     })
 }
 

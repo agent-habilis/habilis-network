@@ -53,6 +53,10 @@
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+// A browser has no Tokio runtime: on wasm32, `tokio` is only the part of it that works there.
+#[cfg(target_arch = "wasm32")]
+extern crate habilis_network_browser_tokio as tokio;
+
 use iroh::protocol;
 use tokio::sync::mpsc;
 mod admission;
@@ -90,7 +94,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use habilis_network_util::js_number::JsUint;
 use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
-use iroh::{Endpoint, EndpointAddr, SecretKey};
+use iroh::{Endpoint, EndpointAddr, SecretKey, Watcher as _};
+use n0_future::boxed::BoxStream;
 use n0_future::time::{Duration, Instant};
 
 pub use handle_error::HandleError;
@@ -737,6 +742,12 @@ impl MultihopHandle {
     #[must_use]
     pub fn underlay_addr(&self) -> EndpointAddr {
         self.inner.underlay.addr()
+    }
+
+    /// The underlay dial address each time it changes, as when its relay comes up: the peers
+    /// hold the address of the last vector.
+    pub fn underlay_addr_changes(&self) -> BoxStream<EndpointAddr> {
+        Box::pin(self.inner.underlay.watch_addr().stream_updates_only())
     }
 
     /// Build this node's own link-vector for gossiping: our underlay address plus

@@ -230,6 +230,7 @@ export { randomNick, randomTopic } from 'habilis-network-api'
 export type {
   CreateOpts,
   JoinOpts,
+  JoinStall,
   Lane,
   Lookup,
   Mesh,

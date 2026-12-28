@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use iroh::address_lookup::memory;
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
 
-use crate::lookup::{add_peer_addr, relay_ladder, replace_peer_addr};
+use crate::lookup::{add_peer_addr, relay_list, replace_peer_addr};
 use crate::util::clock::Instant;
 
 use super::{RendezvousParams, RungRead, RungWatch, rung_is_busy};
@@ -18,14 +18,14 @@ use super::{RendezvousParams, RungRead, RungWatch, rung_is_busy};
 ///   mesh shares a host with other meshes, and the port of a rung that nobody has proven to be ours
 ///   can be the rung of another mesh, whose beacon answers a dial with its own identity.
 /// - Public: every rung of the relay choice of the member, and `bootstrap_relay`. The beacon homes
-///   on one rung of the ladder (`beacon_lookups`), and a dial reaches it by the relay it homes
+///   on one rung of the list (`beacon_lookups`), and a dial reaches it by the relay it homes
 ///   on. The rung that a member reads as the first reachable one is the outcome of a walk with a
 ///   10 s probe per rung. A member on a loaded host loses that race on rung 0, and a peer on a quiet
 ///   host does not, so two members can read two rungs, and an address with one rung makes each
 ///   dial a rung where the other is not. An address with every rung reaches the beacon on
 ///   whichever rung it homes. A dial opens at most one relay connection per rung, and does not wait
 ///   for the slowest rung.
-/// - `None`: relay disabled, no ladder, or a walk that found no reachable rung
+/// - `None`: relay disabled, no list, or a walk that found no reachable rung
 ///   (`bootstrap_relay` is `None`), so there is nothing to name and only mDNS/DHT can resolve the
 ///   id. The probe then reads the rendezvous as held when no lookup can resolve it, and never
 ///   as free blind.
@@ -45,7 +45,7 @@ pub(crate) fn rendezvous_addr(params: &RendezvousParams) -> Option<EndpointAddr>
     // No rung from the walk: the beacon and the prober of this member have no relay
     // (`beacon_lookups`), so an address of relays is one that they cannot dial.
     let bootstrap = params.bootstrap_relay.clone()?;
-    let mut rungs: Vec<RelayUrl> = relay_ladder(&params.lookups.relay_lookup).collect();
+    let mut rungs: Vec<RelayUrl> = relay_list(&params.lookups.relay_lookup).collect();
     rungs.push(bootstrap);
     for rung in rungs {
         address = address.with_relay_url(rung);

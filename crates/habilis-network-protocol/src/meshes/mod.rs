@@ -10,7 +10,7 @@
 //! See `docs/mesh-hash.md` for the full byte layout and rationale.
 //!
 //! Also home to [`MeshName`] (`name`), the lookup allowlist (`lookup`)
-//! carried in the id, and the relay-ladder parsing.
+//! carried in the id, and the relay-list parsing.
 
 mod config_error;
 
@@ -28,7 +28,7 @@ pub use error::ConfigError;
 pub use id::{MeshId, MeshIdError};
 pub use lookup::{
     AdvertiseRequiresReachable, DEFAULT_DIRECTORY, DirectorySelection, Lookup, LookupOpts,
-    LookupSet, MeshConfig, OptFlag, RelayChoice, RelayLadder, RelayLadderError, RelaySelection,
+    LookupSet, MeshConfig, OptFlag, RelayChoice, RelayList, RelayListError, RelaySelection,
     resolve_lookups, validate_advertise,
 };
 pub use name::{MeshName, NameError};

@@ -1,4 +1,4 @@
-//! Kani proofs of the verdict of a walk down the ladder of relays.
+//! Kani proofs of the verdict of a walk down the list of relays.
 
 use crate::lookup::relay::{self, WalkVerdict};
 

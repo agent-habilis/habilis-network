@@ -92,9 +92,17 @@ Code: `habilis-network/src/lookup`.
 
 Layer: transport.
 
-An ordered set of rendezvous rungs that every member computes in the same order. A beacon takes the first rung it can claim. There is a loopback-port ladder for private meshes and a relay ladder for public ones.
+The loopback ports of a private mesh, in an order that every member computes from the seed. A beacon takes the first port that it can claim.
 
-Code: `crypto::rendezvous_ports`, `RelayLadder`.
+Code: `crypto::rendezvous_ports`.
+
+### relay list
+
+Layer: transport.
+
+The relays of a public mesh: the default ones, or the ones that the mesh id carries. A member uses the fastest relay of the list as its home. The order of the list is for the rendezvous only: the beacon takes the first relay that answers, and a joiner looks there first.
+
+Code: `DEFAULT_RELAY_LIST`, `RelayList`.
 
 ### identity key
 

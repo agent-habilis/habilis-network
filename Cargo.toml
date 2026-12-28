@@ -25,7 +25,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.9.5"
+version = "0.11.0"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -50,6 +50,8 @@ version = "0.9.5"
 # workspace entries below like every other member, so it builds against the fork
 # without naming it.
 habilis-network-iroh-multihop-transport = { path = "crates/habilis-network-iroh-multihop-transport" }
+# The name `tokio` of every member on wasm32. See its README.
+habilis-network-browser-tokio = { path = "crates/habilis-network-browser-tokio" }
 # The *floor*, not the union: `rt-multi-thread`, `fs`, `signal`, `net` and
 # `process` have no wasm32 equivalent, and `net` drags in `mio`, which refuses
 # to build there at all. The engine adds them back under its `host` feature;
@@ -172,6 +174,7 @@ sha2 = "0.11"
 rand = "0.9"
 libc = "0.2"
 rustix = { version = "1.1", features = ["process", "param", "fs"] }
+signal-hook = { version = "0.4", default-features = false }
 # Shared dev-deps (unit and integration tests).
 proptest = "1.6"
 
@@ -250,6 +253,13 @@ wildcard_enum_match_arm = "warn"
 # Google Rust Style Guide (issue 29): at most two path segments; a longer path imports its parent module.
 absolute_paths = "warn"
 
+# `line-tables-only` keeps the file and line of each frame of a backtrace, and leaves out what only a
+# debugger reads (types and variables). With `debug = false` on the dependencies, further down, it
+# cuts the CPU time of a cold test build by about 40% and halves `target/`. To step through code in
+# a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies get light optimization in dev/test builds; workspace members
 # stay at opt-level 0 (`package."*"` never applies to them) so incremental
 # builds stay fast. Debug-built curve/AEAD/hash math is ~10x slower and
@@ -257,6 +267,7 @@ absolute_paths = "warn"
 # crypto crates get full optimization. `ring` needs no entry (C/asm core).
 [profile.dev.package."*"]
 opt-level = 1
+debug = false
 
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
@@ -279,6 +290,36 @@ opt-level = 3
 [profile.dev.package.argon2]
 opt-level = 3
 
+# Procedural macros run only in the compiler, and an optimized build of them costs more than their
+# faster run saves. `package."*"` above reaches them too, and it wins over `build-override`, so the
+# heavy ones are named here.
+[profile.dev.package.async-trait]
+opt-level = 0
+[profile.dev.package.clap_derive]
+opt-level = 0
+[profile.dev.package.darling_core]
+opt-level = 0
+[profile.dev.package.derive_more-impl]
+opt-level = 0
+[profile.dev.package.pin-project-internal]
+opt-level = 0
+[profile.dev.package.serde_derive]
+opt-level = 0
+[profile.dev.package.strum_macros]
+opt-level = 0
+[profile.dev.package.syn]
+opt-level = 0
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+[profile.dev.package.tracing-attributes]
+opt-level = 0
+[profile.dev.package.wasm-bindgen-macro-support]
+opt-level = 0
+[profile.dev.package.yoke-derive]
+opt-level = 0
+[profile.dev.package.zerofrom-derive]
+opt-level = 0
+
 # Two deliberate divergences from upstream here:
 # - `lto = "thin"` / `codegen-units = 16` instead of fat LTO + 1 codegen unit:
 #   upstream's fat LTO costs minutes per rebuild, which is too slow for the
@@ -292,9 +333,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 16
 strip = "debuginfo"
-
-[profile.release.build-override]
-opt-level = 3
 
 # `strip` above makes the macOS **cdylib** impossible to `dlopen`: dyld refuses
 # it with `mis-aligned LINKEDIT string pool`, which names no cause and no cure.

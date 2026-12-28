@@ -9,7 +9,7 @@ pub use crate::daemon::config::{
 };
 pub use crate::daemon::event_loop::{EventLoopError, run};
 pub use crate::daemon::goodbye_handle::{GoodbyeHandle, GoodbyeOutcome};
-pub use crate::daemon::node::{Node, SignalHandling};
+pub use crate::daemon::node::Node;
 pub use crate::daemon::params::{
     CreateParams, JoinParams, Resolved, TopicParams, derive_topic_mesh, derive_topic_mesh_config,
     derive_topic_mesh_with,

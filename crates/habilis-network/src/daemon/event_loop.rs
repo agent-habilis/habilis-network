@@ -12,12 +12,13 @@
 use super::setup;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{BeaconNote, RendezvousFlag, Standing};
+use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip as net;
-use n0_future::time;
+use n0_future::boxed::BoxStream;
+use n0_future::{stream, time};
 #[cfg(feature = "host")]
 use serde::de;
 use std::{future, mem, path, process};
@@ -35,6 +36,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(feature = "multihop")]
+use iroh::RelayUrl;
+use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
 use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipSender};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -44,7 +48,8 @@ use tokio::task;
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
 use crate::gossip::event::{NodeEvent, NodeSink};
-use crate::protocol::meshes::MeshName;
+use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
+use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
 use crate::protocol::{Mesh, MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
@@ -65,9 +70,10 @@ use super::app::NodeDriver;
 use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    arm_holder_probe, claims_at_startup, maybe_cohost_with_bind, maybe_reclaim, note_rival_holds,
-    offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed, release_rendezvous,
-    start_holder_probe_if_due, verdict_after_known_holders,
+    apply_later_rung_answer, arm_holder_probe, claims_at_startup, maybe_cohost_with_bind,
+    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
+    reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
+    start_later_rung_probe_if_due, verdict_after_known_holders,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -77,7 +83,8 @@ use super::config::{
 use super::daemon_lock::DaemonLock;
 use super::handler_ctx::HandlerCtx;
 use super::heal::{
-    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, run_heal,
+    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, retry_join,
+    run_heal,
 };
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
@@ -85,7 +92,6 @@ use super::keep_fresh::KeepFresh;
 use super::kept_socket::{KeptSocket, ServeSpawner};
 #[cfg(feature = "host")]
 use super::locks_folder::LocksFolder;
-use super::node::SignalHandling;
 use super::shutdown::{
     OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, ending, never_quit,
 };
@@ -134,6 +140,10 @@ pub async fn run<Driver: NodeDriver>(
     session_rx: Option<mpsc::Receiver<Driver::Session>>,
     http_rx: Option<mpsc::Receiver<Driver::Http>>,
 ) -> Result<(), EventLoopError> {
+    // Held until the run returns, on every path: a start that fails or is refused, and the end of
+    // the loop. A CLI run that exits the process on its quit never drops it.
+    #[cfg(all(unix, feature = "host"))]
+    let _default_after = shutdown::DefaultAfterRun::arm(owns_signals(&config.runtime.driver));
     run_checked(config, app, session_rx, http_rx)
         .await
         .map_err(EventLoopError::internal)
@@ -414,12 +424,10 @@ fn driver_channels(
     }
 }
 
-/// How the driver handles signals. The CLI always does.
-fn signal_handling(driver: &DriverMode) -> SignalHandling {
-    match driver {
-        DriverMode::Cli => SignalHandling::Handle,
-        DriverMode::InProcess { handle_signals, .. } => *handle_signals,
-    }
+/// Whether the driver owns the process, and so its signals: only the CLI does. An in-process
+/// node lives in a process that another program owns.
+const fn owns_signals(driver: &DriverMode) -> bool {
+    matches!(driver, DriverMode::Cli)
 }
 
 /// The receiver of the IPC commands, and the files that the run owns.
@@ -492,12 +500,11 @@ async fn open_run_control_socket<Ipc>(
     Ok((None, OwnedFiles::default()))
 }
 
-/// The loop's quit channel. A session inside a foreground command that owns its own lifetime
-/// (a `--advertise` transfer, a directory browse) must not register process-wide signal
-/// handlers — doing so suppresses the OS default-terminate forever and the host command stops
-/// dying on ctrl-c. Give the loop a quit channel that never fires instead; shutdown comes from
-/// `external_quit_rx` / drop. A browser is always this case: there are no process signals to
-/// listen for.
+/// The loop's quit channel. Only the CLI driver registers the process-wide signal handlers. A
+/// handler stays for the rest of the process once it is registered, so an in-process node that
+/// registered one would catch its embedder's ctrl-c while it runs and after it ended. It gets a
+/// quit channel that never fires instead; shutdown comes from `external_quit_rx` or a drop. A
+/// browser has no process signals to listen for.
 ///
 /// The run takes its quit channel before it writes the state file: a signal that came before the
 /// handlers would end the process with the default action and leave the file.
@@ -507,7 +514,7 @@ fn quit_channel(
     exit_on_quit: bool,
 ) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     use anyhow::Context as _;
-    if signal_handling(&runtime.driver) == SignalHandling::Handle {
+    if owns_signals(&runtime.driver) {
         shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner, runtime.exit_when_owner_lost)
             .context("the termination signal handlers could not be registered")
     } else {
@@ -524,7 +531,7 @@ fn quit_channel(
     runtime: &RuntimeConfig,
     _exit_on_quit: bool,
 ) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
-    let _ = signal_handling(&runtime.driver);
+    let _ = owns_signals(&runtime.driver);
     Ok((never_quit(), None))
 }
 
@@ -545,7 +552,7 @@ async fn take_quit_channel(
     }
 }
 
-/// Stops the relay ladder walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
+/// Stops the relay list walk and waits for the closes of the endpoints that read the busy rungs at setup, for a
 /// run that ends before its loop starts. The end of the loop does the same in `finish`, and the callers run it at
 /// the same time as the close of the owned endpoints, as `finish` does. Without it, a refused start hands those
 /// closes to tasks that nobody waits for: one that a runtime drop cuts off leaves its endpoint open, and iroh logs
@@ -942,7 +949,7 @@ async fn start_rendezvous(
     // heal cadence — long enough that a two-peer mesh looks simply broken.
     // With the window open, `maybe_reclaim` re-grafts within
     // `RECLAIM_INTERVAL` instead, and stops as soon as the link is up.
-    state.arm_reclaim(Instant::now());
+    state.arm_after_start(Instant::now());
     (rendezvous, rival_probe, rung_reports)
 }
 
@@ -1101,7 +1108,11 @@ async fn advertise_links(
         .link_costs(neighbors, refresh)
         .map(|(neighbor, cost)| (neighbor.get(), cost))
         .collect();
-    if only_if_changed && !advertised_changed(state.last_advertised.as_deref(), &links) {
+    let relays: Vec<RelayUrl> = handle.underlay_addr().relay_urls().cloned().collect();
+    if only_if_changed
+        && !advertised_changed(state.last_advertised.as_deref(), &links)
+        && state.last_advertised_relays == relays
+    {
         return;
     }
     let now = TokioInstant::now();
@@ -1109,6 +1120,7 @@ async fn advertise_links(
         return;
     }
     state.last_advertised = Some(links.clone());
+    state.last_advertised_relays = relays;
     let edges: Vec<_> = links
         .iter()
         .map(|&(id, cost)| (AppId::new(id), cost))
@@ -1138,6 +1150,22 @@ async fn advertise_links(
         underlay.admission.forget_not_a_neighbor();
     }
     underlay_webrtc::tick_now(state);
+}
+
+/// Ends an item each time the address of the underlay changes; never, without a multihop
+/// handle.
+#[cfg(feature = "multihop")]
+fn underlay_relay_changes(state: &EventLoopState) -> BoxStream<EndpointAddr> {
+    state.multihop.as_ref().map_or_else(
+        || Box::pin(stream::pending()) as BoxStream<EndpointAddr>,
+        habilis_network_iroh_multihop_transport::MultihopHandle::underlay_addr_changes,
+    )
+}
+
+/// Without the `multihop` feature there is no underlay.
+#[cfg(not(feature = "multihop"))]
+fn underlay_relay_changes(_state: &EventLoopState) -> BoxStream<EndpointAddr> {
+    Box::pin(stream::pending())
 }
 
 /// Whether the links of a vector are another set than the last one that went out. None went
@@ -1337,6 +1365,8 @@ struct Loop<'node, Driver: NodeDriver> {
     rung_reports: mpsc::UnboundedReceiver<beacon::RungReport>,
     cohost: CoHostPolicy,
     started: Instant,
+    /// Why this joiner has no link yet: off for a creator and for a loopback mesh.
+    join_watch: JoinWatch,
     external_quit_rx: Option<mpsc::Receiver<()>>,
     external_req_rx: Option<mpsc::Receiver<Driver::Session>>,
     quit_rx: mpsc::Receiver<()>,
@@ -1438,6 +1468,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::HostsRendezvous);
+            // Also for a beacon that ended by itself, which no path lets go of.
+            self.state.end_later_rung_asks();
             self.holder_prober.retire(&mut self.prober_closes);
         }
         // A member that links to our beacon and that we do not know is a sign of another group.
@@ -1582,6 +1614,21 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         linkstate_now(&mut self.state, &context).await;
     }
 
+    /// The address of the multihop underlay changed: a vector that names another relay, or
+    /// none, goes out now, and not at the next tick.
+    #[cfg(feature = "multihop")]
+    async fn underlay_moved(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        linkstate_now(&mut self.state, &context).await;
+    }
+
+    /// Without the `multihop` feature there is no underlay.
+    #[cfg(not(feature = "multihop"))]
+    fn underlay_moved(&mut self) -> impl Future<Output = ()> {
+        let _ = self;
+        future::ready(())
+    }
+
     /// A change of the links that the pace of the early vectors held back is due.
     #[cfg(feature = "multihop")]
     async fn linkstate_due(&mut self) {
@@ -1617,6 +1664,22 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             stamp_cleared,
             "a peer closed our gossip dial as relay-only"
         );
+    }
+
+    /// Says why this joiner has no link to a member yet, when the cause is new.
+    fn join_check(&mut self) {
+        self.state.idle.ext.deadlines += 1;
+        let facts = stall_facts(
+            &self.rendezvous_params.lookups,
+            self.parts.endpoint,
+            &self.state,
+        );
+        if let Some(cause) = self.join_watch.read(facts, TokioInstant::now()) {
+            self.parts.sink.emit(NodeEvent::JoinStalled {
+                cause,
+                topic: self.cohost == CoHostPolicy::EagerProbed,
+            });
+        }
     }
 
     async fn path_change(&mut self, change: probe::PathChange) {
@@ -1741,6 +1804,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.state,
                 &context,
                 &self.rendezvous_params,
+                &mut self.rival_probe,
             )
             .await;
             maybe_cohost_with_bind(
@@ -1835,6 +1899,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
                 self.probe_verdict(beacon::holder_is_there(answer)).await;
+            }
+            beacon::ProbePurpose::OfLaterRung => {
+                let context = self.parts.handler_ctx(&self.sender);
+                apply_later_rung_answer(&mut self.state, &context, answer).await;
             }
             beacon::ProbePurpose::OfHolder => {
                 self.state.idle.ext.holder_ask += 1;
@@ -2051,6 +2119,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 context.endpoint.id(),
             )
             .await;
+            start_later_rung_probe_if_due(
+                &mut self.state,
+                &arm,
+                self.rendezvous.is_some(),
+                &mut self.rival_probe,
+                context.endpoint.id(),
+            )
+            .await;
         }
         maybe_reclaim(
             &mut self.state,
@@ -2070,6 +2146,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.endpoint,
         )
         .await;
+        retry_join(&mut self.state, &context, self.rendezvous_params.id).await;
         probe::regraft_due(&mut self.state, &context).await;
         probe::refill_isolated(&mut self.state, &context).await;
         webrtc::session_policy::detach_sessions_under_udp(&mut self.state, &context);
@@ -2241,6 +2318,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // the next flood, and the watcher keeps only the latest value.
     let mut address_changes = endpoint.watch_addr().stream_updates_only();
 
+    let join_watch = join_watch(cohost, &rendezvous_params, &mesh_str, &mesh_name);
+
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
@@ -2256,6 +2335,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rendezvous,
         rival_probe,
         pending_bind: None,
+        join_watch,
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
@@ -2283,9 +2363,11 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         owned_files,
     };
     lp.start().await;
+    let mut underlay_changes = underlay_relay_changes(&lp.state);
     let outcome = run_loop(
         &mut lp,
         &mut address_changes,
+        &mut underlay_changes,
         &slot_freed,
         &underlay_slot_freed,
         &offers_due,
@@ -2301,6 +2383,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
 async fn run_loop<Driver: NodeDriver>(
     lp: &mut Loop<'_, Driver>,
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
+    underlay_changes: &mut BoxStream<EndpointAddr>,
     slot_freed: &Notify,
     underlay_slot_freed: &Notify,
     // the admission tables ring these handles from their own tasks
@@ -2319,6 +2402,7 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
                 Some(message) => { lp.ipc(message).await; },
@@ -2367,6 +2451,7 @@ async fn run_loop<Driver: NodeDriver>(
                     lp.state.last_sent_at = Instant::now();
                 }
             }
+            Some(_) = underlay_changes.next() => { lp.underlay_moved().await; },
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
             Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },
@@ -2479,6 +2564,28 @@ async fn sleep_until_opt(deadline: Option<TokioInstant>) {
     } else {
         let forever: future::Pending<()> = future::pending();
         forever.await;
+    }
+}
+
+/// The watch of a run that starts now. Only the creator of a room co-hosts eagerly: every other
+/// member joined. A directory is joined by no user.
+fn join_watch(
+    cohost: CoHostPolicy,
+    params: &beacon::RendezvousParams,
+    mesh: &MeshId,
+    name: &MeshName,
+) -> JoinWatch {
+    let joiner = cohost != CoHostPolicy::Eager && !is_directory(mesh, name, &params.lookups);
+    JoinWatch::new(TokioInstant::now(), joiner, params.lookups.is_loopback())
+}
+
+/// What the cause of a stalled join is read from.
+fn stall_facts(lookups: &LookupOpts, endpoint: &Endpoint, state: &EventLoopState) -> StallFacts {
+    let relays = endpoint.home_relay_status().get();
+    StallFacts {
+        uses_relay: lookups.relay_lookup != RelayChoice::Disabled,
+        has_relay: relays.iter().any(RelayStatus::is_connected),
+        found: state.member_answered(Instant::now()),
     }
 }
 
@@ -3277,18 +3384,28 @@ mod route_wake_tests {
     use crate::daemon::state::Overlay;
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
-    use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
+    use iroh::{
+        Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
+    };
+    use n0_future::StreamExt as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::time;
 
-    use super::{linkstate_arm, linkstate_due, linkstate_now, route_wake_arm};
+    use super::{
+        linkstate_arm, linkstate_due, linkstate_now, route_wake_arm, underlay_relay_changes,
+    };
+    use crate::lookup::test_relay;
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
+    use crate::util::tuning;
 
     use crate::testing;
     async fn multihop_handle() -> MultihopHandle {
         let secret = SecretKey::generate();
         let underlay: Endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(&secret))
-            .relay_mode(iroh::RelayMode::Disabled)
+            .relay_mode(RelayMode::Disabled)
             .bind()
             .await
             .expect("bind an underlay");
@@ -3330,7 +3447,7 @@ mod route_wake_tests {
     async fn loopback_underlay(secret: &SecretKey) -> Endpoint {
         Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(secret))
-            .relay_mode(iroh::RelayMode::Disabled)
+            .relay_mode(RelayMode::Disabled)
             .bind()
             .await
             .expect("bind an underlay")
@@ -3433,6 +3550,57 @@ mod route_wake_tests {
         );
     }
 
+    /// A neighbor dials the underlay at the address of the last vector. A vector that went out
+    /// before the underlay had its relay names none, and is sent again once it has one, with the
+    /// links unchanged and without waiting for the tick.
+    #[test]
+    fn a_vector_that_named_no_relay_goes_out_again_once_the_underlay_has_one() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let node = LaneNode::start().await;
+                let context = node.context();
+                let mut state = node.state();
+                state.overlay = Overlay::Meshed;
+                state
+                    .linked_endpoints
+                    .insert(SecretKey::generate().public());
+                let (relay, _server) = test_relay::spawn_plain().await.expect("a relay");
+                let secret = SecretKey::generate();
+                let underlay: Endpoint = Endpoint::builder(presets::Minimal)
+                    .secret_key(underlay_secret(&secret))
+                    .relay_mode(RelayMode::Custom(RelayMap::empty()))
+                    .bind()
+                    .await
+                    .expect("bind an underlay");
+                let me = MultihopHandle::new(&secret, underlay.clone(), HandleConfig::default())
+                    .expect("a handle");
+                state.multihop = Some(me.clone());
+                let mut changes = underlay_relay_changes(&state);
+                linkstate_now(&mut state, &context).await;
+                let before = state.idle.broadcasts;
+
+                let config = Arc::new(RelayConfig::from(relay.clone())); // The relay actor of iroh shares it.
+                underlay.insert_relay(relay, config).await;
+                time::timeout(Duration::from_secs(5), changes.next())
+                    .await
+                    .expect("the loop is told");
+                linkstate_now(&mut state, &context).await;
+                linkstate_due(&mut state, &context).await;
+                time::sleep(tuning::EARLY_VECTOR_GAP).await;
+                linkstate_due(&mut state, &context).await;
+
+                assert_eq!(before, 1, "the premise: a vector went out with no relay");
+                assert_eq!(state.idle.broadcasts, 2, "and again with it");
+
+                state.webrtc_admission.close();
+                me.close().await;
+                node.endpoint.close().await;
+            },
+        );
+    }
+
     /// A vector names the address of the underlay, and a neighbor dials that address. An
     /// underlay with no IP and no relay yet has none: a vector that names it points nowhere, so
     /// the tick says nothing until the underlay has one.
@@ -3449,7 +3617,7 @@ mod route_wake_tests {
                 let secret = SecretKey::generate();
                 let builder = Endpoint::builder(presets::Minimal)
                     .secret_key(underlay_secret(&secret))
-                    .relay_mode(iroh::RelayMode::custom([relay]));
+                    .relay_mode(RelayMode::custom([relay]));
                 let underlay: Endpoint = builder
                     .clear_ip_transports()
                     .bind()
@@ -3717,7 +3885,7 @@ mod rung_arm_tests {
     use n0_future::time::{self, Instant as TokioInstant};
     use tokio::sync::mpsc;
 
-    use crate::daemon::node::{Node, SignalHandling};
+    use crate::daemon::node::Node;
     use crate::daemon::setup::{SetupParams, setup_mesh};
     use crate::lookup::{RungChange, RungDecision, test_relay};
     use crate::protocol::meshes::Lookup;
@@ -3776,12 +3944,7 @@ mod rung_arm_tests {
                 .send(moved_to(&second))
                 .expect("the config holds the channel");
             let (inbound_tx, _inbound_rx) = mpsc::channel(1);
-            let node = Node::spawn(
-                config,
-                membership::MembershipApp::new(inbound_tx),
-                None,
-                SignalHandling::Leave,
-            );
+            let node = Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
 
             let registered = || -> Vec<RelayUrl> {
                 let Some(info) = book.get_endpoint_info(rendezvous) else {

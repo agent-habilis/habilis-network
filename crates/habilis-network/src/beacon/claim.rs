@@ -214,8 +214,8 @@ fn stand_up_rendezvous(
 
     add_peer_addr(&book, peer.addr());
     let topic_id = params.topic_id;
-    let ladder: Vec<_> = lookup::relay_ladder(&params.lookups.relay_lookup).collect();
-    let monitors_relay = !params.lookups.is_loopback() && !ladder.is_empty();
+    let list: Vec<_> = lookup::relay_list(&params.lookups.relay_lookup).collect();
+    let monitors_relay = !params.lookups.is_loopback() && !list.is_empty();
     let monitor_endpoint = endpoint.clone();
     let monitor_home = params.bootstrap_relay.clone();
     let monitor_rung_tx = params.rung_tx.clone();
@@ -244,7 +244,7 @@ fn stand_up_rendezvous(
     let monitor = monitors_relay.then(|| {
         lookup::spawn_relay_monitor(
             monitor_endpoint,
-            ladder,
+            list,
             monitor_rung_tx,
             monitor_home,
             generation,

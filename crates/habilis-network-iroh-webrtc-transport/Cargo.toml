@@ -84,10 +84,6 @@ iroh-base.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true
-# The wake of `Registry` that rings when a live session ends, on both backends. The workspace
-# entry turns on only `sync`, `macros`, `time` and `rt`, which build for wasm32; the native
-# backend drives its sessions with the same entry.
-tokio.workspace = true
 
 # ── shared by both backends ──────────────────────────────────────────────
 # `unstable-custom-transports` gates the CustomTransport/CustomEndpoint/
@@ -141,15 +137,12 @@ web-sys = { workspace = true, optional = true, features = [
 # The id of the transport is written here and in the util crate; a test ties them.
 habilis-network-iroh-transport-util = { path = "../habilis-network-iroh-transport-util" }
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
-tokio = { workspace = true, features = ["io-util"] }
 # Native only: `process` turns on `mio/net`, and `rt-multi-thread` and `io-std` are not on tokio's wasm list.
 # `process` and `io-std` drive the `session_cost` example's peer process over pipes.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-std"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "process", "io-std"] }
 serde_json.workspace = true
 habilis-network-util = { path = "../habilis-network-util" }
-# The relay of `tests/client_identity_public_api.rs`, which records the `User-Agent` of each connect.
-iroh-relay = { workspace = true, features = ["server"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
@@ -182,9 +175,6 @@ required-features = ["native"]
 name = "session_end"
 required-features = ["native"]
 
-[[test]]
-name = "client_identity_public_api"
-required-features = ["native", "test-hooks"]
 
 # Its browser twin, and the only coverage browser↔browser has. Same reason for
 # being declared: `--all-targets` off wasm32 must not try to build it.
@@ -204,3 +194,11 @@ required-features = ["web", "bench"]
 [[example]]
 name = "session_cost"
 required-features = ["native"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The native backend drives its sessions with it, and `Registry` has its wake for both
+# backends: on wasm32 that is the `sync` of the crate below.
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+habilis-network-browser-tokio = { workspace = true }

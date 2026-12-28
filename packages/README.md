@@ -7,7 +7,7 @@ roster and merge the shared document without writing any Rust.
 |---|---|
 | [`habilis-network-api`](habilis-network-api) | The contract, and the machinery both backends share. No runtime dependencies, and no way to join a mesh. |
 | [`habilis-network-wasm`](habilis-network-wasm) | A browser tab. Runs the engine as WebAssembly over the WebRTC transport. |
-| [`habilis-network-ffi`](habilis-network-ffi) | Bun, Deno and Node. `dlopen`s the C ABI in [`crates/habilis-network-ffi`](../crates/habilis-network-ffi) and gets mDNS, the mainline DHT and the relay ladder. |
+| [`habilis-network-ffi`](habilis-network-ffi) | Bun, Deno and Node. `dlopen`s the C ABI in [`crates/habilis-network-ffi`](../crates/habilis-network-ffi) and gets mDNS, the mainline DHT and the relay list. |
 
 Two backends because the two hosts reach the engine differently: a tab has no
 UDP socket, a terminal has real ones. They meet on the mesh because both speak
@@ -28,7 +28,7 @@ for await (const message of mesh.messages()) {
 ## Two things that surprise people
 
 **`join({ topic })` is always public.** A topic mesh is reached over mDNS, the
-mainline DHT and the relay ladder, and that is not a default you can change.
+mainline DHT and the relay list, and that is not a default you can change.
 The engine mixes the lookup set into the mesh id, so two peers reaching the
 same string over different lookups derive two different meshes and never
 meet. `JoinOpts` therefore carries no `lookup` — the two choices it does

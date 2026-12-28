@@ -45,7 +45,7 @@ enum Command {
         /// The name to appear under. Collisions are resolved by the room.
         #[arg(long, default_value = "host")]
         nick: String,
-        /// Use this relay instead of the default ladder.
+        /// Use this relay instead of the default relays.
         #[arg(long)]
         relay: Option<RelayUrl>,
         /// Gather host ICE candidates only — no STUN.

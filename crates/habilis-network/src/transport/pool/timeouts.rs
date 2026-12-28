@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::transport::probe::NO_PATH_GRACE;
 use crate::util::tuning::QUIC_PATH_IDLE_TIMEOUT;
 
 /// How long an inline dial keeps trying before giving up. Deliberately short —
@@ -59,18 +60,22 @@ pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const SEND_ANSWER_TIMEOUT: Duration =
     QUIC_PATH_IDLE_TIMEOUT.saturating_add(SEND_TIMEOUT);
 
-/// One attempt of a send: the dial, the wait for a direct path, and one [`send_one`]
-/// (the open and the write, the wait for `HELD`, and the wait for the end).
+/// The waits for a path of one attempt: the grace of an empty path list, the wait on a pooled
+/// connection that is then replaced, and the one after the dial that replaces it.
+const PATH_WAITS: Duration = NO_PATH_GRACE.saturating_add(PATH_SELECT_TIMEOUT.saturating_mul(2));
+
+/// One attempt of a send: the wait on a pooled connection, the dial, the wait for a direct path,
+/// and one [`send_one`] (the open and the write, the wait for `HELD`, and the wait for the end).
 ///
 /// [`send_one`]: super::unicast_pool::send_one
 const SEND_ATTEMPT: Duration = DIAL_TIMEOUT
-    .saturating_add(PATH_SELECT_TIMEOUT)
+    .saturating_add(PATH_WAITS)
     .saturating_add(SEND_TIMEOUT)
     .saturating_add(SEND_ANSWER_TIMEOUT.saturating_mul(2));
 
 /// The longest time that one call to send a directed frame takes before it gives a verdict. A call
 /// makes one attempt, and a second one after a lost connection (see `SEND_ATTEMPT` in the source:
-/// the dial, the wait for a direct path, and the send with its two waits for the peer). A caller
+/// the dial, the waits for a direct path, and the send with its two waits for the peer). A caller
 /// that waits for the dial of another is told when that connection is ready, so it sends its own
 /// frame and fits the same bound. A caller that must give up on a send for itself, and not decide
 /// before the engine does, reads this and adds a margin.

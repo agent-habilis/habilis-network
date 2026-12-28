@@ -14,10 +14,14 @@
 //! broadcast, directed, state merge — and agree on the roster. The one
 //! non-linking cell (policy off × native relay-only) must *never* link, and
 //! must say why in the engine's own words (`relay-only path refused`).
+//!
+//! One more case follows the cells, in Chrome: a tab that is frozen until the
+//! native side drops it, then thawed (`freeze`). `MESH_CELL=frozen` runs it alone.
 
 use std::{env, fs, io, mem};
 use tokio::time;
 mod bun_server;
+mod freeze;
 mod goodbye_tally;
 mod native;
 
@@ -365,6 +369,26 @@ pub(super) use crate::util::webdriver::free_port;
 
 struct CellFailure(String);
 
+/// A Rust panic of the page fails its cell, whatever the checks saw: after a
+/// panic a tab can still pass them, as broadcasts did over a dead executor.
+fn unless_the_page_panicked(
+    page: &Page,
+    outcome: Result<String, CellFailure>,
+) -> Result<String, CellFailure> {
+    // A word for "no panic": an empty answer is a page that did not answer, which proves nothing.
+    let panic = page
+        .evaluate("(window.harnessLog||[]).find(line=>line.includes('panicked at'))||'no panic'");
+    let found = match panic.lines().next() {
+        Some("no panic") => return outcome,
+        Some(first) => format!("the page panicked: {first}"),
+        None => "the page did not answer the check for a panic".to_owned(),
+    };
+    let also = outcome
+        .err()
+        .map_or_else(String::new, |failure| format!(" (and: {failure})"));
+    Err(CellFailure(format!("{found}{also}")))
+}
+
 impl fmt::Display for CellFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
@@ -431,7 +455,7 @@ fn native_opts(
     match selector {
         NativeSelector::Topic(topic) => opts.topic = Some(topic.to_owned()),
         // A topic always uses every lookup; a create names its own, and the
-        // relay ladder below needs `relay` among them.
+        // relay list below needs `relay` among them.
         NativeSelector::Create => opts.lookup = vec![Lookup::Relay],
     }
     opts.nick = Some("native".to_owned());
@@ -644,11 +668,39 @@ async fn run_cell(
 
 // ── the sweep ───────────────────────────────────────────────────────────
 
+/// What a run does with the frozen tab case: `None` when the run does not select it, and the
+/// reason to skip it when the run selects only a browser that it cannot use. `--list` and the run
+/// both ask here.
+fn freeze_plan(args: &Args, cell_filter: Option<&str>) -> Option<Result<(), &'static str>> {
+    let selected = cell_filter.map_or(!args.quick, |filter| freeze::LABEL.contains(filter));
+    // Only Chrome can freeze a page from outside.
+    let chrome = args
+        .only
+        .as_deref()
+        .is_none_or(|only| "cft".contains(only) || only.contains("cft"));
+    selected.then_some(if chrome {
+        Ok(())
+    } else {
+        Err("needs Chrome, and --only selects another browser")
+    })
+}
+
 pub(super) fn run(args: &Args) -> TaskOutcome {
     let cells = cells(args.quick);
+    // `MESH_CELL=<substring>` narrows the sweep to matching cell labels —
+    // for iterating on one failing cell without paying for the rest.
+    let cell_filter = env::var("MESH_CELL").ok();
+    let freeze = freeze_plan(args, cell_filter.as_deref());
     if args.list {
         for cell in &cells {
             output::verbatim(&format!("{}  would run", cell.label()));
+        }
+        match freeze {
+            Some(Ok(())) => output::verbatim(&format!("{}  would run", freeze::LABEL)),
+            Some(Err(reason)) => {
+                output::verbatim(&format!("{}  would skip: {reason}", freeze::LABEL));
+            }
+            None => {}
         }
         return Ok(());
     }
@@ -683,9 +735,6 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
     );
 
     let only = args.page_browser().to_owned();
-    // `MESH_CELL=<substring>` narrows the sweep to matching cell labels —
-    // for iterating on one failing cell without paying for the rest.
-    let cell_filter = env::var("MESH_CELL").ok();
     let mut failures = 0usize;
     let mut passed = 0usize;
     let mut goodbyes = GoodbyeTally::default();
@@ -698,10 +747,13 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
         output::status("Running", &cell.label());
         // A fresh browser per cell: harness state is per-page, and a leave
         // must not bleed into the next cell.
+        // A cell without its browser did not pass. A skip here would leave the CI job of this
+        // suite green on a runner with no Chrome.
         let page = match launch_page(&only) {
             Ok(page) => page,
             Err(Skip(reason)) => {
-                output::caution("skip", &format!("{}  {reason}", cell.label()));
+                failures += 1;
+                output::failure("FAILED", &format!("{}  no browser: {reason}", cell.label()));
                 continue;
             }
         };
@@ -712,6 +764,7 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
             &page,
             &mut goodbyes,
         ));
+        let outcome = unless_the_page_panicked(&page, outcome);
         match outcome {
             Ok(detail) => {
                 passed += 1;
@@ -760,6 +813,21 @@ pub(super) fn run(args: &Args) -> TaskOutcome {
     }
 
     output::status("Goodbye", &goodbyes.to_string());
+    match freeze {
+        Some(Ok(())) => {
+            output::status("Running", freeze::LABEL);
+            match freeze::run(&runtime, relay_url.as_str(), &harness) {
+                Ok(detail) => output::status("ok", &format!("{}  {detail}", freeze::LABEL)),
+                Err(CellFailure(reason)) => {
+                    failures += 1;
+                    output::failure("FAILED", &format!("{}  {reason}", freeze::LABEL));
+                }
+            }
+        }
+        Some(Err(reason)) => output::caution("skip", &format!("{}  {reason}", freeze::LABEL)),
+        None => {}
+    }
+
     if failures > 0 {
         return Err(format!("{failures} mesh cell(s) failed").into());
     }

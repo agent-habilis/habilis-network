@@ -30,9 +30,7 @@ use habilis_network::protocol::{
 };
 use habilis_network::runtime::state_file::StateFile;
 use habilis_network::runtime::tuning::{self, Tuning};
-use habilis_network::runtime::{
-    CoHostPolicy, Node, SetupKind, SetupParams, SignalHandling, run, setup_mesh,
-};
+use habilis_network::runtime::{CoHostPolicy, Node, SetupKind, SetupParams, run, setup_mesh};
 
 /// The test binary runs a test again, in a process of its own, with the state folder in this
 /// variable.
@@ -188,10 +186,7 @@ async fn watcher(mesh: Mesh) -> (Node<Watching>, Arc<Seen>) {
     let config = setup_mesh(kind, params)
         .await
         .expect("the setup of the watcher");
-    (
-        Node::spawn(config, Watching, None, SignalHandling::Leave),
-        seen,
-    )
+    (Node::spawn(config, Watching, None), seen)
 }
 
 /// A driver whose leave never ends.

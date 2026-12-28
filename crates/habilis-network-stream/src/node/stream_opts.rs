@@ -30,7 +30,7 @@ pub struct StreamOpts {
     /// `webrtc` among them. Empty ⇒ `udp,webrtc`. `multihop` is refused: a stream is one
     /// direct lane, and its node never joins a gossip mesh.
     pub transport: Vec<Transport>,
-    /// A custom relay ladder, first preferred. Empty is the default ladder.
+    /// A custom relay list, first preferred. Empty is the default list.
     pub relay_urls: Vec<String>,
 }
 

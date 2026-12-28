@@ -1162,13 +1162,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "bs58",
  "bytes",
  "futures-util",
+ "habilis-network-browser-tokio",
  "habilis-network-chunks",
  "habilis-network-doc",
  "habilis-network-iroh-transport-util",
@@ -1194,8 +1195,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "habilis-network-browser-tokio"
+version = "0.11.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "habilis-network-chunks"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "js-sys",
@@ -1207,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1220,18 +1228,19 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
  "futures",
+ "habilis-network-browser-tokio",
  "habilis-network-iroh-transport-util",
  "if-addrs",
  "iroh",
@@ -1254,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1263,10 +1272,11 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "habilis-network",
+ "habilis-network-browser-tokio",
  "serde",
  "serde_json",
  "tokio",
@@ -1275,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1299,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1310,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.9.5"
+version = "0.11.0"
 dependencies = [
  "serde",
  "tokio",

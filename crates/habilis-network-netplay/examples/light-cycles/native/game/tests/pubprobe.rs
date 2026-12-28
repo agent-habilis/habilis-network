@@ -3,7 +3,7 @@
 //! ladder) play a whole match against each other and independently derive
 //! the same outcome, having exchanged nothing but per-tick inputs.
 //!
-//! Ignored by default: it needs the public relay ladder and a network where
+//! Ignored by default: it needs the public relay list and a network where
 //! two endpoints on one host can hole-punch each other, and on a shared CI
 //! runner the session handshake never completes. Run it by hand with
 //! `cargo test --test pubprobe -- --ignored`.
@@ -17,9 +17,7 @@ use std::time::Duration;
 
 use habilis_network::embed::SilentSink;
 use habilis_network::protocol::{LookupOpts, Nickname};
-use habilis_network::runtime::{
-    Node, SetupKind, SetupParams, SignalHandling, derive_topic_mesh_with, setup_mesh,
-};
+use habilis_network::runtime::{Node, SetupKind, SetupParams, derive_topic_mesh_with, setup_mesh};
 use habilis_network_netplay::RollbackDriver;
 
 use light_cycles_native::dir::Dir;
@@ -51,8 +49,7 @@ async fn spawn_bot(topic: &str, nick: &str) -> Bot {
     .expect("setup_mesh on a loopback mesh must not touch the network");
 
     let (driver, pending): (RollbackDriver<LightCycles>, _) = RollbackDriver::new();
-    let node: Node<RollbackDriver<LightCycles>> =
-        Node::spawn(config, driver, None, SignalHandling::Leave);
+    let node: Node<RollbackDriver<LightCycles>> = Node::spawn(config, driver, None);
     let game = Game::new(pending.connect(node.sender()), topic.to_string(), author);
 
     Bot { node, game }
@@ -88,7 +85,7 @@ async fn drive(
 }
 
 #[test]
-#[ignore = "needs the public relay ladder and a hole-punchable network; run with --ignored"]
+#[ignore = "needs the public relay list and a hole-punchable network; run with --ignored"]
 fn public_path_probe() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(

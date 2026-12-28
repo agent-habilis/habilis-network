@@ -132,6 +132,7 @@ mod tests {
         endpoint_id, fresh_state, fresh_state_with_book, fresh_state_without_member_key, nick,
         test_key,
     };
+    use crate::transport::BeaconBegun;
     use habilis_network_util::js_number::JsUint;
 
     /// The seal key of a key is kept only for a key that is a peer, quiet or named, so the roster
@@ -876,6 +877,21 @@ mod tests {
             proven: true,
             held: true,
         }
+    }
+
+    /// The holder on a later rung is linked to once: a neighbor, or a member that says that it holds
+    /// the rendezvous, is in the mesh, and any other endpoint is not.
+    #[test]
+    fn a_holder_is_in_the_mesh_as_a_neighbor_or_by_its_flag() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let (neighbor, flagged, stranger) = (endpoint_id(1), endpoint_id(2), endpoint_id(3));
+        state.linked_endpoints.insert(neighbor);
+        state.rival_holders.insert(test_key("far-heron"), flagged);
+
+        assert!(state.holder_is_in_mesh(neighbor), "a neighbor");
+        assert!(state.holder_is_in_mesh(flagged), "a member with the flag");
+        assert!(!state.holder_is_in_mesh(stranger), "a stranger");
     }
 
     /// A proven flag of a holder with a lower id brings our next ask of who serves the rendezvous
@@ -3782,6 +3798,46 @@ mod tests {
             state.direct.get(&bob),
             Some(&DirectState::Direct),
             "unlinking a peer keeps its path verdict"
+        );
+    }
+
+    #[test]
+    fn a_peer_with_an_unproven_path_has_not_answered_by_that() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        state.direct.insert(endpoint_id(1), DirectState::Pending);
+        state.direct.insert(endpoint_id(2), DirectState::RelayOnly);
+        assert!(
+            !state.member_answered(Instant::now()),
+            "both states are set for a member that never answered"
+        );
+    }
+
+    #[test]
+    fn a_link_to_the_beacon_of_another_holder_is_an_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        state.rendezvous_flags.insert(RendezvousFlag::Linked);
+        assert!(
+            state.member_answered(Instant::now()),
+            "a node that never bound a beacon is linked to the beacon of another"
+        );
+    }
+
+    /// A rung change sheds the beacon and leaves `Linked` set until its link drops.
+    #[test]
+    fn a_link_to_the_beacon_that_a_lone_node_shed_is_no_answer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        let begun = BeaconBegun::default();
+        state
+            .webrtc_admission
+            .watch_own_beacon(endpoint_id(9), begun.clone());
+        begun.set();
+        state.rendezvous_flags.insert(RendezvousFlag::Linked);
+        assert!(
+            !state.member_answered(Instant::now()),
+            "the link is to the beacon that this node bound and shed"
         );
     }
 
