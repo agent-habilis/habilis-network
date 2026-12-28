@@ -14,16 +14,27 @@ This is a limit of the browser, and the library adds no keep-alive for it.
   Chrome kept it, 6 of 6 at 60 s and 2 of 2 at 5 min. WebKit kept it 6 of 6 at 60 s and lost it 6 of
   6 at 5 min.
 - A worker tick cannot help: the worker stops with the page.
-- Longer limits only move the point of the loss. They also keep the state of peers that are gone and
-  hide that they are dead.
-- The application connects again when the page runs again. The viewer of
+- A longer QUIC idle timeout did not help (variant B): the native end ends the `WebRTC` session about
+  33 s after the page stops. Longer ICE limits were not measured. Our judgement: longer limits would
+  also keep the state of peers that are gone, and hide that they are dead.
+- The application has to connect again. The viewer of
   [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) did so in 6 of 6 runs, 2.6 to 4.8 s
-  after the window came back, with its content unchanged. Those runs had the screen locked, so the
-  page stayed `hidden` after the return.
+  after the window came back, with its content unchanged. In those runs `WebKit` had suspended the
+  page 3 to 4 s after it was hidden, on a locked screen, so the page stayed `hidden` after the return.
+  A reconnect after the stop at 244 s was not measured.
 
 ## Run it
 
-macOS, with Homebrew `llvm`, `wasm-bindgen`, `bun` and Google Chrome.
+It needs:
+
+- macOS with the Xcode command line tools (`swiftc`), and Google Chrome.
+- `bun`, and `llvm` from Homebrew.
+- The `wasm-bindgen` command line tool in the version of `wasm-bindgen` in `page/Cargo.lock`.
+- Network access to the public relay.
+
+Run the commands from this folder. `bun harness/batch.ts --out out/name` runs every cell, 2 windows
+at a time. Of the results below, the locked runs with the detection off came from `batch.ts`. All
+other runs were started with `run.ts`, by hand or from a throwaway script.
 
 ```sh
 bun build.ts
@@ -41,7 +52,7 @@ Cells can run side by side with different `--slot` values (0 to 3).
 
 A run waits for a visible page that receives data, waits 10 s more, hides the window, shows it
 again, and waits 25 s before the page hands its log over. The harness never asks a hidden page
-anything.
+anything, but if a `WebKit` page has handed nothing over 60 s after the show, it asks for the log.
 
 - **WebKit**: a floating `WKWebView` window, hidden with `orderOut`. It is not Safari.
 - **Chrome**: a real window with its own temporary profile, hidden by a new tab in front, opened
@@ -71,6 +82,10 @@ close reason, and each second how many UDP datagrams arrived.
 
 Measured on 2026-12-28, Chrome 159, the system WebKit, both ends on 1 Mac.
 
+In the tables, a connection is **lost** when the page received no datagram from 10 s after the return
+to the end of its log, and **kept** otherwise. A connection **stays open** when it was not closed to
+the end of the log.
+
 ### Screen unlocked, default settings
 
 The normal case: macOS 27.3.1, no switch on Chrome or WebKit, and the screen unlocked at the start and
@@ -91,8 +106,17 @@ The lost WebKit runs, in seconds after the page reports itself hidden:
 | | A (QUIC idle 10 s) | B (QUIC idle 5 min) |
 |---|---|---|
 | The page and its worker stop | 244 | 244 |
+| Last datagram in the page, last packet at the native end | 240, 241 (runs 2, 3) | 240, 241 |
 | The native end: QUIC times out | 251 (runs 2, 3), 154 (run 1) | stays open |
-| The native end: `WebRTC` session ends (ICE `Disconnected` + 10 s grace) | 277 to 278 | 277 |
+| The native end: `WebRTC` session ends (ICE `Disconnected` + 10 s grace) | 277 to 278 | 276 to 277 |
+| The page: QUIC close seen | run 1 only; runs 2 and 3 none within 25 s of the return | none |
+
+At the return, the page's ICE state was `failed` (and the connection `closed`) in 3 of the 6 lost runs,
+and `disconnected` in the other 3, in run 3 of A only 5 s after the return.
+
+The one close that the page saw (A, run 1) came from the stall below, not from the stop at 244 s. So
+after that stop the page saw no close in any run of A, up to 25 s after the return, where its log ends.
+Why is not known.
 
 - A worker does not keep the page alive: it stops with the page.
 - A long QUIC idle timeout is not enough: the native end ends the `WebRTC` session about 33 s after
@@ -124,7 +148,7 @@ The 2 lost WebKit runs, in seconds after the hide:
 | The page and its worker stop | 244 | 244 |
 | The native end: QUIC times out | 250 | stays open |
 | The native end: ICE `Disconnected` | 267 | 267 |
-| The native end: `WebRTC` session ends (10 s grace) | 277 | 277 |
+| The native end: `WebRTC` session ends (10 s grace) | 277 | 276 to 277 |
 | The page is shown: ICE `failed`, connection `closed` | 300 | 300 |
 
 So in these runs:
@@ -154,7 +178,10 @@ From the unlocked runs.
 | Browser | 60 s hidden | 5 min hidden |
 |---|---|---|
 | Chrome | the connection survived | the connection survived (1 run per variant) |
-| WebKit | the connection survived | the page ran nothing from about 244 s, so longer limits (3 runs per variant) |
+| WebKit | the connection survived | the page ran nothing from about 244 s (3 runs per variant) |
+
+The table of the issue names longer limits as the remedy for a page that runs nothing. For QUIC they
+did not help (variant B).
 
 ### The 2 losses that opened the issue
 
@@ -165,15 +192,20 @@ Both are longer than the 10 s QUIC idle timeout.
 
 The screen was locked, so the window of the probe was never visible. That this is why `WebKit`
 suspended the page so early is an inference: no run shows a locked and an unlocked case side by side.
+Another explanation fits too: other locked runs of the probe that kept the connection held `WebKit`'s
+activity `Page updates its title`, and the suspended ones did not.
 
 ### Not measured
 
 - Safari itself, iOS, a Mac that sleeps.
 - A page hidden for between 60 s and 5 min, or for more than 5 min.
+- Longer ICE limits.
+- Chrome hidden for 5 min more than twice. The issue asks for 5 runs.
 - A return to a lost connection with the screen unlocked.
 - Both ends in hidden tabs, and a download in flight.
 - A hidden browser tab in `WebKit` that is the **provider**. If it stops, it may stop serving every
   peer.
 - Why `WebKit` stops a page after about 244 s.
+- Why the page of variant A saw no close after that stop, although its timers ran again.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.

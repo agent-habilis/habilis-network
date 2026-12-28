@@ -8,7 +8,7 @@
 # example is its own workspace. The root file says as much in its own comment —
 # consider this the worked example of that instruction.
 #
-# Note it governs `chat-web` too even though that crate is excluded from the
+# Note it governs the `page` crate too even though that crate is excluded from the
 # workspace above: config discovery walks the filesystem, not the member list.
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", 'getrandom_backend="wasm_js"']
