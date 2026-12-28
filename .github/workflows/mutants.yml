@@ -14,6 +14,10 @@ concurrency:
   group: mutants-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# See ci.yml.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   mutants:
     name: Mutants, shard ${{ matrix.shard }} of 8

@@ -12,6 +12,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# rust-cache puts each `RUST*` variable in its key, but not `[profile.*]` of Cargo.toml. After a change
+# of a profile the old key still matches: each job rebuilds every dependency, and the new build is
+# never saved. So change this value with a profile, here and in the other workflows.
+env:
+  RUST_CACHE_GENERATION: line-tables-o0-macros
+
 jobs:
   # The split of the old `Check` job (35 steps in one serial job) into four that run side by
   # side. `lint` is everything that reads the host build without running a test: format,
@@ -45,9 +51,14 @@ jobs:
 
       # One cache per job (`shared-key`): the jobs build different things, and sharing one key
       # would make each of them overwrite the cache of the others.
+      # `save-if`, here and in every other job but `mutants`: only `main` saves, and a pull request
+      # reads the caches of `main`. The copies of the pull requests pushed the repo over the 10 GB
+      # limit, where GitHub evicts: a miss of the staticlib cache is 7 minutes. `mutants` runs on
+      # no push to `main`, so it saves its own.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --check
@@ -204,6 +215,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: kani-0.68.0
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # The Kani binaries are in the next cache, keyed by version, so this one holds only the build.
           cache-bin: false
 
@@ -324,6 +336,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The wasm32 half of the omitted-patterns check: the same flags, on the crates that only
       # build for wasm32 (see the step of the same name in the `lint` job).
@@ -472,7 +485,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
-          save-if: ${{ matrix.shard == 1 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
 
       # Runs habilis-network-stream's integration tests too, relay and WebRTC-only ones
       # included, on purpose: they are the only CI proof of the stream's
@@ -527,6 +540,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-blob
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # `RUST_LOG` is one filter for the whole test binary, and a test that fails prints the lines it
       # captured. The beacon and relay lines are the trace of the `Another endpoint connected with
@@ -568,6 +582,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-features
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test (relay rung follower)
         run: >-
@@ -651,6 +666,8 @@ jobs:
           # LLVM bitcode, which an older system `nm` cannot read.
           components: llvm-tools
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Builds the staticlib the way that consumer links it, then checks both
       # directions against include/habilis_network.h: every declaration exported, and
@@ -671,6 +688,8 @@ jobs:
         with:
           cache: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
         run: cargo test -p habilis-network-util
@@ -692,11 +711,15 @@ jobs:
 
       # The root rust-toolchain.toml applies (rustup walks up from this
       # workspace), so the version lives in exactly one place, same as the root
-      # `lint` and `test` jobs. `cache-workspaces` has to be spelled out, since it otherwise
-      # defaults to `rust-src-dir`, which is unset here.
+      # `lint` and `test` jobs. `workspaces` has to be spelled out, since it otherwise
+      # defaults to the root workspace.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          cache-workspaces: crates/habilis-network-netplay/examples/light-cycles/native
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/habilis-network-netplay/examples/light-cycles/native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --check
@@ -742,12 +765,16 @@ jobs:
       - uses: actions/checkout@v6
 
       # Root toolchain (no `rust-src-dir`): this workspace pins nothing of
-      # its own. `cache-workspaces` still has to be spelled out, since it
-      # otherwise defaults to `rust-src-dir`, which is unset here.
+      # its own. `workspaces` still has to be spelled out, since it
+      # otherwise defaults to the root workspace.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           target: wasm32-unknown-unknown
-          cache-workspaces: crates/habilis-network-netplay/examples/light-cycles/web/wasm
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/habilis-network-netplay/examples/light-cycles/web/wasm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --check
@@ -815,6 +842,8 @@ jobs:
           cache: false
           target: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same rule as the Install wasm-bindgen-cli step of `Check (wasm32)`.
       - name: Install wasm-bindgen-cli
