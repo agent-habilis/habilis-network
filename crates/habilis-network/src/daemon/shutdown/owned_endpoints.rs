@@ -107,9 +107,7 @@ async fn close_before_underlay(
 ) {
     let began = Instant::now();
     let mut app = pin!(app);
-    let app_ended = time::timeout(bounds.router / 2, app.as_mut())
-        .await
-        .is_ok();
+    let app_ended = time::timeout(bounds.router / 2, app.as_mut()).await.is_ok();
     let what_is_left = CloseBounds {
         router: bounds.router.saturating_sub(began.elapsed()),
         ..bounds
@@ -195,11 +193,15 @@ mod tests {
     use n0_future::time;
 
     use super::{CloseBounds, OwnedEndpoints};
-    #[cfg(feature = "multihop")]
-    use crate::util::clock::Instant;
     use crate::daemon::config::EndpointOwner;
     use crate::lookup::{TransportHandles, build_endpoint};
     use crate::protocol::meshes::LookupOpts;
+    #[cfg(feature = "multihop")]
+    use crate::util::clock::Instant;
+    #[cfg(feature = "multihop")]
+    use std::sync::Arc;
+    #[cfg(feature = "multihop")]
+    use tokio::sync::Notify;
 
     /// A protocol handler whose shutdown never ends: the part that the loops of the field showed.
     #[derive(Debug, Clone)]
@@ -475,27 +477,23 @@ mod tests {
         use habilis_network_iroh_multihop_transport::{
             HandleConfig, MultihopHandle, underlay_secret,
         };
-        use iroh::endpoint::presets;
+        use iroh::endpoint::{Builder, presets};
         use iroh::{Endpoint, RelayMode, SecretKey};
 
         let secret = SecretKey::generate();
-        let underlay = Endpoint::builder(presets::Minimal)
+        let builder: Builder = Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(&secret))
-            .relay_mode(RelayMode::Disabled)
-            .bind()
-            .await
-            .expect("bind an underlay");
+            .relay_mode(RelayMode::Disabled);
+        let underlay: Endpoint = builder.bind().await.expect("bind an underlay");
         let handle =
             MultihopHandle::with_protocols(&secret, underlay, HandleConfig::default(), protocols)
                 .expect("a handle");
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let builder: Builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
-            .relay_mode(RelayMode::Disabled)
-            .clear_ip_transports()
-            .preset(handle.clone())
-            .bind()
-            .await
-            .expect("bind an application endpoint");
+            .relay_mode(RelayMode::Disabled);
+        let over_multihop = builder.clear_ip_transports().preset(handle.clone());
+        let bound = over_multihop.bind().await;
+        let endpoint: Endpoint = bound.expect("bind an application endpoint");
         (endpoint, handle)
     }
 
@@ -512,11 +510,9 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (leaver_endpoint, leaver) = multihop_node(ProtocolSet::default()).await;
             let (stayer_endpoint, stayer) = multihop_node(ProtocolSet::default()).await;
-            let vectors = [
-                leaver.link_vector(vec![(stayer.app_id(), 1)]),
-                stayer.link_vector(vec![(leaver.app_id(), 1)]),
-            ];
-            for vector in vectors {
+            let of_leaver = leaver.link_vector(vec![(stayer.app_id(), 1)]);
+            let of_stayer = stayer.link_vector(vec![(leaver.app_id(), 1)]);
+            for vector in [of_leaver, of_stayer] {
                 let _ = leaver.feed_topology(vector.clone());
                 let _ = stayer.feed_topology(vector);
             }
@@ -526,13 +522,10 @@ mod tests {
             let route = stayer.route_addr(leaver.app_id()).expect("a route");
             let address =
                 EndpointAddr::from_parts(leaver_endpoint.id(), [TransportAddr::Custom(route)]);
-            let connection = time::timeout(
-                Duration::from_secs(20),
-                stayer_endpoint.connect(address, b"habilis-test/slow-to-stop/1"),
-            )
-            .await
-            .expect("the dial over multihop ends")
-            .expect("connect over multihop");
+            let dial = stayer_endpoint.connect(address, b"habilis-test/slow-to-stop/1");
+            let dialed = time::timeout(Duration::from_secs(20), dial).await;
+            let connected = dialed.expect("the dial over multihop ends");
+            let connection: Connection = connected.expect("connect over multihop");
             // The accepting end has the connection once a stream has gone both ways.
             time::sleep(Duration::from_millis(500)).await;
             let owned = OwnedEndpoints {
@@ -560,7 +553,8 @@ mod tests {
     /// A protocol handler that says when its shutdown began, and whose shutdown never ends.
     #[cfg(feature = "multihop")]
     #[derive(Debug, Clone)]
-    struct HungAndSays(std::sync::Arc<tokio::sync::Notify>);
+    // the test waits on the notify that the handler of the router holds
+    struct HungAndSays(Arc<Notify>);
 
     #[cfg(feature = "multihop")]
     impl ProtocolHandler for HungAndSays {
@@ -605,8 +599,9 @@ mod tests {
             let router = Router::builder(endpoint.clone())
                 .accept(b"habilis-test/hung/1", Hung)
                 .spawn();
-            let began = std::sync::Arc::new(tokio::sync::Notify::new());
-            let hung = HungAndSays(std::sync::Arc::clone(&began));
+            // the test waits on the notify that the handler of the router holds
+            let began = Arc::new(Notify::new());
+            let hung = HungAndSays(Arc::clone(&began));
             let protocols = ProtocolSet::default().protocol(b"habilis-test/hung/1".to_vec(), hung);
             let (underlay_app, handle) = multihop_node(protocols).await;
             let owned = OwnedEndpoints {
@@ -633,8 +628,14 @@ mod tests {
                 ended.is_ok(),
                 "the whole close passed the bound of 1 router and 1 endpoint"
             );
-            assert!(endpoint.is_closed(), "the endpoint of the application was left open");
-            assert!(handle.is_closed(), "the endpoint of the underlay was left open");
+            assert!(
+                endpoint.is_closed(),
+                "the endpoint of the application was left open"
+            );
+            assert!(
+                handle.is_closed(),
+                "the endpoint of the underlay was left open"
+            );
             underlay_app.close().await;
         });
     }
