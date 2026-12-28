@@ -1146,6 +1146,7 @@ mod tests {
             let dropped = state.webrtc_admission.is_live_round(peer, round);
             assert!(dropped, "the slot is still there");
             state.direct.insert(peer, DirectState::Pending);
+            // Arc: the state holds a `Weak` of it, the mark of a probe in flight.
             let mark = Arc::new(());
             state.direct_probes.insert(peer, Arc::downgrade(&mark));
             let queued = probe::DirectOutcome {
