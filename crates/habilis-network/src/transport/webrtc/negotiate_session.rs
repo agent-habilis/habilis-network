@@ -1,6 +1,7 @@
 //! Negotiating one `WebRTC` session with a peer.
 
 use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
+use super::offer::Origin;
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::RoundEpoch;
@@ -21,6 +22,17 @@ pub(crate) fn negotiate_session(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     address: EndpointAddr,
+) -> Option<RoundEpoch> {
+    negotiate_session_from(state, context, peer, address, Origin::Member)
+}
+
+/// [`negotiate_session`] for a round that `origin` asks for.
+pub(crate) fn negotiate_session_from(
+    state: &mut state::EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    address: EndpointAddr,
+    origin: Origin,
 ) -> Option<RoundEpoch> {
     let Some(handle) = state.webrtc.clone() else {
         // No transport registered: the beacon, or a multihop peer.
@@ -130,6 +142,6 @@ pub(crate) fn negotiate_session(
     };
 
     let round = guard.epoch();
-    offer::spawn_offer_round(state, context, peer, address, handle, guard, offer);
+    offer::spawn_offer_round(state, context, peer, address, handle, guard, offer, origin);
     Some(round)
 }

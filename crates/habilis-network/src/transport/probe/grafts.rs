@@ -13,7 +13,7 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::RoundEpoch;
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
-use crate::transport::webrtc;
+use crate::transport::webrtc::{self, offer::Origin};
 use crate::util::clock::Instant;
 
 use crate::transport;
@@ -126,6 +126,17 @@ pub(crate) fn ensure_direct(
     peer: EndpointId,
     peer_addr: &iroh::EndpointAddr,
 ) -> Ensured {
+    ensure_direct_from(state, context, peer, peer_addr, Origin::Member)
+}
+
+/// [`ensure_direct`] for a `peer` that `origin` asks for: a round that it starts keeps the origin.
+pub(crate) fn ensure_direct_from(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    peer_addr: &iroh::EndpointAddr,
+    origin: Origin,
+) -> Ensured {
     let relay_allowed = state.relay_transport.relay_allowed();
     let needs_webrtc = webrtc::lane_needs::needs_webrtc_lane(peer_addr)
         || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
@@ -158,11 +169,12 @@ pub(crate) fn ensure_direct(
             state.direct.entry(peer).or_insert(DirectState::Pending);
             if want_session {
                 state.want_lane_session(peer, Instant::now());
-                let admitted = webrtc::negotiate_session::negotiate_session(
+                let admitted = webrtc::negotiate_session::negotiate_session_from(
                     state,
                     context,
                     peer,
                     peer_addr.clone(),
+                    origin,
                 );
                 // A round can be refused: at the cap, cooling off, or a round that holds the pair
                 // already, such as the offer of the peer. A session that attached in the meantime

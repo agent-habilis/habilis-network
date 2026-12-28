@@ -11,7 +11,8 @@ use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::TestHold;
 use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::RoundEpoch;
-use crate::transport::{ANSWER_HOLDS, probe, webrtc};
+use crate::transport::webrtc::{self, offer::Origin};
+use crate::transport::{ANSWER_HOLDS, probe};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::tuning::{
@@ -370,7 +371,7 @@ pub(super) async fn answer_knock(
     let ensured = if starts_a_round && !lane_has_room(state, joiner) {
         probe::Ensured::Nothing
     } else {
-        probe::ensure_direct(state, context, joiner, &known)
+        probe::ensure_direct_from(state, context, joiner, &known, Origin::Door)
     };
     if ensured == probe::Ensured::Nothing {
         // A knock with no dial costs nothing.
@@ -406,6 +407,7 @@ mod tests {
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto::TopicId;
     use tokio::sync::mpsc;
+    use tokio::time;
 
     use super::{
         DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
@@ -418,14 +420,15 @@ mod tests {
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
     use crate::transport::{
-        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, probe,
+        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
     };
     use crate::util::clock::Instant;
     use crate::util::tuning::{
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
         LANE_OFFERS_IN_FLIGHT,
     };
-    use crate::transport::webrtc::tests::SignalPeer;
+    use crate::transport::webrtc::offer::Origin;
+    use crate::transport::webrtc::tests::{SignalPeer, endpoint as endpoint_with_webrtc};
     use crate::{beacon, lifecycle, lookup};
     use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 
@@ -656,6 +659,11 @@ mod tests {
             )
             .await
             .expect("loopback endpoint");
+            Self::on(endpoint).await
+        }
+
+        /// A holder on `endpoint`.
+        async fn on(endpoint: Endpoint) -> Self {
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let topic = TopicId::from_bytes([7u8; 32]);
             let (sender, _receiver) = gossip
@@ -1095,6 +1103,98 @@ mod tests {
             expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
 
             assert!(webrtc.has_session(&joiner.id()), "its session was detached");
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A state that links to `joiner` through a lane, with 1 unit of its ceiling, and where its
+    /// verdicts arrive.
+    fn one_unit_lane(
+        webrtc: &WebRtcHandle,
+    ) -> (EventLoopState, mpsc::UnboundedReceiver<probe::DirectOutcome>) {
+        let mut state = testing::fresh_state();
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.local_udp_transport = UdpTransport::Absent;
+        state.webrtc = Some(webrtc.clone());
+        state.webrtc_admission = SignalAdmission::new(1);
+        let (verdicts, read) = mpsc::unbounded_channel();
+        state.direct_proven = verdicts;
+        (state, read)
+    }
+
+    /// Give the round of `peer` the time to end.
+    async fn round_ends(state: &EventLoopState, peer: EndpointId) {
+        for _ in 0..200 {
+            if !state.webrtc_admission.holds_round(peer) {
+                return;
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the round goes on");
+    }
+
+    /// The ceiling is free when the round of a knock starts, and full when it ends.
+    #[test]
+    fn a_round_of_a_knock_evicts_nobody_when_the_last_unit_went_while_it_ran() {
+        run(async {
+            let joiner = SignalPeer::new().await;
+            let other = SignalPeer::new().await;
+            let (endpoint, webrtc) = endpoint_with_webrtc().await;
+            let holder = Holder::on(endpoint).await;
+            let (mut state, mut verdicts) = one_unit_lane(&webrtc);
+            // Attached, and it takes its unit only while the round of the knock runs.
+            other.attach_to(&webrtc).await;
+            let address = joiner.address();
+            let ensured = probe::ensure_direct_from(
+                &mut state,
+                &holder.context(8),
+                joiner.id(),
+                &address,
+                Origin::Door,
+            );
+            assert!(matches!(ensured, probe::Ensured::Dialing(Some(_))), "{ensured:?}");
+            state.webrtc_admission.note_success(other.id());
+
+            round_ends(&state, joiner.id()).await;
+
+            assert_eq!(
+                state.webrtc_admission.ledger().session_peers,
+                vec![other.id()]
+            );
+            assert!(webrtc.has_session(&other.id()), "its session is gone");
+            assert!(!webrtc.has_session(&joiner.id()), "the session stays");
+            assert!(verdicts.try_recv().is_err(), "a verdict was sent");
+            other.close().await;
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_round_of_a_knock_takes_a_free_unit() {
+        run(async {
+            let joiner = SignalPeer::new().await;
+            let (endpoint, webrtc) = endpoint_with_webrtc().await;
+            let holder = Holder::on(endpoint).await;
+            let (mut state, mut verdicts) = one_unit_lane(&webrtc);
+            let address = joiner.address();
+            probe::ensure_direct_from(
+                &mut state,
+                &holder.context(8),
+                joiner.id(),
+                &address,
+                Origin::Door,
+            );
+
+            round_ends(&state, joiner.id()).await;
+
+            assert_eq!(
+                state.webrtc_admission.ledger().session_peers,
+                vec![joiner.id()]
+            );
+            assert!(webrtc.has_session(&joiner.id()), "no session");
+            assert!(verdicts.try_recv().is_ok(), "no verdict");
             joiner.close().await;
             holder.endpoint.close().await;
         });

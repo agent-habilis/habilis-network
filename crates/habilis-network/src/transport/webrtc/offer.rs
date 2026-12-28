@@ -2,7 +2,7 @@
 
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::transport::admission::AdmissionGuard;
+use crate::transport::{AdmissionGuard, SignalAdmission};
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::{EndpointAddr, EndpointId};
@@ -37,6 +37,15 @@ pub(crate) enum Offer {
     AfterLoss,
 }
 
+/// Who asked for a round, which decides how its session takes its unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A knock on a door: a stranger asks, so its session evicts nobody.
+    Door,
+    /// Any other reason: the session registers as every session does, and can evict.
+    Member,
+}
+
 /// The shared tail of every offer: hold the admission slot in a spawned
 /// task (released by `Drop`, so the slot comes back whether the task
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
@@ -54,6 +63,7 @@ pub(crate) fn spawn_offer_round(
     handle: WebRtcHandle,
     guard: AdmissionGuard,
     offer: Offer,
+    origin: Origin,
 ) {
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
@@ -88,7 +98,9 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            admission.note_success(peer);
+            if !registers(&admission, &handle, peer, origin) {
+                return;
+            }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 direct: true,
@@ -98,7 +110,9 @@ pub(crate) fn spawn_offer_round(
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        admission.note_success(peer);
+        if !registers(&admission, &handle, peer, origin) {
+            return;
+        }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         }
@@ -119,4 +133,28 @@ pub(crate) fn spawn_offer_round(
     state
         .webrtc_admission
         .track(peer, epoch, task.abort_handle());
+}
+
+/// Put the session of a round of `origin` in the ledger. Returns whether it stays: a session of a
+/// door that finds no room is detached here, and nobody is evicted for it.
+fn registers(
+    admission: &SignalAdmission,
+    handle: &WebRtcHandle,
+    peer: EndpointId,
+    origin: Origin,
+) -> bool {
+    match origin {
+        Origin::Member => {
+            admission.note_success(peer);
+            true
+        }
+        Origin::Door => {
+            let fits = admission.note_success_without_eviction(peer);
+            if !fits {
+                let _ = handle.detach(&peer);
+                tracing::debug!(target: LOG_TARGET, %peer, "no room for the session of a knock: detached");
+            }
+            fits
+        }
+    }
 }

@@ -831,6 +831,28 @@ impl SignalAdmission {
         }
     }
 
+    /// [`Self::note_success`] for a session that may evict nobody: registers it only if it fits, and
+    /// returns whether it did. The check and the registration are under one lock. The caller
+    /// detaches a session that did not fit.
+    #[must_use]
+    pub(crate) fn note_success_without_eviction(&self, peer: EndpointId) -> bool {
+        let mut inner = self.lock();
+        inner.refused.forget(&peer);
+        inner.failed_rounds.remove(&peer);
+        // A session that ended holds its unit until a sample reaps it.
+        if !inner.ceiling.registers_without_eviction(peer) {
+            inner.sample();
+        }
+        if !inner.ceiling.registers_without_eviction(peer) {
+            return false;
+        }
+        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let victims = inner.take_victims(&evictions, "a session");
+        drop(inner);
+        victims.end();
+        true
+    }
+
     /// The ledger of direct connections, read at one instant.
     pub(crate) fn ledger(&self) -> LedgerView {
         let inner = self.lock();

@@ -391,7 +391,7 @@ pub(crate) mod tests {
     }
 
     /// Offline: loopback only, no relay, no address lookup.
-    async fn endpoint() -> (Endpoint, WebRtcHandle) {
+    pub(crate) async fn endpoint() -> (Endpoint, WebRtcHandle) {
         let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
@@ -457,6 +457,10 @@ pub(crate) mod tests {
 
         pub(crate) fn id(&self) -> EndpointId {
             self.endpoint.id()
+        }
+
+        pub(crate) fn address(&self) -> EndpointAddr {
+            self.endpoint.addr()
         }
 
         pub(crate) async fn close(self) {
