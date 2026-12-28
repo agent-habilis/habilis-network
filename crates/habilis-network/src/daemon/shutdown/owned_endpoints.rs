@@ -81,8 +81,14 @@ impl OwnedEndpoints {
     /// The underlay carries the closes of the application over multi-hop: a peer that does not
     /// hear one waits for it at its own leave. So the close of the underlay starts when the close of
     /// the application has ended, or after a hold of half of `bounds.router`, whichever is first.
-    /// Its router then gets what is left of `bounds.router`, at least half, so the whole close stays
-    /// within `bounds.router + bounds.endpoint`, and `NODE_LEAVE` counts no more.
+    /// Its router then gets what is left of `bounds.router`, counted from the start of the hold, so
+    /// the whole close stays within `bounds.router + bounds.endpoint`, and `NODE_LEAVE` counts no
+    /// more. What is left is about half when the timer of the hold fires in time. A late timer takes
+    /// from the share of the underlay, not from the total.
+    ///
+    /// The limit of the hold: when the close of the application takes longer than the hold, or
+    /// hangs, the underlay starts to close at the hold. A close that the application sends after
+    /// that can have no carrier, and the peer then waits for its close timer.
     pub(in crate::daemon) async fn close_within(self, bounds: CloseBounds) {
         if self.owner != EndpointOwner::Engine {
             return;
