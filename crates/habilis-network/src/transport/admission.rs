@@ -591,8 +591,8 @@ mod tests {
             hub.has_session(&peer(1)),
             "the later round lost its session"
         );
-        let kept = admission.note_success_of_round(peer(1), later.epoch());
-        assert!(kept, "the later round is refused");
+        let later_kept = admission.note_success_of_round(peer(1), later.epoch());
+        assert!(later_kept, "the later round is refused");
     }
 
     /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a
