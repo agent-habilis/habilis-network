@@ -3359,6 +3359,7 @@ mod tests {
             direct: true,
             answered: true,
             running: None,
+            round: None,
         };
         let offered = DirectOutcome {
             answered: false,

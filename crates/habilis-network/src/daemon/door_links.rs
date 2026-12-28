@@ -980,20 +980,27 @@ mod tests {
         });
     }
 
-    /// A session can be taken back between the queueing of its success and the loop that reads it.
+    /// A round can be taken back between the queueing of its success and the loop that reads it.
     #[test]
-    fn a_success_of_a_session_that_is_gone_starts_nothing() {
+    fn a_success_of_a_round_that_was_taken_back_starts_nothing() {
         run(async {
             let holder = Holder::new().await;
             let mut state = testing::fresh_state();
-            state.webrtc = Some(lookup::build_webrtc_handle(holder.endpoint.id()));
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
             let joiner = SecretKey::generate().public();
+            let ended = state.webrtc_admission.try_admit(joiner, &webrtc);
+            let round = ended.expect("a round").epoch();
+            state
+                .webrtc_admission
+                .take_back_round(joiner, round, &webrtc);
             state.direct.insert(joiner, DirectState::Pending);
             let queued = probe::DirectOutcome {
                 peer: joiner,
                 direct: true,
                 answered: false,
                 running: None,
+                round: Some(round),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
@@ -1001,9 +1008,59 @@ mod tests {
             assert_eq!(
                 state.direct.get(&joiner),
                 Some(&DirectState::Pending),
-                "the pair was marked direct with no session"
+                "the pair was marked direct by a stale round"
             );
             holder.endpoint.close().await;
+        });
+    }
+
+    /// The outcome of a round of `peer` that ended by itself, read when its session is gone.
+    async fn read_after_the_session_went(record: DirectState) -> (Option<DirectState>, bool) {
+        let holder = Holder::new().await;
+        let mut state = testing::fresh_state();
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc.clone());
+        let peer = SecretKey::generate().public();
+        let ended = state.webrtc_admission.try_admit(peer, &webrtc);
+        let round = ended.expect("a round").epoch();
+        state.direct.insert(peer, record);
+        let queued = probe::DirectOutcome {
+            peer,
+            direct: true,
+            answered: false,
+            running: None,
+            round: Some(round),
+        };
+
+        probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+        let read = (
+            state.direct.get(&peer).copied(),
+            state.relink_on_cooldown(peer, Instant::now()),
+        );
+        holder.endpoint.close().await;
+        read
+    }
+
+    /// The ceiling or the idle sweep took the session before the loop read the success.
+    #[test]
+    fn a_member_whose_session_was_evicted_first_is_still_grafted() {
+        run(async {
+            let read = Box::pin(read_after_the_session_went(DirectState::Pending)).await;
+            assert_eq!(
+                read,
+                (Some(DirectState::Direct), true),
+                "nothing runs for it"
+            );
+        });
+    }
+
+    /// UDP took over: the session went and the pair is marked direct already.
+    #[test]
+    fn a_success_whose_session_udp_replaced_is_still_grafted() {
+        run(async {
+            let read = Box::pin(read_after_the_session_went(DirectState::Direct)).await;
+            assert_eq!(read, (Some(DirectState::Direct), true), "the graft is lost");
         });
     }
 
@@ -1025,6 +1082,7 @@ mod tests {
                 direct: true,
                 answered: false,
                 running: mark,
+                round: None,
             };
             expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
 
@@ -1314,6 +1372,7 @@ mod tests {
                 direct: true,
                 answered: true,
                 running: None,
+                round: None,
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;

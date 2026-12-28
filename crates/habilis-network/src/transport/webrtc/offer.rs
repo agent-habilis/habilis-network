@@ -116,6 +116,7 @@ pub(crate) fn spawn_offer_round(
                 direct: true,
                 answered: false,
                 running: None,
+                round: Some(epoch),
             });
             return;
         }
@@ -137,6 +138,7 @@ pub(crate) fn spawn_offer_round(
                 direct: true,
                 answered: false,
                 running: None,
+                round: Some(epoch),
             });
         }
     });

@@ -235,6 +235,7 @@ pub(crate) fn ensure_direct_from(
             direct,
             answered: false,
             running: Some(running),
+            round: None,
         });
     });
     Ensured::Dialing(None)
@@ -249,7 +250,7 @@ pub(crate) async fn on_outcome(
     context: &HandlerCtx<'_>,
 ) {
     if outcome.of_a_probe_that_is_gone(state)
-        || outcome.of_a_session_that_is_gone(state)
+        || outcome.of_a_round_that_is_gone(state)
         || !outcome.applies(state, Instant::now())
     {
         return;

@@ -693,6 +693,15 @@ impl SignalAdmission {
         self.lock().ceiling.has_room(peer)
     }
 
+    /// Whether what the round `round` of `peer` made still counts: no take-back and no later round
+    /// gave the slot a new epoch. A slot that the sample dropped says nothing, so it counts.
+    pub(crate) fn is_live_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+        self.lock()
+            .slots
+            .get(&peer)
+            .is_none_or(|slot| slot.epoch.holds(round))
+    }
+
     /// Whether a signalling round with `peer` runs.
     pub(crate) fn holds_round(&self, peer: EndpointId) -> bool {
         self.lock()
@@ -842,13 +851,14 @@ impl SignalAdmission {
 
     /// A session to `peer` attached on the answering side. The loop flushes the frames held for the
     /// peer, if there are any: the offering side does the same on its own attach.
-    pub(crate) fn report_answered(&self, peer: EndpointId) {
+    pub(crate) fn report_answered(&self, peer: EndpointId, round: RoundEpoch) {
         if let Some(sink) = &self.lock().proven_sink {
             let _ = sink.send(probe::DirectOutcome {
                 peer,
                 direct: true,
                 answered: true,
                 running: None,
+                round: Some(round),
             });
         }
     }

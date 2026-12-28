@@ -294,7 +294,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                         connection.close(SIGNAL_ABORTED.into(), b"round given up");
                         return;
                     }
-                    admission.report_answered(remote);
+                    admission.report_answered(remote, epoch);
                     register_session_addr(&book, remote);
                     connection.close(0u32.into(), b"jsep done");
                     // A connection that we dialed before the attach moves onto the
