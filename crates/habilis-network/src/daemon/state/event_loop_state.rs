@@ -1718,7 +1718,7 @@ impl EventLoopState {
         self.join_ask = self.join_ask.aimed(peer);
     }
 
-    /// `peer` closed a gossip link that we dialed with the relay-refused code: the pair has no
+    /// `peer` closed a gossip link with us with the relay-refused code: the pair has no
     /// direct path now. A peer that reads `Direct` becomes `RelayOnly`, so that the next retry
     /// probes it and sends it no graft. A peer that is linked now is newer proof than an old close,
     /// and a peer that is `Pending` or `RelayOnly` already reads as unproven. When `peer` is the

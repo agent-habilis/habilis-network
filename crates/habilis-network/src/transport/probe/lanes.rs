@@ -121,7 +121,7 @@ pub(crate) async fn retry_one(
 /// 1. A new or changed `PeerInfo` of a member.
 /// 2. A round ended, or the rest of a member or of the rendezvous: this function.
 /// 3. A session with a member or with the rendezvous ended: this function. It can free a place for another member.
-/// 4. A member closed our gossip dial as relay-only ([`on_relay_refused`](super::on_relay_refused)): this function.
+/// 4. A member closed a gossip link as relay-only ([`on_relay_refused`](super::on_relay_refused)): this function.
 /// 5. A linked member whose pair reads as the relay lost its gossip link (`on_link_loss`).
 /// 6. A pair lost its last direct path (`on_pair_moved`, `on_path_change`).
 /// 7. A frame waits for a member with no direct path (`want_lane_session`).

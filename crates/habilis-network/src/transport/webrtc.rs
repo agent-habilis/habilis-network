@@ -5037,8 +5037,8 @@ mod tests {
         Direct,
         /// [`probe::top_up_lane_offers`] at the end of a round.
         TopUp,
-        /// [`probe::on_relay_refused`]: the first member closed our gossip dial.
-        Refused,
+        /// [`probe::on_relay_refused`] so many times: the peer with the seed `by` closed its gossip links with us.
+        Refused { by: u8, times: u8 },
         /// [`probe::top_up_lane_offers`] now and at each wake of the table, until it offers to the first member.
         TopUpAtEachWake,
     }
@@ -5116,10 +5116,12 @@ mod tests {
             TickPass::Sessions => retry::retry_sessions(&mut state, &context),
             TickPass::Direct => probe::retry_direct(&mut state, &context, false).await,
             TickPass::TopUp => probe::top_up_lane_offers(&mut state, &context).await,
-            TickPass::Refused => {
-                let peer = testing::endpoint_id(seeds[0]);
-                let refused = probe::RelayRefused { peer };
-                probe::on_relay_refused(refused, &mut state, &context).await;
+            TickPass::Refused { by, times } => {
+                let peer = testing::endpoint_id(by);
+                for _ in 0..times {
+                    let refused = probe::RelayRefused { peer };
+                    probe::on_relay_refused(refused, &mut state, &context).await;
+                }
             }
             TickPass::TopUpAtEachWake => {
                 let wake = state.webrtc_admission.slot_freed();
@@ -5205,8 +5207,8 @@ mod tests {
         );
     }
 
-    /// **A member that closed our gossip dial as relay-only gets the offer of a session at once.** The gossip forgets the
-    /// member after such a close, so the pair has no link until the session comes.
+    /// **A member that closed a gossip link with us as relay-only gets the offer of a session at once.** The gossip
+    /// forgets the member after such a close, so the pair has no link until the session comes.
     #[test]
     fn a_member_that_refuses_the_relay_is_offered_a_session_at_once() {
         ::habilis_network_test_tracing::run_multi_thread(
@@ -5214,13 +5216,45 @@ mod tests {
             2,
             async {
                 let refuser = testing::endpoint_id(1);
+                let pass = TickPass::Refused { by: 1, times: 1 };
                 for known in [DirectState::Direct, DirectState::RelayOnly] {
-                    let (rounds, _) =
-                        Box::pin(rounds_of_a_pass(50, &[1], TickPass::Refused, |node| {
-                            node.direct.insert(refuser, known);
-                        }))
-                        .await;
+                    let (rounds, _) = Box::pin(rounds_of_a_pass(50, &[1], pass, |node| {
+                        node.direct.insert(refuser, known);
+                    }))
+                    .await;
                     assert_eq!(rounds, [refuser], "the member reads as {known:?} before");
+                }
+            },
+        );
+    }
+
+    /// **A close of a gossip link starts no round beside the limits.** The rows: a member whose round runs, a member
+    /// that rests after a failed round, and a peer that the roster does not name.
+    #[test]
+    fn a_peer_that_refuses_the_relay_again_and_again_gets_no_more_rounds() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let rows: [(&str, u8, &[u8], bool, usize); 3] = [
+                    ("a member with no session", 1, &[1], false, 1),
+                    ("a member that rests after a failed round", 1, &[1], true, 0),
+                    ("a peer that is no member", 77, &[], false, 0),
+                ];
+                for (row, by, roster, rests, rounds) in rows {
+                    let pass = TickPass::Refused { by, times: 5 };
+                    let (_, state) = Box::pin(rounds_of_a_pass(50, roster, pass, |node| {
+                        if rests {
+                            node.webrtc_admission
+                                .note_round_failed(testing::endpoint_id(by));
+                        }
+                    }))
+                    .await;
+                    assert_eq!(
+                        state.webrtc_admission.rounds_begun(),
+                        rounds,
+                        "the rounds after 5 closes: {row}"
+                    );
                 }
             },
         );
