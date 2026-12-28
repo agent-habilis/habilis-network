@@ -403,6 +403,7 @@ An answer that names a holder outside the mesh of the joiner holds its claim of 
 The hold ends at a link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the claim window opens at once.
 What a knock made, its address and its dial, is taken back when no link comes in 30 s.
 A knock keeps to the limits of the `WebRTC` lanes of the members and evicts nobody, neither at its start nor when its round ends: with no room left by then, the new session is given up.
+When the joiner's own offer replaces the round of the door, that round is one of a member like any other, and can evict as before the doors.
 A knock that leads to no dial costs the joiner nothing: no cooldown, and no place in the budget of the node.
 **Known limit:** a holder on a lookup-only mesh at its direct ceiling makes no probe for a knock, so the door does not link that joiner. It joins as it did before the doors.
 A holder keeps in its address book the address of the last 32 joiners that knocked and were new to it.
