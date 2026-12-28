@@ -29,11 +29,17 @@ pub(crate) enum Preempted<Abort> {
 }
 
 impl<Abort, Conn> Slot<Abort, Conn> {
+    #[cfg(kani)]
     pub(crate) fn new() -> Self {
+        Self::starting_at(RoundEpoch::FIRST)
+    }
+
+    /// A slot with no round, whose first round gets the number after `epoch`.
+    pub(crate) fn starting_at(epoch: RoundEpoch) -> Self {
         Self {
             state: RoundState::Free,
             conns: Vec::new(),
-            epoch: RoundEpoch::FIRST,
+            epoch,
         }
     }
 

@@ -11,7 +11,7 @@ use iroh::endpoint::WeakConnectionHandle;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, RefusalBackoff, Sessions, Slot, Victims};
+use super::{BeaconBegun, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -21,6 +21,9 @@ use std::fmt;
 #[derive(Clone)]
 pub(crate) struct Inner {
     pub(crate) slots: HashMap<EndpointId, Slot>,
+    /// The highest epoch of a slot that the sample dropped. A new slot starts at it, so that no
+    /// round gets the number of a round before it.
+    pub(crate) epoch_floor: RoundEpoch,
     /// Peers that refused us at their cap, each with its wait.
     pub(crate) refused: RefusalBackoff,
     /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
@@ -118,7 +121,10 @@ impl Inner {
     }
 
     pub(crate) fn slot(&mut self, peer: EndpointId) -> &mut Slot {
-        self.slots.entry(peer).or_insert_with(Slot::new)
+        let floor = self.epoch_floor;
+        self.slots
+            .entry(peer)
+            .or_insert_with(|| Slot::starting_at(floor))
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {
@@ -250,9 +256,14 @@ impl Inner {
                 }
             }
         }
+        let floor = &mut self.epoch_floor;
         self.slots.retain(|peer, slot| {
             let session = hub.as_ref().is_some_and(|hub| hub.has_session(peer));
-            slot.state.is_held() || !slot.conns.is_empty() || session
+            let kept = slot.state.is_held() || !slot.conns.is_empty() || session;
+            if !kept {
+                *floor = (*floor).max(slot.epoch);
+            }
+            kept
         });
     }
 }

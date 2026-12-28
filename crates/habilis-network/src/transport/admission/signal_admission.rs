@@ -94,6 +94,7 @@ impl SignalAdmission {
             // the table and the sampler share the inner state
             inner: Arc::new(Mutex::new(Inner {
                 slots: HashMap::new(),
+                epoch_floor: RoundEpoch::FIRST,
                 refused: RefusalBackoff::default(),
                 failed_rounds: HashSet::new(),
                 answered_at: None,
