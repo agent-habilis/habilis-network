@@ -454,7 +454,8 @@ mod tests {
         });
     }
 
-    /// A protocol handler that holds each connection, and whose shutdown takes half a second.
+    /// A protocol handler that answers 1 stream and then holds the connection, and whose shutdown
+    /// takes half a second.
     #[cfg(feature = "multihop")]
     #[derive(Debug, Clone)]
     struct SlowToStop;
@@ -462,6 +463,10 @@ mod tests {
     #[cfg(feature = "multihop")]
     impl ProtocolHandler for SlowToStop {
         async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let said = recv.read_to_end(16).await.map_err(AcceptError::from_err)?;
+            send.write_all(&said).await.map_err(AcceptError::from_err)?;
+            send.finish().map_err(AcceptError::from_err)?;
             connection.closed().await;
             Ok(())
         }
@@ -511,6 +516,7 @@ mod tests {
     #[test]
     fn a_leave_reaches_the_peer_over_multihop_when_a_handler_is_slow_to_stop() {
         use habilis_network_iroh_multihop_transport::ProtocolSet;
+        use iroh::endpoint::ConnectionError;
         use iroh::{EndpointAddr, TransportAddr};
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -532,8 +538,19 @@ mod tests {
             let dialed = time::timeout(Duration::from_secs(20), dial).await;
             let connected = dialed.expect("the dial over multihop ends");
             let connection: Connection = connected.expect("connect over multihop");
-            // The accepting end has the connection once a stream has gone both ways.
-            time::sleep(Duration::from_millis(500)).await;
+            // An answer on a stream says that the handler of the accepting end holds the connection.
+            let round_trip = async {
+                let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+                send.write_all(b"held").await.expect("write the stream");
+                send.finish().expect("finish the stream");
+                recv.read_to_end(16).await.expect("read the answer")
+            };
+            let answer = time::timeout(Duration::from_secs(20), round_trip).await;
+            assert_eq!(
+                answer.expect("the handler answers over multihop"),
+                b"held",
+                "the handler of the accepting end answered something else"
+            );
             let owned = OwnedEndpoints {
                 router,
                 owner: EndpointOwner::Engine,
@@ -546,9 +563,11 @@ mod tests {
             }));
             let heard = time::timeout(Duration::from_secs(2), connection.closed()).await;
 
+            let reason =
+                heard.expect("the peer did not hear the leave in 2 s: the close had no carrier");
             assert!(
-                heard.is_ok(),
-                "the peer did not hear the leave in 2 s: the close had no carrier"
+                matches!(reason, ConnectionError::ApplicationClosed(_)),
+                "the connection ended for another reason than a close by the peer: {reason:?}"
             );
             leave.await.expect("the leave ends");
             stayer_endpoint.close().await;
