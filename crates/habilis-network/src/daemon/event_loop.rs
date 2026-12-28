@@ -81,7 +81,7 @@ use super::config::{
 };
 #[cfg(feature = "host")]
 use super::daemon_lock::DaemonLock;
-use super::door_links::{self, answer_knock, holder_room, note_door_answer};
+use super::door_links::{self, answer_knock, holder_room, take_door_answer};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{
     GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, retry_join, run_heal,
@@ -1745,15 +1745,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// A door answered our knock, or gave up.
     fn door_answered(&mut self, answer: Option<beacon::DoorAnswer>) {
-        let Some(beacon::DoorAnswer { holder, room }) = answer else {
-            return;
-        };
-        self.state.door_links.note_room(room, Instant::now());
-        let held = note_door_answer(
+        let held = take_door_answer(
             &mut self.state,
             self.parts.endpoint.id(),
             self.rendezvous.is_some(),
-            holder,
+            answer,
         );
         if held && let Some(pending) = self.pending_bind.as_mut() {
             pending.mark_stale();
@@ -1768,10 +1764,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// A joiner knocked on a door of our beacon.
     async fn knocked(&mut self, knock: beacon::Knock) {
-        #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-        if self.state.test_holds.contains(&TestHold::DropKnocks) {
-            return;
-        }
         let context = self.parts.handler_ctx(&self.sender);
         answer_knock(
             &mut self.state,

@@ -7,6 +7,8 @@ use std::mem;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::daemon::handler_ctx::HandlerCtx;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::daemon::state::TestHold;
 use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::{ANSWER_HOLDS, probe, webrtc};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -219,7 +221,7 @@ fn lane_has_room(state: &EventLoopState, joiner: EndpointId) -> bool {
 }
 
 /// A door named `holder` to us, a joiner. Returns whether our claim is now held back for it.
-pub(super) fn note_door_answer(
+fn note_door_answer(
     state: &mut EventLoopState,
     node: EndpointId,
     holds_beacon: bool,
@@ -241,6 +243,21 @@ pub(super) fn note_door_answer(
     held
 }
 
+/// A door answered our knock, or gave up. Returns whether our claim is now held back.
+pub(super) fn take_door_answer(
+    state: &mut EventLoopState,
+    node: EndpointId,
+    holds_beacon: bool,
+    answer: Option<beacon::DoorAnswer>,
+) -> bool {
+    state.idle.ext.other += 1;
+    let Some(beacon::DoorAnswer { holder, room }) = answer else {
+        return false;
+    };
+    state.door_links.note_room(room, Instant::now());
+    note_door_answer(state, node, holds_beacon, holder)
+}
+
 /// Whether this node, as a holder, has a free connection: what its doors answer, and what bounds
 /// the `Join`s of the knocks.
 pub(super) fn holder_room(state: &EventLoopState, max_connections: usize) -> beacon::HolderRoom {
@@ -260,6 +277,11 @@ pub(super) async fn answer_knock(
     holds_beacon: bool,
     knock: beacon::Knock,
 ) {
+    state.idle.ext.other += 1;
+    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    if state.test_holds.contains(&TestHold::DropKnocks) {
+        return;
+    }
     let joiner = knock.joiner;
     let now = Instant::now();
     let at_ceiling = holder_room(state, context.max_connections) == beacon::HolderRoom::Full;
@@ -362,7 +384,9 @@ mod tests {
     use iroh_gossip::proto::TopicId;
     use tokio::sync::mpsc;
 
-    use super::{DoorLinks, answer_knock, expire, holder_room, note_door_answer};
+    use super::{
+        DoorLinks, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
+    };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState};
     use crate::gossip::event::SilentSink;
@@ -840,6 +864,40 @@ mod tests {
                 "it took the Join of the interval"
             );
             assert!(state.door_links.waiting.is_empty(), "it set a deadline");
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn each_answer_of_a_door_counts_as_one_wake() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let us = endpoint_id(9);
+
+        take_door_answer(&mut state, us, false, None);
+        assert_eq!(state.idle.ext.other, 1, "a knock that was given up");
+
+        let answer = beacon::DoorAnswer {
+            holder: endpoint_id(2),
+            room: beacon::HolderRoom::Free,
+        };
+        take_door_answer(&mut state, us, false, Some(answer));
+        assert_eq!(state.idle.ext.other, 2, "an answer");
+    }
+
+    #[test]
+    fn a_knock_that_is_dropped_counts_as_one_wake() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            // A knock of our own id is dropped at once.
+            let own = holder.endpoint.id();
+
+            holder
+                .knocked(&mut state, own, beacon::Lane::AsItIs, 8)
+                .await;
+
+            assert_eq!(state.idle.ext.other, 1);
             holder.endpoint.close().await;
         });
     }
