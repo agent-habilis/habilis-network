@@ -46,7 +46,8 @@ pub(crate) struct DoorLinks {
     hold_until: Option<Instant>,
     /// The holders that held our claim back once. None of them does again.
     held_for: BoundedFifoSet<EndpointId>,
-    /// The joiners whose address a knock put in the book. Ids are free, so the oldest one goes.
+    /// The joiners whose address a knock that dialled them put in the book. Ids are free, so the
+    /// oldest one goes.
     booked: BoundedFifoSet<EndpointId>,
     /// The joiners that a knock dials and that have no link yet.
     waiting: HashMap<EndpointId, Waiting>,
@@ -356,12 +357,7 @@ pub(super) async fn answer_knock(
     // the door that it knocked on.
     let relays = lookup::relay_list(&params.lookups.relay_lookup);
     let relayed = relays.fold(EndpointAddr::new(joiner), EndpointAddr::with_relay_url);
-    if state.address_book.get_endpoint_info(joiner).is_none()
-        && let Some(oldest) = state.door_links.booked.insert_evicting(joiner)
-        && !is_more_than_a_joiner(state, oldest)
-    {
-        state.address_book.remove_endpoint_info(oldest);
-    }
+    let adds_address = state.address_book.get_endpoint_info(joiner).is_none();
     lookup::add_peer_addr(&state.address_book, relayed.clone());
     // An address with relays only reads as a browser, so a joiner that asks for no lane is one of
     // unknown transports, as a holder on a later rung is.
@@ -391,8 +387,18 @@ pub(super) async fn answer_knock(
         if !was_marked {
             state.direct.remove(&joiner);
         }
+        if adds_address {
+            state.address_book.remove_endpoint_info(joiner);
+        }
         forget_address(state, joiner);
         return;
+    }
+    // Only a knock that dials takes a place of the book, so no other one evicts a joiner.
+    if adds_address
+        && let Some(oldest) = state.door_links.booked.insert_evicting(joiner)
+        && !is_more_than_a_joiner(state, oldest)
+    {
+        state.address_book.remove_endpoint_info(oldest);
     }
     params.doors.take(joiner);
     state.keep_from_teardown(joiner);
@@ -653,6 +659,18 @@ mod tests {
         });
     }
 
+    /// A full book of joiners that earlier knocks dialled, oldest first.
+    fn full_book(state: &mut EventLoopState) -> Vec<EndpointId> {
+        (0..DOOR_COOLDOWN_SLOTS)
+            .map(|_| {
+                let joiner = SecretKey::generate().public();
+                lookup::add_peer_addr(&state.address_book, EndpointAddr::new(joiner));
+                state.door_links.booked.insert(joiner);
+                joiner
+            })
+            .collect()
+    }
+
     /// A holder with a loopback endpoint, to give knocks to.
     struct Holder {
         endpoint: Endpoint,
@@ -773,6 +791,48 @@ mod tests {
             );
             assert!(!state.direct.contains_key(&joiner), "a dial is marked");
             drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_knock_that_makes_no_dial_evicts_no_booked_joiner() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let busy = busy_rounds(&holder, &mut state);
+            let booked = full_book(&mut state);
+            let joiner = SecretKey::generate().public();
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::WebRtc, 8)
+                .await;
+
+            let in_book = |of| state.address_book.get_endpoint_info(of).is_some();
+            assert!(in_book(booked[0]), "the oldest one lost its address");
+            assert!(!in_book(joiner), "the knock left an address");
+            drop(busy);
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_knock_that_dials_evicts_the_oldest_booked_joiner() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let booked = full_book(&mut state);
+            let joiner = SecretKey::generate().public();
+
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+
+            let in_book = |of| state.address_book.get_endpoint_info(of).is_some();
+            assert!(!in_book(booked[0]), "the book grew past its places");
+            assert!(in_book(booked[1]), "more than the oldest went");
+            assert!(in_book(joiner), "the joiner has no address");
             holder.endpoint.close().await;
         });
     }
