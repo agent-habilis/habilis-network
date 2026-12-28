@@ -1,5 +1,7 @@
 use crate::daemon::config::{EndpointOwner, TransportSet};
 
+#[cfg(feature = "multihop")]
+use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -58,9 +60,9 @@ impl OwnedEndpoints {
     }
 
     /// Dropping an endpoint that was never closed makes iroh log an ERROR and abort its
-    /// connections. `Router::shutdown` closes the router and its endpoint; the two
-    /// closes run together, as each can wait on peers that are already gone. The wait is
-    /// bounded: see [`Self::close_within`].
+    /// connections. `Router::shutdown` closes the router and its endpoint; the router of
+    /// the application goes first, and the underlay follows. The wait is bounded: see
+    /// [`Self::close_within`].
     pub(in crate::daemon) async fn close(self) {
         self.close_within(CloseBounds::leave()).await;
     }
@@ -75,17 +77,51 @@ impl OwnedEndpoints {
     /// [`close_router_within`], which keeps a handle of its own, with a second bound, and a WARN says
     /// which router did not end: a hung handler is then a slow leave that says so, and not an
     /// ungraceful abort.
+    ///
+    /// The underlay carries the closes of the application over multi-hop: a peer that does not
+    /// hear one waits for it at its own leave. So the close of the underlay starts when the close of
+    /// the application has ended, or after a hold of half of `bounds.router`, whichever is first.
+    /// Its router then gets what is left of `bounds.router`, counted from the start of the hold, so
+    /// the whole close stays within `bounds.router + bounds.endpoint`, and `NODE_LEAVE` counts no
+    /// more. When the hold ran out, what is left is about half, if its timer fires in time. A late
+    /// timer takes from the share of the underlay, not from the total.
+    ///
+    /// The limit of the hold: when the close of the application takes longer than the hold, or
+    /// hangs, the underlay starts to close at the hold. A close that the application sends after
+    /// that can have no carrier, and the peer then waits for its close timer.
     pub(in crate::daemon) async fn close_within(self, bounds: CloseBounds) {
         if self.owner != EndpointOwner::Engine {
             return;
         }
         let app = close_router_within("app", &self.router, bounds);
-        let underlay = async {
-            #[cfg(feature = "multihop")]
-            if let Some(handle) = self.multihop.as_ref() {
-                close_router_within("underlay", handle.router(), bounds).await;
-            }
-        };
+        #[cfg(feature = "multihop")]
+        if let Some(handle) = self.multihop.as_ref() {
+            close_before_underlay(app, handle.router(), bounds).await;
+            return;
+        }
+        app.await;
+    }
+}
+
+/// `app`, the close of the router of the application, and then the close of `underlay`, held back as
+/// [`OwnedEndpoints::close_within`] says.
+#[cfg(feature = "multihop")]
+async fn close_before_underlay(
+    app: impl Future<Output = ()>,
+    underlay: &protocol::Router,
+    bounds: CloseBounds,
+) {
+    let began = Instant::now();
+    let mut app = pin!(app);
+    let app_ended = time::timeout(bounds.router / 2, app.as_mut()).await.is_ok();
+    let what_is_left = CloseBounds {
+        router: bounds.router.saturating_sub(began.elapsed()),
+        ..bounds
+    };
+    let underlay = close_router_within("underlay", underlay, what_is_left);
+    if app_ended {
+        underlay.await;
+    } else {
         tokio::join!(app, underlay);
     }
 }
@@ -166,6 +202,12 @@ mod tests {
     use crate::daemon::config::EndpointOwner;
     use crate::lookup::{TransportHandles, build_endpoint};
     use crate::protocol::meshes::LookupOpts;
+    #[cfg(feature = "multihop")]
+    use crate::util::clock::Instant;
+    #[cfg(feature = "multihop")]
+    use std::sync::Arc;
+    #[cfg(feature = "multihop")]
+    use tokio::sync::Notify;
 
     /// A protocol handler whose shutdown never ends: the part that the loops of the field showed.
     #[derive(Debug, Clone)]
@@ -238,7 +280,7 @@ mod tests {
     }
 
     /// **An underlay that does not stop is not left open either.** The leave closes the router of
-    /// the application and the router of the multi-hop underlay together. A handler of the underlay
+    /// the application and then the router of the multi-hop underlay. A handler of the underlay
     /// that never stops must not hold the leave past its bounds: the abort of `NODE_LEAVE` would
     /// drop the underlay endpoint open, and iroh would log `Endpoint dropped without calling
     /// Endpoint::close`.
@@ -409,6 +451,222 @@ mod tests {
                 endpoint.is_closed(),
                 "the bound cut the close of the endpoint in the middle, and the endpoint was left half closed"
             );
+        });
+    }
+
+    /// A protocol handler that answers 1 stream and then holds the connection, and whose shutdown
+    /// takes half a second.
+    #[cfg(feature = "multihop")]
+    #[derive(Debug, Clone)]
+    struct SlowToStop;
+
+    #[cfg(feature = "multihop")]
+    impl ProtocolHandler for SlowToStop {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let said = recv.read_to_end(16).await.map_err(AcceptError::from_err)?;
+            send.write_all(&said).await.map_err(AcceptError::from_err)?;
+            send.finish().map_err(AcceptError::from_err)?;
+            connection.closed().await;
+            Ok(())
+        }
+
+        async fn shutdown(&self) {
+            time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// A node whose application endpoint has the multi-hop transport and no other, over an underlay
+    /// of its own on the loopback.
+    #[cfg(feature = "multihop")]
+    async fn multihop_node(
+        protocols: habilis_network_iroh_multihop_transport::ProtocolSet,
+    ) -> (
+        iroh::Endpoint,
+        habilis_network_iroh_multihop_transport::MultihopHandle,
+    ) {
+        use habilis_network_iroh_multihop_transport::{
+            HandleConfig, MultihopHandle, underlay_secret,
+        };
+        use iroh::endpoint::{Builder, presets};
+        use iroh::{Endpoint, RelayMode, SecretKey};
+
+        let secret = SecretKey::generate();
+        let underlay_builder: Builder = Endpoint::builder(presets::Minimal)
+            .secret_key(underlay_secret(&secret))
+            .relay_mode(RelayMode::Disabled);
+        let underlay: Endpoint = underlay_builder.bind().await.expect("bind an underlay");
+        let handle =
+            MultihopHandle::with_protocols(&secret, underlay, HandleConfig::default(), protocols)
+                .expect("a handle");
+        let builder: Builder = Endpoint::builder(presets::Minimal)
+            .secret_key(secret)
+            .relay_mode(RelayMode::Disabled);
+        let over_multihop = builder.clear_ip_transports().preset(handle.clone());
+        let bound = over_multihop.bind().await;
+        let endpoint: Endpoint = bound.expect("bind an application endpoint");
+        (endpoint, handle)
+    }
+
+    /// **The peer hears a leave over multi-hop.** The connections of the application send their
+    /// close through the underlay. An underlay that closes while the application still closes takes
+    /// the carrier away: the peer never hears the close, and waits for it at its own leave until its
+    /// close timer ends, which was seen to take more than the bound of the router.
+    #[cfg(feature = "multihop")]
+    #[test]
+    fn a_leave_reaches_the_peer_over_multihop_when_a_handler_is_slow_to_stop() {
+        use habilis_network_iroh_multihop_transport::ProtocolSet;
+        use iroh::endpoint::ConnectionError;
+        use iroh::{EndpointAddr, TransportAddr};
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (leaver_endpoint, leaver) = multihop_node(ProtocolSet::default()).await;
+            let (stayer_endpoint, stayer) = multihop_node(ProtocolSet::default()).await;
+            let of_leaver = leaver.link_vector(vec![(stayer.app_id(), 1)]);
+            let of_stayer = stayer.link_vector(vec![(leaver.app_id(), 1)]);
+            for vector in [of_leaver, of_stayer] {
+                let _ = leaver.feed_topology(vector.clone());
+                let _ = stayer.feed_topology(vector);
+            }
+            let router = Router::builder(leaver_endpoint.clone())
+                .accept(b"habilis-test/slow-to-stop/1", SlowToStop)
+                .spawn();
+            let route = stayer.route_addr(leaver.app_id()).expect("a route");
+            let address =
+                EndpointAddr::from_parts(leaver_endpoint.id(), [TransportAddr::Custom(route)]);
+            let dial = stayer_endpoint.connect(address, b"habilis-test/slow-to-stop/1");
+            let dialed = time::timeout(Duration::from_secs(20), dial).await;
+            let connected = dialed.expect("the dial over multihop ends");
+            let connection: Connection = connected.expect("connect over multihop");
+            // An answer on a stream says that the handler of the accepting end holds the connection.
+            let round_trip = async {
+                let (mut send, mut recv) = connection.open_bi().await.expect("open a stream");
+                send.write_all(b"held").await.expect("write the stream");
+                send.finish().expect("finish the stream");
+                recv.read_to_end(16).await.expect("read the answer")
+            };
+            let answer = time::timeout(Duration::from_secs(20), round_trip).await;
+            assert_eq!(
+                answer.expect("the handler answers over multihop"),
+                b"held",
+                "the handler of the accepting end answered something else"
+            );
+            let owned = OwnedEndpoints {
+                router,
+                owner: EndpointOwner::Engine,
+                multihop: Some(leaver),
+            };
+
+            let leave = tokio::spawn(owned.close_within(CloseBounds {
+                router: Duration::from_secs(4),
+                endpoint: Duration::from_secs(2),
+            }));
+            let heard = time::timeout(Duration::from_secs(2), connection.closed()).await;
+
+            let reason =
+                heard.expect("the peer did not hear the leave in 2 s: the close had no carrier");
+            assert!(
+                matches!(reason, ConnectionError::ApplicationClosed(_)),
+                "the connection ended for another reason than a close by the peer: {reason:?}"
+            );
+            leave.await.expect("the leave ends");
+            stayer_endpoint.close().await;
+            stayer.close().await;
+        });
+    }
+
+    /// A protocol handler that says when its shutdown began, and whose shutdown never ends.
+    #[cfg(feature = "multihop")]
+    #[derive(Debug, Clone)]
+    // the test waits on the notify that the handler of the router holds
+    struct HungAndSays(Arc<Notify>);
+
+    #[cfg(feature = "multihop")]
+    impl ProtocolHandler for HungAndSays {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+
+        async fn shutdown(&self) {
+            self.0.notify_one();
+            let forever: future::Pending<()> = future::pending();
+            forever.await;
+        }
+    }
+
+    /// **An application that does not stop holds the underlay only for a part of its bound.** The
+    /// underlay waits for the application, so that the closes of the application have a carrier, but
+    /// no longer than half of the bound of the router. Its own bound is then what is left, so the
+    /// whole close stays within the bound of 1 router and 1 endpoint, which `NODE_LEAVE` counts.
+    /// Here neither router stops.
+    #[cfg(feature = "multihop")]
+    #[test]
+    fn a_hung_application_holds_the_underlay_for_half_the_bound_and_the_total_stays() {
+        use habilis_network_iroh_multihop_transport::ProtocolSet;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let endpoint = build_endpoint(
+                &LookupOpts::loopback(),
+                None,
+                None,
+                Vec::new(),
+                TransportHandles::default(),
+            )
+            .await
+            .expect("a loopback endpoint");
+            let router = Router::builder(endpoint.clone())
+                .accept(b"habilis-test/hung/1", Hung)
+                .spawn();
+            // the test waits on the notify that the handler of the router holds
+            let began = Arc::new(Notify::new());
+            let hung = HungAndSays(Arc::clone(&began));
+            let protocols = ProtocolSet::default().protocol(b"habilis-test/hung/1".to_vec(), hung);
+            let (underlay_app, handle) = multihop_node(protocols).await;
+            let owned = OwnedEndpoints {
+                router,
+                owner: EndpointOwner::Engine,
+                multihop: Some(handle.clone()),
+            };
+
+            // Router 8 s and endpoint 1 s: the hold is 4 s, and the whole close 9 s. The upper
+            // limits leave 3 s for a loaded computer. They stay under the 8 s at which an underlay
+            // that waits for the application would begin, and under the 13 s of a close in which
+            // the underlay got the whole bound after the hold.
+            let bounds = CloseBounds {
+                router: Duration::from_secs(8),
+                endpoint: Duration::from_secs(1),
+            };
+            let started = Instant::now();
+            let leave = tokio::spawn(owned.close_within(bounds));
+            let underlay_began = time::timeout(Duration::from_secs(7), began.notified()).await;
+            underlay_began.expect("the hung application held the underlay past the hold");
+            let began_after = started.elapsed();
+            let left = Duration::from_secs(12).saturating_sub(began_after);
+            let ended = time::timeout(left, leave).await;
+
+            assert!(
+                began_after >= bounds.router / 2,
+                "the underlay did not wait for the application: it began after {began_after:?}"
+            );
+            ended
+                .expect("the whole close passed the bound of 1 router and 1 endpoint")
+                .expect("the leave does not panic");
+            assert!(
+                endpoint.is_closed(),
+                "the endpoint of the application was left open"
+            );
+            assert!(
+                handle.is_closed(),
+                "the endpoint of the underlay was left open"
+            );
+            underlay_app.close().await;
         });
     }
 }
