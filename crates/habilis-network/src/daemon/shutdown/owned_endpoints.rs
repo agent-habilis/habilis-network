@@ -481,10 +481,10 @@ mod tests {
         use iroh::{Endpoint, RelayMode, SecretKey};
 
         let secret = SecretKey::generate();
-        let builder: Builder = Endpoint::builder(presets::Minimal)
+        let underlay_builder: Builder = Endpoint::builder(presets::Minimal)
             .secret_key(underlay_secret(&secret))
             .relay_mode(RelayMode::Disabled);
-        let underlay: Endpoint = builder.bind().await.expect("bind an underlay");
+        let underlay: Endpoint = underlay_builder.bind().await.expect("bind an underlay");
         let handle =
             MultihopHandle::with_protocols(&secret, underlay, HandleConfig::default(), protocols)
                 .expect("a handle");
