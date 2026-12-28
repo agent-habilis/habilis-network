@@ -134,7 +134,7 @@ fn list_config(count: usize) -> MeshConfig {
         lookups: LookupOpts {
             mdns: false,
             dht: false,
-            relay_lookup: RelayChoice::Custom(list),
+            relay_lookup: RelayChoice::Custom(list.into_iter().map(Into::into).collect()),
         },
         password: None,
         issuer_pubkey: None,

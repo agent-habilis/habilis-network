@@ -737,7 +737,7 @@ fn the_application_endpoint_of_a_node_that_asks_for_a_loopback_bind_listens_on_t
         use crate::lookup::{Bind, TransportOpts};
 
         let (relay_url, _relay) = test_relay::spawn_plain().await.expect("a local relay");
-        let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay_url]));
+        let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay_url.into()]));
         let handles = TransportHandles {
             options: TransportOpts::default().bind(Bind::Loopback),
             ..TransportHandles::default()

@@ -10,6 +10,7 @@ use std::str::FromStr;
 
 use iroh_base::RelayUrl;
 use serde::Deserialize;
+use url::Url;
 
 use super::transport::{Transport, TransportPolicy, refuse_bits};
 use super::{ChoiceError, ConfigError, MeshName};
@@ -43,8 +44,22 @@ pub enum RelayChoice {
     Disabled,
     /// The pinned relay of the mesh.
     Pinned,
-    /// The relays that the caller names.
-    Custom(Vec<RelayUrl>),
+    /// The relays that the caller names, each in the text that the mesh id carries. A
+    /// [`RelayUrl`] is made of one only to dial it: iroh adds a final slash to a path, and the id
+    /// of a mesh is part of its identity.
+    Custom(Vec<Url>),
+}
+
+impl RelayChoice {
+    /// The URL that the mesh names for the relay that `relay` dials, or `relay` itself.
+    pub(super) fn carried<'a>(&'a self, relay: &'a RelayUrl) -> &'a Url {
+        let Self::Custom(list) = self else {
+            return relay;
+        };
+        list.iter()
+            .find(|named| RelayUrl::from((*named).clone()) == *relay)
+            .map_or(relay, |named| named)
+    }
 }
 
 /// The lookup allowlist baked into the mesh id. `mdns`/`dht` are the
@@ -309,7 +324,7 @@ fn decode_relay_list(
     bytes: &[u8],
     position: &mut usize,
     count: usize,
-) -> Result<Vec<RelayUrl>, ConfigError> {
+) -> Result<Vec<Url>, ConfigError> {
     let mut list = Vec::with_capacity(count);
     for _ in 0..count {
         let len = read_u16(bytes, position)
@@ -326,7 +341,7 @@ fn decode_relay_list(
             .ok_or(ConfigError::Truncated("truncated relay URL"))?;
         *position = end;
         let text = str::from_utf8(raw).map_err(ConfigError::with_step("relay URL is not UTF-8"))?;
-        let url: RelayUrl = text
+        let url: Url = text
             .parse()
             .map_err(ConfigError::with_step("invalid relay URL"))?;
         list.push(url);
@@ -1021,14 +1036,14 @@ pub fn resolve_lookups(lookups: LookupSet) -> LookupOpts {
 /// shrinks the list. The single source of truth for `--relay` syntax,
 /// shared by the CLI value-parser and `RelayList` (the MCP / library API
 /// string path); `String` error so clap can surface it directly.
-pub(crate) fn parse_relay_list(raw: &str) -> Result<Vec<RelayUrl>, String> {
+pub(crate) fn parse_relay_list(raw: &str) -> Result<Vec<Url>, String> {
     raw.split(',')
         .map(|entry| {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 return Err(format!("empty entry in relay list {raw:?}"));
             }
-            let url: RelayUrl = trimmed
+            let url: Url = trimmed
                 .parse()
                 .map_err(|error| format!("invalid relay URL {trimmed:?}: {error}"))?;
             Ok(url)
@@ -1038,7 +1053,7 @@ pub(crate) fn parse_relay_list(raw: &str) -> Result<Vec<RelayUrl>, String> {
 
 /// An ordered, non-empty relay list (`a,b,c` in preference order),
 /// validated at construction. Public + **iroh-free**: the wrapped
-/// `Vec<RelayUrl>` stays private, so embedders (`CreateConfig`) name a
+/// `Vec<Url>` stays private, so embedders (`CreateConfig`) name a
 /// list without depending on the `iroh` type. Parsing reuses
 /// `parse_relay_list` — the same source of truth as the CLI value
 /// parser — and rejects empty entries, so a `RelayList` is never empty;
@@ -1055,7 +1070,7 @@ pub(crate) fn parse_relay_list(raw: &str) -> Result<Vec<RelayUrl>, String> {
 /// assert_eq!(list.len(), 1);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelayList(Vec<RelayUrl>);
+pub struct RelayList(Vec<Url>);
 
 /// A relay list that couldn't be parsed (empty entry / invalid URL).
 ///
@@ -1094,7 +1109,7 @@ impl FromStr for RelayList {
 impl RelayList {
     /// The ordered rungs, for internal consumers — keeps `RelayUrl` off
     /// the public surface.
-    pub(crate) fn as_urls(&self) -> &[RelayUrl] {
+    pub(crate) fn as_urls(&self) -> &[Url] {
         &self.0
     }
 
@@ -1325,7 +1340,7 @@ mod lookup_tests {
         let options = resolve_lookups(lookups(false, false, RelaySelection::Named(list)));
         assert_eq!(
             options.relay_lookup,
-            RelayChoice::Custom(vec![rung0, rung1]),
+            RelayChoice::Custom(vec![rung0.into(), rung1.into()]),
             "a valued relay keeps the order of its list"
         );
     }

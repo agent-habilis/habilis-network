@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::{env, io, process};
 
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointId, RelayUrl, SecretKey};
 use iroh_gossip::{DeliveryScope, Message};
 use sha2::{Digest as _, Sha256};
 
@@ -27,6 +27,7 @@ use crate::daemon::state::{
     EventLoopState, FrameOverheads, MeshChunks, MeshSecrets, RunKeys, StateInit,
 };
 use crate::protocol::identity::Identity;
+use crate::protocol::meshes::RelayChoice;
 use crate::protocol::{AuthorKey, Channel, MeshId, Nickname, SymmetricKey, peer_addr_error};
 use crate::transport::Sessions;
 use crate::util::clock::Instant;
@@ -242,11 +243,11 @@ pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
 /// handshake hangs, as it does on a rung that is slow to answer. Keep the
 /// listener alive for as long as the url is in use.
 #[cfg(feature = "host")]
-pub(crate) fn silent_relay_rung() -> (net::TcpListener, iroh::RelayUrl) {
+pub(crate) fn silent_relay_rung() -> (net::TcpListener, RelayUrl) {
     let silent =
         net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback listener");
     let address = silent.local_addr().expect("its address");
-    let rung: iroh::RelayUrl = format!("http://{address}").parse().expect("a relay url");
+    let rung: RelayUrl = format!("http://{address}").parse().expect("a relay url");
     (silent, rung)
 }
 
@@ -360,6 +361,12 @@ mod free_port_tests {
         assert!(TEST_PORTS.contains(&port), "port {port}");
         assert_ne!(free_udp_port(), port, "2 calls gave one port");
     }
+}
+
+/// The choice of a mesh that names `relays`.
+pub(crate) fn custom_relays(relays: &[RelayUrl]) -> RelayChoice {
+    let named = relays.iter().cloned().map(Into::into);
+    RelayChoice::Custom(named.collect())
 }
 
 /// Sessions a test can hold without a negotiation. Clones share the set.

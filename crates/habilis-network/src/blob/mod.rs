@@ -459,7 +459,8 @@ mod tests {
                 let (url_a, relay_a) = spawn_plain().await.expect("relay a");
                 let (url_b, relay_b) = spawn_plain().await.expect("relay b");
                 let mut lookups = LookupOpts::loopback();
-                lookups.relay_lookup = RelayChoice::Custom(vec![url_a.clone(), url_b.clone()]);
+                lookups.relay_lookup =
+                    RelayChoice::Custom(vec![url_a.clone().into(), url_b.clone().into()]);
                 let server =
                     BlobServer::start(lookups, temp_spool(), None, PayloadPath::RelayAllowed)
                         .await

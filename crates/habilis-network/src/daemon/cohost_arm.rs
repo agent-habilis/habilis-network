@@ -1499,7 +1499,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1586,7 +1586,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1687,7 +1687,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1731,7 +1731,7 @@ mod tests {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             for lower_claims_first in [true, false] {
                 let mut params = public_params();
-                params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+                params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
                 params.bootstrap_relay = Some(relay.clone());
                 let first = Member::new(&params).await;
                 let second = Member::new(&params).await;
@@ -3135,7 +3135,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;

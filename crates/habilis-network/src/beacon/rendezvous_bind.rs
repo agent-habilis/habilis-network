@@ -400,7 +400,7 @@ mod tests {
         let url: iroh::RelayUrl = "https://relay.example/".parse().expect("a relay URL");
         let configured = [
             (RelayChoice::Pinned, EndpointRole::Beacon),
-            (RelayChoice::Custom(vec![url]), EndpointRole::Beacon),
+            (RelayChoice::Custom(vec![url.into()]), EndpointRole::Beacon),
             (RelayChoice::Disabled, EndpointRole::BeaconWithoutRelay),
         ];
 

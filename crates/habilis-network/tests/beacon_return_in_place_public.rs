@@ -156,10 +156,13 @@ async fn spawn_with(
     // The node app writes into the set that the test reads.
     sink: Arc<Joined>,
 ) -> Node<Probe> {
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(
+        list.iter().cloned().map(Into::into).collect(),
+    ));
     let mesh = derive_topic_mesh_config(
         topic,
         MeshConfig::new(
-            LookupOpts::new(RelayChoice::Custom(list.to_vec())),
+            lookups,
             None,
             None,
             TransportPolicy::default().relay_transport(false),

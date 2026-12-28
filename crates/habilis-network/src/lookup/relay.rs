@@ -167,10 +167,19 @@ static DEFAULT_RELAY_LIST_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
 pub fn relay_list(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
     let rungs = match choice {
         RelayChoice::Pinned => DEFAULT_RELAY_LIST_URLS.clone(),
-        RelayChoice::Custom(list) => list.clone(),
+        RelayChoice::Custom(list) => dialled(list),
         RelayChoice::Disabled | _ => Vec::new(),
     };
     rungs.into_iter()
+}
+
+/// Each relay of `named`, as iroh dials it: a path gets a final slash.
+fn dialled<'a, Named>(named: impl IntoIterator<Item = &'a Named>) -> Vec<RelayUrl>
+where
+    Named: Clone + Into<RelayUrl> + 'a,
+{
+    let urls = named.into_iter().cloned();
+    urls.map(Into::into).collect()
 }
 
 /// The relay config of one rung, with the QUIC address discovery that the relay answers. An
@@ -1618,7 +1627,7 @@ mod tests {
             .parse()
             .expect("a literal https URL parses");
         let mut custom = Vec::new();
-        LookupOpts::new(RelayChoice::Custom(vec![url])).encode_into(&mut custom);
+        LookupOpts::new(testing::custom_relays(&[url])).encode_into(&mut custom);
         assert!(
             custom.len() > pinned.len(),
             "a custom list puts its URLs on the wire"
@@ -1653,7 +1662,7 @@ mod tests {
             .parse()
             .expect("a literal https URL parses");
         let custom = vec![url];
-        let list: Vec<_> = relay_list(&RelayChoice::Custom(custom.clone())).collect();
+        let list: Vec<_> = relay_list(&testing::custom_relays(&custom)).collect();
         assert_eq!(list, custom, "a pinned list resolves to the given rungs");
     }
 
@@ -1670,7 +1679,7 @@ mod tests {
     fn a_peer_binds_with_no_relay_and_chooses_from_the_whole_list() {
         let _guard = ::habilis_network_test_tracing::init();
         let list = rungs(&["first", "second", "third"]);
-        let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(list.clone()));
+        let (mode, homing) = super::peer_relay_mode(&testing::custom_relays(&list));
         let held: Vec<RelayUrl> = mode.relay_map().urls();
         assert!(held.is_empty(), "the relay map is empty: {held:?}");
         let homing = homing.expect("a list of 3 rungs has a choice to make");
@@ -3568,7 +3577,7 @@ mod tests {
 
     fn lookups_on(list: Vec<RelayUrl>) -> LookupOpts {
         let mut lookups = LookupOpts::loopback();
-        lookups.relay_lookup = RelayChoice::Custom(list);
+        lookups.relay_lookup = RelayChoice::Custom(list.into_iter().map(Into::into).collect());
         lookups
     }
 

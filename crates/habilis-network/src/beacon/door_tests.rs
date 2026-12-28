@@ -53,7 +53,9 @@ pub(crate) async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
 }
 
 pub(crate) fn mesh_with(relays: &[RelayUrl]) -> Mesh {
-    let lookups = LookupOpts::new(RelayChoice::Custom(relays.to_vec()));
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(
+        relays.iter().cloned().map(Into::into).collect(),
+    ));
     let transport = MeshConfig::default_transport(&lookups);
     let config = MeshConfig::new(lookups, None, None, transport);
     let name = MeshName::try_new("doors").expect("a literal mesh name");
@@ -67,7 +69,7 @@ pub(crate) async fn client(relay: &RelayUrl) -> Endpoint {
 
 /// An endpoint with `role`, no IP transport and 1 relay.
 async fn endpoint_on(relay: &RelayUrl, role: EndpointRole) -> Endpoint {
-    let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let options = TransportOpts {
         udp: false,
         webrtc: false,

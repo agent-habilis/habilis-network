@@ -76,7 +76,7 @@ impl NodeSink for Stalls {
 /// Lookups with 1 relay that nothing listens on.
 fn dead_relay() -> LookupOpts {
     let relay: RelayUrl = "http://127.0.0.1:1/".parse().expect("a relay URL");
-    LookupOpts::new(RelayChoice::Custom(vec![relay]))
+    LookupOpts::new(RelayChoice::Custom(vec![relay.into()]))
 }
 
 // each sink is shared with the node that writes to it, and the test reads it

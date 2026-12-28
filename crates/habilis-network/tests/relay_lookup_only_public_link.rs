@@ -124,10 +124,11 @@ async fn spawn_with(
     sink: Arc<Joined>,
     transports: TransportOpts,
 ) -> Node<Probe> {
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let mesh = derive_topic_mesh_config(
         topic,
         MeshConfig::new(
-            LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+            lookups,
             None,
             None,
             TransportPolicy::default().relay_transport(false),
