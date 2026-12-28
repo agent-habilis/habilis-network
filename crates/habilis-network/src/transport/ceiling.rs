@@ -386,10 +386,11 @@ impl Ceiling {
     }
 
     /// Whether a new session with `peer` registers with no eviction: a unit is free for it, and
-    /// the connection that it adds stays within `2C`, so that no extra is trimmed for it.
+    /// the connections stay within `2C` after it, so that no extra is trimmed for it. A peer that
+    /// is held adds none, but its registration trims what is over `2C` already.
     pub(crate) fn registers_without_eviction(&self, peer: EndpointId) -> bool {
-        let counted_already = self.entries.get(&peer).is_some_and(Entry::held);
-        self.has_room(peer) && (counted_already || self.connections() < self.total_cap())
+        let added = usize::from(!self.entries.get(&peer).is_some_and(Entry::held));
+        self.has_room(peer) && self.connections().saturating_add(added) <= self.total_cap()
     }
 
     /// A session to `peer` is open.
@@ -895,6 +896,27 @@ mod tests {
             assert!(
                 !backoff.holds(&testing::endpoint_id(2), start),
                 "only that peer is held"
+            );
+        }
+    }
+
+    /// A session of a peer that is held adds no connection, but its registration trims down to
+    /// `2C`: over it, somebody else pays.
+    #[test]
+    fn a_held_peer_registers_without_eviction_up_to_twice_the_cap_only() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let held = testing::endpoint_id(1);
+        for (count, fits) in [(4_u8, true), (5, false)] {
+            let mut ceiling = Ceiling::new(2);
+            let neighbors: HashSet<EndpointId> = (1..=count).map(testing::endpoint_id).collect();
+            ceiling.set_neighbors(&neighbors, start);
+            assert_eq!(ceiling.connections(), usize::from(count), "all are held");
+
+            assert_eq!(
+                ceiling.registers_without_eviction(held),
+                fits,
+                "a held peer at {count} connections of 4"
             );
         }
     }
