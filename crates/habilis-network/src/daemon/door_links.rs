@@ -394,7 +394,7 @@ mod tests {
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
-    use crate::transport::{ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath};
+    use crate::transport::{ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, probe};
     use crate::util::clock::Instant;
     use crate::util::tuning::{
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
@@ -640,16 +640,8 @@ mod tests {
             }
         }
 
-        /// The knock of `joiner`, given as the loop gives it, to a holder with room for
-        /// `max_connections` links.
-        async fn knocked(
-            &self,
-            state: &mut EventLoopState,
-            joiner: EndpointId,
-            lane: beacon::Lane,
-            max_connections: usize,
-        ) {
-            let context = HandlerCtx {
+        fn context(&self, max_connections: usize) -> HandlerCtx<'_> {
+            HandlerCtx {
                 sender: &self.sender,
                 endpoint: &self.endpoint,
                 mesh: &self.mesh,
@@ -660,7 +652,19 @@ mod tests {
                 rendezvous_id: self.params.id,
                 external_msg_tx: None,
                 sink: &self.sink,
-            };
+            }
+        }
+
+        /// The knock of `joiner`, given as the loop gives it, to a holder with room for
+        /// `max_connections` links.
+        async fn knocked(
+            &self,
+            state: &mut EventLoopState,
+            joiner: EndpointId,
+            lane: beacon::Lane,
+            max_connections: usize,
+        ) {
+            let context = self.context(max_connections);
             let knock = beacon::Knock {
                 joiner,
                 lane,
@@ -898,6 +902,33 @@ mod tests {
                 .await;
 
             assert_eq!(state.idle.ext.other, 1);
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// A session can be taken back between the queueing of its success and the loop that reads it.
+    #[test]
+    fn a_success_of_a_session_that_is_gone_starts_nothing() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.webrtc = Some(lookup::build_webrtc_handle(holder.endpoint.id()));
+            let joiner = SecretKey::generate().public();
+            state.direct.insert(joiner, DirectState::Pending);
+            let queued = probe::DirectOutcome {
+                peer: joiner,
+                direct: true,
+                answered: false,
+                running: None,
+            };
+
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&joiner),
+                Some(&DirectState::Pending),
+                "the pair was marked direct with no session"
+            );
             holder.endpoint.close().await;
         });
     }

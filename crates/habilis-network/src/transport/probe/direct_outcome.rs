@@ -29,4 +29,15 @@ impl DirectOutcome {
     pub(crate) fn applies(&self, state: &EventLoopState, now: Instant) -> bool {
         !self.answered || state.lane_session_wanted(self.peer, now)
     }
+
+    /// Whether this is the success of a session that is not attached any more: it was taken back
+    /// between the queueing of the outcome and its read, and nothing is left to mark or graft.
+    pub(crate) fn of_a_session_that_is_gone(&self, state: &EventLoopState) -> bool {
+        self.direct
+            && self.running.is_none()
+            && !state
+                .webrtc
+                .as_ref()
+                .is_some_and(|handle| handle.has_session(&self.peer))
+    }
 }
