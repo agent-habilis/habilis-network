@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::DaemonRecord;
+use super::{DaemonRecord, Departure};
 use crate::protocol::js_number::MAX_SAFE_INTEGER;
 use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
 use crate::util::js_number::JsUint;
@@ -57,6 +57,25 @@ const ROWS: &[Row] = &[
             )
         },
     },
+    Row {
+        file: "daemon-record-ends.json",
+        text: include_str!("../../../../wire-vectors/daemon-record-ends.json"),
+        value: || {
+            let mut record = DaemonRecord::new(
+                4242,
+                JsUint::new(1_776_720_604).expect("a start below the bound"),
+                mesh_id(),
+                Nickname::try_new("swift-cedar").expect("a nickname"),
+                PathBuf::from("/tmp/state.json"),
+            );
+            let since = JsUint::new(86_400_000).expect("a time below the bound");
+            assert!(
+                record.set_departing(Some((Departure::Ends, since))),
+                "a new record says no departure"
+            );
+            record
+        },
+    },
 ];
 
 /// The record encodes to the line of its fixture, newline included.
@@ -85,12 +104,14 @@ fn each_fixture_decodes_to_its_record() {
             mesh,
             nickname,
             state_file,
+            departing,
         } = (row.value)();
         assert_eq!(decoded.pid, pid, "{}: pid", row.file);
         assert_eq!(decoded.start, start, "{}: start", row.file);
         assert_eq!(decoded.mesh, mesh, "{}: mesh", row.file);
         assert_eq!(decoded.nickname, nickname, "{}: nickname", row.file);
         assert_eq!(decoded.state_file, state_file, "{}: state_file", row.file);
+        assert_eq!(decoded.departing, departing, "{}: departing", row.file);
     }
 }
 

@@ -1231,15 +1231,27 @@ pub const NODE_LEAVE: Duration = LEFT_PROPAGATION
     .saturating_add(FINISH_BOUND)
     .saturating_add(Duration::from_secs(2));
 
-/// The steps of `Loop::finish` that [`NODE_LEAVE`] waits for after the `Left` propagation: the bound of the router,
-/// the 3 close budgets and the wait for the locks folder.
-const FINISH_BOUND: Duration = ROUTER_SHUTDOWN
-    .saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3))
-    .saturating_add(LOCKS_FOLDER_END_WAIT);
+/// The steps of `Loop::leave_network`: the bound of the router and the 3 close budgets.
+const NETWORK_LEAVE: Duration = ROUTER_SHUTDOWN.saturating_add(RENDEZVOUS_CLOSE.saturating_mul(3));
+
+/// The steps of `Loop::finish` that [`NODE_LEAVE`] waits for after the `Left` propagation: the leave of the network
+/// and the wait for the locks folder.
+const FINISH_BOUND: Duration = NETWORK_LEAVE.saturating_add(LOCKS_FOLDER_END_WAIT);
+
+/// How long the retire of a replaced run may take: its `Left` propagation and its leave of the network, plus
+/// headroom. The run answers nobody in that time.
+pub const RUN_RETIRE: Duration = LEFT_PROPAGATION
+    .saturating_add(NETWORK_LEAVE)
+    .saturating_add(Duration::from_secs(2));
 
 const _: () = assert!(
     NODE_LEAVE.as_millis() >= LEFT_PROPAGATION.as_millis() + FINISH_BOUND.as_millis(),
     "NODE_LEAVE must cover the Left propagation and the steps of Loop::finish"
+);
+
+const _: () = assert!(
+    NODE_LEAVE.as_millis() == RUN_RETIRE.as_millis() + LOCKS_FOLDER_END_WAIT.as_millis(),
+    "NODE_LEAVE and RUN_RETIRE must count the same steps of Loop::leave_network"
 );
 
 /// The longest that the end of a daemon waits for the locks folder of its runtime base before it removes its files. A

@@ -2,6 +2,9 @@
 //! newer run, so that its app still finds it. A start beside it is refused at once, unless its owner is gone. When
 //! the app quits, the run ends and says so in its key lock, so that a new start on its state file waits for it. Its
 //! end does not take the graceful shutdown, so these tests pin the line and the file on that path.
+//!
+//! A run that ends, or that leaves the mesh for a newer run, answers nobody for a time. These tests also pin that its
+//! registry record says so before that time starts.
 
 #![cfg(all(unix, feature = "host", feature = "iroh-test-utils"))]
 
@@ -18,7 +21,8 @@ use habilis_network::net::Bind;
 use habilis_network::protocol::messages::{Authored, MessageBody};
 use habilis_network::protocol::{AppFrameParams, AppTag, Message, Nickname};
 use habilis_network::runtime::{
-    EventLoopConfig, Node, SetupError, SetupKind, SetupParams, setup_mesh,
+    Departure, EventLoopConfig, Node, SetupError, SetupKind, SetupParams, daemon_lock_path,
+    read_record, setup_mesh,
 };
 use habilis_network::util::tuning::{self, Tuning};
 use habilis_network::{membership, ops};
@@ -47,7 +51,12 @@ struct TestApp {
     ticks: TickCount,
     /// The ping round that a caller waits for, as an application keeps it.
     waited: Option<WaitedRound>,
+    /// Where the run reports what its registry record says when it tells the app that it shuts down.
+    registry: Option<RegistryWatch>,
 }
+
+/// The runtime base of a run, and where to report the departure that its record says.
+type RegistryWatch = (PathBuf, mpsc::UnboundedSender<Option<Departure>>);
 
 type PingRows = Vec<(Nickname, u64)>;
 
@@ -89,6 +98,20 @@ impl NodeDriver for TestApp {
 
     async fn on_tick(&mut self, _state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
         self.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // The first step of a departure in which the loop answers nobody.
+    async fn on_shutdown(&mut self, _state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+        let Some((base, seen)) = self.registry.as_ref() else {
+            return;
+        };
+        let path = daemon_lock_path(base, context.mesh, context.author);
+        let departure = read_record(&path)
+            .expect("the lock file reads")
+            .expect("a record")
+            .departure();
+        // The test stopped listening: it has what it waited for.
+        let _ = seen.send(departure);
     }
 
     async fn handle_session(
@@ -220,6 +243,7 @@ struct Pair {
     new_run: Node<TestApp>,
     old_ticks: TickCount,
     new_ticks: TickCount,
+    departures: mpsc::UnboundedReceiver<Option<Departure>>,
     // last, so that the folder goes after the runs
     _folder: TestFolder,
 }
@@ -233,6 +257,7 @@ struct FirstRun {
     webrtc: WebRtcHandle,
     ticks: TickCount,
     heard: mpsc::UnboundedReceiver<Heard>,
+    departures: mpsc::UnboundedReceiver<Option<Departure>>,
     folder: TestFolder,
 }
 
@@ -256,7 +281,13 @@ async fn first_run(name: &str, owner: Option<u32>) -> FirstRun {
         config = config.set_owner_pid(owner).expect("a live owner");
     }
     let webrtc = config.webrtc_handle();
-    let (old_run, old_ticks) = spawn_counted(config);
+    let (departures_tx, departures) = mpsc::unbounded_channel();
+    let app = TestApp {
+        registry: Some((old.join("run"), departures_tx)),
+        ..TestApp::default()
+    };
+    let old_ticks = Arc::clone(&app.ticks);
+    let old_run = Node::spawn(config, app, None);
     let mesh = old_run.mesh_id().to_string();
     FirstRun {
         old,
@@ -266,6 +297,7 @@ async fn first_run(name: &str, owner: Option<u32>) -> FirstRun {
         webrtc,
         ticks: old_ticks,
         heard,
+        departures,
         folder,
     }
 }
@@ -324,6 +356,7 @@ impl FirstRun {
             webrtc: _,
             ticks: old_ticks,
             mut heard,
+            departures,
             folder,
         } = self;
         // The same member: a copy of the key and of the run counter of the first run.
@@ -352,6 +385,7 @@ impl FirstRun {
             new_run,
             old_ticks,
             new_ticks,
+            departures,
             _folder: folder,
         }
     }
@@ -733,5 +767,77 @@ fn a_start_on_the_path_of_a_replaced_run_is_told_that_it_was_replaced() {
             matches!(beside_the_current_run, SetupError::DaemonRuns { .. }),
             "the current holder: {beside_the_current_run:?}"
         );
+    });
+}
+
+#[test]
+fn a_run_says_that_it_ends_before_it_stops_to_answer() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let FirstRun {
+            run,
+            mut departures,
+            folder: _folder,
+            ..
+        } = first_run("departs-end", None).await;
+        // A reply shows that the loop serves. A quit before that ends the run with no departure to tell.
+        let (reply, answer) = oneshot::channel();
+        run.send(Request::Broadcast(reply))
+            .await
+            .expect("the run takes the request");
+        let _sent = time::timeout(MEET_BOUND, answer)
+            .await
+            .expect("the run answers")
+            .expect("the run keeps the reply");
+
+        run.leave().await.expect("the run ends");
+
+        assert_eq!(
+            departures.try_recv(),
+            Ok(Some(Departure::Ends)),
+            "what the record said as the run stopped to answer"
+        );
+    });
+}
+
+/// A replaced run answers nobody while it leaves the mesh, and answers its app again after that.
+#[test]
+fn a_replaced_run_says_that_it_retires_and_then_that_it_serves() {
+    let guard = habilis_network_test_tracing::init();
+    guard.expect_warn(
+        "habilis_network::lifecycle",
+        "a newer run of our member is active",
+    );
+    habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+        let mut pair = superseded_pair("departs-retire", None).await;
+        // The run is in its retire, or past it: it answers this when the retire ends.
+        wait_until_no_member(&pair.old).await;
+        let (reply, answer) = oneshot::channel();
+        pair.old_run
+            .send(Request::Broadcast(reply))
+            .await
+            .expect("the run takes the request");
+        time::timeout(MEET_BOUND, answer)
+            .await
+            .expect("the run answers")
+            .expect("the run keeps the reply")
+            .expect_err("a replaced run sends nothing");
+        let nickname = Nickname::try_new("member").expect("a nickname");
+        let path = daemon_lock_path(&pair.old.join("run"), pair.old_run.mesh_id(), &nickname);
+        let record = read_record(&path)
+            .expect("the lock file reads")
+            .expect("a record");
+        let lines = fs::read_to_string(&path).expect("the lock file reads");
+        let at_shutdown = pair.departures.try_recv();
+        pair.old_run.leave().await.expect("the superseded run ends");
+        pair.new_run.leave().await.expect("the newer run ends");
+
+        assert_eq!(
+            at_shutdown,
+            Ok(Some(Departure::Retires)),
+            "what the record said as the run began to retire"
+        );
+        assert_eq!(record.departure(), None, "{lines}");
+        assert_eq!(lines.lines().count(), 1, "a line after the record: {lines}");
     });
 }

@@ -12,6 +12,7 @@
 
 mod daemon_record;
 mod daemon_state;
+mod departure;
 mod free_guard;
 
 use std::fs::{self, File, OpenOptions};
@@ -21,6 +22,7 @@ use std::{io, thread};
 
 pub use daemon_record::DaemonRecord;
 pub use daemon_state::DaemonState;
+pub use departure::Departure;
 pub use free_guard::FreeGuard;
 
 use crate::protocol::{MeshId, Nickname};

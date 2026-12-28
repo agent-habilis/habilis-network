@@ -16,6 +16,7 @@ use super::daemon_lock::DaemonLock;
 use super::kept_socket::KeptSocket;
 use super::key_lock::KeyLock;
 use super::locks_folder::LocksFolder;
+use super::registry::Departure;
 use super::setup::{self, LockTry};
 use super::shutdown::{OwnedFiles, Owner};
 use crate::util::folder_walk::{self, FolderWalk};
@@ -170,8 +171,10 @@ impl KeepFresh {
         }
     }
 
-    /// Says in the key lock that this run ends, so that a start that meets it waits for it and is not refused.
-    pub(in crate::daemon) fn say_ends(&self) {
+    /// Says in the key lock that this run ends, so that a start that meets it waits for it and is not refused, and
+    /// in the daemon lock that it departs ([`Self::say_departs`]).
+    pub(in crate::daemon) fn say_ends(&mut self) {
+        self.say_departs(Departure::Ends);
         let kept = self
             .member
             .as_ref()
@@ -180,6 +183,25 @@ impl KeepFresh {
             && let Err(error) = setup::say_holder_ends(kept.lock.file())
         {
             tracing::warn!(target: "habilis_network::lifecycle", %error, "a new start cannot read that this run ends");
+        }
+    }
+
+    /// Says in the daemon lock that this run begins `departure`, so that a reader of the registry does not take its
+    /// silence for a hang.
+    pub(in crate::daemon) fn say_departs(&mut self, departure: Departure) {
+        if let Some(lock) = self.daemon_lock.as_mut()
+            && let Err(error) = lock.say_departs(departure)
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a reader cannot see that this run departs");
+        }
+    }
+
+    /// Says in the daemon lock that this run, which left the mesh, answers its app again.
+    pub(in crate::daemon) fn say_serves(&mut self) {
+        if let Some(lock) = self.daemon_lock.as_mut()
+            && let Err(error) = lock.say_serves()
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "a reader cannot see that this run serves");
         }
     }
 

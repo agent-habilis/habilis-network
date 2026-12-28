@@ -15,7 +15,8 @@ pub use crate::daemon::params::{
 };
 #[cfg(all(unix, feature = "host"))]
 pub use crate::daemon::registry::{
-    DaemonRecord, DaemonState, FreeGuard, daemon_lock_path, read_record, registry, wait_daemon_lock,
+    DaemonRecord, DaemonState, Departure, FreeGuard, daemon_lock_path, read_record, registry,
+    wait_daemon_lock,
 };
 pub use crate::daemon::setup::{
     BROWSER_HAS_NO_PATH, BROWSER_NEEDS_RELAY_LOOKUP, InjectedEndpoint, LiveCount, SetupKind,

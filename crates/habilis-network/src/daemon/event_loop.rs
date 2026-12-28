@@ -92,6 +92,8 @@ use super::kept_socket::{KeptSocket, ServeSpawner};
 #[cfg(feature = "host")]
 use super::locks_folder::LocksFolder;
 #[cfg(feature = "host")]
+use super::registry::Departure;
+#[cfg(feature = "host")]
 use super::shutdown;
 use super::shutdown::{
     OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit, say_goodbye,
@@ -1378,6 +1380,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// peer that did not drops it now, not at the quiet timeout. The control socket stays, so that the app can read
     /// what happened.
     async fn retire(&mut self) {
+        // The loop answers nobody until the end of this call.
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_departs(Departure::Retires);
         let context = self.parts.handler_ctx(&self.sender);
         self.app.on_shutdown(&mut self.state, &context).await;
         // No pong can reach a ping round of a run that leaves: its caller hears now that the round ended.
@@ -1406,6 +1411,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // Nobody answers a request of the local HTTP binding now: its sender must see that. The requests of the
         // app itself stay: it reads what happened through them.
         self.http_rx = None;
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_serves();
         tracing::info!(target: "habilis_network::lifecycle", "left the mesh: a newer run of our member is active");
     }
 
