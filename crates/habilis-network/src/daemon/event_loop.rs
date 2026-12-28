@@ -59,8 +59,8 @@ use crate::util::jitter::Spread;
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
 use crate::util::tuning::{
-    ALIVE_INTERVAL, DIGEST_ROUND_TICK, LINKSTATE_INTERVAL, RECLAIM_INTERVAL, STATE_REFRESH,
-    backfill_interval, heal_interval, sweep_interval,
+    ALIVE_INTERVAL, CLAIM_TURN_STEP, DIGEST_ROUND_TICK, LINKSTATE_INTERVAL, RECLAIM_INTERVAL,
+    STATE_REFRESH, backfill_interval, heal_interval, sweep_interval,
 };
 use n0_future::time::Instant as TokioInstant;
 // Gated with `spawn_orphan_watch`, its only caller.
@@ -96,6 +96,7 @@ use super::locks_folder::LocksFolder;
 use super::shutdown;
 use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
+use super::takeover::{self, Due, Ended, Refusal};
 use super::timers;
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
@@ -1382,6 +1383,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The checks of every turn before the loop waits: the beacon's own flags, the arrivals on
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
+        self.end_claim_for_the_new_holder();
         // A round ends at once at a link to a member, and when this node takes the beacon.
         if self.state.has_member_link() || self.rendezvous.is_some() {
             self.knocker.stop();
@@ -1875,7 +1877,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn probe_answer(&mut self, purpose: beacon::ProbePurpose, answer: beacon::WhoAnswer) {
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
-                self.probe_verdict(beacon::holder_is_there(answer)).await;
+                self.probe_verdict(answer).await;
             }
             beacon::ProbePurpose::OfLaterRung => {
                 let context = self.parts.handler_ctx(&self.sender);
@@ -1934,13 +1936,18 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// tick: the probe already cost up to `HEAL_PROBE`, and making a free rendezvous wait out
     /// another 15s interval before anyone binds it would hand back the claim latency this change
     /// was meant to leave untouched.
-    async fn probe_verdict(&mut self, found_rival: bool) {
+    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
         self.state.idle.ext.probe_verdict += 1;
-        let found_rival = verdict_after_known_holders(found_rival, &self.state);
-        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-        self.state
-            .probe_backoff
-            .note_verdict(found_rival, Instant::now(), spread);
+        let now = Instant::now();
+        let probe = self.probe_reading(answer, now);
+        // A refusal is no holder and no free reading, so it moves no wait of the back-off.
+        if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
+            self.state.takeover.end_refusals();
+            let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
+            self.state
+                .probe_backoff
+                .note_verdict(probe == Probe::FoundRival, now, spread);
+        }
         // One free verdict is not enough to claim: one probe can read
         // "free" while a live holder is slow to answer (a lost datagram, a
         // holder in the middle of a bind), and claiming on it stands up a
@@ -1956,11 +1963,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         } else {
             Reading::NoneKept
         };
-        let probe = if found_rival {
-            Probe::FoundRival
-        } else {
-            Probe::ReadFree
-        };
         let gate = ClaimGate::after(probe, before);
         if gate.reading_after() == Reading::Free {
             self.state
@@ -1970,58 +1972,141 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state
                 .rendezvous_flags
                 .remove(&RendezvousFlag::ProbeReadFree);
-            if gate == ClaimGate::StayPeer {
+        }
+        match gate {
+            ClaimGate::WaitForSecondReading => {}
+            ClaimGate::ProbeAgain => self.state.takeover.probe_again_after(now),
+            ClaimGate::StayPeer => {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
                 note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
-                return;
             }
-            // A door named a holder outside our mesh: it dials us, so no claim for now.
-            if self.state.door_links.holds_claim(Instant::now()) {
-                return;
-            }
-            beacon::log_claim_on_free(self.parts.endpoint.id());
-            if self.rendezvous_params.answers_jsep() {
-                if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
-                    beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
+            ClaimGate::Claim => self.claim_at_our_turn(now).await,
+        }
+    }
+
+    /// What the answer of a probe before a claim says, with the holders that we know and the
+    /// refusals before it.
+    fn probe_reading(&mut self, answer: beacon::WhoAnswer, now: Instant) -> Probe {
+        if verdict_after_known_holders(beacon::holder_is_there(answer), &self.state) {
+            return Probe::FoundRival;
+        }
+        // The ports of a private ladder arbitrate at the bind, so only a public mesh waits.
+        if self.rendezvous_params.bind_ports.is_empty()
+            && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused)
+        {
+            return match self.state.takeover.note_refusal(now) {
+                Refusal::TooEarly => Probe::Refused,
+                Refusal::LongEnough => Probe::RefusedLongEnough,
+            };
+        }
+        Probe::ReadFree
+    }
+
+    /// The rendezvous read free. One event starts the probes of many members at once, so they take
+    /// turns to claim: this one claims now, or waits for its turn.
+    async fn claim_at_our_turn(&mut self, now: Instant) {
+        let own = self.parts.endpoint.id();
+        let wait = if self.rendezvous_params.bind_ports.is_empty() {
+            let spread =
+                CLAIM_TURN_STEP.mul_f64(rand::Rng::random_range(&mut rand::rng(), 0.0..=1.0));
+            takeover::turn_wait(self.state.members_below(own), spread)
+        } else {
+            Duration::ZERO
+        };
+        if wait.is_zero() {
+            self.claim_on_free().await;
+            return;
+        }
+        tracing::debug!(
+            target: "habilis_network::beacon",
+            node = %own.fmt_short(),
+            wait_ms = millis_saturating(wait),
+            "rendezvous read free: a lower member claims first"
+        );
+        self.state.takeover.wait_for_turn(now + wait);
+    }
+
+    /// Something of the takeover is due: the probe after a refused one, or our turn to claim.
+    async fn takeover_due(&mut self) {
+        self.state.idle.ext.deadlines += 1;
+        match self.state.takeover.take_due(Instant::now()) {
+            Some(Due::Turn) => {
+                if self.state.claims_are_held() || self.rendezvous.is_some() {
                     return;
                 }
-                self.pending_bind = Some(beacon::spawn_public_bind(
-                    &self.rendezvous_params,
-                    self.parts.endpoint.id(),
-                    beacon::BindKind::Claim,
-                ));
-            } else {
-                let claim = beacon::claim_after_probe(
-                    &self.rendezvous_params,
-                    self.parts.endpoint,
-                    &self.state.address_book,
-                    &mut self.rendezvous,
-                    &mut self.state.rungs,
-                )
-                .await;
-                match claim {
-                    Ok(()) => {
-                        // Two joiners that start together both read free twice and claim in the same
-                        // instant; the first ask of who serves the rendezvous merges that split.
-                        arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
-                        // The new rendezvous never dials us; the reclaim tick re-grafts it.
-                        self.state.arm_reclaim(Instant::now());
-                        offer_to_the_new_holder(
-                            &mut self.state,
-                            &self.parts.handler_ctx(&self.sender),
-                        );
-                    }
-                    Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
+                if self.state.rival_holder_known() {
+                    note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+                    return;
                 }
+                self.claim_on_free().await;
+            }
+            Some(Due::Probe) => self.walk_to_claim().await,
+            None => {}
+        }
+    }
+
+    /// A member that we did not know as a holder says that it holds the rendezvous: a probe that
+    /// started before it came must not decide a claim after it leaves.
+    fn end_claim_for_the_new_holder(&mut self) {
+        let Some(ended) = self.state.takeover.take_holder_came() else {
+            return;
+        };
+        let probe = self
+            .rival_probe
+            .as_mut()
+            .filter(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim);
+        let voided = probe.is_some();
+        if let Some(probe) = probe {
+            probe.void();
+        }
+        if voided || ended == Ended::Turn {
+            tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "a member holds the rendezvous; staying peer");
+            note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+        }
+    }
+
+    /// Claim the rendezvous, which read free.
+    async fn claim_on_free(&mut self) {
+        // A door named a holder outside our mesh: it dials us, so no claim for now.
+        if self.state.door_links.holds_claim(Instant::now()) {
+            return;
+        }
+        beacon::log_claim_on_free(self.parts.endpoint.id());
+        if self.rendezvous_params.answers_jsep() {
+            if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
+                beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
+                return;
+            }
+            self.pending_bind = Some(beacon::spawn_public_bind(
+                &self.rendezvous_params,
+                self.parts.endpoint.id(),
+                beacon::BindKind::Claim,
+            ));
+        } else {
+            let claim = beacon::claim_after_probe(
+                &self.rendezvous_params,
+                self.parts.endpoint,
+                &self.state.address_book,
+                &mut self.rendezvous,
+                &mut self.state.rungs,
+            )
+            .await;
+            match claim {
+                Ok(()) => {
+                    // Two joiners that start together both read free twice and claim in the same
+                    // instant; the first ask of who serves the rendezvous merges that split.
+                    arm_holder_probe(&mut self.state, self.cohost, &self.rendezvous_params);
+                    // The new rendezvous never dials us; the reclaim tick re-grafts it.
+                    self.state.arm_reclaim(Instant::now());
+                    offer_to_the_new_holder(&mut self.state, &self.parts.handler_ctx(&self.sender));
+                }
+                Err(miss) => beacon::log_claim_missed(self.parts.endpoint.id(), miss),
             }
         }
     }
 
-    /// A probe task of the private ladder answered. Its own arm, so that the walk that asked for
-    /// it walks again at once and no tick has to wait.
-    async fn rung_report(&mut self, report: beacon::RungReport) {
-        self.state.idle.ext.rung_report += 1;
-        self.state.rungs.note(report, Instant::now());
+    /// Walk the rendezvous now and wait for no tick: in the reclaim window, or as at a heal tick.
+    async fn walk_to_claim(&mut self) {
         let context = self.parts.handler_ctx(&self.sender);
         let arm = CohostArm {
             policy: self.cohost,
@@ -2046,6 +2131,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &mut self.pending_bind,
         )
         .await;
+    }
+
+    /// A probe task of the private ladder answered. Its own arm, so that the walk that asked for
+    /// it walks again at once and no tick has to wait.
+    async fn rung_report(&mut self, report: beacon::RungReport) {
+        self.state.idle.ext.rung_report += 1;
+        self.state.rungs.note(report, Instant::now());
+        self.walk_to_claim().await;
+        let context = self.parts.handler_ctx(&self.sender);
         read_ladder_while_unmeshed(
             &mut self.state,
             &self.rendezvous_params,
@@ -2457,6 +2551,7 @@ async fn run_loop<Driver: NodeDriver>(
             Some(knock) = lp.knock_rx.recv() => { lp.knocked(knock).await; },
             answer = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(answer); },
             (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe, &mut lp.prober_closes) => { lp.probe_answer(purpose, answer).await; },
+            () = sleep_until_opt(takeover_due_at(&lp.state)) => { lp.takeover_due().await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },
@@ -2537,6 +2632,12 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
             (None, None)
         }
     }
+}
+
+/// When something of the takeover is due, on the clock of the loop's timers.
+fn takeover_due_at(state: &EventLoopState) -> Option<TokioInstant> {
+    let due = state.takeover.due_at()?;
+    Some(TokioInstant::now() + due.saturating_duration_since(Instant::now()))
 }
 
 /// Sleep until a ping round's deadline, or pend forever when no round

@@ -2,18 +2,22 @@
 
 use crate::daemon::claim_gate::{ClaimGate, Probe, Reading};
 
-/// A claim needs two free readings in a row: it is the verdict of a free probe that follows a free reading and
-/// of nothing else, a rival never lets a claim go on, and the free reading is kept after the first free probe
-/// and after nothing else.
+/// Any answer of a probe.
+fn any_probe() -> Probe {
+    match kani::any_where(|kind: &u8| *kind < 4) {
+        0 => Probe::FoundRival,
+        1 => Probe::ReadFree,
+        2 => Probe::Refused,
+        _ => Probe::RefusedLongEnough,
+    }
+}
+
+/// A claim follows two free readings in a row or refusals for long enough, and nothing else. A rival never lets
+/// a claim go on, and the free reading is kept after the first free probe and after nothing else.
 #[kani::proof]
-fn a_claim_needs_two_free_readings_in_a_row() {
-    let found_rival: bool = kani::any();
+fn a_claim_needs_two_free_readings_in_a_row_or_long_refusals() {
+    let probe = any_probe();
     let previous_read_free: bool = kani::any();
-    let probe = if found_rival {
-        Probe::FoundRival
-    } else {
-        Probe::ReadFree
-    };
     let before = if previous_read_free {
         Reading::Free
     } else {
@@ -24,20 +28,28 @@ fn a_claim_needs_two_free_readings_in_a_row() {
 
     assert_eq!(
         gate == ClaimGate::Claim,
-        !found_rival && previous_read_free,
-        "the claim is the second free reading in a row"
+        (probe == Probe::ReadFree && previous_read_free) || probe == Probe::RefusedLongEnough,
+        "the claim is the second free reading in a row, or refusals for long enough"
     );
     assert_eq!(
         gate == ClaimGate::StayPeer,
-        found_rival,
+        probe == Probe::FoundRival,
         "a probe that finds a rival stays a peer, whatever came before it"
     );
     assert_eq!(
-        gate.reading_after() == Reading::Free,
-        !found_rival && !previous_read_free,
-        "the free reading is kept after the first free probe, and a claim or a rival starts the count again"
+        gate == ClaimGate::ProbeAgain,
+        probe == Probe::Refused,
+        "a refused dial probes again, whatever came before it"
     );
-    kani::cover!(gate == ClaimGate::Claim, "the second free reading claims");
+    assert_eq!(
+        gate.reading_after() == Reading::Free,
+        probe == Probe::ReadFree && !previous_read_free,
+        "the free reading is kept after the first free probe, and every other answer starts the count again"
+    );
+    kani::cover!(
+        gate == ClaimGate::Claim && probe == Probe::ReadFree,
+        "the second free reading claims"
+    );
     kani::cover!(
         gate == ClaimGate::WaitForSecondReading,
         "the first free reading waits"
@@ -45,6 +57,10 @@ fn a_claim_needs_two_free_readings_in_a_row() {
     kani::cover!(
         gate == ClaimGate::StayPeer && previous_read_free,
         "a rival after a free reading starts the count again"
+    );
+    kani::cover!(
+        gate == ClaimGate::ProbeAgain && previous_read_free,
+        "a refusal after a free reading starts the count again"
     );
 }
 

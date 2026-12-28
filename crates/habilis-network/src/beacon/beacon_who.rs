@@ -164,7 +164,11 @@ pub(crate) async fn ask_who(
     let dialed = time::timeout(timeout, prober.connect(target, BEACON_WHO_ALPN)).await;
     let connection = match dialed {
         Ok(Ok(connection)) => connection,
-        Ok(Err(_)) => return nobody(Cause::DialOrAlpnRefused),
+        Ok(Err(error)) => {
+            // Every error of the dial is this one cause; the text tells them apart.
+            tracing::debug!(target: "habilis_network::beacon", %error, "ask who: the dial failed");
+            return nobody(Cause::DialOrAlpnRefused);
+        }
         Err(_) => return nobody(Cause::NoConnection),
     };
     let left = timeout.saturating_sub(started.elapsed());

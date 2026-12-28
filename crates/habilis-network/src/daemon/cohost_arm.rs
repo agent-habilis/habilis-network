@@ -610,9 +610,11 @@ pub(super) fn cohost_after_a_yield(policy: CoHostPolicy) -> CoHostPolicy {
 }
 /// Whether a member that does not hold the rendezvous may probe it in order to claim it. Not
 /// while it knows a holder: its own shed makes the shared id read free for a moment, and a claim
-/// on that reading stands up the second holder again.
+/// on that reading stands up the second holder again. Not while its takeover waits either.
 pub(super) fn may_probe_to_claim(state: &EventLoopState) -> bool {
-    !state.rival_holder_known() && !state.door_links.holds_claim(Instant::now())
+    !state.rival_holder_known()
+        && !state.door_links.holds_claim(Instant::now())
+        && !state.takeover.holds_probe()
 }
 
 /// A probe that was already in flight when a holder became known must not decide a claim.
