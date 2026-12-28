@@ -977,3 +977,62 @@ fn creator_and_joiner_with_a_password_get_the_same_door_id() {
         "the joiner knocks on the door of the creator"
     );
 }
+
+/// A mesh id that iroh 1.0.3 made for 1 custom relay with a path, and what it derived from it.
+struct PathRelayId {
+    relay: &'static str,
+    id: &'static str,
+    topic: &'static str,
+    door: &'static str,
+}
+
+/// The ids of the mesh of seed `[7; 32]` and name "test", made with the code of `main` at 118799d06.
+const PATH_RELAY_IDS: [PathRelayId; 2] = [
+    PathRelayId {
+        relay: "https://host.example/path",
+        id: "apDGwhn8Hj6SrnLoWCKpssSZZK19Php8oiyHhoER6j8NdYRiLeiDhsi2r2K6TGiT2RYQ7xzzvqMbTzvUqPx4TnW9AosrWmbKe7Hd",
+        topic: "8778017b3bc72a9262e2f71b4535e57e0caf004aaa6f57caf7e3acfd23449e2b",
+        door: "0721c185d4d531efd6ede440cb7d49b95cf485e4a0b319b2c8690c6674966104",
+    },
+    PathRelayId {
+        relay: "https://host.example/path/",
+        id: "3aFPBNSzBApo38j8QFrz6KXdphcTe3D93TEFSj54DNGwYUHi5TjSy29zLbhsc7gHX3nGuSKD6hcXC35XZDjaJg5Hqqfx4sv8c3cMzB",
+        topic: "b27397620b045244ffab8b5cbb3af042ea2f4d156b6c36be6b735e850d28bdbe",
+        door: "d5b844cc142441446e3725da60865ff193d2e8813d41f5e37f803013ca67e865",
+    },
+];
+
+/// A custom relay with a path keeps the text that the id carries, so a mesh of iroh 1.0.3 is the
+/// same mesh here: it parses, prints back, and gives the same topic, rendezvous and door.
+#[test]
+fn a_mesh_id_of_a_relay_with_a_path_is_the_mesh_that_made_it() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for made in PATH_RELAY_IDS {
+        let locked: LockedMesh = made
+            .id
+            .parse()
+            .unwrap_or_else(|error| panic!("{} does not parse: {error:?}", made.relay));
+        assert_eq!(locked.encode(), made.id, "{}: id", made.relay);
+        let mesh = locked.unlock(None).expect("an open mesh");
+        assert_eq!(
+            mesh.topic_id().to_string(),
+            made.topic,
+            "{}: topic",
+            made.relay
+        );
+        assert_eq!(
+            mesh.rendezvous_id().to_string(),
+            "f7172ec3cf80783eb9972177ba2ac384d4b30612c0892ec0fa8d4ee552190469",
+            "{}: rendezvous",
+            made.relay
+        );
+        // The relay as it is dialled, which iroh writes with a final slash.
+        let dialled: RelayUrl = made.relay.parse().expect("a valid relay URL");
+        assert_eq!(
+            mesh.door_secret(&dialled).public().to_string(),
+            made.door,
+            "{}: door",
+            made.relay
+        );
+    }
+}
