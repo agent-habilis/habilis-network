@@ -8,6 +8,7 @@
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
 mod filling_relay;
+mod relay_noise;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -230,6 +231,7 @@ fn allow_relay_warnings(outage: Outage) {
             "Failed to handshake with relay server: Stream closed by server",
         );
     }
+    relay_noise::allow_a_relay_client_that_left_mid_handshake();
     habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
     habilis_network_test_tracing::allow_warn(
         "iroh::socket::transports::relay::actor",
