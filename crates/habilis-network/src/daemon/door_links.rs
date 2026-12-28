@@ -196,11 +196,25 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
         if is_more_than_a_joiner(state, peer) {
             continue;
         }
-        if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
-            state.direct.remove(&peer);
-        }
         if let (Some(round), Some(handle)) = (round, &state.webrtc) {
             state.webrtc_admission.take_back_round(peer, round, handle);
+        }
+        // A round or a session that is left is the joiner's own. It is then held by more than the
+        // knock: what carries its session is not closed, as after an offer of it with no knock.
+        let holds_its_own = state.webrtc_admission.holds_round(peer)
+            || state
+                .webrtc
+                .as_ref()
+                .is_some_and(|handle| handle.has_session(&peer));
+        if fresh && holds_its_own {
+            // Only the knock can have made these, and nothing else would take them away: the
+            // record of a graft stays until a link comes up, and ids are free.
+            state.direct.remove(&peer);
+            state.graft_backoff.reset(peer);
+        }
+        let fresh = fresh && !holds_its_own;
+        if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
+            state.direct.remove(&peer);
         }
         if fresh {
             // Ids are free: nothing of it may stay.
@@ -1205,6 +1219,52 @@ mod tests {
             );
             assert!(webrtc.has_session(&joiner.id()), "no session");
             assert!(verdicts.try_recv().is_ok(), "no verdict");
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The session that outlives the deadline is the joiner's own: what carries it is not closed.
+    #[test]
+    fn a_fresh_joiner_whose_own_session_lives_keeps_its_pool_entry() {
+        run(async {
+            let holder = Holder::new().await;
+            let joiner = SignalPeer::new().await;
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            let mut state = testing::fresh_state();
+            knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
+            assert!(
+                state.webrtc_admission.preempt_offer(joiner.id()),
+                "our round was not given up"
+            );
+            let inbound = state
+                .webrtc_admission
+                .try_admit(joiner.id(), &webrtc)
+                .expect("the round of the joiner");
+            joiner.attach_to(&webrtc).await;
+            drop(inbound);
+            // The entry of the pool that rides the session.
+            state
+                .unicast_pool
+                .note_addr(&EndpointAddr::new(joiner.id()));
+            // What the knock's own dial can leave: a verdict, and a graft that got no answer.
+            state.direct.insert(joiner.id(), DirectState::Direct);
+            state.graft_backoff.asked(joiner.id(), Instant::now());
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+            lifecycle::end_pending_endpoints(&mut state).await;
+
+            assert!(
+                state.unicast_pool.has_addr(joiner.id()),
+                "the entry of the pool is gone"
+            );
+            assert!(webrtc.has_session(&joiner.id()), "its session was detached");
+            assert!(!state.direct.contains_key(&joiner.id()), "the mark stays");
+            assert_eq!(state.graft_backoff.len(), 0, "the graft record stays");
+            assert!(
+                state.address_book.get_endpoint_info(joiner.id()).is_none(),
+                "the address of the knock stays"
+            );
             joiner.close().await;
             holder.endpoint.close().await;
         });
