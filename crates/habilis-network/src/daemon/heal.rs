@@ -16,8 +16,8 @@ use anyhow::Result;
 
 use super::event_loop::tick_gap::TickGap;
 use super::handler_ctx::HandlerCtx;
-use super::setup;
 use super::state::EventLoopState;
+use super::{cohost_arm, setup};
 use crate::gossip::app::NodeApp;
 use crate::gossip::event::NodeEvent;
 use crate::util::clock::{Instant, millis_saturating};
@@ -367,7 +367,9 @@ pub(crate) fn apply_rung_change(
         // down ungracefully and leaves peers linked to a corpse until the QUIC
         // idle timeout. This fires exactly when relays are flaky, which is
         // when a graceful handover matters most.
-        if let Some(old) = rendezvous.take() {
+        if let Some(mut old) = rendezvous.take() {
+            // The end of the run waits for this close too.
+            cohost_arm::close_the_doors(state, &mut old);
             old.shed();
         }
         state.end_later_rung_asks();
@@ -478,6 +480,7 @@ mod tests {
 
                 let secret = iroh::SecretKey::generate();
                 let params = beacon::RendezvousParams {
+                    doors: beacon::DoorPlan::none(),
                     topic_id,
                     id: secret.public(),
                     secret,
@@ -583,6 +586,7 @@ mod tests {
             rung_tx: mpsc::unbounded_channel().0,
             beacon_begun: transport::BeaconBegun::default(),
             bind_options: TransportOpts::default(),
+            doors: beacon::DoorPlan::none(),
         };
         let parts = CtxParts {
             endpoint: &node.endpoint,

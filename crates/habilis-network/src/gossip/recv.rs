@@ -2051,13 +2051,14 @@ async fn handle_peer_info(
     // the healer's per-peer backstop.
     // No `rendezvous_wanted` gate on this graft: `peer_id` is never the
     // rendezvous here, which returned above.
+    state.door_links.known(peer_id);
     if plan == DialPlan::Dial {
         state.note_relink(peer_id, now);
         lookup::add_peer_addr(&state.address_book, peer_addr.clone());
         state.unicast_pool.note_addr(&peer_addr);
         // With the relay lookup only, the graft waits for a proven direct
         // path (`transport::probe`); the loop grafts on the probe's verdict.
-        if probe::ensure_direct(state, context, peer_id, &peer_addr) {
+        if probe::ensure_direct(state, context, peer_id, &peer_addr) == probe::Ensured::Graft {
             if let Err(error) = probe::request_graft(state, context, peer_id, false).await {
                 tracing::warn!(target: "habilis_network::gossip", endpoint_id = %peer_id, %error, "PeerInfo graft request failed");
             }

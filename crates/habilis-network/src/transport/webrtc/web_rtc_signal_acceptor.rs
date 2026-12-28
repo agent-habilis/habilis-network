@@ -290,8 +290,11 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    admission.note_success(remote);
-                    admission.report_answered(remote);
+                    if !admission.note_success_of_round(remote, epoch) {
+                        connection.close(SIGNAL_ABORTED.into(), b"round given up");
+                        return;
+                    }
+                    admission.report_answered(remote, epoch);
                     register_session_addr(&book, remote);
                     connection.close(0u32.into(), b"jsep done");
                     // A connection that we dialed before the attach moves onto the
@@ -308,12 +311,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                 // fails, peers vanish mid-handshake, a NAT refuses. The peer
                 // stays reachable over whatever path it already had.
                 Ok(Err(error)) => {
-                    admission.note_round_failed(remote);
+                    admission.note_round_failed_of(remote, epoch);
                     connection.close(SIGNAL_FAILED.into(), b"answer failed");
                     tracing::debug!(target: LOG_TARGET, %remote, %error, "webrtc answer failed");
                 }
                 Err(_elapsed) => {
-                    admission.note_round_failed(remote);
+                    admission.note_round_failed_of(remote, epoch);
                     connection.close(SIGNAL_ABORTED.into(), b"answer timed out");
                     tracing::debug!(
                         target: LOG_TARGET,

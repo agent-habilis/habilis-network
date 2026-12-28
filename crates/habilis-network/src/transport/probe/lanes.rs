@@ -74,7 +74,7 @@ pub(crate) async fn retry_one(
     if distrust_links {
         state.direct.remove(&address.id);
     }
-    if grafts::ensure_direct(state, context, address.id, &address) {
+    if grafts::ensure_direct(state, context, address.id, &address) == grafts::Ensured::Graft {
         grafts::graft_proven(state, context, address.id).await;
     }
 }

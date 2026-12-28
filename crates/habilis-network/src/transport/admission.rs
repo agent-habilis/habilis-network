@@ -84,6 +84,7 @@ pub(crate) use round::Round;
 pub(crate) use round_epoch::RoundEpoch;
 pub(crate) use round_state::{RoundState, Side};
 pub(crate) use sessions::Sessions;
+pub(crate) use signal_admission::ANSWER_HOLDS;
 pub use signal_admission::SignalAdmission;
 pub(crate) use slot::{Preempted, Slot};
 pub(crate) use victims::Victims;
@@ -98,7 +99,7 @@ mod tests {
 
     #[cfg(feature = "iroh-test-utils")]
     use super::ConnectionHook;
-    use std::sync::{Arc, Mutex};
+
     use std::time::Duration;
 
     use iroh::EndpointId;
@@ -118,6 +119,7 @@ mod tests {
     use super::{Refusal, RefusalBackoff, Sessions, SignalAdmission};
     #[cfg(feature = "iroh-test-utils")]
     use crate::lookup::test_relay;
+    use crate::testing::FakeHub;
     use crate::transport::ceiling::DialPlan;
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
@@ -138,6 +140,21 @@ mod tests {
     use tokio::{task, time};
     fn peer(byte: u8) -> EndpointId {
         iroh::SecretKey::from_bytes(&[byte; 32]).public()
+    }
+
+    /// A holder of an epoch can outlive the slot of the peer, which the sample drops while it is empty.
+    #[test]
+    fn a_round_after_the_sample_dropped_the_slot_has_a_new_number() {
+        let admission = SignalAdmission::new(8);
+        let handle = WebRtcHandle::new(WebRtcTransport::new(peer(9)));
+        let first = admission.try_admit(peer(1), &handle).expect("a free slot");
+        let epoch = first.epoch();
+        drop(first);
+        admission.lock().sample();
+
+        let second = admission.try_admit(peer(1), &handle).expect("free again");
+
+        assert_ne!(second.epoch(), epoch, "2 rounds have 1 number");
     }
 
     /// The first turn-away as not a neighbor in a row is a race that the next offer wins, so the
@@ -511,34 +528,110 @@ mod tests {
         });
     }
 
-    /// Sessions a test can hold without a negotiation. Clones share the set.
-    #[derive(Debug, Clone, Default)]
-    // the fake hub is shared by its handles
-    struct FakeHub(Arc<Mutex<HashSet<EndpointId>>>);
+    /// `abort` does not stop a poll that runs already, so a round that was taken back can still
+    /// attach: its session is not registered, and goes.
+    #[test]
+    fn a_round_that_was_taken_back_registers_no_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        hub.attach(peer(1));
 
-    impl FakeHub {
-        fn attach(&self, peer: EndpointId) {
-            self.0.lock().expect("fake hub").insert(peer);
-        }
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
 
-        fn detach(&self, peer: &EndpointId) {
-            self.0.lock().expect("fake hub").remove(peer);
-        }
+        assert!(!kept, "the round was taken back");
+        assert!(!hub.has_session(&peer(1)), "its session stays attached");
+        assert_eq!(admission.direct_units(), 0, "a unit was taken for it");
     }
 
-    impl Sessions for FakeHub {
-        fn has_session(&self, peer: &EndpointId) -> bool {
-            self.0.lock().expect("fake hub").contains(peer)
-        }
+    #[test]
+    fn the_failure_of_a_round_that_was_taken_back_is_not_recorded() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
 
-        fn live_peers(&self) -> Vec<EndpointId> {
-            let live = self.0.lock().expect("fake hub");
-            live.iter().copied().collect()
-        }
+        admission.note_round_failed_of(peer(1), first.epoch());
 
-        fn detach(&self, peer: &EndpointId) -> bool {
-            self.0.lock().expect("fake hub").remove(peer)
-        }
+        let failed = admission.has_failed_round(&peer(1));
+        assert!(!failed, "the id of a stale round is recorded");
+    }
+
+    #[test]
+    fn a_stale_round_leaves_the_session_of_a_later_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        let later = admission.try_admit(peer(1), &hub).expect("a later round");
+        hub.attach(peer(1));
+
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        assert!(!kept, "a stale round registered");
+        assert!(
+            hub.has_session(&peer(1)),
+            "the later round lost its session"
+        );
+        let later_kept = admission.note_success_of_round(peer(1), later.epoch());
+        assert!(later_kept, "the later round is refused");
+    }
+
+    /// The running poll of a taken-back round attaches when a later round holds the slot: the
+    /// session can be the later one's, so it stays, and the ledger counts it.
+    #[test]
+    fn a_session_that_a_stale_round_leaves_is_counted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let first = admission.try_admit(peer(1), &hub).expect("a round");
+        admission.take_back_round(peer(1), first.epoch(), &hub);
+        let later = admission.try_admit(peer(1), &hub).expect("a later round");
+        let later_epoch = later.epoch();
+        hub.attach(peer(1));
+
+        let kept = admission.note_success_of_round(peer(1), first.epoch());
+
+        assert!(!kept, "a stale round registered");
+        assert_eq!(admission.ledger().units, 1, "no ledger counts it");
+        drop(later);
+        let later_on = Instant::now() + Duration::from_secs(3600);
+        let idle = admission.idle_sessions(later_on, Duration::from_secs(1));
+        assert_eq!(idle, vec![peer(1)], "the idle sweep cannot end it");
+        assert!(
+            admission.note_success_of_round(peer(1), later_epoch),
+            "the later round is refused"
+        );
+        assert_eq!(admission.ledger().units, 1, "counted twice");
+    }
+
+    /// A round can be taken back after the sample dropped its slot, and a round can be given up
+    /// for a new holder of the identity: in both, a success that waits is stale.
+    #[test]
+    fn a_round_that_was_given_up_stays_stale_after_the_sample() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(2);
+        let hub = FakeHub::default();
+        let ended = admission.try_admit(peer(1), &hub).expect("a round");
+        let taken_back = ended.epoch();
+        drop(ended);
+        drop(admission.idle_sessions(Instant::now(), Duration::ZERO));
+        admission.take_back_round(peer(1), taken_back, &hub);
+        assert!(
+            admission.is_stale_round(peer(1), taken_back),
+            "taken back with no slot"
+        );
+
+        let running = admission.try_admit(peer(2), &hub).expect("a round");
+        assert!(admission.cancel_round(peer(2)), "a round was ended");
+        drop(admission.idle_sessions(Instant::now(), Duration::ZERO));
+        assert!(
+            admission.is_stale_round(peer(2), running.epoch()),
+            "cancelled"
+        );
     }
 
     /// **Sessions count against the ceiling, and none is refused for it.** At a ceiling of 2, a

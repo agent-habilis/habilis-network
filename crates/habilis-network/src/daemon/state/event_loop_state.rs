@@ -13,6 +13,7 @@ use super::{
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
+use crate::daemon::DoorLinks;
 use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
@@ -920,6 +921,9 @@ pub struct EventLoopState {
     pub(crate) holder_contest: beacon::HolderContest,
     /// The asks of the holder on the later rungs of the relay ladder.
     pub(crate) later_rungs: beacon::LaterRungs,
+    /// The claim that waits after an answer of a door, and the `Join`s of the knocks. It does not
+    /// end with a beacon, as `later_rungs` does.
+    pub(crate) door_links: DoorLinks,
     /// When a flag or a sign last brought the next ask forward ([`Self::bring_ask_to_now`]).
     pub(crate) ask_hurried_at: Option<Instant>,
     /// When the member last said that every rung of its ladder is held by another process.
@@ -927,6 +931,9 @@ pub struct EventLoopState {
     /// The close of the beacon that a yield or a rehome just shed: when it resolves the loop
     /// re-probes the id at once, instead of at the next reclaim tick. `None` when no shed runs.
     pub(crate) beacon_closing: Option<oneshot::Receiver<()>>,
+    /// The closes of the doors of the beacons that were shed. Nothing but the end of the run waits
+    /// for them.
+    pub(crate) doors_closing: Vec<oneshot::Receiver<()>>,
     /// Recently-seen message ids, for duplicate suppression. Gossip
     /// (GRAFT/repair, topology churn, our own re-broadcasts, the rendezvous
     /// double-path) can deliver the same message twice; `mark_seen` drops the
@@ -1235,9 +1242,11 @@ impl EventLoopState {
             next_holder_probe: None,
             holder_contest: beacon::HolderContest::default(),
             later_rungs: beacon::LaterRungs::default(),
+            door_links: DoorLinks::default(),
             ask_hurried_at: None,
             no_rung_noted_at: None,
             beacon_closing: None,
+            doors_closing: Vec::new(),
             seen: BoundedFifoSet::new(SEEN_IDS_CAP),
             pending_outbound: BoundedQueue::new(PENDING_OUTBOUND_CAP),
             #[cfg(feature = "host")]
@@ -1827,6 +1836,13 @@ impl EventLoopState {
         released
     }
 
+    /// A new dial of `endpoint` starts: what it puts in the pool is its own, so no teardown that an
+    /// earlier release queued may close it.
+    pub(crate) fn keep_from_teardown(&mut self, endpoint: EndpointId) {
+        self.teardown_pending.remove(&endpoint);
+        self.orphaned_endpoints.remove(&endpoint);
+    }
+
     /// Put `endpoint` in the orphan set. A full set drops one orphan, an orphan that is NOT linked if there is one (the
     /// oldest of them all otherwise), and
     /// the state of the dropped orphan goes with it (`drop_endpoint_state`): no eviction leaves state that no sweep
@@ -1911,6 +1927,8 @@ impl EventLoopState {
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
         self.direct.remove(&endpoint);
+        // The verdict of a probe that runs or waits is of no peer any more.
+        self.direct_probes.remove(&endpoint);
         self.path_watchers.remove(&endpoint);
         self.path_kinds.remove(&endpoint);
         self.unicast_pool.forget_addr(endpoint);
@@ -2243,8 +2261,15 @@ impl EventLoopState {
     /// stays. It describes the pooled unicast connection, which outlives the
     /// link; erasing it parked every directed frame on a link flap until the
     /// alive tick re-probed (about 40 s with the relink cooldown).
+    ///
+    /// An endpoint that nothing names is the exception: nothing else would ever drop its records,
+    /// and ids are free. The sweep drops them, unless a nickname binds it by then.
     pub(crate) fn unlink(&mut self, peer: EndpointId) {
         self.linked_endpoints.remove(&peer);
+        let named = self.endpoint_is_bound(peer) || self.member_address_of(peer).is_some();
+        if !named && self.rendezvous_id != Some(peer) {
+            self.insert_orphan(peer);
+        }
         if self.linked_endpoints.is_empty() {
             self.zero_links_since.get_or_insert_with(Instant::now);
         }
@@ -2289,6 +2314,10 @@ impl EventLoopState {
     pub(crate) fn link(&mut self, peer: EndpointId) {
         // The link is here: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&peer);
+        self.door_links.linked(peer);
+        if self.rendezvous_id != Some(peer) {
+            self.door_links.end_hold();
+        }
         self.linked_endpoints.insert(peer);
         self.zero_links_since = None;
         self.regraft_at.remove(&peer);
@@ -2320,6 +2349,7 @@ impl EventLoopState {
         self.rival_holders.insert(signer, sender);
         // It is in the mesh: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&sender);
+        self.door_links.take_join(sender);
         if !self
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous)
@@ -2375,6 +2405,13 @@ impl EventLoopState {
                 .rival_holders
                 .values()
                 .any(|holder| *holder == endpoint)
+    }
+
+    /// Whether a link to a member is up now. The one to the rendezvous does not count.
+    pub(crate) fn has_member_link(&self) -> bool {
+        self.linked_endpoints
+            .iter()
+            .any(|peer| Some(*peer) != self.rendezvous_id)
     }
 
     /// Open the fast `beacon::ensure` burst; the only writer of

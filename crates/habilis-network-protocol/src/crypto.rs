@@ -24,6 +24,8 @@
 
 mod derive;
 pub(crate) use derive::{derive_secret, derive_topic_id, topic_seed};
+mod door;
+pub(crate) use door::door_secret;
 mod keying;
 pub(crate) use keying::Keying;
 mod password;

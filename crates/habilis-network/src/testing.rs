@@ -13,7 +13,8 @@ mod lane_node;
 mod log_capture;
 mod wire_counter;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use iroh::{EndpointId, SecretKey};
 use sha2::{Digest as _, Sha256};
@@ -23,6 +24,7 @@ use crate::daemon::state::{
 };
 use crate::protocol::identity::Identity;
 use crate::protocol::{AuthorKey, Channel, MeshId, Nickname, SymmetricKey, peer_addr_error};
+use crate::transport::Sessions;
 use crate::util::clock::Instant;
 use crate::util::tuning;
 
@@ -271,5 +273,31 @@ mod test_key_tests {
             super::test_key("swift-cedar"),
             "the same text gave two keys"
         );
+    }
+}
+
+/// Sessions a test can hold without a negotiation. Clones share the set.
+#[derive(Debug, Clone, Default)]
+// the fake hub is shared by its handles
+pub(crate) struct FakeHub(Arc<Mutex<HashSet<EndpointId>>>);
+
+impl FakeHub {
+    pub(crate) fn attach(&self, peer: EndpointId) {
+        self.0.lock().expect("fake hub").insert(peer);
+    }
+}
+
+impl Sessions for FakeHub {
+    fn has_session(&self, peer: &EndpointId) -> bool {
+        self.0.lock().expect("fake hub").contains(peer)
+    }
+
+    fn live_peers(&self) -> Vec<EndpointId> {
+        let live = self.0.lock().expect("fake hub");
+        live.iter().copied().collect()
+    }
+
+    fn detach(&self, peer: &EndpointId) -> bool {
+        self.0.lock().expect("fake hub").remove(peer)
     }
 }

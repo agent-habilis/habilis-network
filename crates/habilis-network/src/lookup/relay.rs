@@ -1443,6 +1443,7 @@ mod tests {
         RungDecision, RungRefresh, next_relay_backoff, plan_rung_refresh, relay_list,
         select_bootstrap_rung, select_first_reachable, should_evict_rung,
     };
+    use crate::beacon::DoorPlan;
     use crate::lookup::{TransportOpts, build_peer_endpoint, build_peer_webrtc};
     use crate::protocol::meshes::LookupOpts;
     use crate::transport::BeaconBegun;
@@ -2142,6 +2143,7 @@ mod tests {
     /// The parameters that the event loop holds for a beacon with the id `id`, homed on `home`.
     fn beacon_params(id: iroh::EndpointId, home: &RelayUrl) -> RendezvousParams {
         RendezvousParams {
+            doors: DoorPlan::none(),
             topic_id: TopicId::from_bytes([7u8; 32]),
             id,
             secret: iroh::SecretKey::generate(),
@@ -3480,6 +3482,9 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&home)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
+            // Full before the follower starts: a measurement that finds the home open can move the
+            // member to the other relay, which is the faster one, as the home sits behind a front.
+            full.store(true, Ordering::SeqCst);
             let before = walks_ended();
             let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
@@ -3487,11 +3492,8 @@ mod tests {
                 home.clone(),
                 measure_times(std_Duration::from_secs(1)),
             );
-            time::sleep(std_Duration::from_secs(1)).await;
-
-            full.store(true, Ordering::SeqCst);
             // Several measurements, each with a silent probe of the home.
-            time::sleep(std_Duration::from_secs(8)).await;
+            time::sleep(std_Duration::from_secs(9)).await;
             let after = home_of(&endpoint).await;
             let walks = walks_ended() - before;
             endpoint.close().await;

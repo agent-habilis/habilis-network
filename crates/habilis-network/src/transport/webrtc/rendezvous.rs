@@ -1,6 +1,6 @@
 //! Negotiating a `WebRTC` session through the rendezvous.
 
-use super::offer::Offer;
+use super::offer::{Admitted, Offer, Origin};
 use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;
@@ -188,7 +188,18 @@ pub(crate) fn offer_to_rendezvous(
         }
     };
     let target = rendezvous_dial_target(&state.address_book, rendezvous);
-    offer::spawn_offer_round(state, context, rendezvous, target, handle, guard, offer);
+    offer::spawn_offer_round(
+        state,
+        context,
+        rendezvous,
+        target,
+        handle,
+        Admitted {
+            guard,
+            offer,
+            origin: Origin::Member,
+        },
+    );
 }
 
 /// A rendezvous offer made off the heal tick: when the loop starts, and when

@@ -5,7 +5,7 @@ use std::fmt;
 use super::locked_mesh::LockedMesh;
 use super::mesh_secret::MeshSecret;
 use super::{ConfigError, LookupOpts, MeshConfig, MeshName, SEED_LEN, TransportPolicy, VERSION};
-use iroh_base::{EndpointId, SecretKey};
+use iroh_base::{EndpointId, RelayUrl, SecretKey};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
@@ -250,6 +250,13 @@ impl Mesh {
     #[must_use]
     pub fn rendezvous_secret(&self) -> SecretKey {
         crypto::rendezvous_secret(self.effective_seed())
+    }
+
+    /// The secret key of the door on `relay`: an endpoint that only a holder of the seed can
+    /// compute, 1 for each relay.
+    #[must_use]
+    pub fn door_secret(&self, relay: &RelayUrl) -> SecretKey {
+        crypto::door_secret(self.effective_seed(), relay)
     }
 
     /// The lookups that find the mesh.

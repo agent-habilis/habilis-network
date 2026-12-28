@@ -30,9 +30,10 @@ pub(crate) use direct_outcome::DirectOutcome;
 pub(crate) use graft_request::graft_request;
 #[cfg(test)]
 pub(crate) use graft_request::{GraftRequest, GraftTarget};
-#[cfg(test)]
-pub(crate) use grafts::graft_proven;
-pub(crate) use grafts::{ensure_direct, on_outcome, request_graft, retry_direct};
+pub(crate) use grafts::{
+    Ensured, ensure_direct, ensure_direct_from, graft_proven, on_outcome, request_graft,
+    retry_direct,
+};
 pub(crate) use kinds::{any_not_ip, best_kind, pair_kind, selected_kind};
 #[cfg(test)]
 pub(crate) use lanes::is_lane_offer;

@@ -23,7 +23,7 @@ pub(crate) async fn regraft_due(state: &mut EventLoopState, context: &HandlerCtx
         lookup::add_peer_addr(&state.address_book, address.clone());
         state.unicast_pool.note_addr(&address);
         tracing::debug!(target: transport::LOG_TARGET, %peer, "the link went down: grafting the proven peer again");
-        if grafts::ensure_direct(state, context, peer, &address) {
+        if grafts::ensure_direct(state, context, peer, &address) == grafts::Ensured::Graft {
             grafts::graft_proven(state, context, peer).await;
         }
     }
@@ -244,7 +244,7 @@ pub(crate) async fn graft_one(
     lookup::add_peer_addr(&state.address_book, address.clone());
     state.unicast_pool.note_addr(&address);
     tracing::debug!(target: transport::LOG_TARGET, peer = %address.id, linked = state.linked_endpoints.len(), "filling the active view");
-    if grafts::ensure_direct(state, context, address.id, &address) {
+    if grafts::ensure_direct(state, context, address.id, &address) == grafts::Ensured::Graft {
         grafts::graft_proven(state, context, address.id).await;
     }
 }
