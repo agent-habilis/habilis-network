@@ -364,6 +364,7 @@ pub(super) async fn answer_knock(
         return;
     }
     params.doors.take(joiner);
+    state.keep_from_teardown(joiner);
     if at_ceiling {
         state.door_links.start_join(joiner, now, fresh);
     } else {
@@ -400,7 +401,7 @@ mod tests {
         DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
         LANE_OFFERS_IN_FLIGHT,
     };
-    use crate::{beacon, lookup};
+    use crate::{beacon, lifecycle, lookup};
 
     #[test]
     fn a_holder_holds_the_claim_back_once() {
@@ -928,6 +929,36 @@ mod tests {
                 state.direct.get(&joiner),
                 Some(&DirectState::Pending),
                 "the pair was marked direct with no session"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// The deadline queues the teardown of the pool, and a new knock comes before the drain.
+    #[test]
+    fn a_new_dial_of_a_joiner_takes_its_pool_entry_back_from_the_teardown() {
+        run(async {
+            let mut holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let joiner = SecretKey::generate().public();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+            // The cooldown of the first knock is not under test.
+            holder.params.doors = beacon::DoorPlan::none();
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            assert!(state.door_links.waiting.contains_key(&joiner), "no dial");
+            // The entry of the pool that the new attempt made.
+            state.unicast_pool.note_addr(&EndpointAddr::new(joiner));
+
+            lifecycle::end_pending_endpoints(&mut state).await;
+
+            assert!(
+                state.unicast_pool.has_addr(joiner),
+                "the teardown of the first knock took the entry of the second"
             );
             holder.endpoint.close().await;
         });

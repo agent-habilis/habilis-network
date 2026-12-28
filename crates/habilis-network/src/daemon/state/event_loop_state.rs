@@ -1836,6 +1836,13 @@ impl EventLoopState {
         released
     }
 
+    /// A new dial of `endpoint` starts: what it puts in the pool is its own, so no teardown that an
+    /// earlier release queued may close it.
+    pub(crate) fn keep_from_teardown(&mut self, endpoint: EndpointId) {
+        self.teardown_pending.remove(&endpoint);
+        self.orphaned_endpoints.remove(&endpoint);
+    }
+
     /// Put `endpoint` in the orphan set. A full set drops one orphan, an orphan that is NOT linked if there is one (the
     /// oldest of them all otherwise), and
     /// the state of the dropped orphan goes with it (`drop_endpoint_state`): no eviction leaves state that no sweep
