@@ -453,14 +453,54 @@ pub(super) async fn maybe_reclaim(
     probe: &mut Option<beacon::RivalProbe>,
     pending_bind: &mut Option<beacon::RendezvousBind>,
 ) {
+    reclaim(state, context, arm, current, probe, pending_bind, None).await;
+}
+
+/// A report of a probe of a rung, and the claim walk that the loop does at once.
+pub(super) async fn apply_rung_report(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    current: &mut Option<beacon::Rendezvous>,
+    probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
+    report: beacon::RungReport,
+) {
+    let watched_since = state.rungs.note_watched(report, Instant::now());
+    reclaim(
+        state,
+        context,
+        arm,
+        current,
+        probe,
+        pending_bind,
+        watched_since,
+    )
+    .await;
+}
+
+/// [`maybe_reclaim`]. `watched_since` is the start of a watch of silence that ended just now.
+async fn reclaim(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    arm: &CohostArm<'_>,
+    current: &mut Option<beacon::Rendezvous>,
+    probe: &mut Option<beacon::RivalProbe>,
+    pending_bind: &mut Option<beacon::RendezvousBind>,
+    watched_since: Option<Instant>,
+) {
     if state.claims_are_held() || pending_bind.is_some() {
         return;
     }
     let now = Instant::now();
     state.note_known_holder(now);
-    let claims = arm.policy != CoHostPolicy::Never
-        && state.reclaim_until.is_some_and(|deadline| now < deadline);
-    if claims {
+    let may_claim = arm.policy != CoHostPolicy::Never;
+    let in_window = may_claim && state.reclaim_until.is_some_and(|end| now < end);
+    // The window says when the watch of a silent rung can start: the end of a watch that started
+    // in it gives 1 claim, after the window too.
+    let watch_ended = may_claim
+        && watched_since.is_some_and(|since| state.reclaim_until.is_some_and(|end| since < end));
+    if in_window || watch_ended {
         let held = if may_probe_to_claim(state, now) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
                 if beacon::releasable(current) {
@@ -497,7 +537,7 @@ pub(super) async fn maybe_reclaim(
             beacon::Held::Idle => {}
         }
     }
-    if (claims || state.just_woke(now))
+    if (in_window || state.just_woke(now))
         && regrafts_rendezvous(
             state.rendezvous_flags.contains(&RendezvousFlag::Linked),
             state.rendezvous_wanted(),
@@ -3916,6 +3956,221 @@ mod tests {
             assert!(
                 shed_at_the_second,
                 "the beacon stopped answering at two checks and was kept"
+            );
+        });
+    }
+
+    /// A member of a loopback mesh of 2 rungs whose probe reports the test takes by hand.
+    struct LoneOnALadder {
+        params: beacon::RendezvousParams,
+        member: Member,
+        arrivals: mpsc::UnboundedReceiver<beacon::RungReport>,
+    }
+
+    impl LoneOnALadder {
+        /// A ladder of `first_port` and a free second rung.
+        async fn new(first_port: u16) -> Self {
+            Self::on(first_port, testing::free_rung_port()).await
+        }
+
+        async fn on(first_port: u16, second_port: u16) -> Self {
+            let secret = iroh::SecretKey::generate();
+            let params = beacon::RendezvousParams {
+                doors: beacon::DoorPlan::none(),
+                topic_id: proto::TopicId::from_bytes([10u8; 32]),
+                id: secret.public(),
+                secret,
+                bind_ports: vec![first_port, second_port],
+                lookups: meshes::LookupOpts::loopback(),
+                relay_transport: PayloadPath::DirectOnly,
+                bootstrap_relay: None,
+                rung_tx: mpsc::unbounded_channel().0,
+                beacon_begun: BeaconBegun::default(),
+                bind_options: lookup::TransportOpts::default(),
+            };
+            let mut member = Member::new(&params).await;
+            let (reports, arrivals) = mpsc::unbounded_channel();
+            member.state.rungs = beacon::RungWatch::new(reports);
+            Self {
+                params,
+                member,
+                arrivals,
+            }
+        }
+
+        /// A reclaim tick of the loop, or with `report`, the arrival of that report.
+        async fn turn(&mut self, report: Option<beacon::RungReport>) {
+            let member = &mut self.member;
+            let context = HandlerCtx {
+                sender: &member.sender,
+                endpoint: &member.endpoint,
+                mesh: &member.mesh,
+                author: &member.author,
+                identity: &member.identity,
+                our_pubkey: member.identity.author_key(),
+                max_connections: 16,
+                rendezvous_id: self.params.id,
+                external_msg_tx: None,
+                sink: &member.sink,
+            };
+            let arm = cohost_arm::CohostArm {
+                policy: CoHostPolicy::Deferred,
+                params: &self.params,
+                started: clock::Instant::now(),
+            };
+            let (state, rendezvous) = (&mut member.state, &mut member.rendezvous);
+            match report {
+                Some(report) => {
+                    Box::pin(cohost_arm::apply_rung_report(
+                        state, &context, &arm, rendezvous, &mut None, &mut None, report,
+                    ))
+                    .await;
+                }
+                None => {
+                    Box::pin(cohost_arm::maybe_reclaim(
+                        state, &context, &arm, rendezvous, &mut None, &mut None,
+                    ))
+                    .await;
+                }
+            }
+        }
+
+        async fn apply_next_report(&mut self) {
+            let report = time::timeout(Duration::from_secs(10), self.arrivals.recv())
+                .await
+                .expect("a probe of a rung reports")
+                .expect("the watch is alive");
+            Box::pin(self.turn(Some(report))).await;
+        }
+
+        /// A second probe of `port`, a whole reclaim window after its first report.
+        fn silent_for_a_window(&mut self, port: u16) {
+            self.member
+                .state
+                .rungs
+                .age_silence(port, tuning::RECLAIM_WINDOW);
+            self.member
+                .state
+                .rungs
+                .ask(&self.params, self.member.endpoint.id(), port, true);
+        }
+
+        /// The re-grafts of the rendezvous that the member asked for.
+        fn regrafts(&self) -> usize {
+            self.member
+                .sender
+                .asked_to_join()
+                .iter()
+                .filter(|&&peer| peer == self.params.id)
+                .count()
+        }
+
+        async fn close(mut self) {
+            if let Some(held) = self.member.rendezvous.take() {
+                held.shed_and_wait().await;
+            }
+            self.member.state.rungs.finish().await;
+            self.member.endpoint.close().await;
+        }
+    }
+
+    fn silent_socket() -> (net::UdpSocket, u16) {
+        let socket =
+            net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port");
+        let port = socket.local_addr().expect("a free loopback port").port();
+        (socket, port)
+    }
+
+    /// The reclaim window says when the watch of a silent rung can start. A watch that started in it
+    /// claims when it ends, after the window: the claim does not wait for a heal tick.
+    #[test]
+    fn a_watch_of_silence_that_started_in_the_window_claims_when_it_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (_silent, port) = silent_socket();
+            let mut joiner = LoneOnALadder::new(port).await;
+            joiner.member.state.arm_reclaim(clock::Instant::now());
+            Box::pin(joiner.turn(None)).await;
+            Box::pin(joiner.apply_next_report()).await;
+
+            joiner.silent_for_a_window(port);
+            // The window is over, and the watch started before its end.
+            joiner.member.state.reclaim_until = Some(clock::Instant::now());
+            Box::pin(joiner.apply_next_report()).await;
+
+            let claimed = joiner.member.rendezvous.is_some();
+            Box::pin(joiner.close()).await;
+            assert!(
+                claimed,
+                "the first rung is silent for a whole window, and the member did not claim the second"
+            );
+        });
+    }
+
+    #[test]
+    fn a_watch_of_silence_that_started_after_the_window_does_not_claim_when_it_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (_silent, port) = silent_socket();
+            let mut joiner = LoneOnALadder::new(port).await;
+            joiner.member.state.reclaim_until =
+                clock::Instant::now().checked_sub(tuning::RECLAIM_WINDOW + Duration::from_secs(1));
+            joiner
+                .member
+                .state
+                .rungs
+                .ask(&joiner.params, joiner.member.endpoint.id(), port, true);
+            Box::pin(joiner.apply_next_report()).await;
+
+            joiner.silent_for_a_window(port);
+            Box::pin(joiner.apply_next_report()).await;
+
+            let claimed = joiner.member.rendezvous.is_some();
+            Box::pin(joiner.close()).await;
+            assert!(!claimed, "no window was open when the watch started");
+        });
+    }
+
+    /// The end of a watch is 1 event: after it, a reclaim tick outside the window asks for no
+    /// re-graft of the rendezvous, though the rung stays silent.
+    #[test]
+    fn the_end_of_a_watch_of_silence_gives_1_claim_and_no_later_re_graft() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            // Both rungs are silent, so the claim has no rung to take.
+            ::habilis_network_test_tracing::allow_warn(
+                "habilis_network::beacon",
+                "no rendezvous port is free",
+            );
+            let (_first, first_port) = silent_socket();
+            let (_second, second_port) = silent_socket();
+            let mut joiner = LoneOnALadder::on(first_port, second_port).await;
+            joiner.member.state.arm_reclaim(clock::Instant::now());
+            Box::pin(joiner.turn(None)).await;
+            Box::pin(joiner.apply_next_report()).await;
+            Box::pin(joiner.apply_next_report()).await;
+            Box::pin(joiner.turn(None)).await;
+            let in_the_window = joiner.regrafts();
+
+            joiner.silent_for_a_window(first_port);
+            joiner.silent_for_a_window(second_port);
+            joiner.member.state.reclaim_until = Some(clock::Instant::now());
+            Box::pin(joiner.apply_next_report()).await;
+            Box::pin(joiner.apply_next_report()).await;
+            let at_the_end_of_the_watch = joiner.regrafts();
+            // A claim that finds each port held says so.
+            let claimed_at_the_end = joiner.member.state.no_rung_noted_at.is_some();
+            for _ in 0..10 {
+                Box::pin(joiner.turn(None)).await;
+            }
+            let after = joiner.regrafts();
+
+            Box::pin(joiner.close()).await;
+            assert!(
+                in_the_window > 0,
+                "a lone member re-grafts inside the window"
+            );
+            assert!(claimed_at_the_end, "the end of the watch tried no claim");
+            assert_eq!(
+                after, at_the_end_of_the_watch,
+                "a reclaim tick after the window re-grafts"
             );
         });
     }

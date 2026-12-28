@@ -70,10 +70,11 @@ use super::app::NodeDriver;
 use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    apply_later_rung_answer, arm_holder_probe, awaited_answer, claims_at_startup,
-    end_an_ask_not_awaited, gate_of_verdict, maybe_cohost_with_bind, maybe_reclaim,
-    note_rival_holds, offer_to_the_new_holder, probes_before_claim, reads_ladder_while_unmeshed,
-    release_rendezvous, start_holder_probe_if_due, start_later_rung_probe_if_due,
+    apply_later_rung_answer, apply_rung_report, arm_holder_probe, awaited_answer,
+    claims_at_startup, end_an_ask_not_awaited, gate_of_verdict, maybe_cohost_with_bind,
+    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
+    reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
+    start_later_rung_probe_if_due,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -2123,20 +2124,20 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// it walks again at once and no tick has to wait.
     async fn rung_report(&mut self, report: beacon::RungReport) {
         self.state.idle.ext.rung_report += 1;
-        self.state.rungs.note(report, Instant::now());
         let context = self.parts.handler_ctx(&self.sender);
         let arm = CohostArm {
             policy: self.cohost,
             params: &self.rendezvous_params,
             started: self.started,
         };
-        maybe_reclaim(
+        apply_rung_report(
             &mut self.state,
             &context,
             &arm,
             &mut self.rendezvous,
             &mut self.rival_probe,
             &mut self.pending_bind,
+            report,
         )
         .await;
         maybe_cohost_with_bind(

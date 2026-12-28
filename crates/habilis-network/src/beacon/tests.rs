@@ -411,6 +411,42 @@ fn one_silent_report_is_not_a_window_of_silence_however_late_it_is_read() {
     );
 }
 
+/// The end of a watch of silence is 1 event: the report that ends it gives the start of the watch,
+/// and a later report of silence gives nothing.
+#[test]
+fn the_end_of_a_watch_of_silence_is_given_once() {
+    use super::{RungReport, RungWatch};
+    use crate::lookup::ProbeAnswer;
+    use crate::util::tuning::RECLAIM_WINDOW;
+
+    let _guard = ::habilis_network_test_tracing::init();
+    let (reports, _arrivals) = mpsc::unbounded_channel();
+    let mut rungs = RungWatch::new(reports);
+    let silent = RungReport {
+        port: 4242,
+        answer: ProbeAnswer::NoAnswer,
+        generation: 0,
+    };
+    let start = Instant::now();
+    let end = start + RECLAIM_WINDOW;
+
+    assert_eq!(
+        rungs.note_watched(silent, start),
+        None,
+        "one report is a sample"
+    );
+    assert_eq!(
+        rungs.note_watched(silent, end),
+        Some(start),
+        "the report a whole window later ends the watch"
+    );
+    assert_eq!(
+        rungs.note_watched(silent, end + std_Duration::from_secs(1)),
+        None,
+        "the watch ended before this report"
+    );
+}
+
 /// A probe that cannot dial reports silence only once the probe time is over, as a real silent rung
 /// does. An unmeshed member reads the ladder on every report and asks a silent rung again, so an
 /// instant report made it ask in a loop: thousands of probes and re-grafts a second in a loopback

@@ -397,6 +397,21 @@ impl RungWatch {
         }
     }
 
+    /// [`Self::note`], and the start of the watch of silence that this report ends: it is the first
+    /// of the watch that comes a whole window after the start.
+    pub(crate) fn note_watched(&mut self, report: RungReport, now: Instant) -> Option<Instant> {
+        let port = report.port;
+        let ended = |watch: &Self| {
+            let reading = watch.readings.get(&port)?;
+            reading
+                .silent_since
+                .filter(|&since| reading.read_at.saturating_duration_since(since) >= RECLAIM_WINDOW)
+        };
+        let before = ended(self);
+        self.note(report, now);
+        ended(self).filter(|&since| before != Some(since))
+    }
+
     /// How a walk reads `port` now. A reading older than a heal tick is `Unknown` and asks again.
     /// `Ours` and `Foreign` act at once. A silent or refusing rung stays `Silent` until two
     /// reports of silence are a window apart, and then it is `SilentLongEnough`.
