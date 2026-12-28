@@ -3482,6 +3482,9 @@ mod tests {
                 .relay_mode(super::one_rung_mode(Some(&home)));
             let endpoint = builder.bind().await.expect("bind the endpoint");
             home_of(&endpoint).await;
+            // Full before the follower starts: a measurement that finds the home open can move the
+            // member to the other relay, which is the faster one, as the home sits behind a front.
+            full.store(true, Ordering::SeqCst);
             let before = walks_ended();
             let follower: JoinHandle<()> = follow_from(
                 endpoint.clone(),
@@ -3489,11 +3492,8 @@ mod tests {
                 home.clone(),
                 measure_times(std_Duration::from_secs(1)),
             );
-            time::sleep(std_Duration::from_secs(1)).await;
-
-            full.store(true, Ordering::SeqCst);
             // Several measurements, each with a silent probe of the home.
-            time::sleep(std_Duration::from_secs(8)).await;
+            time::sleep(std_Duration::from_secs(9)).await;
             let after = home_of(&endpoint).await;
             let walks = walks_ended() - before;
             endpoint.close().await;
