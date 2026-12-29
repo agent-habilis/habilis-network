@@ -23,7 +23,7 @@ mod mutant_crate;
 mod options;
 
 use crate::TaskOutcome;
-use crate::scope::{Scope, merge_base};
+use crate::scope::{Scope, diff_text};
 use crate::util::{output, repo_root};
 pub(crate) use mutant_crate::{MUTANT_CRATES, MutantCrate, Stage};
 pub(crate) use options::Options;
@@ -172,10 +172,9 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, options: &Options) -> TaskOutcome {
     }
     let work = repo_root().join("target").join("mutants");
     fs::create_dir_all(&work)?;
-    let diff = if options.in_diff {
-        Some(write_diff(sh, &work)?)
-    } else {
-        None
+    let diff = match &options.in_diff {
+        Some(reference) => Some(write_diff(sh, &work, reference)?),
+        None => None,
     };
     output::status(
         "Mutating",
@@ -243,7 +242,7 @@ fn shard_of(
     let listing = Options {
         list: true,
         shard: None,
-        in_diff: options.in_diff,
+        in_diff: options.in_diff.clone(),
         budget: None,
         extra: Vec::new(),
     };
@@ -263,10 +262,9 @@ fn shard_of(
     Ok(Some(format!("{first}/{total}")))
 }
 
-/// Write the diff against the merge base with `origin/main` to `work`, for `--in-diff`.
-fn write_diff(sh: &Shell, work: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    let base = merge_base(sh)?;
-    let diff = cmd!(sh, "git diff {base}").quiet().read()?;
+/// Write the diff against the merge base with `reference` to `work`, for `--in-diff`.
+fn write_diff(sh: &Shell, work: &Path, reference: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let diff = diff_text(sh, reference)?;
     let path = work.join("git.diff");
     fs::write(&path, format!("{diff}\n"))?;
     Ok(path)
@@ -310,9 +308,21 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        BASELINE_ALLOWANCE, MUTANT_CRATES, Options, Outcome, Stage, budget_spent, mutants_args,
-        selected, share_of_left, slice_for, time_left,
+        BASELINE_ALLOWANCE, MUTANT_CRATES, Options, Outcome, Scope, Stage, budget_spent,
+        mutants_args, selected, share_of_left, slice_for, time_left,
     };
+
+    /// A diff with no line of a crate under mutation runs 0 mutants and passes, so a run of the
+    /// whole workspace takes none.
+    #[test]
+    fn a_run_of_the_whole_workspace_takes_no_diff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let changed = Scope::of_changed();
+
+        let options = Options::new(&changed, &Scope::default(), false, None, None, Vec::new());
+
+        assert_eq!(options.in_diff, None);
+    }
 
     /// The configuration that cargo-mutants reads.
     const CONFIG: &str = include_str!("../../.cargo/mutants.toml");

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use xshell::{Shell, cmd};
 
-use crate::gate::Kind;
+use crate::gate::{self, Kind};
 use crate::scope::Scope;
 use crate::util::output;
 use crate::{TaskOutcome, dev};
@@ -30,6 +30,9 @@ pub(crate) fn run(sh: &Shell, scope: &Scope) -> TaskOutcome {
     ensure_target(sh)?;
     dev::run(sh, Kind::WasmCheck, scope)?;
     dev::run(sh, Kind::WasmClippy, scope)?;
+    if gate::select(Kind::WasmClippy, scope.packages()).is_empty() {
+        return Ok(());
+    }
     check_disallowed_list(sh)
 }
 
