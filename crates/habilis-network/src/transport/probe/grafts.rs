@@ -356,7 +356,7 @@ pub(crate) async fn retry_direct(
     state.note_link_count(context.max_connections, now);
     state.settle_graft_backoff(now);
     if state.relay_transport.relay_allowed() {
-        // TODO(pure): no fill tick. A full peer evicts a neighbor for each join.
+        regraft::fill_active_view(state, context).await;
         return;
     }
     // The lane offers are paced: a browser pays an ICE gathering budget per round. The members
