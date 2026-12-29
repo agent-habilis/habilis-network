@@ -2,7 +2,11 @@
 //!
 //! A run has a fixed number of cases from a fixed base seed, so each run of one build tests the
 //! same values. `PROPERTY_SEED` sets another base seed. A failure names the seed of its case, and
-//! `PROPERTY_REPLAY` runs that case alone.
+//! `PROPERTY_REPLAY` runs that case alone. A replay never passes, so a variable that stays set
+//! can not turn a run green.
+//!
+//! Each property of a run gets the same case seeds. 2 properties that make their values alike see
+//! the same values.
 //!
 //! ```
 //! use habilis_network_property::{Property, text};

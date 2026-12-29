@@ -45,18 +45,18 @@ pub fn text(
 /// None in practice: each number of the four ranges is a character.
 pub fn unicode_char(input: &mut Unstructured<'_>) -> Result<char> {
     let number: u32 = match input.int_in_range(1_u8..=4)? {
-        1 => input.int_in_range(0..=0x7F)?,
-        2 => input.int_in_range(0x80..=0x7FF)?,
+        1 => input.int_in_range(0..=0x7f)?,
+        2 => input.int_in_range(0x80..=0x7ff)?,
         // The 0x800 surrogates are no characters, so the range skips them.
         3 => {
-            let number = input.int_in_range(0x800..=0xF7FF)?;
-            if number < 0xD800 {
+            let number = input.int_in_range(0x800..=0xf7ff)?;
+            if number < 0xd800 {
                 number
             } else {
                 number + 0x800
             }
         }
-        _ => input.int_in_range(0x1_0000..=0x10_FFFF)?,
+        _ => input.int_in_range(0x1_0000..=0x10_ffff)?,
     };
     char::from_u32(number).ok_or(Error::IncorrectFormat)
 }
@@ -69,5 +69,7 @@ pub fn unicode_char(input: &mut Unstructured<'_>) -> Result<char> {
 /// # Panics
 /// If `length` is empty.
 pub fn unicode_text(input: &mut Unstructured<'_>, length: RangeInclusive<usize>) -> Result<String> {
-    Ok(collection(input, length, unicode_char)?.into_iter().collect())
+    Ok(collection(input, length, unicode_char)?
+        .into_iter()
+        .collect())
 }

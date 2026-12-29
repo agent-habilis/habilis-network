@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use habilis_network_property::{Property, collection, text, unicode_text};
+use arbitrary::Unstructured;
+
+use habilis_network_property::{Property, collection, text, unicode_char, unicode_text};
 
 #[test]
 fn a_collection_takes_each_length_of_its_range() {
@@ -20,9 +22,10 @@ fn a_collection_takes_each_length_of_its_range() {
 fn a_length_of_0_gives_an_empty_value() {
     let _guard = ::habilis_network_test_tracing::init();
     Property::new(16).check(|input| {
-        assert!(collection(input, 0..=0, |input| input.int_in_range(0_u8..=9))?.is_empty());
-        assert!(text(input, 0..=0, "ab")?.is_empty());
-        assert!(unicode_text(input, 0..=0)?.is_empty());
+        let items = collection(input, 0..=0, |input| input.int_in_range(0_u8..=9))?;
+        assert_eq!(items, Vec::new());
+        assert_eq!(text(input, 0..=0, "ab")?, "");
+        assert_eq!(unicode_text(input, 0..=0)?, "");
         let _: u8 = input.arbitrary()?;
         Ok(())
     });
@@ -51,4 +54,28 @@ fn unicode_text_holds_each_utf8_width() {
         Ok(())
     });
     assert_eq!(widths, BTreeSet::from([1, 2, 3, 4]));
+}
+
+#[test]
+fn a_unicode_character_skips_no_case() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut above_the_surrogates = false;
+    let tally = Property::new(512).check(|input| {
+        for _ in 0..64 {
+            let character = unicode_char(input)?;
+            above_the_surrogates |= ('\u{E000}'..='\u{FFFF}').contains(&character);
+        }
+        Ok(())
+    });
+    assert_eq!(tally.skipped(), 0);
+    assert!(above_the_surrogates, "no character from 0xE000 to 0xFFFF");
+}
+
+/// The bytes choose width 3 and then the number: 0xD7FF stays, and 0xD800 jumps the surrogates.
+#[test]
+fn the_numbers_jump_the_surrogates() {
+    let _guard = ::habilis_network_test_tracing::init();
+    for (bytes, expected) in [([2, 0xcf, 0xff], '\u{D7FF}'), ([2, 0xd0, 0x00], '\u{E000}')] {
+        assert_eq!(unicode_char(&mut Unstructured::new(&bytes)), Ok(expected));
+    }
 }

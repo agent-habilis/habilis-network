@@ -7,7 +7,8 @@ use crate::Tally;
 
 const CASES: u32 = 256;
 const BASE_SEED: u64 = 0x6861_6269_6c69_7301;
-/// A run that loses more than one case in this many tests less than it says.
+/// A run fails when it loses more than 1 case in 10: the skipped cases, and the ones that ran out
+/// of bytes.
 const LOSS_DIVISOR: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,18 +18,16 @@ enum Plan {
 }
 
 impl Plan {
-    fn from_values(base_seed: Option<&str>, replay: Option<&str>) -> Self {
-        match (replay, base_seed) {
-            (Some(text), _) => Plan::Replay {
+    /// The plan that the values of `PROPERTY_SEED` and `PROPERTY_REPLAY` name, if they name one.
+    fn from_values(base_seed: Option<&str>, replay: Option<&str>) -> Option<Self> {
+        if let Some(text) = replay {
+            return Some(Plan::Replay {
                 case_seed: parse_seed(text),
-            },
-            (None, Some(text)) => Plan::Run {
-                base_seed: parse_seed(text),
-            },
-            (None, None) => Plan::Run {
-                base_seed: BASE_SEED,
-            },
+            });
         }
+        base_seed.map(|text| Plan::Run {
+            base_seed: parse_seed(text),
+        })
     }
 }
 
@@ -42,10 +41,10 @@ fn parse_seed(text: &str) -> u64 {
 
 /// `SplitMix64`: a full period, so seed 0 is as good as each other seed.
 fn mix(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut mixed = *state;
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     mixed ^ (mixed >> 31)
 }
 
@@ -64,6 +63,8 @@ fn bytes_of(mut seed: u64, len: usize) -> Vec<u8> {
 pub struct Property {
     bytes: usize,
     plan: Plan,
+    /// The plan that the environment names. It wins over the builder.
+    forced: Option<Plan>,
 }
 
 impl Property {
@@ -76,33 +77,46 @@ impl Property {
         let replay = env::var("PROPERTY_REPLAY").ok();
         Self {
             bytes,
-            plan: Plan::from_values(base_seed.as_deref(), replay.as_deref()),
+            plan: Plan::Run {
+                base_seed: BASE_SEED,
+            },
+            forced: Plan::from_values(base_seed.as_deref(), replay.as_deref()),
         }
     }
 
-    /// Run the cases of this base seed.
+    /// Run the cases of this base seed. `PROPERTY_SEED` and `PROPERTY_REPLAY` win over it.
     pub fn base_seed(mut self, base_seed: u64) -> Self {
         self.plan = Plan::Run { base_seed };
         self
     }
 
-    /// Run only the case of this seed.
+    /// Run only the case of this seed, to look at a failure. Such a run never passes. The
+    /// environment variables win over it.
     pub fn replay(mut self, case_seed: u64) -> Self {
         self.plan = Plan::Replay { case_seed };
         self
     }
 
-    /// Call `property` once for each case. An `Err` skips the case.
+    /// Call `property` once for each case. An `Err` skips the case, so a property refuses a value
+    /// that it can not use with `Err`, never with an early `Ok`. A case that uses the last byte of
+    /// its buffer counts as out of bytes.
+    ///
+    /// A failure names the seed of its case. That needs unwind: a wasm32 build aborts at the panic
+    /// and prints no seed.
     ///
     /// # Panics
-    /// When the property panics, and when too many cases are skipped or run out of bytes.
+    /// When the property panics, when too many cases are skipped or run out of bytes, and at the end
+    /// of each replay.
     pub fn check(
         &self,
         mut property: impl FnMut(&mut Unstructured<'_>) -> arbitrary::Result<()>,
     ) -> Tally {
         let mut tally = Tally::default();
-        match self.plan {
-            Plan::Replay { case_seed } => self.case(case_seed, &mut property, &mut tally),
+        match self.forced.unwrap_or(self.plan) {
+            Plan::Replay { case_seed } => {
+                self.case(case_seed, &mut property, &mut tally);
+                panic!("the replayed case passed (or was skipped), unset PROPERTY_REPLAY");
+            }
             Plan::Run { base_seed } => {
                 let mut seeds = base_seed;
                 for _ in 0..CASES {
@@ -154,24 +168,19 @@ impl Property {
 
 #[cfg(test)]
 mod tests {
-    use super::{BASE_SEED, Plan};
+    use super::{Plan, mix};
 
     #[test]
     fn the_variables_choose_the_plan() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            Plan::from_values(None, None),
-            Plan::Run {
-                base_seed: BASE_SEED
-            }
-        );
+        assert_eq!(Plan::from_values(None, None), None);
         assert_eq!(
             Plan::from_values(Some("0"), None),
-            Plan::Run { base_seed: 0 }
+            Some(Plan::Run { base_seed: 0 })
         );
         assert_eq!(
             Plan::from_values(Some("9"), Some("0x1f")),
-            Plan::Replay { case_seed: 31 }
+            Some(Plan::Replay { case_seed: 31 })
         );
     }
 
@@ -180,5 +189,14 @@ mod tests {
     fn text_that_is_no_seed_fails() {
         let _guard = ::habilis_network_test_tracing::init();
         let _ = Plan::from_values(Some("seven"), None);
+    }
+
+    /// The first 2 outputs of `SplitMix64` for seed 0, from its reference code.
+    #[test]
+    fn the_mix_is_splitmix64() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = 0;
+        assert_eq!(mix(&mut state), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(mix(&mut state), 0x6e78_9e6a_a1b9_65f4);
     }
 }

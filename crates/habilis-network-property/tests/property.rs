@@ -1,7 +1,9 @@
 //! The contract of the property runner.
 
 use std::cell::{Cell, RefCell};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::env;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::process::Command;
 
 use arbitrary::Error;
 use habilis_network_property::Property;
@@ -20,7 +22,11 @@ fn failure(run: impl FnOnce()) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
         .expect("a panic carries text")
 }
 
@@ -121,8 +127,6 @@ fn the_failure_of_a_property_names_a_seed_that_replays_it() {
         .and_then(|rest| rest.split_whitespace().next())
         .expect("the failure names the seed");
     let seed = u64::from_str_radix(seed, 16).expect("the seed is hex");
-    let replayed = values(&Property::new(16).replay(seed));
-    assert_eq!(replayed.len(), 1);
     let again = failure(|| {
         Property::new(16).replay(seed).check(|input| {
             let value: u8 = input.arbitrary()?;
@@ -131,4 +135,97 @@ fn the_failure_of_a_property_names_a_seed_that_replays_it() {
         });
     });
     assert_eq!(text.lines().next(), again.lines().next());
+}
+
+#[test]
+fn a_replay_of_a_case_that_passes_fails() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let text = failure(|| {
+        Property::new(16).replay(1).check(|_| Ok(()));
+    });
+    assert!(text.contains("unset PROPERTY_REPLAY"), "{text}");
+}
+
+#[test]
+fn a_replay_of_a_case_that_is_skipped_fails() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let text = failure(|| {
+        Property::new(16)
+            .replay(1)
+            .check(|_| Err(Error::IncorrectFormat));
+    });
+    assert!(text.contains("unset PROPERTY_REPLAY"), "{text}");
+}
+
+/// The child half of the 2 tests below: it prints the values that it gets.
+#[test]
+fn print_the_values_of_base_seed_9() {
+    let _guard = ::habilis_network_test_tracing::init();
+    println!("values {:?}", values(&Property::new(16).base_seed(9)));
+}
+
+/// The line of values that the child prints with `variables` set.
+fn child_values(variables: &[(&str, &str)]) -> String {
+    let test_binary = env::current_exe().expect("a test has a path");
+    let output = Command::new(test_binary)
+        .args(["print_the_values_of_base_seed_9", "--exact", "--nocapture"])
+        .env_remove("PROPERTY_SEED")
+        .env_remove("PROPERTY_REPLAY")
+        .envs(variables.iter().copied())
+        .output()
+        .expect("the test binary runs");
+    let printed = String::from_utf8(output.stdout).expect("the child prints UTF-8");
+    let line = printed
+        .split("values ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next());
+    line.unwrap_or_else(|| panic!("the child printed no values: {printed}"))
+        .to_owned()
+}
+
+#[test]
+fn the_seed_variable_wins_over_the_builder() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let without = child_values(&[]);
+    assert_ne!(child_values(&[("PROPERTY_SEED", "5")]), without);
+    assert_eq!(child_values(&[("PROPERTY_SEED", "9")]), without);
+}
+
+#[test]
+fn exactly_25_cases_out_of_bytes_pass() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let case = Cell::new(0_u32);
+    let tally = Property::new(8).check(|input| {
+        case.set(case.get() + 1);
+        if case.get() <= 25 {
+            let _: u64 = input.arbitrary()?;
+        }
+        Ok(())
+    });
+    assert_eq!(tally.exhausted(), 25);
+}
+
+#[test]
+fn the_26th_skipped_case_fails() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let case = Cell::new(0_u32);
+    let text = failure(|| {
+        Property::new(16).check(|_| {
+            case.set(case.get() + 1);
+            if case.get() <= 26 {
+                return Err(Error::IncorrectFormat);
+            }
+            Ok(())
+        });
+    });
+    assert!(text.contains("26 of 256 cases were skipped"), "{text}");
+}
+
+#[test]
+fn a_panic_with_a_literal_keeps_its_text() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let text = failure(|| {
+        Property::new(16).check(|_| panic_any("a literal payload"));
+    });
+    assert!(text.starts_with("a literal payload\n"), "{text}");
 }

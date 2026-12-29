@@ -64,3 +64,26 @@ jobs:
             mesh-suite.log
             target/mesh-cell-*.log
           if-no-files-found: ignore
+
+  # A pull request runs each property from one fixed base seed. This job runs them from a new one.
+  properties:
+    name: properties (seed from the run id)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The name of each property starts with `prop_`.
+      - name: Properties
+        env:
+          PROPERTY_SEED: ${{ github.run_id }}
+        run: |
+          echo "PROPERTY_SEED=$PROPERTY_SEED"
+          cargo test -p habilis-network-protocol -p habilis-network -p habilis-network-netplay --lib --test convergence prop_
