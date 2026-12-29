@@ -800,6 +800,10 @@ Another key that uses the same nickname must not act on it.
 A relay forwards a directed frame of another key and keeps no copy of it.
 No backfill carries a directed frame.
 The engine keeps no log of messages and no log of tasks.
+A member with no link yet keeps its broadcasts and sends them at its first link.
+A member that had a link and has none now gives its broadcasts to gossip.
+Gossip offers a message to a new neighbour for 30 s (`message_cache_retention` of the `iroh-gossip` fork).
+So a broadcast of a member that lost all its links reaches the others only if a link is back within about 30 s, and the send reports no error.
 A directed send that cannot go returns an error to the caller.
 The bytes are the same canonical message on both planes.
 The receive path is one pipeline for both planes:
