@@ -1,6 +1,37 @@
 //! Kani proofs of the chunk range math.
 
-use crate::{CHUNK_BYTES, chunk_count, chunk_map};
+use crate::chunk_map::ChunkMapBuilder;
+use crate::{CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, chunk_count, chunk_map};
+
+/// A chunk one byte longer than the longest that a file has.
+static LONG_CHUNK: [u8; CHUNK_BYTES_USIZE + 1] = [0; CHUNK_BYTES_USIZE + 1];
+
+/// Any hash, in place of blake3.
+fn any_hash(_bytes: &[u8]) -> ChunkHash {
+    ChunkHash::from_bytes([kani::any(); 32])
+}
+
+/// The contract of `push`: a chunk after a short one, and a chunk that is too long, always panic, and no other chunk
+/// does. An empty read is never refused. `should_panic` would pass when one bad chunk panics.
+#[kani::proof_for_contract(ChunkMapBuilder::push)]
+#[kani::stub(crate::chunk_hash::chunk_hash, any_hash)]
+fn a_push_panics_exactly_for_a_misplaced_or_too_long_chunk() {
+    let mut builder = ChunkMapBuilder {
+        leaves: Vec::new(),
+        size: kani::any(),
+        short_chunk_seen: kani::any(),
+    };
+    let len: usize = kani::any_where(|len: &usize| *len <= LONG_CHUNK.len());
+
+    builder.push(&LONG_CHUNK[..len]);
+
+    kani::cover!(
+        len == 0 && builder.short_chunk_seen,
+        "an empty read after the last chunk"
+    );
+    kani::cover!(len == CHUNK_BYTES_USIZE, "a full chunk");
+    kani::cover!(len > 0 && builder.short_chunk_seen, "the short last chunk");
+}
 
 /// The range of a chunk starts on its fixed offset, ends at the chunk width or the file end, and a
 /// chunk past the last is an empty range at the end, for every file size and index.
