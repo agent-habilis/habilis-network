@@ -409,8 +409,39 @@ mod tests {
         let builder = builder
             .clear_address_lookup()
             .add_custom_transport(transport);
-        let endpoint: Endpoint = builder.bind().await.expect("bind loopback endpoint");
+        let on_loopback = builder
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0));
+        let listening = on_loopback.expect("a loopback address");
+        let endpoint: Endpoint = listening.bind().await.expect("bind loopback endpoint");
         (endpoint, handle)
+    }
+
+    /// **A test endpoint is on loopback only.** A process of the host that kept the port of an earlier holder dials an
+    /// address of the host, and the router of the test logs a WARN for its protocol.
+    #[test]
+    fn a_test_endpoint_is_bound_on_loopback_only() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (node, _hub) = endpoint().await;
+                let (keyed, _keyed_hub) = endpoint_with(SecretKey::generate()).await;
+
+                assert_loopback_only(&node);
+                assert_loopback_only(&keyed);
+
+                node.close().await;
+                keyed.close().await;
+            },
+        );
+    }
+
+    fn assert_loopback_only(endpoint: &Endpoint) {
+        let bound = endpoint.bound_sockets();
+        let mut addresses = bound.iter();
+        let on_loopback = addresses.all(|address| address.ip().is_loopback());
+        assert!(!bound.is_empty() && on_loopback, "bound on {bound:?}");
     }
 
     /// [`endpoint`] with the key given.
@@ -423,7 +454,11 @@ mod tests {
         let builder = builder
             .clear_address_lookup()
             .add_custom_transport(transport);
-        let endpoint: Endpoint = builder.bind().await.expect("bind loopback endpoint");
+        let on_loopback = builder
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0));
+        let listening = on_loopback.expect("a loopback address");
+        let endpoint: Endpoint = listening.bind().await.expect("bind loopback endpoint");
         (endpoint, handle)
     }
 
@@ -2707,7 +2742,12 @@ mod tests {
         let builder = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .transport_config(limits);
-        let server: Endpoint = builder.bind().await.expect("bind the answering side");
+        let on_loopback = builder
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0));
+        let listening = on_loopback.expect("a loopback address");
+        let server: Endpoint = listening.bind().await.expect("bind the answering side");
+        assert_loopback_only(&server);
         let (ended, mut why) = mpsc::unbounded_channel();
         let answers = OnlyAnswers {
             id: server.id(),
