@@ -1678,7 +1678,7 @@ checksum = "6a756c3fac73139e83f14c2d742155dd2b78d3ee56597b419a0579b7bdd6dd78"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=c9a728e74925b7c1530b602f806d14372b7e1d3d#c9a728e74925b7c1530b602f806d14372b7e1d3d"
+source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
 dependencies = [
  "backon",
  "blake3",
@@ -1727,7 +1727,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=c9a728e74925b7c1530b602f806d14372b7e1d3d#c9a728e74925b7c1530b602f806d14372b7e1d3d"
+source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1746,7 +1746,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=c9a728e74925b7c1530b602f806d14372b7e1d3d#c9a728e74925b7c1530b602f806d14372b7e1d3d"
+source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1768,7 +1768,7 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=4a5c5b142938b93dc7a723922e6096c29c63909f#4a5c5b142938b93dc7a723922e6096c29c63909f"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=f48ef32807037606adf76cb8baf3576c82176ddd#f48ef32807037606adf76cb8baf3576c82176ddd"
 dependencies = [
  "blake3",
  "bytes",
@@ -1820,7 +1820,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=c9a728e74925b7c1530b602f806d14372b7e1d3d#c9a728e74925b7c1530b602f806d14372b7e1d3d"
+source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
 dependencies = [
  "blake3",
  "bytes",
