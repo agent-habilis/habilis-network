@@ -156,87 +156,7 @@ pub fn expect_warn(target: &str, text: &str) {
         text: text.to_owned(),
         level: Level::WARN,
         seen: false,
-        optional: false,
     });
-}
-
-/// Like [`expect_warn`], but the WARN may also not come. For a scenario that can race, such as a
-/// handover that two members claim at once: the relay then logs the replaced connection of one of
-/// them. Allow a WARN only where the test is about that scenario and the code cannot avoid it.
-///
-/// # Panics
-///
-/// Panics if the calling thread is not the thread of a live guard.
-pub fn allow_warn(target: &str, text: &str) {
-    let current = thread::current();
-    let name = current.name().unwrap_or_default();
-    let live = LIVE.lock();
-    let slot = live
-        .iter()
-        .find(|slot| slot.thread == name)
-        .unwrap_or_else(|| panic!("allow_warn outside a guarded test (thread {name})"));
-    slot.expected.lock().push(Expectation {
-        target: target.to_owned(),
-        text: text.to_owned(),
-        level: Level::WARN,
-        seen: false,
-        optional: true,
-    });
-}
-
-/// The target of the relay actor of iroh, which logs the WARNs of a relay connection that is replaced or wound down.
-const RELAY_ACTOR_TARGET: &str = "iroh::socket::transports::relay::actor";
-
-/// The WARNs that every test may log, and need not: they come from the design of the beacon, and no test can avoid them.
-///
-/// - The relay says "Another endpoint connected with the same endpoint id" to the connection that a second endpoint with the
-///   same id displaced. The rendezvous of a mesh has one id, and the beacon is an eventual single co-host (see the header of
-///   `beacon/mod.rs`): a rival probe under load reads the rendezvous free twice because the busy holder does not answer, claims
-///   it, and binds a second endpoint with that id until the handover settles.
-/// - The relay actor of iroh logs "Priority inbox closed, shutdown." when an endpoint that this node shed, or that was
-///   displaced as above, winds down while it was reconnecting (the actor of the iroh fork, `actor.rs`).
-///
-/// A test that expects one of them with [`expect_warn`] still fails when it does not come: a required expectation wins over
-/// these.
-fn default_allowances() -> Vec<Expectation> {
-    [
-        "Another endpoint connected with the same endpoint id",
-        "Priority inbox closed, shutdown.",
-    ]
-    .into_iter()
-    .map(|text| Expectation {
-        target: RELAY_ACTOR_TARGET.to_owned(),
-        text: text.to_owned(),
-        level: Level::WARN,
-        seen: false,
-        optional: true,
-    })
-    .collect()
-}
-
-/// The target of the multihop forwarder, the module that logs its refusals.
-const FORWARDER_TARGET: &str = "habilis_network_iroh_multihop_transport::underlay";
-
-/// Allow the WARN of the multihop forwarder for a cell that came over the relay, as
-/// [`allow_warn`] does: it may come, or not. Call it in a test of a mesh whose transport list has
-/// no `relay`: the policy then refuses payload on the relay, as it must, and the first cells of a hop
-/// can reach the forwarder before the connection has its direct path, or a cut pair still has its
-/// relay path. A mesh whose list has the `relay` accepts such cells and never says this. Only the
-/// refusal for that reason is allowed: a refusal for another reason, and any other WARN, still
-/// fail the test.
-///
-/// # Panics
-///
-/// Panics if the calling thread is not the thread of a live guard.
-///
-/// # Examples
-///
-/// ```no_run
-/// let _guard = habilis_network_test_tracing::init();
-/// habilis_network_test_tracing::allow_relay_cell_refusal();
-/// ```
-pub fn allow_relay_cell_refusal() {
-    allow_warn(FORWARDER_TARGET, "reason=\"cell arrived over the relay\"");
 }
 
 /// Whether the test of the calling thread has logged a WARN from `target` (a
@@ -426,7 +346,7 @@ fn build_guard() -> Guard {
     let slot = Arc::new(Slot {
         thread,
         events: Mutex::new(Vec::new()),
-        expected: Mutex::new(default_allowances()),
+        expected: Mutex::new(Vec::new()),
     });
     let mut live = LIVE.lock();
     slot.events.lock().append(&mut LATE.lock().events);
@@ -476,30 +396,16 @@ impl Guard {
             text: text.to_owned(),
             level: Level::WARN,
             seen: false,
-            optional: false,
         });
     }
 
-    /// Like [`Self::expect_warn`], but the WARN may also not come, see [`allow_warn`].
-    pub fn allow_warn(&self, target: &str, text: &str) {
-        self.slot.expected.lock().push(Expectation {
-            target: target.to_owned(),
-            text: text.to_owned(),
-            level: Level::WARN,
-            seen: false,
-            optional: true,
-        });
-    }
-
-    /// Like [`Self::allow_warn`], for an ERROR event of a dependency that the test cannot avoid.
-    /// The ERROR may also not come. Any other ERROR, and any WARN, still fails the test.
-    pub fn allow_error(&self, target: &str, text: &str) {
+    /// Like [`Self::expect_warn`], for an ERROR event.
+    pub fn expect_error(&self, target: &str, text: &str) {
         self.slot.expected.lock().push(Expectation {
             target: target.to_owned(),
             text: text.to_owned(),
             level: Level::ERROR,
             seen: false,
-            optional: true,
         });
     }
 }
@@ -555,13 +461,7 @@ impl Slot {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
         for logged in self.events.lock().iter() {
-            // A required expectation takes the event before an optional one that matches it too, so that the default allowances
-            // never hide that a test's own WARN did not come.
-            let required: Option<usize> = expected
-                .iter()
-                .position(|want| !want.optional && want.matches(logged));
-            let place: Option<usize> =
-                required.or_else(|| expected.iter().position(|want| want.matches(logged)));
+            let place: Option<usize> = expected.iter().position(|want| want.matches(logged));
             let hit = place.and_then(|place| expected.get_mut(place));
             match hit {
                 Some(want) if logged.after.is_none() => want.seen = true,
@@ -578,12 +478,12 @@ impl Slot {
             }
         }
         for want in expected.iter() {
-            if want.seen || want.optional {
+            if want.seen {
                 continue;
             }
             problems.push(format!(
-                "  expected WARN {} containing {:?}, and it was not logged",
-                want.target, want.text
+                "  expected {} {} containing {:?}, and it was not logged",
+                want.level, want.target, want.text
             ));
         }
         problems
@@ -603,8 +503,6 @@ struct Expectation {
     text: String,
     level: Level,
     seen: bool,
-    /// The WARN may come or not: a test that allows it does not fail when it is absent.
-    optional: bool,
 }
 
 impl Expectation {

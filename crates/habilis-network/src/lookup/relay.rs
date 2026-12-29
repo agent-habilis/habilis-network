@@ -1767,10 +1767,6 @@ mod tests {
     #[test]
     fn a_peer_endpoint_binds_at_once_when_every_rung_is_out_of_reach() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
             let lookups = lookups_on(vec![refused_rung(), refused_rung()]);
 
             let built =
@@ -1795,15 +1791,11 @@ mod tests {
     #[ignore = "60 s: waits for the endpoint to judge the rung dead and walk the list"]
     fn a_peer_endpoint_leaves_a_rung_that_refuses_the_relay_connection() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
             );
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Lost connection to relay server",
             );
@@ -1867,10 +1859,13 @@ mod tests {
     #[test]
     fn a_kept_relay_that_refuses_the_probe_is_kept_by_the_member_that_it_connected() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::net_report::reportgen",
+                "probe failed",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
             );
             let (behind, _server) = test_relay::spawn_plain().await.expect("a relay");
             let (near, full, refused) = spawn_filling_relay(&behind).await;
@@ -1943,11 +1938,6 @@ mod tests {
     #[test]
     fn a_follower_does_not_walk_while_the_relay_of_a_move_in_place_connects() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -2204,7 +2194,10 @@ mod tests {
     fn a_return_of_the_beacon_leaves_it_reachable_for_a_relay_only_joiner() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             const ALPN: &[u8] = b"habilis-network/test-return";
-            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -2495,21 +2488,9 @@ mod tests {
     #[ignore = "60 s: waits for a net report of iroh to find the dead relay"]
     fn a_beacon_leaves_a_rung_that_dies_silently() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::net_report::reportgen",
                 "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
             );
             let (first, first_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -2569,15 +2550,11 @@ mod tests {
     #[ignore = "25 s: waits for a return round and a walk of 8 s each"]
     fn a_slow_return_round_does_not_hold_back_the_liveness_read() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
             );
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Lost connection to relay server",
             );
@@ -2638,19 +2615,6 @@ mod tests {
         });
     }
 
-    /// The warnings of a test whose rungs refuse the relay connection on purpose.
-    fn allow_refused_rung_warnings() {
-        ::habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-        ::habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
-        ::habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Lost connection to relay server",
-        );
-    }
-
     /// **A walk that finds no rung keeps the follower of a peer alive.**
     ///
     /// Both rungs refuse connections, as in a full outage (a sleep, Wi-Fi off). The walk finds no
@@ -2659,7 +2623,10 @@ mod tests {
     #[test]
     fn a_walk_that_finds_no_rung_keeps_the_follower_alive() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::net_report::reportgen",
+                "probe failed",
+            );
             let first = refused_rung();
             let (second, walk_probes) = spawn_closing_rung().await;
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
@@ -2696,7 +2663,14 @@ mod tests {
     #[ignore = "20 s: waits for a walk with no rung, then for the next one"]
     fn a_peer_moves_to_a_rung_that_comes_back_after_a_full_outage() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Lost connection to relay server",
+            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -2718,6 +2692,9 @@ mod tests {
                 vec![first],
                 "the first home relay"
             );
+            // The relay is the home before its first pong. Cut it after that, so that iroh always sees a live
+            // connection go and not, now and then, a handshake that fails.
+            time::sleep(std_Duration::from_secs(1)).await;
 
             first_refuses.store(true, Ordering::SeqCst);
             second_refuses.store(true, Ordering::SeqCst);
@@ -2752,7 +2729,14 @@ mod tests {
     #[ignore = "20 s: waits for a walk with no rung, then for the next one"]
     fn a_walk_that_finds_no_rung_does_not_demote_the_beacon() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Lost connection to relay server",
+            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -3080,7 +3064,7 @@ mod tests {
     #[test]
     fn a_peer_endpoint_homes_on_the_fastest_relay_that_is_not_full() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Failed to connect to relay server",
             );
@@ -3114,10 +3098,7 @@ mod tests {
         use n0_future::time::Instant;
         use tokio::time;
 
-        use super::{
-            allow_refused_rung_warnings, home_of, lookups_on, refused_rung, spawn_filling_relay,
-            spawn_slow_relay,
-        };
+        use super::{home_of, lookups_on, refused_rung, spawn_filling_relay, spawn_slow_relay};
         use crate::blob::{BlobServer, ContentId};
         use crate::lookup::relay::{self, speed_book};
         use crate::lookup::{build_peer_endpoint, test_relay};
@@ -3182,10 +3163,6 @@ mod tests {
         #[test]
         fn a_blob_ticket_minted_right_after_the_bind_names_the_relay_that_the_server_stays_on() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh_relay::server::http_server",
-                    "error accepting upgraded connection",
-                );
                 let (behind, _slow_server) =
                     test_relay::spawn_plain().await.expect("a local relay");
                 let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
@@ -3213,10 +3190,9 @@ mod tests {
         #[test]
         fn a_blob_ticket_names_a_relay_that_accepts_when_the_kept_one_is_full() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-                allow_refused_rung_warnings();
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh_relay::server::http_server",
-                    "error accepting upgraded connection",
+                ::habilis_network_test_tracing::expect_warn(
+                    "iroh::socket::transports::relay::actor",
+                    "Failed to connect to relay server",
                 );
                 let (behind, _near_server) = test_relay::spawn_plain().await.expect("a relay");
                 let (near, full, _refused) = spawn_filling_relay(&behind).await;
@@ -3275,10 +3251,9 @@ mod tests {
         #[test]
         fn a_blob_ticket_names_a_live_relay_when_the_first_relay_is_down() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-                allow_refused_rung_warnings();
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh_relay::server::http_server",
-                    "error accepting upgraded connection",
+                ::habilis_network_test_tracing::expect_warn(
+                    "iroh::net_report::reportgen",
+                    "probe failed",
                 );
                 let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
 
@@ -3294,10 +3269,13 @@ mod tests {
     #[test]
     fn an_endpoint_that_keeps_its_home_leaves_it_only_when_it_fails() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Lost connection to relay server",
             );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let behind = spawn_slow_relay(&behind, std_Duration::from_millis(600)).await;
@@ -3358,10 +3336,9 @@ mod tests {
     #[test]
     fn a_peer_endpoint_takes_a_relay_that_comes_back_at_the_next_measurement() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
             );
             let (slow, _slow_server) = test_relay::spawn_plain().await.expect("a local relay");
             let slow = spawn_slow_relay(&slow, std_Duration::from_millis(400)).await;
@@ -3397,10 +3374,13 @@ mod tests {
     #[test]
     fn a_peer_endpoint_goes_to_the_fastest_live_relay_when_its_home_dies() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Lost connection to relay server",
             );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (home, dead) = spawn_switchable_relay(&behind).await;
@@ -3470,10 +3450,9 @@ mod tests {
     #[test]
     fn a_peer_endpoint_stays_on_its_live_home_when_the_home_is_full() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            allow_refused_rung_warnings();
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Failed to connect to relay server",
             );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (home, full, refused) = spawn_filling_relay(&behind).await;
@@ -3608,7 +3587,7 @@ mod tests {
     fn a_peer_endpoint_homes_on_one_live_rung_when_rung_0_is_down() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // Rung 0 refuses connections on purpose, so the probe of its latency fails.
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::net_report::reportgen",
                 "probe failed",
             );
@@ -3645,13 +3624,9 @@ mod tests {
     fn a_peer_endpoint_moves_to_the_next_rung_when_its_rung_dies() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // Killing the home rung is the point of the test, so its probes and sockets fail.
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "iroh::net_report::reportgen",
                 "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
             );
             let (first, first_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3679,10 +3654,6 @@ mod tests {
     #[test]
     fn the_member_and_the_blob_endpoint_share_one_home_rung() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
             let (behind, slow_server) = test_relay::spawn_plain().await.expect("a local relay");
             let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
             let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3742,14 +3713,6 @@ mod tests {
     #[test]
     fn the_walk_of_silent_rungs_costs_about_one_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let mut list = Vec::new();
             let mut silent = Vec::new();
             for _ in 0..3 {

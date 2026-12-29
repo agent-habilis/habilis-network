@@ -1402,7 +1402,7 @@ mod tests {
     #[test]
     fn a_refresh_writes_no_member_key_while_the_lock_of_the_key_cannot_be_taken_again() {
         let guard = ::habilis_network_test_tracing::init();
-        guard.allow_error(
+        guard.expect_error(
             "habilis_network::lifecycle",
             "the lock file of the member key could not be made again",
         );
@@ -1861,7 +1861,7 @@ mod tests {
     #[test]
     fn a_member_key_file_that_another_write_made_ends_the_streak_of_failures() {
         let guard = ::habilis_network_test_tracing::init();
-        guard.allow_error(
+        guard.expect_error(
             "habilis_network::lifecycle",
             "a file of the member key could not be made again",
         );
@@ -1896,11 +1896,7 @@ mod tests {
     #[test]
     fn a_restore_whose_folder_sync_failed_syncs_the_folder_on_the_next_refresh() {
         let guard = ::habilis_network_test_tracing::init();
-        guard.allow_error("habilis_network::lifecycle", "could not be synced");
-        guard.allow_error(
-            "habilis_network::lifecycle",
-            "a file of the member key could not be made again",
-        );
+        guard.expect_error("habilis_network::lifecycle", "could not be synced");
         let dir = TempDir::new("key-sync");
         let folder = dir.path().join("state");
         fs::create_dir_all(&folder).expect("a state folder");
@@ -1937,11 +1933,7 @@ mod tests {
     #[test]
     fn the_lock_file_of_the_daemon_back_at_its_path_ends_the_streak_of_failures() {
         let guard = ::habilis_network_test_tracing::init();
-        guard.allow_error("habilis_network::lifecycle", "could not be made again");
-        guard.allow_error(
-            "habilis_network::lifecycle",
-            "the locks folder could not be held",
-        );
+        guard.expect_error("habilis_network::lifecycle", "could not be made again");
         let dir = TempDir::new("lock-streak");
         let state = dir.path().join("nick.state.json");
         let (lock, path) = daemon_lock_of(dir.path(), &state);

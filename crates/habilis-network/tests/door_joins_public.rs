@@ -5,7 +5,6 @@
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
 mod filling_relay;
-mod relay_noise;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,22 +200,9 @@ fn run(body: impl Future<Output = ()>) {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::beacon=debug,habilis_network::lookup=debug",
     );
-    relay_noise::allow_a_relay_client_that_left_mid_handshake();
-    // iroh gives a pong 3 round trips and at least 0.5 s, so on a local relay a pause of 0.5 s on a
-    // busy computer is enough. The asserts of the tests still judge the join.
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Lost connection to relay server: Ping timeout",
-    );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = SERIAL.lock().await;
         habilis_network_test_tracing::clear_captured_logs();
-        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
-        habilis_network_test_tracing::allow_warn("iroh_relay::server::http_server", "relay full");
         body.await;
     });
 }
@@ -257,6 +243,11 @@ fn a_holder_with_no_doors_is_joined_through_the_rendezvous() {
 #[test]
 fn a_joiner_claims_as_before_when_no_door_answers() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         creator.close_doors().await;
@@ -283,6 +274,11 @@ fn a_joiner_claims_as_before_when_no_door_answers() {
 #[test]
 fn a_holder_at_its_ceiling_links_a_knock() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         let mut others = vec![early];
@@ -354,6 +350,11 @@ fn a_lookup_only_holder_at_its_ceiling_still_ends_in_1_group() {
 #[test]
 fn a_joiner_with_no_udp_links_through_a_door() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         // The transport list is of the mesh: the joiner takes it from the id.
         let options = created("creator", &relays.ladder);
@@ -378,6 +379,11 @@ fn a_joiner_with_no_udp_links_through_a_door() {
 #[test]
 fn a_joiner_takes_over_when_the_holder_dies_after_its_answer() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         let creator = Member::open(created("creator", &relays.ladder)).await;
         holds_the_beacon(&creator).await;
@@ -411,6 +417,11 @@ fn a_joiner_takes_over_when_the_holder_dies_after_its_answer() {
 #[test]
 fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         // A topic is 1 mesh for all who name it, so each run has its own.
         let run_number: u64 = rand::random();
@@ -444,6 +455,11 @@ fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
 #[test]
 fn two_joiners_at_once_both_link() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         relays.full.store(true, Ordering::SeqCst);
@@ -470,13 +486,11 @@ fn two_joiners_at_once_both_link() {
 #[test]
 fn a_join_just_after_the_holder_left_ends_in_1_group() {
     run(async {
-        let relays = relays().await;
-        // The members re-graft the rendezvous at the address of the beacon that just left. The port
-        // is free, so an endpoint of another test binary can take it, and it speaks no gossip.
-        habilis_network_test_tracing::allow_warn(
-            "iroh_gossip::net",
-            "dial failed: aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol",
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Another endpoint connected with the same endpoint id",
         );
+        let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         let mesh = creator.mesh();
         creator.leave().await;
@@ -494,6 +508,11 @@ fn a_join_just_after_the_holder_left_ends_in_1_group() {
 #[test]
 fn a_lookup_only_mesh_with_the_first_relay_full_links_the_joiner() {
     run(async {
+        habilis_network_test_tracing::expect_warn(
+            "iroh::socket::transports::relay::actor",
+            "Failed to connect to relay server",
+        );
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         let relays = relays().await;
         let options = created("creator", &relays.ladder);
         let creator = Member::open(options.transport([Transport::Udp, Transport::WebRtc])).await;
