@@ -83,7 +83,7 @@ pub mod protocol {
 
 /// Creator-minted invites. The redeem + decode primitives back
 /// `resolver::JoinTarget::Invite`; `mint` is re-exported for consumers
-/// through [`ops::invite`](crate::ops::invite).
+/// through [`ops::invite`].
 pub(crate) use habilis_network_protocol::directory;
 pub(crate) use habilis_network_protocol::{invite, resolver};
 
