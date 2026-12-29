@@ -121,7 +121,9 @@ fn is_unread(path: &str) -> bool {
     let extension = Path::new(path).extension();
     extension.is_some_and(|extension| extension == "md")
         || UNREAD_FILES.contains(&path)
-        || (path.starts_with("tsconfig") && extension.is_some_and(|extension| extension == "json"))
+        || (path.starts_with("tsconfig")
+            && !path.contains('/')
+            && extension.is_some_and(|extension| extension == "json"))
         || UNREAD_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
@@ -323,6 +325,11 @@ mod tests {
             ]),
         );
         assert_eq!(selection, Selection::Nothing);
+        assert_eq!(
+            Selection::of(&members(), &paths(&["tsconfig-tools/schema.json"])),
+            Selection::Workspace,
+            "only a tsconfig file of the root is unread"
+        );
         assert_eq!(Selection::of(&members(), &[]), Selection::Nothing);
     }
 }
