@@ -42,6 +42,10 @@ const PROOF_FEATURES: &[(&str, &str)] = &[
     ("habilis-network-iroh-webrtc-transport", "native"),
 ];
 
+/// The unstable features of Kani that the proofs use: a crate with a contract does not build without the first,
+/// and `stub_verified` needs the second.
+const UNSTABLE: &[&str] = &["-Z", "function-contracts", "-Z", "stubbing"];
+
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
 
@@ -139,7 +143,7 @@ fn names_a_harness(extra: &[String]) -> bool {
         .any(|flag| flag == "--harness" || flag.starts_with("--harness="))
 }
 
-/// The `#[kani::proof]` attributes in the sources of `crates`: the harnesses that a whole run must
+/// The proof attributes in the sources of `crates`: the harnesses that a whole run must
 /// verify. Every feature in [`PROOF_FEATURES`] is passed to its crate's call, so the proofs behind
 /// those features are in the count and every other proof is built whatever the flags.
 /// A proof under a `cfg` that no call can pass (`not(feature = ...)`, a target) must not be added: the
@@ -150,6 +154,14 @@ fn expected_harnesses(root: &Path, crates: &[&str]) -> usize {
         .iter()
         .map(|name| proofs_under(&root.join("crates").join(name).join("src")))
         .sum()
+}
+
+/// Whether `line` is the attribute of a harness: a plain proof, or the proof of the contract of a function.
+fn is_proof_attribute(line: &str) -> bool {
+    line == "#[kani::proof]"
+        || line
+            .strip_prefix("#[kani::proof_for_contract(")
+            .is_some_and(|rest| rest.ends_with(")]"))
 }
 
 /// The proof attributes of the `.rs` files under `dir`.
@@ -167,7 +179,7 @@ fn proofs_under(dir: &Path) -> usize {
         {
             count += text
                 .lines()
-                .filter(|line| line.trim() == "#[kani::proof]")
+                .filter(|line| is_proof_attribute(line.trim()))
                 .count();
         }
     }
@@ -204,6 +216,7 @@ fn stream_kani(
     let mut child = Command::new("cargo")
         .arg("kani")
         .args(packages)
+        .args(UNSTABLE)
         .args(parallel(extra))
         .args(extra)
         .current_dir(sh.current_dir())
@@ -299,8 +312,8 @@ mod tests {
 
     use super::{
         NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, count_finding, expected_harnesses,
-        kani_calls, matched_nothing, names_a_harness, parallel, selected, vacuous_in_calls,
-        verified_total,
+        is_proof_attribute, kani_calls, matched_nothing, names_a_harness, parallel, selected,
+        vacuous_in_calls, verified_total,
     };
     use crate::util::repo_root;
 
@@ -471,6 +484,24 @@ mod tests {
         );
     }
 
+    /// A `proof_for_contract` harness is in the `Complete` line of a run, so the count of the sources has it too.
+    #[test]
+    fn a_contract_harness_is_a_proof_attribute() {
+        assert!(is_proof_attribute("#[kani::proof]"), "a plain harness");
+        assert!(
+            is_proof_attribute("#[kani::proof_for_contract(averaged_loss)]"),
+            "a contract harness"
+        );
+        for other in [
+            "#[kani::proof] // why",
+            "#[kani::proof_for_contract(averaged_loss)] // why",
+            "#[cfg_attr(kani, kani::proof)]",
+            "#[kani::stub_verified(averaged_loss)]",
+        ] {
+            assert!(!is_proof_attribute(other), "{other} is no exact attribute");
+        }
+    }
+
     fn flags(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
     }
@@ -602,8 +633,9 @@ mod tests {
         );
     }
 
-    /// The count of the sources reads the exact line `#[kani::proof]`: a proof that is spelled any other way (a
-    /// trailing comment, a `cfg_attr`, a path) is counted by no one and no run would notice it missing.
+    /// The count of the sources reads the exact line `#[kani::proof]` or `#[kani::proof_for_contract(<fn>)]`: a proof
+    /// that is spelled any other way (a trailing comment, a `cfg_attr`, a path) is counted by no one and no run would
+    /// notice it missing.
     #[test]
     fn every_proof_attribute_of_the_proof_crates_is_the_exact_line() {
         fn offenders(dir: &Path, found: &mut Vec<String>) {
@@ -620,7 +652,7 @@ mod tests {
                     for line in text.lines() {
                         let line = line.trim();
                         if line.contains("kani::proof")
-                            && line != "#[kani::proof]"
+                            && !is_proof_attribute(line)
                             && !line.starts_with("//")
                         {
                             found.push(format!("{}: {line}", path.display()));

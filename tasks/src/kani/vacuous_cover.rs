@@ -7,6 +7,9 @@
 
 use std::collections::BTreeMap;
 
+/// The start of the line with which Kani says that the contract of a harness checks nothing.
+const VACUOUS: &str = "Vacuous harness: ";
+
 /// A cover that a run did not reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VacuousCover {
@@ -15,7 +18,7 @@ pub(crate) struct VacuousCover {
     /// What the cover says it witnesses.
     pub(crate) description: String,
     /// What failed: `UNSATISFIABLE`, `UNREACHABLE`, `UNSATISFIED`, `NO COVER`, `NO SUMMARY`, `MISCOUNTED`, `NO COMPLETE LINE`,
-    /// `UNKNOWN LINE`, `RESTARTED`, `NOT FINISHED` or `NOT ALL RUN`.
+    /// `UNKNOWN LINE`, `VACUOUS`, `RESTARTED`, `NOT FINISHED` or `NOT ALL RUN`.
     pub(crate) status: String,
 }
 
@@ -65,6 +68,12 @@ impl VacuousCover {
                     harness: harness.clone(),
                     description: description.trim_matches('"').to_owned(),
                     status: status.to_owned(),
+                });
+            } else if let Some(reason) = line.strip_prefix(VACUOUS) {
+                found.push(Self {
+                    harness: harness.clone(),
+                    description: reason.to_owned(),
+                    status: "VACUOUS".to_owned(),
                 });
             } else if let Some(summary) = cover_summary(line) {
                 blocks.summary = Some(summary);
@@ -126,6 +135,13 @@ impl VacuousCover {
                         "MISCOUNTED",
                     )),
                 },
+                TerseLine::Vacuous(reason) => found.push(Self {
+                    harness: running
+                        .get(thread)
+                        .map_or_default(|harness| harness.harness.clone()),
+                    description: reason.to_owned(),
+                    status: "VACUOUS".to_owned(),
+                }),
                 TerseLine::Detail => {}
                 TerseLine::Unknown => found.push(format_change(
                     format!(
@@ -244,6 +260,8 @@ enum TerseLine<'line> {
     Covers(usize, usize),
     /// The verdict, which ends the result.
     End,
+    /// The contract of the harness checks nothing, and why.
+    Vacuous(&'line str),
     /// A line that Kani 0.69 prints and that says nothing about a cover.
     Detail,
     /// Any other line: a change of format.
@@ -252,9 +270,11 @@ enum TerseLine<'line> {
 
 impl<'line> TerseLine<'line> {
     /// The starts of the lines that are a [`TerseLine::Detail`].
-    const DETAILS: [&'static str; 9] = [
+    const DETAILS: [&'static str; 11] = [
         "VERIFICATION RESULT:",
         "Verification Time: ",
+        "- Stub: ",
+        "- Verified stub: ",
         "** WARNING: ",
         "[Kani] ",
         "Failed Checks: ",
@@ -271,6 +291,8 @@ impl<'line> TerseLine<'line> {
             Self::Covers(satisfied, total)
         } else if rest.starts_with("VERIFICATION:- ") {
             Self::End
+        } else if let Some(reason) = rest.strip_prefix(VACUOUS) {
+            Self::Vacuous(reason)
         } else if rest.is_empty()
             || is_check_summary(rest)
             || Self::DETAILS.iter().any(|detail| rest.starts_with(detail))
@@ -339,7 +361,11 @@ struct Blocks {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::VacuousCover;
+
+    const COMPLETE: &str = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.\n";
 
     const SCOPE: &str = "-p habilis-network-util";
 
@@ -687,6 +713,41 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
             statuses(run),
             Vec::<String>::new(),
             "Kani fails the run itself, and the guard adds no noise"
+        );
+    }
+
+    /// A real run of Kani 0.69 of three contract harnesses: one that holds, one whose `requires` no input
+    /// satisfies, and one that uses the contract of the first with `stub_verified`.
+    #[test]
+    fn a_real_contract_run_flags_only_the_vacuous_contract() {
+        let found = VacuousCover::in_output(include_str!("real_contract_run.txt"), "-p demo");
+        assert_eq!(
+            found
+                .iter()
+                .map(|cover| (cover.harness.as_str(), cover.status.as_str()))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                ("contracts::never_is_vacuous", "VACUOUS"),
+                ("contracts::never_is_vacuous", "UNSATISFIED"),
+            ]),
+            "a verified stub is no finding, and a contract that checks nothing is one"
+        );
+    }
+
+    #[test]
+    fn a_vacuous_harness_is_named_in_the_full_output_too() {
+        let run = format!(
+            "{}Vacuous harness: the precondition of the function under verification is never satisfied.\n",
+            PASSING.trim_end_matches(COMPLETE)
+        ) + COMPLETE;
+        let found = VacuousCover::in_output(&run, SCOPE);
+        assert_eq!(
+            found
+                .iter()
+                .map(|cover| (cover.harness.as_str(), cover.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("demo::proofs::a_harness", "VACUOUS")],
+            "Kani says why the contract checks nothing, and the finding names the harness"
         );
     }
 }
