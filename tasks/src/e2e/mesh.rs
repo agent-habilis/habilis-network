@@ -243,7 +243,7 @@ async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), Cel
     native_send_with_retry(native, None, "native-broadcast")
         .await
         .map_err(|error| fail(format!("native broadcast refused: {error}")))?;
-    call_page(page, "harness", "send(null, 'browser-broadcast')").map_err(&fail)?;
+    call_page(page, "harness", "send(null, 'browser-broadcast')").map_err(fail)?;
     let broadcast_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         (messages_text().contains("native-broadcast") && native.saw_msg("browser-broadcast", false))
             .then_some(())
@@ -260,7 +260,7 @@ async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), Cel
     native_send_with_retry(native, Some("browser"), "native-directed")
         .await
         .map_err(|error| fail(format!("native directed send refused: {error}")))?;
-    call_page(page, "harness", "send('native', 'browser-directed')").map_err(&fail)?;
+    call_page(page, "harness", "send('native', 'browser-directed')").map_err(fail)?;
     let directed_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         (messages_text().contains("native-directed") && native.saw_msg("browser-directed", true))
             .then_some(())
@@ -276,7 +276,7 @@ async fn check_payload_lanes(page: &Page, native: &mut Native) -> Result<(), Cel
         .state_merge(serde_json::json!({ "fromNative": 1 }))
         .await
         .map_err(|error| fail(format!("native state merge refused: {error}")))?;
-    call_page(page, "harness", "stateMerge('{\"fromBrowser\":2}')").map_err(&fail)?;
+    call_page(page, "harness", "stateMerge('{\"fromBrowser\":2}')").map_err(fail)?;
     let converged = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         let browser_state = page.evaluate("(document.getElementById('state')||{}).textContent||''");
         (browser_state.contains("fromNative") && browser_state.contains("fromBrowser"))
@@ -510,7 +510,7 @@ async fn run_cell(
     check_payload_lanes(page, &mut native).await?;
 
     // ── leave: the browser departs, the native side hears it ────────
-    call_page(page, "harness", "close()").map_err(&fail)?;
+    call_page(page, "harness", "close()").map_err(fail)?;
     let left = wait_for(PAYLOAD_TIMEOUT, Duration::from_secs(1), || {
         native.saw_event("left", "browser").then_some(())
     });
