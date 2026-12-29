@@ -15,7 +15,6 @@ use crate::transport;
 /// puts about four topic frames per peer into the burst: presence, the proof, and the two slices. So 1024
 /// covers a wave of about 250 peers. The digest round sends its roots to neighbours, not on the topic, so the
 /// roots do not grow this count. The default of 256 overflowed on a loaded host (the reader got `Lagged`).
-#[expect(dead_code, reason = "TODO(pure): no upstream setting for it")]
 const TOPIC_EVENT_CAPACITY: usize = 1024;
 
 /// Build an iroh-gossip instance and a Router that accepts incoming gossip connections.
@@ -53,8 +52,9 @@ pub(crate) fn build_mesh(
     let mut membership = HyparviewConfig::default();
     membership.active_view_capacity = active_view_capacity.max(1);
     membership.passive_view_capacity = (active_view_capacity * 2).max(1);
-    // TODO(pure): upstream fixes the topic event queue at 256. It was TOPIC_EVENT_CAPACITY.
-    let gossip_builder = Gossip::builder().membership_config(membership);
+    let gossip_builder = Gossip::builder()
+        .membership_config(membership)
+        .topic_event_capacity(TOPIC_EVENT_CAPACITY);
     let gossip = gossip_builder.spawn(endpoint.clone());
     let local = endpoint.id();
     // The address book of the endpoint, made where the endpoint is wrapped. The caller keeps it,
