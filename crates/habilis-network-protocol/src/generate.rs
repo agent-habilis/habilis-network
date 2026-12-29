@@ -1,0 +1,96 @@
+//! Generated values of the wire vocabulary, for the property tests of this crate and of its users.
+//! Each value goes through the constructor of its type, so a property sees only values that a
+//! caller can have.
+
+use arbitrary::{Result, Unstructured};
+use habilis_network_property::{collection, unicode_char};
+
+use crate::identifier::{MAX_CHARS, MIN_CHARS, is_forbidden, is_forbidden_mesh_name};
+use crate::{MeshConfig, MeshName, MessageBody, Nickname, Seed};
+
+/// What stands in for a character that a type refuses.
+const PLAIN: char = 'a';
+
+/// A nickname of 1 to 32 characters of any UTF-8 width.
+///
+/// # Errors
+/// The error of the input.
+///
+/// # Panics
+/// If `Nickname` refuses a value that its own character rule allows.
+pub fn nickname(input: &mut Unstructured<'_>) -> Result<Nickname> {
+    let value = identifier(input, is_forbidden)?;
+    Ok(Nickname::try_new(&value).expect("a value of the allowed characters is a nickname"))
+}
+
+/// A mesh name of 1 to 32 characters of any UTF-8 width.
+///
+/// # Errors
+/// The error of the input.
+///
+/// # Panics
+/// If `MeshName` refuses a value that its own character rule allows.
+pub fn mesh_name(input: &mut Unstructured<'_>) -> Result<MeshName> {
+    let value = identifier(input, is_forbidden_mesh_name)?;
+    Ok(MeshName::try_new(&value).expect("a value of the allowed characters is a mesh name"))
+}
+
+fn identifier(input: &mut Unstructured<'_>, forbidden: fn(char) -> bool) -> Result<String> {
+    let characters = collection(input, MIN_CHARS..=MAX_CHARS, |input| {
+        let character = unicode_char(input)?;
+        Ok(if forbidden(character) {
+            PLAIN
+        } else {
+            character
+        })
+    })?;
+    Ok(characters.into_iter().collect())
+}
+
+/// Text of `max_chars` characters at most, of any UTF-8 width, whose only control characters are
+/// tab, newline and carriage return.
+///
+/// # Errors
+/// The error of the input.
+pub fn plain_text(input: &mut Unstructured<'_>, max_chars: usize) -> Result<String> {
+    let characters = collection(input, 0..=max_chars, |input| {
+        let character = unicode_char(input)?;
+        let refused = character.is_control() && !matches!(character, '\n' | '\t' | '\r');
+        Ok(if refused { PLAIN } else { character })
+    })?;
+    Ok(characters.into_iter().collect())
+}
+
+/// A message body of the text of [`plain_text`].
+///
+/// # Errors
+/// The error of the input.
+///
+/// # Panics
+/// If `MessageBody` refuses text with no control character but tab and newline.
+pub fn message_body(input: &mut Unstructured<'_>, max_chars: usize) -> Result<MessageBody> {
+    let value = plain_text(input, max_chars)?;
+    Ok(MessageBody::try_new(&value).expect("text with no refused control character is a body"))
+}
+
+/// The seed of a mesh.
+///
+/// # Errors
+/// The error of the input.
+pub fn seed(input: &mut Unstructured<'_>) -> Result<Seed> {
+    Ok(Seed::new(input.arbitrary()?))
+}
+
+/// The public preset or the loopback config, with or without a password verifier.
+///
+/// # Errors
+/// The error of the input.
+pub fn mesh_config(input: &mut Unstructured<'_>) -> Result<MeshConfig> {
+    let mut config = if input.arbitrary()? {
+        MeshConfig::public_preset()
+    } else {
+        MeshConfig::loopback()
+    };
+    config.password = input.arbitrary()?;
+    Ok(config)
+}
