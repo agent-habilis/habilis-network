@@ -293,6 +293,7 @@ async fn home_lines(members: usize) -> Vec<String> {
 /// The mesh of 2 members before the first relay goes out, and the relays of its list.
 struct Formed {
     state: FirstRelay,
+    first_url: String,
     _second_server: Server,
     _third_server: Server,
     creator: Member,
@@ -332,6 +333,7 @@ async fn form_on_the_first_relay(outage: Outage) -> Formed {
     );
     Formed {
         state,
+        first_url: url,
         _second_server: second_server,
         _third_server: third_server,
         creator,
@@ -353,6 +355,7 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     expect_relay_warnings(outage);
     let Formed {
         state,
+        first_url,
         _second_server,
         _third_server,
         creator,
@@ -367,6 +370,7 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     } else {
         LINK_DEADLINE
     };
+    let homes_before = home_lines(2).await.len();
     let mut most_beacons = 0;
     let started = Instant::now();
     let late = Member::join_mesh("late", &mesh).await;
@@ -375,6 +379,9 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     let took = started.elapsed();
     let moved = habilis_network_test_tracing::captured_logs().contains("beacon moves to");
     println!("{outage:?}: linked: {linked} after {took:?}, beacon moved by then: {moved}");
+
+    // Only `late` joined since, so a new line is its home. It can come seconds after the link.
+    let late_homes = home_lines(homes_before + 1).await.split_off(homes_before);
 
     time::sleep(QUIET).await;
     let beacons = beacons_up();
@@ -405,6 +412,13 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
         linked,
         "no roster of 3 after {deadline:?}: creator, early, late see {rosters:?}"
     );
+    // No warning proves these outages. A full relay has one, and can still be the home.
+    if !matches!(outage, Outage::Full) {
+        assert!(
+            !late_homes.is_empty() && late_homes.iter().all(|line| !line.contains(&first_url)),
+            "late did not meet the outage of {first_url}: {late_homes:#?}"
+        );
+    }
     if matches!(outage, Outage::Down) {
         assert!(!moved, "the beacon moved before the joiner linked");
     }
