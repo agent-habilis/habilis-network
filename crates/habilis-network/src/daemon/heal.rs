@@ -976,6 +976,7 @@ mod tests {
             endpoints: Vec::new(),
             cancel: Some(cancel),
             ask: ClaimReadings::default().ask(),
+            asked_at: Instant::now(),
             void: false,
             closed: None,
         }

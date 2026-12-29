@@ -419,6 +419,7 @@ A holder says in its `PeerInfo` that it holds the rendezvous.
 Its word counts while the member has a link to it, and for 45 s after its last frame (`HOLDER_WORD`).
 When the word of the last known holder ends, the member asks at once who serves the rendezvous.
 It claims after 2 free answers in a row, and the second ask starts at the next reclaim tick.
+The reclaim window (`RECLAIM_WINDOW`) says when the first of the 2 asks can start, and the second one follows it after the window too, however long the first one took.
 An ask gives an answer only if its prober had a way to a holder: its relay is connected, or a lookup of the mesh finds a holder with no relay (mDNS or the DHT) and the prober has an address that another host can reach.
 With no way the ask is no reading (`no_way`). It claims nothing and moves no wait, and the count of free answers starts again. A holder that reads it keeps its beacon and the counts of its contest.
 The time of an ask counts from the connection of its relay, and from its start when the relay does not connect in that time (`HEAL_PROBE`).

@@ -994,6 +994,7 @@ async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
         endpoints: vec![endpoint.clone()],
         cancel: None,
         ask: ask_before_claim(),
+        asked_at: Instant::now(),
         void: false,
         closed: None,
     };
@@ -1600,6 +1601,7 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             endpoints: vec![prober.clone()],
             cancel: None,
             ask: ask_before_claim(),
+            asked_at: Instant::now(),
             void: false,
             closed: None,
         };

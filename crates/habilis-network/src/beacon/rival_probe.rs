@@ -230,6 +230,8 @@ pub(crate) struct RivalProbe {
     /// `None` when there is no dial to stop.
     pub(crate) cancel: Option<oneshot::Sender<()>>,
     pub(crate) ask: Ask,
+    /// When the ask started.
+    pub(crate) asked_at: Instant,
     /// Nobody reads the answer ([`Self::void`]).
     pub(crate) void: bool,
     /// Ends when the task has closed its prober, which can be after the answer. `None` when the
@@ -249,6 +251,7 @@ impl RivalProbe {
             endpoints: Vec::new(),
             cancel: None,
             ask,
+            asked_at: Instant::now(),
             void: false,
             closed: None,
         }
@@ -331,7 +334,7 @@ pub(crate) async fn probe_outcome(
     let Some(active) = probe.as_mut() else {
         return future::pending().await;
     };
-    let ask = active.ask;
+    let (ask, asked_at) = (active.ask, active.asked_at);
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
@@ -343,7 +346,7 @@ pub(crate) async fn probe_outcome(
         // The free slot is all that comes of it.
         return future::pending().await;
     }
-    AskOutcome::new(ask, answer)
+    AskOutcome::new(ask, answer, asked_at)
 }
 
 /// [`probe_outcome`] for a test that has no loop: it waits for the close of the prober too.
@@ -443,6 +446,7 @@ pub(crate) async fn spawn_rival_probe(
                 endpoints: Vec::new(),
                 cancel: None,
                 ask,
+                asked_at: Instant::now(),
                 void: false,
                 closed: None,
             });
@@ -822,6 +826,7 @@ async fn spawn_ask(
         endpoints,
         cancel: Some(cancel),
         ask,
+        asked_at: Instant::now(),
         void: false,
         closed: Some(closed),
     })
@@ -866,6 +871,7 @@ async fn spawn_ladder_probe(
             endpoints: Vec::new(),
             cancel: None,
             ask,
+            asked_at: Instant::now(),
             void: false,
             closed: None,
         });
@@ -939,6 +945,7 @@ async fn spawn_ladder_probe(
         endpoints,
         cancel: Some(cancel),
         ask,
+        asked_at: Instant::now(),
         void: false,
         closed: None,
     })

@@ -420,8 +420,8 @@ fn probe_reading(
 /// One free verdict is not enough to claim: one probe can read "free" while a live holder is slow to
 /// answer (a lost datagram, a holder in the middle of a bind), and claiming on it stands up a second
 /// copy of the id. Two frees in a row cut those odds, and a genuinely dead beacon costs one extra
-/// probe. This reason is read, not measured. The second probe starts at the next reclaim tick while the
-/// reclaim window is open, and else at the next heal tick that may claim.
+/// probe. This reason is read, not measured. The second probe starts at the next reclaim tick when the
+/// first one, started at `asked_at`, started in the reclaim window, and else at the next heal tick that may claim.
 ///
 /// Both ticks start probes, and every claim on a probe passes here, so the grace of a joiner is asked here:
 /// until it `may_host`, each free reading is a first one, and refusals claim nothing. On a private ladder no
@@ -432,6 +432,7 @@ fn probe_reading(
 pub(super) fn gate_of_verdict(
     state: &mut EventLoopState,
     answer: beacon::WhoAnswer,
+    asked_at: Instant,
     now: Instant,
     spread: Spread,
     may_host: bool,
@@ -462,6 +463,8 @@ pub(super) fn gate_of_verdict(
         state.takeover.end_refusals();
     }
     state.claim_readings.read_free = gate.reading_after() == Reading::Free;
+    state.claim_readings.second_is_due =
+        state.claim_readings.read_free && state.reclaim_until.is_some_and(|end| asked_at < end);
     if state.claim_readings.read_free {
         state.holder_reading.note_free();
     }
@@ -536,11 +539,12 @@ async fn reclaim(
     state.note_known_holder(now);
     let may_claim = arm.policy != CoHostPolicy::Never;
     let in_window = may_claim && state.reclaim_until.is_some_and(|end| now < end);
+    let asks = may_claim && state.reclaim_asks_at(now);
     // The window says when the watch of a silent rung can start: the end of a watch that started
     // in it gives 1 claim, after the window too.
     let watch_ended = may_claim
         && watched_since.is_some_and(|since| state.reclaim_until.is_some_and(|end| since < end));
-    if in_window || watch_ended {
+    if asks || watch_ended {
         let held = if may_probe_to_claim(state, now) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
                 if beacon::releasable(current) {
@@ -2890,6 +2894,7 @@ mod tests {
             state,
             answer,
             clock::Instant::now(),
+            clock::Instant::now(),
             Spread::new(0.0),
             true,
             public,
@@ -3061,8 +3066,9 @@ mod tests {
         let somebody = beacon::WhoAnswer::Reached(beacon::Cause::NoFrame);
         let now = clock::Instant::now();
         let mut state = testing::fresh_state();
-        let mut gate =
-            |answer| super::gate_of_verdict(&mut state, answer, now, Spread::new(0.0), true, true);
+        let mut gate = |answer| {
+            super::gate_of_verdict(&mut state, answer, now, now, Spread::new(0.0), true, true)
+        };
 
         let gates = [nobody, no_way, nobody, nobody].map(&mut gate);
         gate(somebody);
@@ -3094,7 +3100,15 @@ mod tests {
         let mut state = testing::fresh_state();
         let mut gate = |second: u64, may_host: bool| {
             let now = start + Duration::from_secs(second);
-            super::gate_of_verdict(&mut state, refused, now, Spread::new(0.0), may_host, true)
+            super::gate_of_verdict(
+                &mut state,
+                refused,
+                now,
+                now,
+                Spread::new(0.0),
+                may_host,
+                true,
+            )
         };
 
         for second in 0..=8 {
@@ -3156,18 +3170,23 @@ mod tests {
         started: clock::Instant,
         now: clock::Instant,
         next_heal: clock::Instant,
-        /// The ask that runs, and when it ends.
-        asking: Option<(beacon::Ask, clock::Instant)>,
+        /// The ask that runs.
+        asking: Option<RunningAsk>,
         /// What each ask finds.
         finds: beacon::WhoAnswer,
-        /// How long an ask runs before its close.
+        /// How long an ask runs. The close of its endpoint comes after its answer, and the next ask does not wait for it.
         takes: Duration,
-        /// How long the close of the endpoint of an ask takes.
-        close: Duration,
         asks: u32,
         /// How long the process slept. Only the wall clock moved.
         slept: Duration,
         wall_at_start: UnixSecs,
+    }
+
+    /// An ask of [`FreeAsker`].
+    #[derive(Clone, Copy)]
+    struct RunningAsk {
+        ask: beacon::Ask,
+        asked_at: clock::Instant,
     }
 
     /// The key that signs for the holder of [`FreeAsker`].
@@ -3202,7 +3221,6 @@ mod tests {
                 asking: None,
                 finds: beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection),
                 takes: tuning::HEAL_PROBE,
-                close: Duration::from_secs(1),
                 asks: 0,
                 slept: Duration::ZERO,
                 wall_at_start: wall,
@@ -3214,7 +3232,6 @@ mod tests {
             Self {
                 finds,
                 takes: Duration::ZERO,
-                close: Duration::ZERO,
                 ..Self::new(to_heal)
             }
         }
@@ -3247,13 +3264,17 @@ mod tests {
             let may_host = super::may_cohost(CoHostPolicy::Deferred, meshed, wait);
             self.asking = self
                 .asking
-                .take_if(|(ask, _ends)| super::is_awaited(*ask, &self.state, None));
-            if self.asking.is_some_and(|(_ask, ends)| self.now >= ends) {
-                self.asking = None;
+                .take_if(|running| super::is_awaited(running.ask, &self.state, None));
+            let takes = self.takes;
+            if let Some(ended) = self
+                .asking
+                .take_if(|running| self.now >= running.asked_at + takes)
+            {
                 let spread = Spread::new(0.0);
                 let gate = super::gate_of_verdict(
                     &mut self.state,
                     self.finds,
+                    ended.asked_at,
                     self.now,
                     spread,
                     may_host,
@@ -3263,8 +3284,7 @@ mod tests {
             }
             let heals = self.heals();
             self.state.note_known_holder(self.now);
-            let window = self.state.reclaim_until;
-            let mut asks = window.is_some_and(|deadline| self.now < deadline);
+            let mut asks = self.state.reclaim_asks_at(self.now);
             let due = self
                 .state
                 .takeover
@@ -3276,8 +3296,10 @@ mod tests {
             }
             if asks && self.asking.is_none() && super::may_probe_to_claim(&self.state, self.now) {
                 self.asks += 1;
-                let ask = self.state.claim_readings.ask();
-                self.asking = Some((ask, self.now + self.takes + self.close));
+                self.asking = Some(RunningAsk {
+                    ask: self.state.claim_readings.ask(),
+                    asked_at: self.now,
+                });
             }
             None
         }
@@ -3325,8 +3347,8 @@ mod tests {
     }
 
     /// The longest time from the end of the word of the last holder to the claim: 2 asks that find nobody, and a reclaim
-    /// tick before each.
-    const CLAIM_BOUND: Duration = Duration::from_millis(12_800);
+    /// tick before each. An ask of [`FreeAsker`] ends at a tick, so one of 5 s takes 5.2 s.
+    const CLAIM_BOUND: Duration = Duration::from_millis(11_200);
 
     /// Each phase of the heal tick, in steps of a second.
     fn heal_phases() -> impl Iterator<Item = Duration> {
@@ -3414,16 +3436,17 @@ mod tests {
         }
     }
 
-    /// The close of the endpoint of an ask takes its longest time, [`tuning::RENDEZVOUS_CLOSE`]. The window of a goodbye is
-    /// still open for the second ask.
+    /// The slowest ask: its relay connects at the end of the time that it has, and the budget of the ask counts from there.
+    const SLOWEST_ASK: Duration = tuning::HEAL_PROBE.saturating_mul(2);
+
+    /// The window of a goodbye is over when a slow first ask ends. The second ask starts at the next reclaim tick.
     #[test]
-    fn a_slow_first_ask_does_not_outlive_the_window_of_a_goodbye() {
+    fn the_second_ask_after_a_goodbye_does_not_wait_for_a_heal_tick() {
         let _guard = ::habilis_network_test_tracing::init();
-        let slowest =
-            (tuning::HEAL_PROBE + tuning::RENDEZVOUS_CLOSE + tuning::RECLAIM_INTERVAL) * 2;
+        let slowest = (SLOWEST_ASK + tuning::RECLAIM_INTERVAL) * 2;
         for to_heal in heal_phases() {
             let mut member = FreeAsker::new(to_heal);
-            member.close = tuning::RENDEZVOUS_CLOSE;
+            member.takes = SLOWEST_ASK;
             member.hears_the_holder();
             member.step();
 
@@ -3469,21 +3492,52 @@ mod tests {
         }
     }
 
-    /// A joiner that knew no holder reads the rendezvous as free. A holder can be slow to answer, and nothing says that one
-    /// ended, so the second ask waits for the heal tick.
+    /// A joiner reads the rendezvous as free in the window of its start. Its second ask starts at the next reclaim tick,
+    /// so a relay that connects slowly costs the time of the connection, 2 times, and no heal tick.
     #[test]
-    fn a_free_reading_with_no_holder_before_it_waits_for_the_heal_tick() {
+    fn the_second_ask_of_a_joiner_does_not_wait_for_a_heal_tick() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut member = FreeAsker::joiner(tuning::BEACON_COHOST_GRACE);
+        for connects_in in [0, 200, 700, 1_000, 4_900].map(Duration::from_millis) {
+            let mut member = FreeAsker::joiner(tuning::BEACON_COHOST_GRACE);
+            member.takes = tuning::HEAL_PROBE + connects_in;
+            let bound = (member.takes + tuning::RECLAIM_INTERVAL * 2) * 2;
+
+            assert_eq!(
+                member.asks_before_a_claim_within(bound),
+                Some(2),
+                "the claim of a joiner whose relay connects in {connects_in:?}"
+            );
+        }
+    }
+
+    /// The window of a start gives 2 asks. The third one waits for the heal tick, also when the grace of the joiner made
+    /// the second reading a first one again.
+    #[test]
+    fn the_window_of_a_start_gives_two_asks() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::joiner(Duration::from_mins(1));
         while member.now + tuning::RECLAIM_INTERVAL < member.next_heal {
             member.step();
         }
-        assert_eq!(member.asks, 1, "the second ask came before the heal tick");
+        assert_eq!(member.asks, 2, "asks before the first heal tick");
+    }
 
+    /// A free reading of a heal tick is not one of a claim window, so the second ask waits for the next heal tick.
+    #[test]
+    fn a_free_reading_of_a_heal_tick_waits_for_the_next_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member = FreeAsker::new(Duration::ZERO);
+        while member.asks == 0 {
+            member.step();
+        }
+        while member.now + tuning::RECLAIM_INTERVAL < member.next_heal {
+            member.step();
+        }
+        assert_eq!(member.asks, 1, "asks before the next heal tick");
         assert_eq!(
             member.asks_before_a_claim_within(CLAIM_BOUND),
             Some(1),
-            "the ask of the next heal tick is not the last one before the claim"
+            "the asks that the claim still takes at the heal tick"
         );
     }
 

@@ -1995,6 +1995,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// An off-loop probe answered. A probe before a claim goes to the claim path. The probe of the
     /// holder goes to its contest.
     async fn probe_answer(&mut self, outcome: beacon::AskOutcome) {
+        let asked_at = outcome.asked_at;
         let awaited = awaited_answer(
             outcome,
             &self.state,
@@ -2007,7 +2008,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         };
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
-                self.probe_verdict(answer).await;
+                self.probe_verdict(answer, asked_at).await;
             }
             beacon::ProbePurpose::OfLaterRung => {
                 let context = self.parts.handler_ctx(&self.sender);
@@ -2066,7 +2067,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// tick: the probe already cost up to `HEAL_PROBE`, and making a free rendezvous wait out
     /// another 15s interval before anyone binds it would hand back the claim latency this change
     /// was meant to leave untouched.
-    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
+    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer, asked_at: Instant) {
         self.state.idle.ext.probe_verdict += 1;
         let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
         let arm = CohostArm {
@@ -2077,7 +2078,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         let may_host = arm.may_host(&self.state);
         let public = self.rendezvous_params.bind_ports.is_empty();
         let now = Instant::now();
-        let gate = gate_of_verdict(&mut self.state, answer, now, spread, may_host, public);
+        let gate = gate_of_verdict(
+            &mut self.state,
+            answer,
+            asked_at,
+            now,
+            spread,
+            may_host,
+            public,
+        );
         match gate {
             ClaimGate::WaitForSecondReading | ClaimGate::ProbeAgain => {}
             ClaimGate::StayPeer => {

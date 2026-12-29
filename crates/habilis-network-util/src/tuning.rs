@@ -837,11 +837,11 @@ pub fn starvation_threshold() -> Duration {
 /// half an interval more passed.
 ///
 /// When the last word ends, a member that holds nothing asks at once who serves the rendezvous, and claims it after 2
-/// free readings in a row. An ask that finds nobody takes [`HEAL_PROBE`] and 1 s for the close of its endpoint, and each
-/// ask starts at the next reclaim tick ([`HOLDER_END_WINDOW`]), so the claim comes at most 2 x (5 + 1 + 0.4) = 12.8 s
-/// after the end of the last word:
-/// - 13.3 s after a holder starts to leave (0.5 s for its goodbye);
-/// - 57.8 s after the last frame of a holder that says nothing any more.
+/// free readings in a row. An ask that finds nobody takes the time in which its relay connects and [`HEAL_PROBE`], and
+/// each ask starts at the next reclaim tick. So the claim comes at most 2 x (5 + 0.4) = 10.8 s and 2 of these
+/// connections after the end of the last word. With a relay that connects at once:
+/// - 11.3 s after a holder starts to leave (0.5 s for its goodbye);
+/// - 55.8 s after the last frame of a holder that says nothing any more.
 pub const HOLDER_WORD: Duration = Duration::from_secs(45);
 
 const _: () = assert!(
@@ -850,24 +850,14 @@ const _: () = assert!(
     "the word of a holder outlives the wait for its next frame, and ends before the member is evicted"
 );
 
-/// How long the reclaim window stays open after the word of the last known holder ended: until the second of the 2 asks
-/// that a claim needs has started. The first one takes [`HEAL_PROBE`] and the close of its endpoint, [`RENDEZVOUS_CLOSE`]
-/// at most, and a reclaim tick starts each of them.
-pub const HOLDER_END_WINDOW: Duration = HEAL_PROBE
-    .saturating_add(RENDEZVOUS_CLOSE)
-    .saturating_add(RECLAIM_INTERVAL.saturating_mul(2));
-
-const _: () = assert!(
-    HOLDER_END_WINDOW.as_millis()
-        > HEAL_PROBE.as_millis() + RENDEZVOUS_CLOSE.as_millis() + RECLAIM_INTERVAL.as_millis(),
-    "a reclaim tick falls in the window after the longest first ask"
-);
-
 /// How long the event-driven failover burst keeps retrying
 /// `beacon::ensure` after a beacon-loss `NeighborDown`. Must
 /// comfortably exceed the departing beacon's graceful-shutdown grace
 /// (it broadcasts `Left`, sleeps, then exits and releases the UDP
 /// socket) so the survivor is still retrying when the port frees.
+///
+/// On a public mesh it says when the first ask before a claim can start. The second one follows the first, after the
+/// window too.
 pub const RECLAIM_WINDOW: Duration = Duration::from_secs(6);
 
 /// Cadence of the fast reclaim burst while the window (above) is open.

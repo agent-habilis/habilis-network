@@ -68,9 +68,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    HOLDER_END_WINDOW, HOLDER_WORD, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP,
-    QUIET_CAP, REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN,
-    SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP, heal_interval,
+    HOLDER_WORD, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP,
+    REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED,
+    UNSUPPORTED_VERSION_CAP, heal_interval,
 };
 
 use crate::gossip::lan;
@@ -2614,7 +2614,7 @@ impl EventLoopState {
     /// Remember whether a holder is known at `now`, for the next reclaim tick. When the word of the
     /// last one ended since the tick before, by a goodbye, by a `PeerInfo` without the flag or by its
     /// age, a new arbitration starts: no reading from before it counts, and the reclaim window opens
-    /// for the 2 asks of a claim. In the window of a wake that waits for the end of the window
+    /// for the first ask of a claim. In the window of a wake that waits for the end of the window
     /// ([`Self::arm_after_wake`]).
     pub(crate) fn note_known_holder(&mut self, now: Instant) {
         if self.rival_holder_known(now) {
@@ -2623,7 +2623,7 @@ impl EventLoopState {
         {
             self.claim_readings = ClaimReadings::default();
             self.takeover.reset();
-            self.open_reclaim_until(now + HOLDER_END_WINDOW);
+            self.arm_reclaim(now);
         }
     }
 
@@ -2670,6 +2670,12 @@ impl EventLoopState {
     pub(crate) fn arm_after_wake(&mut self, now: Instant) {
         self.wake_until = Some(now + heal_interval());
         self.join_retry.start(now, join_retry_spread());
+    }
+
+    /// Whether a reclaim tick at `now` asks before a claim: each one in the reclaim window, and the next one after a
+    /// first free reading that this window gave.
+    pub(crate) fn reclaim_asks_at(&self, now: Instant) -> bool {
+        self.reclaim_until.is_some_and(|end| now < end) || self.claim_readings.second_is_due
     }
 
     /// Whether `now` is in the window of a wake ([`Self::arm_after_wake`]).

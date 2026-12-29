@@ -16,6 +16,9 @@ pub(crate) struct ClaimReadings {
     /// one may have landed inside the window in which a live beacon lets go and claims again, and a
     /// claim on it is what created rival copies that shed each other indefinitely.
     pub(crate) read_free: bool,
+    /// Whether that ask started in the reclaim window. The second ask then starts at the next reclaim tick, after the
+    /// window too: the window says when the first ask can start, and not how long an ask can take.
+    pub(crate) second_is_due: bool,
 }
 
 impl Default for ClaimReadings {
@@ -23,6 +26,7 @@ impl Default for ClaimReadings {
         Self {
             generation: Generation::next(),
             read_free: false,
+            second_is_due: false,
         }
     }
 }

@@ -1,4 +1,5 @@
 use crate::lookup::Generation;
+use crate::util::clock::Instant;
 
 use super::{ProbePurpose, WhoAnswer};
 
@@ -17,11 +18,17 @@ pub(crate) struct Ask {
 pub(crate) struct AskOutcome {
     ask: Ask,
     answer: WhoAnswer,
+    /// When the ask started.
+    pub(crate) asked_at: Instant,
 }
 
 impl AskOutcome {
-    pub(crate) fn new(ask: Ask, answer: WhoAnswer) -> Self {
-        Self { ask, answer }
+    pub(crate) fn new(ask: Ask, answer: WhoAnswer, asked_at: Instant) -> Self {
+        Self {
+            ask,
+            answer,
+            asked_at,
+        }
     }
 
     /// Why the ask ran, and its answer, if `awaited` says so of the ask.
@@ -29,7 +36,7 @@ impl AskOutcome {
         self,
         awaited: impl FnOnce(Ask) -> bool,
     ) -> Option<(ProbePurpose, WhoAnswer)> {
-        let Self { ask, answer } = self;
+        let Self { ask, answer, .. } = self;
         if awaited(ask) {
             return Some((ask.purpose, answer));
         }
