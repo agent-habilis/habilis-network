@@ -5506,6 +5506,50 @@ mod first_contact_tests {
         });
     }
 
+    /// A node that reaches the release count tells gossip to leave the
+    /// rendezvous and marks the release at once. The leave ends the link by
+    /// itself, whatever the endpoint is, so the mark does not wait for a
+    /// connection to be closed from here: a node that left but was not marked
+    /// would read the `NeighborDown` that follows as a loss and arm a reclaim.
+    /// The link is still up when the mark is made; gossip ends it afterwards.
+    #[test]
+    fn reaching_the_release_count_leaves_the_rendezvous_and_marks_it() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            state.rendezvous_release_links = 3;
+
+            feed(
+                Event::NeighborUp(context.rendezvous_id),
+                &mut state,
+                &context,
+            )
+            .await;
+            assert!(
+                state.rendezvous_flags.contains(&RendezvousFlag::Linked),
+                "the rendezvous is marked linked after the release"
+            );
+            assert!(
+                !state.rendezvous_flags.contains(&RendezvousFlag::Released),
+                "below the count: still a visitor"
+            );
+            for seed in 1..=3 {
+                feed(Event::NeighborUp(endpoint_id(seed)), &mut state, &context).await;
+            }
+
+            assert!(
+                state.rendezvous_flags.contains(&RendezvousFlag::Released),
+                "gossip was told to leave, so the release is marked"
+            );
+            assert!(
+                state.rendezvous_flags.contains(&RendezvousFlag::Linked),
+                "gossip ends the link, and the NeighborDown clears this"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// The `NeighborDown` that a release causes is a choice, not a loss: no
     /// reclaim window opens, and nothing wants the rendezvous back.
     #[test]
