@@ -4,9 +4,11 @@ default: major
 
 # Move to iroh 1.7
 
-`habilis_network::iroh` is now `iroh` 1.7.0 (it was 1.0.3), and gossip is `iroh-gossip` 0.103.0. A crate that shares an endpoint or another `iroh` type with `habilis-network` uses the re-exported `iroh`.
+`habilis_network::iroh` is now `iroh` 1.7.0 (it was 1.0.3). A crate that shares an endpoint or another `iroh` type with `habilis-network` uses the re-exported `iroh`. The re-exported `iroh_mdns_address_lookup` and `iroh_mainline_address_lookup` move from 0.4.0 to 0.6.1.
 
-`RelayChoice::Custom` holds `Vec<url::Url>`, not `Vec<RelayUrl>`, because iroh 1.7 adds a `/` to the path of a `RelayUrl` and the URL is part of the id of a mesh. A caller that builds this value from a `RelayUrl` adds `.into()`.
+`habilis_network::runtime::MdnsHandle` is now a type of `habilis-network`, not an alias of `iroh_mdns_address_lookup::MdnsAddressLookup`, so it does not have the methods of that type.
+
+`RelayChoice::Custom` holds `Vec<url::Url>`, not `Vec<RelayUrl>`, because iroh 1.7 adds a `/` to the path of a `RelayUrl` and the URL is part of the id of a mesh. A caller that builds this value from a `RelayUrl` adds `.into()`. A `RelayUrl` of iroh 1.7 already has the added `/`, so a mesh id built from it differs from one built from the plain text: a caller that wants the same id as before parses the text as a `Url`.
 
 A blob fetch no longer waits for the close of an endpoint that it gave up. A process that exits right after a fetch calls `habilis_network::ops::blob::finish_closes(bound)` first, so that those closes send their close frames.
 
