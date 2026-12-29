@@ -1231,8 +1231,6 @@ mod lookup_tests {
     fn a_relay_url_at_the_wire_ceiling_is_read_and_one_byte_more_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         let prefix = "https://a.example/";
-        // The url ends in "/": a relay URL gets a trailing "/" when it is parsed, so the
-        // url of 512 bytes is the one that is already in that form.
         let at = format!("{prefix}{}/", "p".repeat(511 - prefix.len()));
         let over = format!("{at}p");
         assert_eq!(at.len(), 512, "the url at the ceiling");
@@ -1254,6 +1252,29 @@ mod lookup_tests {
             LookupOpts::decode_from(&wire_of_one_rung(&over), &mut 0).is_err(),
             "513 bytes are refused"
         );
+    }
+
+    /// A url of 512 bytes with a path and no final "/" is counted as it is written: nothing adds the
+    /// "/" that iroh puts on a `RelayUrl`, and the mesh id gives back the same url.
+    #[test]
+    fn a_relay_url_at_the_wire_ceiling_with_no_final_slash_keeps_its_text() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let prefix = "https://a.example/";
+        let at = format!("{prefix}{}", "p".repeat(512 - prefix.len()));
+        assert_eq!(at.len(), 512, "the url at the ceiling");
+
+        let list: RelayList = at.parse().expect("a valid relay URL");
+        let options = LookupOpts::new(RelayChoice::Custom(list.as_urls().to_vec()));
+        options.validate().expect("512 bytes are built");
+        let mut bytes = Vec::new();
+        options.encode_into(&mut bytes);
+        assert_eq!(
+            bytes,
+            wire_of_one_rung(&at),
+            "the text is on the wire as written"
+        );
+        let back = LookupOpts::decode_from(&bytes, &mut 0).expect("512 bytes are read");
+        assert_eq!(back, options, "the mesh id decodes to the same url");
     }
 
     #[test]
