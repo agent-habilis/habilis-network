@@ -462,14 +462,17 @@ fn checksums_due(confirmed: Frame, published: Frame, every: i32, ring: usize) ->
     let ring: i32 = i32::try_from(ring).unwrap_or(i32::MAX);
     let oldest_in_ring = confirmed.get().saturating_sub(ring);
     let after: i32 = published.get().max(oldest_in_ring);
-    let mut frame = if after < 0 {
-        0
+    // `None` past the last multiple that an `i32` holds.
+    let mut next = if after < 0 {
+        Some(0)
     } else {
-        (after / every + 1) * every
+        (after / every)
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(every))
     };
-    while frame <= confirmed.get() {
+    while let Some(frame) = next.filter(|frame| *frame <= confirmed.get()) {
         due.push(Frame::new(frame));
-        frame += every;
+        next = frame.checked_add(every);
     }
     due
 }
@@ -595,6 +598,27 @@ mod tests {
         assert!(
             checksums_due(Frame::NULL, Frame::NULL, 4, QUEUE_LEN).is_empty(),
             "nothing confirmed, nothing due"
+        );
+    }
+
+    /// The multiple after the last one that an `i32` holds does not exist, so nothing more is due.
+    #[test]
+    fn the_checksums_due_at_the_last_frames_do_not_overflow() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let last_multiple = i32::MAX - 3;
+
+        assert_eq!(
+            checksums_due(Frame::MAX, Frame::new(last_multiple - 1), 4, QUEUE_LEN),
+            [Frame::new(last_multiple)],
+            "the last multiple is due, and the step past it ends the list"
+        );
+        assert!(
+            checksums_due(Frame::MAX, Frame::new(last_multiple), 4, QUEUE_LEN).is_empty(),
+            "no multiple is left past the last one"
+        );
+        assert!(
+            checksums_due(Frame::MAX, Frame::MAX, 1, QUEUE_LEN).is_empty(),
+            "no frame is left past the last one"
         );
     }
 }
