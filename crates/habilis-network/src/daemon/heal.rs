@@ -971,7 +971,6 @@ mod tests {
     #[test]
     fn only_a_resume_edge_opens_the_wake_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn("iroh_gossip::net", "dial failed");
             Box::pin(woken_member(async |state, context, params| {
                 let mut probe = None;
                 let tick = tick_after(Duration::from_secs(15));
