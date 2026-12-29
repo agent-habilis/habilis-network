@@ -84,7 +84,7 @@ const COST_READING_EVERY: Duration = Duration::from_secs(1);
 /// The open paths of a connection, each with whether it is the selected one.
 fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
     let mut out = Vec::new();
-    for path in connection.paths().iter() {
+    for path in &connection.paths() {
         out.push((path.remote_addr().clone(), path.is_selected()));
     }
     out
