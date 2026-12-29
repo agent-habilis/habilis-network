@@ -199,14 +199,14 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
             let Some(resolved) = scope.resolve(sh)? else {
                 return Ok(());
             };
-            let in_diff = scope.diff_base(&resolved);
-            let options = mutants::Options {
+            let options = mutants::Options::new(
+                &scope,
+                &resolved,
                 list,
                 shard,
-                in_diff,
-                budget: budget.map(Duration::from_mins),
-                extra: args,
-            };
+                budget.map(Duration::from_mins),
+                args,
+            );
             mutants::run(sh, &resolved, &options)
         }
         Task::Ffi => ffi::run(sh),

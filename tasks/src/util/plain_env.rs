@@ -4,16 +4,14 @@
 //! them to the build scripts, and `ring` has `rerun-if-env-changed` on them. So each switch
 //! between `cargo task` and a plain cargo command compiled `ring` again, and each crate above it.
 
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::{env, io};
 
 /// Replace this process with the same invocation without the variables that `cargo run` added.
 /// `None` when there is none, which is the case in the new image. `Some` only when that fails:
 /// `exec` keeps the process id, so a signal and the exit status reach the caller of the runner.
-#[cfg(unix)]
 pub(crate) fn exec_plain() -> Option<io::Error> {
-    use std::os::unix::process::CommandExt;
-
     env::var_os("CARGO_PKG_NAME")?;
     Some(match env::current_exe() {
         Ok(runner) => {
@@ -24,12 +22,6 @@ pub(crate) fn exec_plain() -> Option<io::Error> {
         }
         Err(error) => error,
     })
-}
-
-/// Only Unix can replace a process, so elsewhere the runner keeps the variables.
-#[cfg(not(unix))]
-pub(crate) fn exec_plain() -> Option<io::Error> {
-    None
 }
 
 /// Whether `cargo run` adds the variable for the package that it runs. A variable that a person

@@ -42,6 +42,15 @@ impl Scope {
         &self.packages
     }
 
+    /// The scope of `--changed` with no `--base`.
+    #[cfg(test)]
+    pub(crate) fn of_changed() -> Self {
+        Self {
+            changed: true,
+            ..Self::default()
+        }
+    }
+
     /// The commit whose diff narrows the mutants, for the scope that `resolve` made from this one.
     /// `None` for the whole workspace: what selected it, such as a lockfile, can change the
     /// outcome of any mutant, and a diff without a line of a crate would run none.
@@ -224,7 +233,10 @@ fn changed_files(sh: &Shell, reference: &str) -> Result<Vec<String>, Box<dyn err
 /// The diff against the merge base with `reference`, the untracked files included.
 pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn error::Error>> {
     let base = merge_base(sh, reference)?;
-    let mut diff = git(sh).args(["diff", &base]).quiet().read()?;
+    let mut diff = git(sh)
+        .args(["diff", "--src-prefix=a/", "--dst-prefix=b/", &base])
+        .quiet()
+        .read()?;
     let untracked = git(sh)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .quiet()
@@ -232,7 +244,8 @@ pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn e
     for file in untracked.split('\0').filter(|path| !path.is_empty()) {
         // `--no-index` exits with 1 when the two differ, which a new file always does.
         let output = git(sh)
-            .args(["diff", "--no-index", "/dev/null", file])
+            .args(["diff", "--no-index", "--src-prefix=a/", "--dst-prefix=b/"])
+            .args(["/dev/null", file])
             .quiet()
             .ignore_status()
             .output()?;
@@ -479,6 +492,8 @@ mod tests {
         write(&dir, "renamed", "a text that the rename keeps\n");
         write(&dir, "deleted", "deleted\n");
         write(&dir, "committed", "one\n");
+        // A person can have it: the diff then has no `b/` path for `--in-diff`.
+        git(&dir, &["config", "diff.noprefix", "true"]);
         commit(&dir, "base");
         write(&dir, "committed", "two\n");
         commit(&dir, "later");

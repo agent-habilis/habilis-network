@@ -308,9 +308,21 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        BASELINE_ALLOWANCE, MUTANT_CRATES, Options, Outcome, Stage, budget_spent, mutants_args,
-        selected, share_of_left, slice_for, time_left,
+        BASELINE_ALLOWANCE, MUTANT_CRATES, Options, Outcome, Scope, Stage, budget_spent,
+        mutants_args, selected, share_of_left, slice_for, time_left,
     };
+
+    /// A diff with no line of a crate under mutation runs 0 mutants and passes, so a run of the
+    /// whole workspace takes none.
+    #[test]
+    fn a_run_of_the_whole_workspace_takes_no_diff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let changed = Scope::of_changed();
+
+        let options = Options::new(&changed, &Scope::default(), false, None, None, Vec::new());
+
+        assert_eq!(options.in_diff, None);
+    }
 
     /// The configuration that cargo-mutants reads.
     const CONFIG: &str = include_str!("../../.cargo/mutants.toml");
