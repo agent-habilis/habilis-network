@@ -268,20 +268,27 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
+    use futures_util::StreamExt as _;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
-    use iroh_gossip::{Gossip, TopicId};
+    use iroh::protocol::Router;
+    use iroh_gossip::{
+        ALPN, Event, Gossip, GossipReceiver, GossipSender, MembershipConfig, TopicId,
+    };
+    use tokio::time;
 
     use super::{graft_one, isolated_tick, next_fill, retry_candidates_at, rides_its_session};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
+    use crate::lookup;
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
-    use crate::transport::{MeshSender, UdpTransport};
+    use crate::transport::probe::grafts::retry_direct;
+    use crate::transport::{MeshSender, PayloadPath, UdpTransport};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
 
@@ -535,6 +542,183 @@ mod tests {
                 sink: &self.sink,
             }
         }
+    }
+
+    /// The topic of the nodes of the alive tick tests, the one that [`Node::spawn`] joins.
+    fn tick_topic() -> TopicId {
+        TopicId::from_bytes([4u8; 32])
+    }
+
+    /// A gossip node on the topic, with a view of `view` neighbors.
+    struct Peer {
+        endpoint: iroh::Endpoint,
+        _router: Router,
+        _sender: GossipSender,
+        events: GossipReceiver,
+    }
+
+    impl Peer {
+        async fn spawn(view: usize, bootstrap: Vec<EndpointId>, known: Option<&Peer>) -> Self {
+            let book = iroh::address_lookup::MemoryLookup::new();
+            if let Some(peer) = known {
+                book.add_endpoint_info(peer.endpoint.addr());
+            }
+            let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                .address_lookup(book)
+                .bind()
+                .await
+                .expect("bind a local endpoint");
+            let mut membership = MembershipConfig::default();
+            membership.active_view_capacity = view;
+            let gossip = Gossip::builder()
+                .membership_config(membership)
+                .spawn(endpoint.clone());
+            let router = Router::builder(endpoint.clone())
+                .accept(ALPN, gossip.clone())
+                .spawn();
+            let topic = gossip
+                .subscribe(tick_topic(), bootstrap)
+                .await
+                .expect("join the topic");
+            let (sender, events) = topic.split();
+            Self {
+                endpoint,
+                _router: router,
+                _sender: sender,
+                events,
+            }
+        }
+
+        fn id(&self) -> EndpointId {
+            self.endpoint.id()
+        }
+
+        /// Wait for the link to `neighbor`.
+        async fn linked(&mut self, neighbor: EndpointId) {
+            let up = async {
+                while let Some(event) = self.events.next().await {
+                    if event.expect("an event") == Event::NeighborUp(neighbor) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let linked = time::timeout(SECOND * 10, up).await;
+            assert_eq!(linked, Ok(true), "no link to the neighbor within 10 s");
+        }
+
+        /// The changes of the neighbors in the next 3 s.
+        async fn changes(&mut self) -> Vec<Event> {
+            let mut seen = Vec::new();
+            let window = async {
+                while let Some(event) = self.events.next().await {
+                    let event = event.expect("an event");
+                    if matches!(event, Event::NeighborUp(_) | Event::NeighborDown(_)) {
+                        seen.push(event);
+                    }
+                }
+            };
+            let _elapsed = time::timeout(SECOND * 3, window).await;
+            seen
+        }
+    }
+
+    /// A node that may use the relay, 1 link of `MAX_CONNECTIONS`, and a member it is not linked to
+    /// whose view holds 1 neighbor and has it already.
+    struct Short {
+        node: Node,
+        state: EventLoopState,
+        full: Peer,
+        others: [Peer; 2],
+    }
+
+    impl Short {
+        async fn spawn() -> Self {
+            let mut full = Peer::spawn(1, Vec::new(), None).await;
+            let third = Peer::spawn(5, vec![full.id()], Some(&full)).await;
+            full.linked(third.id()).await;
+            // The node has 1 real neighbor, so gossip asks for more with low priority.
+            let mut neighbor = Peer::spawn(5, Vec::new(), None).await;
+            let node = Node::spawn().await;
+            let mut state = fresh_state();
+            state.address_book = lookup::address_book(&node.endpoint);
+            state
+                .address_book
+                .add_endpoint_info(neighbor.endpoint.addr());
+            node.sender
+                .join_peers(vec![neighbor.id()])
+                .await
+                .expect("join the neighbor");
+            neighbor.linked(node.endpoint.id()).await;
+            state.linked_endpoints.insert(neighbor.id());
+            state.relay_transport = PayloadPath::RelayAllowed;
+            state.names.insert(test_key("full"), nick("full"));
+            state.bind_peer_endpoint(test_key("full"), nick("full"), full.endpoint.addr());
+            Self {
+                node,
+                state,
+                full,
+                others: [third, neighbor],
+            }
+        }
+
+        async fn close(self) {
+            let [third, neighbor] = self.others;
+            for endpoint in [
+                self.node.endpoint,
+                self.full.endpoint,
+                third.endpoint,
+                neighbor.endpoint,
+            ] {
+                endpoint.close().await;
+            }
+        }
+    }
+
+    /// The alive tick is the only paced graft of a node that may use the relay, so it is what sends
+    /// the `Join` of a starved node. A `Join` is not refused: the full member takes the node.
+    #[test]
+    fn the_alive_tick_of_a_starved_node_sends_its_join_while_the_relay_may_carry_payload() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut short = Short::spawn().await;
+            let context = short.node.context();
+            short.state.below_target_since = Instant::now().checked_sub(STARVED + SECOND);
+
+            retry_direct(&mut short.state, &context, false).await;
+
+            assert!(
+                short.state.join_ask != JoinAsk::Never,
+                "the tick of a starved node sent no Join"
+            );
+            short.full.linked(short.node.endpoint.id()).await;
+            short.close().await;
+        });
+    }
+
+    /// A node that is not starved asks with a low priority request, which a full member refuses:
+    /// no `Join` goes out and the member keeps its neighbors.
+    #[test]
+    fn the_alive_tick_at_a_full_member_sends_no_join_and_evicts_nobody() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut short = Short::spawn().await;
+            let context = short.node.context();
+
+            retry_direct(&mut short.state, &context, false).await;
+
+            assert!(
+                short
+                    .state
+                    .relink_on_cooldown(short.full.id(), Instant::now()),
+                "the tick asked nobody, so the test shows nothing"
+            );
+            assert_eq!(
+                short.full.changes().await,
+                Vec::new(),
+                "the full member changed"
+            );
+            assert!(short.state.join_ask == JoinAsk::Never, "a Join went out");
+            short.close().await;
+        });
     }
 
     /// The fill tick grafts a peer whose path is already known, and that is no new proof of the
