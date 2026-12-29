@@ -5,7 +5,7 @@
 //! mean the same thing by construction.
 
 use clap::Args;
-use xshell::Shell;
+use xshell::{Cmd, Shell};
 
 use crate::outside_reads::outside_reads;
 use crate::selection::{Member, Selection, owner};
@@ -13,7 +13,7 @@ use crate::util::{Metadata, metadata, output};
 
 use xshell::cmd;
 
-use std::{error, fs, io};
+use std::{env, error, fs, io};
 #[derive(Args, Clone, Default)]
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
@@ -160,12 +160,11 @@ fn selection_members(sh: &Shell, data: &Metadata) -> Result<Vec<Member>, Box<dyn
             }
         })
         .collect();
-    let sources = cmd!(
-        sh,
-        "git ls-files -z --cached --others --exclude-standard -- *.rs"
-    )
-    .quiet()
-    .read()?;
+    let sources = git(sh)
+        .args(["ls-files", "-z", "--cached", "--others"])
+        .args(["--exclude-standard", "--", "*.rs"])
+        .quiet()
+        .read()?;
     for source in sources.split('\0') {
         let Some(name) = owner(&members, source).map(str::to_owned) else {
             continue;
@@ -199,9 +198,22 @@ fn members(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
     Ok(names)
 }
 
+/// A `git` command that reads the repository of its folder. `GIT_DIR` and its kind, which a
+/// git hook sets, win over the folder, and the run is then narrow or empty with no error.
+fn git(sh: &Shell) -> Cmd<'_> {
+    let mut command = cmd!(sh, "git");
+    for (name, _) in env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command = command.env_remove(name);
+        }
+    }
+    command
+}
+
 /// The merge base of `HEAD` with `reference`: the commit that `--changed` diffs against.
 pub(crate) fn merge_base(sh: &Shell, reference: &str) -> Result<String, Box<dyn error::Error>> {
-    let base = cmd!(sh, "git merge-base HEAD {reference}")
+    let base = git(sh)
+        .args(["merge-base", "HEAD", reference])
         .quiet()
         .ignore_stderr()
         .read()
@@ -217,10 +229,12 @@ pub(crate) fn merge_base(sh: &Shell, reference: &str) -> Result<String, Box<dyn 
 fn changed_files(sh: &Shell, reference: &str) -> Result<Vec<String>, Box<dyn error::Error>> {
     let base = merge_base(sh, reference)?;
     let base = base.as_str();
-    let tracked = cmd!(sh, "git diff --name-only --no-renames -z {base}")
+    let tracked = git(sh)
+        .args(["diff", "--name-only", "--no-renames", "-z", base])
         .quiet()
         .read()?;
-    let untracked = cmd!(sh, "git ls-files --others --exclude-standard -z")
+    let untracked = git(sh)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .quiet()
         .read()?;
     let mut files: Vec<String> = tracked
@@ -237,13 +251,15 @@ fn changed_files(sh: &Shell, reference: &str) -> Result<Vec<String>, Box<dyn err
 /// The diff against the merge base with `reference`, the untracked files included.
 pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn error::Error>> {
     let base = merge_base(sh, reference)?;
-    let mut diff = cmd!(sh, "git diff {base}").quiet().read()?;
-    let untracked = cmd!(sh, "git ls-files --others --exclude-standard -z")
+    let mut diff = git(sh).args(["diff", &base]).quiet().read()?;
+    let untracked = git(sh)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .quiet()
         .read()?;
     for file in untracked.split('\0').filter(|path| !path.is_empty()) {
         // `--no-index` exits with 1 when the two differ, which a new file always does.
-        let output = cmd!(sh, "git diff --no-index /dev/null {file}")
+        let output = git(sh)
+            .args(["diff", "--no-index", "/dev/null", file])
             .quiet()
             .ignore_status()
             .output()?;
@@ -289,33 +305,15 @@ mod tests {
         );
     }
 
-    /// Run `test` again in a process with no `GIT_*` variable, and say so. A git hook sets
-    /// `GIT_DIR`, and a git command in a scratch folder then writes to the real repository.
-    fn ran_again_without_git_env(test: &str) -> bool {
-        let inherited: Vec<_> = env::vars_os()
-            .map(|(name, _)| name)
-            .filter(|name| name.to_string_lossy().starts_with("GIT_"))
-            .collect();
-        if inherited.is_empty() {
-            return false;
-        }
-        let mut command = Command::new(env::current_exe().expect("the test program"));
-        command.args(["--exact", test]);
-        for name in inherited {
-            command.env_remove(name);
-        }
-        let output = command.output().expect("the test program runs");
-        let report = String::from_utf8_lossy(&output.stdout);
-        // A wrong name runs no test and still succeeds.
-        assert!(
-            report.contains("1 passed"),
-            "{test} in a clean process: {report}"
-        );
-        true
-    }
-
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        // A git hook sets `GIT_DIR`, and git then writes to that repository, not to `dir`.
+        for (name, _) in env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
             .current_dir(dir)
             // The config of a person can sign each tag, or run hooks.
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -392,11 +390,6 @@ mod tests {
 
     #[test]
     fn the_changed_files_are_each_kind_of_change_since_the_base() {
-        if ran_again_without_git_env(
-            "scope::tests::the_changed_files_are_each_kind_of_change_since_the_base",
-        ) {
-            return;
-        }
         let _guard = ::habilis_network_test_tracing::init();
         let dir = scratch_repository("changed");
         write(&dir, ".gitignore", "ignored\n");
@@ -439,13 +432,9 @@ mod tests {
         );
     }
 
+    /// Each reader of this repository also runs as in a git hook of another repository.
     #[test]
     fn the_git_tests_leave_the_repository_of_git_dir_unchanged() {
-        if ran_again_without_git_env(
-            "scope::tests::the_git_tests_leave_the_repository_of_git_dir_unchanged",
-        ) {
-            return;
-        }
         let _guard = ::habilis_network_test_tracing::init();
         let other = scratch_repository("other");
         write(&other, "own", "own\n");
@@ -460,8 +449,10 @@ mod tests {
             .args([
                 "--exact",
                 "scope::tests::the_changed_files_are_each_kind_of_change_since_the_base",
+                "scope::tests::a_file_that_a_crate_of_the_workspace_includes_selects_that_crate",
             ])
             .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", &other)
             .output()
             .expect("the test program runs");
         let after = state(&other);
@@ -472,9 +463,6 @@ mod tests {
             "a git command of the test wrote to the repository of GIT_DIR"
         );
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            text.contains("1 passed"),
-            "the git half did not pass: {text}"
-        );
+        assert!(text.contains("2 passed"), "a reader did not pass: {text}");
     }
 }
