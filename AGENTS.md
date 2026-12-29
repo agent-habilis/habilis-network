@@ -379,10 +379,10 @@ Install once: `cargo install --locked kani-verifier --version 0.69.0 && cargo ka
 ### Run
 
 - `cargo task kani` runs `cargo kani` for the crates of `PROOF_CRATES` in `tasks/src/kani.rs`. A crate joins that list in the commit that brings its first proof. The crates with no feature share one call, with a `-p` each, so that their harnesses share a build. A crate whose proofs sit behind a feature (`PROOF_FEATURES`) gets a call of its own with `--features`, because that flag reaches every package of a call.
-- Each call runs with `--jobs --output-format=terse`: the harnesses are verified on every core, and each line of a result starts with the `Thread N:` of its harness. In that format a cover has no name, only the summary `** X of Y cover properties satisfied`. A finding names the harness and prints the command that shows the covers: `cargo kani -p <crate> [--features <feature>] --harness <name>`. A flag of your own for the jobs or the format (`-j1`, `-j 1`, `--jobs=1`, `--output-format=regular`) replaces the defaults, so one thread or the full output of one harness is `cargo task kani -p <crate> -- --jobs=1 --harness <name>`.
+- Each call runs with `-Z function-contracts -Z stubbing`, the 2 unstable features of Kani that the contracts need, and with `--jobs --output-format=terse`: the harnesses are verified on every core, and each line of a result starts with the `Thread N:` of its harness. In that format a cover has no name, only the summary `** X of Y cover properties satisfied`. A finding names the harness and prints the command that shows the covers: `cargo kani -p <crate> [--features <feature>] --harness <name>`. A flag of your own for the jobs or the format (`-j1`, `-j 1`, `--jobs=1`, `--output-format=regular`) replaces the defaults, so one thread or the full output of one harness is `cargo task kani -p <crate> -- --jobs=1 --harness <name>`.
 - `cargo task kani -p <crate>` narrows it, and `--changed` keeps the listed crates that the diff reaches and prints a skip line when none.
 - `cargo task kani -- --harness <name>` passes the rest to `cargo kani`, and runs every call. `<name>` is the path of the harness inside the crate (`bounded_fifo_set::proofs::a_harness`): Kani matches no shorter name. A call that matches no harness is skipped (Kani prints `error: Failed to match the following harness(es)` and exits 1), a call that matched is guarded as usual, and the run fails when no call matched.
-- The guard reads the output of each call, because Kani 0.69 exits 0 for a harness that proves nothing. The run fails on: a harness with no `kani::cover!`; a cover that is not satisfied (`UNSATISFIED`, `UNSATISFIABLE`, `UNREACHABLE`); a `Thread N:` line that the guard does not read (`UNKNOWN LINE`); a harness that never printed its result (`NOT FINISHED`) or a thread that started a second harness before the first one ended (`RESTARTED`); a `Complete - N total.` line that is missing or does not match the harnesses read (`NO COMPLETE LINE`, `MISCOUNTED`); and a whole run that verified fewer harnesses than the `#[kani::proof]` attributes of the selected crates (`NOT ALL RUN`: a `mod proofs;` that went missing or a feature that is not passed). A run with `--harness` skips the count of `NOT ALL RUN`.
+- The guard reads the output of each call, because Kani 0.69 exits 0 for a harness that proves nothing. The run fails on: a harness with no `kani::cover!`; a contract that checks nothing (`VACUOUS`); a cover that is not satisfied (`UNSATISFIED`, `UNSATISFIABLE`, `UNREACHABLE`); a `Thread N:` line that the guard does not read (`UNKNOWN LINE`); a harness that never printed its result (`NOT FINISHED`) or a thread that started a second harness before the first one ended (`RESTARTED`); a `Complete - N total.` line that is missing or does not match the harnesses read (`NO COMPLETE LINE`, `MISCOUNTED`); and a whole run that verified fewer harnesses than the `#[kani::proof]` and `#[kani::proof_for_contract(<fn>)]` attributes of the selected crates (`NOT ALL RUN`: a `mod proofs;` that went missing or a feature that is not passed). A run with `--harness` skips the count of `NOT ALL RUN`.
 - `cargo task ci` does not run Kani, so the gate works without CBMC. The `kani` job of `ci.yml` runs `cargo task kani --changed` on a pull request and `cargo task kani` on a push to `main`.
 
 ### Rules of a proof file
@@ -403,6 +403,18 @@ The style scripts read proof files even though clippy never compiles them.
 - Build a small symbolic array element by element (`[kani::any(), kani::any(), kani::any()]`): `kani::any()` on `[T; N]` runs a loop of `N` steps and needs a larger unwind.
 - A `kani::cover!` is enforced: `cargo task kani` fails with the harness and the description of every cover that is unsatisfiable or unreachable, because Kani 0.69 exits 0 for them and a vacuous harness would pass. A harness whose assumptions leave no execution is a finding, not a pass.
 - A proof of a bug fix must fail when the guard is removed. Remove the guard once, see the harness fail, and put it back.
+
+### Contracts
+
+A contract is the `requires` and the `ensures` of a function. Kani proves it once, in a `#[kani::proof_for_contract(<fn>)]` harness. A harness of a caller then takes `#[kani::stub_verified(<fn>)]` and uses the contract in place of the body.
+
+- A contract states a property that the harness of a caller uses. Name that harness in the doc of the `proof_for_contract` harness. If no harness uses the contract, write a plain proof. A `panics_if` contract is the exception: its own harness is the proof.
+- Do not write a contract that only repeats the body.
+- Write each clause as `#[cfg_attr(kani, kani::requires(...))]`, so that the normal build does not see it. A clause calls only code that the normal build compiles.
+- A clause cannot panic. Use checked or saturating arithmetic in it: Kani fails a clause that overflows.
+- A plain harness does not check a `requires`. Only a `stub_verified` harness checks that the caller obeys it.
+- `stub_verified` needs `kani::Arbitrary` for the return type and for each value that `modifies` names. A function that returns a `Vec` gets no contract.
+- For a function that must panic on a bad input, use `panics_if`, not `should_panic`. `should_panic` passes when 1 input panics. `panics_if` also fails when the function returns on a bad input.
 
 ### Sizing
 
