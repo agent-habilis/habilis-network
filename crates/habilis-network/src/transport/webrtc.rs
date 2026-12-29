@@ -810,6 +810,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct WatchedGate<Gate> {
         gate: Gate,
+        // The router holds the gate, and the test reads what it saw.
         seen: Arc<std_Mutex<Vec<String>>>,
     }
 
@@ -822,14 +823,15 @@ mod tests {
             };
             let watched = connection.clone();
             let outcome = self.gate.accept(connection).await;
-            let state = watched
-                .close_reason()
-                .map_or_else(|| "open".to_owned(), |reason| format!("closed: {reason:?}"));
-            let paths: Vec<String> = watched
-                .paths()
-                .iter()
-                .map(|path| format!("{:?} selected: {}", path.remote_addr(), path.is_selected()))
-                .collect();
+            let reason = watched.close_reason();
+            let state: String =
+                reason.map_or_else(|| "open".to_owned(), |reason| format!("closed: {reason:?}"));
+            let all_paths = watched.paths();
+            let mut paths = Vec::new();
+            for path in all_paths.iter() {
+                let (address, selected) = (path.remote_addr(), path.is_selected());
+                paths.push(format!("{address:?} selected: {selected}"));
+            }
             self.seen.lock().expect("no poison")[index] = format!("{state}, paths {paths:?}");
             outcome
         }
@@ -1130,7 +1132,7 @@ mod tests {
                 let at_the_gate = at_the_gate.lock().expect("no poison").clone();
                 let at_the_server = server_hub.has_session(&client.id());
                 let at_the_client = client_hub.has_session(&server.id());
-                let case = if !(at_the_server && at_the_client) {
+                let case: &str = if !(at_the_server && at_the_client) {
                     "(c) a session ended"
                 } else if at_the_gate.is_empty() {
                     "(a) no dial reached the gate"
