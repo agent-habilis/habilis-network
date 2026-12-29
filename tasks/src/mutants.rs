@@ -172,10 +172,9 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, options: &Options) -> TaskOutcome {
     }
     let work = repo_root().join("target").join("mutants");
     fs::create_dir_all(&work)?;
-    let diff = if options.in_diff {
-        Some(write_diff(sh, &work)?)
-    } else {
-        None
+    let diff = match &options.in_diff {
+        Some(reference) => Some(write_diff(sh, &work, reference)?),
+        None => None,
     };
     output::status(
         "Mutating",
@@ -243,7 +242,7 @@ fn shard_of(
     let listing = Options {
         list: true,
         shard: None,
-        in_diff: options.in_diff,
+        in_diff: options.in_diff.clone(),
         budget: None,
         extra: Vec::new(),
     };
@@ -263,9 +262,9 @@ fn shard_of(
     Ok(Some(format!("{first}/{total}")))
 }
 
-/// Write the diff against the merge base with `origin/main` to `work`, for `--in-diff`.
-fn write_diff(sh: &Shell, work: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    let base = merge_base(sh)?;
+/// Write the diff against the merge base with `reference` to `work`, for `--in-diff`.
+fn write_diff(sh: &Shell, work: &Path, reference: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let base = merge_base(sh, reference)?;
     let diff = cmd!(sh, "git diff {base}").quiet().read()?;
     let path = work.join("git.diff");
     fs::write(&path, format!("{diff}\n"))?;

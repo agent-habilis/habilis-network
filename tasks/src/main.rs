@@ -29,6 +29,7 @@ mod gate;
 mod kani;
 mod matrix;
 mod mutants;
+mod outside_reads;
 mod scope;
 mod selection;
 mod util;
@@ -193,7 +194,7 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
             budget,
             args,
         } => {
-            let in_diff = scope.is_changed();
+            let in_diff = scope.is_changed().then(|| scope.base().to_owned());
             let Some(scope) = scope.resolve(sh)? else {
                 return Ok(());
             };

@@ -6,12 +6,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Each file that a crate includes from outside of its folder, with that crate. A test of
-/// `scope.rs` scans the sources, so an include that has no row fails the gate.
-const INCLUDED_FILES: &[(&str, &str)] = &[(
-    "packages/habilis-network-api/src/wordlist.ts",
-    "habilis-network-protocol",
-)];
 /// Folders that no `cargo task` step reads, outside of every crate.
 const UNREAD_DIRS: &[&str] = &[".changeset/", "docs/", "packages/", "scripts/"];
 /// Root files that no `cargo task` step reads: the licence, and the setup of the `TypeScript` half.
@@ -29,6 +23,8 @@ pub(crate) struct Member {
     /// The names of the packages that this crate depends on, of any kind. Names outside the
     /// workspace are fine: they match no member.
     pub(crate) dependencies: Vec<String>,
+    /// The paths outside `dir` that the sources of this crate read.
+    pub(crate) reads: Vec<String>,
 }
 
 /// What a diff asks the task to run.
@@ -47,14 +43,17 @@ impl Selection {
     pub(crate) fn of(members: &[Member], changed: &[String]) -> Self {
         let mut selected: BTreeSet<&str> = BTreeSet::new();
         for path in changed {
-            match owner(members, path).or_else(|| includer(path)) {
-                _ if path.starts_with(TASKS_DIR) => return Self::Workspace,
-                Some(name) => {
-                    selected.insert(name);
-                }
-                None if is_unread(path) => {}
-                None => return Self::Workspace,
+            if path.starts_with(TASKS_DIR) {
+                return Self::Workspace;
             }
+            let users: Vec<&str> = owner(members, path)
+                .into_iter()
+                .chain(readers(members, path))
+                .collect();
+            if users.is_empty() && !is_unread(path) {
+                return Self::Workspace;
+            }
+            selected.extend(users);
         }
         // Fixpoint over the reverse edges: a crate joins when it depends on one that is in.
         loop {
@@ -79,15 +78,22 @@ impl Selection {
     }
 }
 
-/// The crate that includes a file which its folder does not hold.
-fn includer(path: &str) -> Option<&'static str> {
-    INCLUDED_FILES
+/// The members whose sources read the path, which their folders do not hold. A read of a folder
+/// covers each file in it.
+fn readers<'a>(members: &'a [Member], path: &'a str) -> impl Iterator<Item = &'a str> {
+    members
         .iter()
-        .find(|(file, _)| *file == path)
-        .map(|(_, name)| *name)
+        .filter(move |member| member.reads.iter().any(|read| holds(read, path)))
+        .map(|member| member.name.as_str())
 }
 
-/// Whether no step reads the path. Only a path that no crate holds or includes is asked.
+/// Whether `path` is `root` or a file under it.
+fn holds(root: &str, path: &str) -> bool {
+    path.strip_prefix(root)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether no step reads the path. Only a path that no crate holds or reads is asked.
 fn is_unread(path: &str) -> bool {
     let extension = Path::new(path).extension();
     extension.is_some_and(|extension| extension == "md")
@@ -98,13 +104,10 @@ fn is_unread(path: &str) -> bool {
 
 /// The member whose folder holds the path. The longest folder wins, so a crate nested in another
 /// owns its own files.
-fn owner<'a>(members: &'a [Member], path: &str) -> Option<&'a str> {
+pub(crate) fn owner<'a>(members: &'a [Member], path: &str) -> Option<&'a str> {
     members
         .iter()
-        .filter(|member| {
-            path.strip_prefix(member.dir.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
+        .filter(|member| holds(&member.dir, path))
         .max_by_key(|member| member.dir.len())
         .map(|member| member.name.as_str())
 }
@@ -118,6 +121,7 @@ mod tests {
             name: name.to_owned(),
             dir: dir.to_owned(),
             dependencies: dependencies.iter().map(|dep| (*dep).to_owned()).collect(),
+            reads: Vec::new(),
         }
     }
 
@@ -139,6 +143,19 @@ mod tests {
 
     fn crates(list: &[&str]) -> Selection {
         Selection::Crates(list.iter().map(|name| (*name).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_file_that_a_member_reads_selects_the_reader_and_the_owner() {
+        let mut members = members();
+        members.push(Member {
+            reads: paths(&["crates/leaf/words", "outside/words.ts"]),
+            ..member("reader", "crates/reader", &[])
+        });
+        let inside = Selection::of(&members, &paths(&["crates/leaf/words/a.txt"]));
+        assert_eq!(inside, crates(&["leaf", "reader"]));
+        let outside = Selection::of(&members, &paths(&["outside/words.ts"]));
+        assert_eq!(outside, crates(&["reader"]));
     }
 
     #[test]
