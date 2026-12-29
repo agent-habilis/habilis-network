@@ -289,6 +289,7 @@ mod tests {
 
     use futures_util::StreamExt as _;
     use iroh::EndpointId;
+    use iroh::address_lookup::MemoryLookup;
     use iroh::endpoint::presets;
     use iroh::protocol::Router;
     use iroh_gossip::{
@@ -306,7 +307,7 @@ mod tests {
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
-    use crate::transport::probe::grafts::retry_direct;
+    use crate::transport::probe::grafts;
     use crate::transport::{MeshSender, PayloadPath, UdpTransport};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
@@ -578,23 +579,18 @@ mod tests {
 
     impl Peer {
         async fn spawn(view: usize, bootstrap: Vec<EndpointId>, known: Option<&Peer>) -> Self {
-            let book = iroh::address_lookup::MemoryLookup::new();
+            let book = MemoryLookup::new();
             if let Some(peer) = known {
                 book.add_endpoint_info(peer.endpoint.addr());
             }
-            let endpoint = iroh::Endpoint::builder(presets::Minimal)
-                .address_lookup(book)
-                .bind()
-                .await
-                .expect("bind a local endpoint");
+            let builder = iroh::Endpoint::builder(presets::Minimal).address_lookup(book);
+            let endpoint = builder.bind().await.expect("bind a local endpoint");
             let mut membership = MembershipConfig::default();
             membership.active_view_capacity = view;
-            let gossip = Gossip::builder()
-                .membership_config(membership)
-                .spawn(endpoint.clone());
-            let router = Router::builder(endpoint.clone())
-                .accept(ALPN, gossip.clone())
-                .spawn();
+            let configured = Gossip::builder().membership_config(membership);
+            let gossip = configured.spawn(endpoint.clone());
+            let accepting = Router::builder(endpoint.clone()).accept(ALPN, gossip.clone());
+            let router = accepting.spawn();
             let topic = gossip
                 .subscribe(tick_topic(), bootstrap)
                 .await
@@ -699,18 +695,18 @@ mod tests {
     #[test]
     fn the_alive_tick_of_a_starved_node_sends_its_join_while_the_relay_may_carry_payload() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let mut short = Short::spawn().await;
+            let mut short = Box::pin(Short::spawn()).await;
             let context = short.node.context();
             short.state.below_target_since = Instant::now().checked_sub(STARVED + SECOND);
 
-            retry_direct(&mut short.state, &context, false).await;
+            grafts::retry_direct(&mut short.state, &context, false).await;
 
             assert!(
                 short.state.join_ask != JoinAsk::Never,
                 "the tick of a starved node sent no Join"
             );
             short.full.linked(short.node.endpoint.id()).await;
-            short.close().await;
+            Box::pin(short.close()).await;
         });
     }
 
@@ -719,10 +715,10 @@ mod tests {
     #[test]
     fn the_alive_tick_at_a_full_member_sends_no_join_and_evicts_nobody() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let mut short = Short::spawn().await;
+            let mut short = Box::pin(Short::spawn()).await;
             let context = short.node.context();
 
-            retry_direct(&mut short.state, &context, false).await;
+            grafts::retry_direct(&mut short.state, &context, false).await;
 
             assert!(
                 short
@@ -736,7 +732,7 @@ mod tests {
                 "the full member changed"
             );
             assert!(short.state.join_ask == JoinAsk::Never, "a Join went out");
-            short.close().await;
+            Box::pin(short.close()).await;
         });
     }
 
