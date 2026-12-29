@@ -737,9 +737,9 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
     #[test]
     fn a_vacuous_harness_is_named_in_the_full_output_too() {
         let run = format!(
-            "{}Vacuous harness: the precondition of the function under verification is never satisfied.\n",
+            "{}Vacuous harness: the precondition of the function under verification is never satisfied.\n{COMPLETE}",
             PASSING.trim_end_matches(COMPLETE)
-        ) + COMPLETE;
+        );
         let found = VacuousCover::in_output(&run, SCOPE);
         assert_eq!(
             found
