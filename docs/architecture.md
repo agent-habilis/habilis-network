@@ -422,6 +422,27 @@ It claims after 2 free answers in a row, and the second ask starts at the next r
 The reclaim window (`RECLAIM_WINDOW`) says when the first of the 2 asks can start, and the second one follows it after the window too, however long the first one took.
 An ask gives an answer only if its prober had a way to a holder: its relay is connected, or a lookup of the mesh finds a holder with no relay (mDNS or the DHT) and the prober has an address that another host can reach.
 With no way the ask is no reading (`no_way`). It claims nothing and moves no wait, and the count of free answers starts again. A holder that reads it keeps its beacon and the counts of its contest.
+Only an ask that hears no word of the far side can have no way: a refusal proves one, also when it comes before the relay counts as connected.
+Each ask ends in one of these ways:
+
+| End of the ask | Answer | Before a claim | For a holder |
+|---|---|---|---|
+| The beacon names another member | `Rival` | Held | The contest |
+| The beacon names the member that asks | `Ours` | Free | Its count of `Ours` |
+| A connection with no valid frame | `Reached` | Held | 1 of 3 to claim again |
+| The far side ended the dial | `Unknown`, `dial_or_alpn_refused` | Refused | 1 of 3 to claim again |
+| The dial failed on this side, with a way | `Unknown`, `dial_failed` | Refused | 1 of 3 to claim again |
+| No word in the time of the ask, with a way | `Unknown`, `no_connection` | Free | 1 of 3 to claim again |
+| No word, and no way | `NoWay` | No reading | No count |
+| The state that asked is over, or the node leaves | None | Nothing | Nothing |
+
+`Held` ends the row of refusals and makes the wait of the next heal tick longer.
+`Free` ends that wait, and the second one in a row claims.
+`Refused` keeps the wait, drops a free reading before it, and brings the next ask 1 s later.
+A member that holds nothing reads `Ours` from its own old beacon, which it gave up and which is not closed yet: no other member holds the rendezvous, so the reading is free.
+A dial fails on this side when the id has no address: the mesh has no relay rung, and no lookup found the holder.
+Such an ask ends before the time that a holder has for its answer, so it is not a free reading: only 5 s of them lead to a claim. A socket that sends nothing ends no dial, so it is silence.
+
 An ask ends when 2 times are over: 5 s from its start (`HEAL_PROBE`), and 4 s for the answer of the holder from the connection of its relay (`HOLDER_ANSWER`).
 So in a mesh with the relay only, no ask leads to a claim while the relay is away. With mDNS or the DHT beside it a member can claim then, and the contest ends a second holder when the relay is back.
 A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
@@ -524,7 +545,7 @@ The 2 log lines `rendezvous read free twice: claiming` and `beacon assumed` of o
 The log line of a holder probe has the fields `node`, `kind`, `cause`, `rival` and `action`, each one word, and `-` for a field that does not apply.
 The INFO line has a `kind` of `rival`, `reached`, `unknown` or `no_way`.
 An answer of `ours` writes the DEBUG line `holder probe: ours` and no other.
-The 15 words of `cause` are `dial_or_alpn_refused`, `no_connection`, `no_frame`, `frame_wrong_length`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
+The 16 words of `cause` are `dial_or_alpn_refused`, `dial_failed`, `no_connection`, `no_frame`, `frame_wrong_length`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
 A claim writes `rendezvous read free twice: claiming` at its start. It ends with `beacon assumed`, or with `rendezvous claim ended with no beacon` and a `cause` of `slot_taken` or `no_bind`.
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
 Each mesh has its own mDNS service: `hn1` and 12 characters that follow from its topic (`lookup/lan_service.rs`).

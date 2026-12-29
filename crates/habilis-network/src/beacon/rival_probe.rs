@@ -638,8 +638,8 @@ async fn ask_dial(
     };
     let left = budget.saturating_sub(started.elapsed());
     let answer = ask_who(endpoint, target, node, left).await;
-    let is_unknown = matches!(answer, WhoAnswer::Unknown(_));
-    if is_unknown && !spec.has_a_way(endpoint) {
+    // Only silence asks for a way. The word of a far side can be back before this side knows that its relay is connected.
+    if answer.is_silence() && !spec.has_a_way(endpoint) {
         return WhoAnswer::NoWay;
     }
     answer
@@ -692,6 +692,17 @@ pub(crate) async fn spawn_holder_probe_with(
         None => (None, None),
     };
     spawn_ask(params, node, dial, ask, reused, prober_tx).await
+}
+
+/// Start a probe that dials `target`.
+#[cfg(all(test, feature = "iroh-test-utils"))]
+pub(crate) async fn spawn_probe_at(
+    params: &RendezvousParams,
+    node: EndpointId,
+    ask: Ask,
+    target: EndpointAddr,
+) -> Option<RivalProbe> {
+    spawn_ask(params, node, Dial::At(target), ask, None, None).await
 }
 
 /// Start the ask of a holder on `rung`, a later rung of the relay ladder than its own. The prober is

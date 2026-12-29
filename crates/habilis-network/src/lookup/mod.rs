@@ -95,7 +95,7 @@ pub(crate) use peer::{build_peer_webrtc_with, build_webrtc_handle, check_injecte
 #[cfg(all(feature = "host", feature = "dht"))]
 pub(crate) use dht::read_record;
 pub use probe::probe_connect;
-pub(crate) use probe_answer::{ProbeAnswer, probe_answer};
+pub(crate) use probe_answer::{ProbeAnswer, answer_of_connect_error, probe_answer};
 
 pub use endpoint::build_endpoint;
 

@@ -6,12 +6,12 @@ use std::fmt;
 use std::pin::pin;
 use std::time::Duration;
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{ConnectError, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time;
 
-use crate::lookup;
+use crate::lookup::{self, ProbeAnswer};
 use crate::util::tuning::{HEAL_PROBE, HOLDER_ANSWER};
 
 /// ALPN of the question. Wire-load-bearing: both ends must agree, so it moves only with a
@@ -68,8 +68,10 @@ impl ProtocolHandler for BeaconWho {
 /// which the log line of the holder probe carries and a parser reads. A new cause is a new word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cause {
-    /// The dial failed, or the beacon refused the ALPN.
+    /// The far side ended the dial: a beacon that closes, or a program that refuses the ALPN.
     DialOrAlpnRefused,
+    /// The dial ended on this side, before the time of the ask, and the far side said nothing.
+    DialFailed,
     /// No connection came up in the budget.
     NoConnection,
     /// A connection came up and no frame followed in the budget.
@@ -106,6 +108,7 @@ impl Cause {
     pub(crate) fn word(self) -> &'static str {
         match self {
             Self::DialOrAlpnRefused => "dial_or_alpn_refused",
+            Self::DialFailed => "dial_failed",
             Self::NoConnection => "no_connection",
             Self::NoFrame => "no_frame",
             Self::FrameWrongLength => "frame_wrong_length",
@@ -143,11 +146,21 @@ pub(crate) enum WhoAnswer<Peer = EndpointId> {
     /// Nothing was reached: no answer in time, or a refusal of the dial or of the ALPN. The cause
     /// says why.
     Unknown(Cause),
-    /// The prober had no way to a holder, so the ask says nothing about one: it is no reading.
+    /// The far side said no word, and the prober had no way to a holder, so the ask says nothing about one: it is no
+    /// reading.
     NoWay,
 }
 
 impl<Peer: Copy> WhoAnswer<Peer> {
+    /// Whether the ask ended with no word of the far side. A refusal is a word: it proves a way to the far side.
+    pub(crate) fn is_silence(self) -> bool {
+        match self {
+            Self::Unknown(cause) => cause != Cause::DialOrAlpnRefused,
+            Self::NoWay => true,
+            Self::Ours | Self::Rival(..) | Self::Reached(_) => false,
+        }
+    }
+
     /// The beacon of another member that answered, if the answer names one.
     pub(crate) fn beacon_of_rival(self) -> Option<BeaconNumber> {
         match self {
@@ -200,9 +213,8 @@ pub(crate) async fn ask_who(
         dialed = prober.connect(target, BEACON_WHO_ALPN) => match dialed {
             Ok(connection) => connection,
             Err(error) => {
-                // Every error of the dial is this one cause; the text tells them apart.
                 tracing::debug!(target: "habilis_network::beacon", %error, "ask who: the dial failed");
-                return nobody(Cause::DialOrAlpnRefused);
+                return nobody(cause_of_dial_error(&error));
             }
         },
         () = &mut end => return nobody(Cause::NoConnection),
@@ -261,6 +273,14 @@ async fn read_frame(connection: &Connection) -> Result<Vec<u8>, Cause> {
     recv.read_to_end(MAX_FRAME_BYTES)
         .await
         .map_err(|_| Cause::FrameNotRead)
+}
+
+/// Who ended a dial that gave no connection.
+fn cause_of_dial_error(error: &ConnectError) -> Cause {
+    match lookup::answer_of_connect_error(error) {
+        ProbeAnswer::Ours | ProbeAnswer::Foreign | ProbeAnswer::Refused => Cause::DialOrAlpnRefused,
+        ProbeAnswer::NoAnswer => Cause::DialFailed,
+    }
 }
 
 fn nobody(cause: Cause) -> WhoAnswer {

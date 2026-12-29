@@ -613,6 +613,7 @@ mod tests {
         }
         let causes = [
             (Cause::DialOrAlpnRefused, "dial_or_alpn_refused"),
+            (Cause::DialFailed, "dial_failed"),
             (Cause::NoConnection, "no_connection"),
             (Cause::NoFrame, "no_frame"),
             (Cause::FrameWrongLength, "frame_wrong_length"),

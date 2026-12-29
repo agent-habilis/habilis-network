@@ -91,6 +91,8 @@ pub(crate) use rendezvous_bind::{
 pub(crate) use rendezvous_params::RendezvousParams;
 #[cfg(test)]
 pub(crate) use rival_probe::probe_outcome_closed;
+#[cfg(all(test, feature = "iroh-test-utils"))]
+pub(crate) use rival_probe::spawn_probe_at;
 pub(crate) use rival_probe::{
     HolderProber, ProbePurpose, RivalProbe, end_ask, holder_is_there, probe_outcome,
     spawn_holder_probe_with, spawn_later_rung_probe, spawn_rival_probe,

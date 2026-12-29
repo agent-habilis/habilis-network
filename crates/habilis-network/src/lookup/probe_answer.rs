@@ -94,7 +94,7 @@ const NO_APPLICATION_PROTOCOL: u8 = 120;
 /// A dial that ended in an error: a handshake that failed on the identity is
 /// [`ProbeAnswer::Foreign`], a listener that closed or refused is [`ProbeAnswer::Refused`], and
 /// every other failure said nothing.
-fn answer_of_connect_error(error: &endpoint::ConnectError) -> ProbeAnswer {
+pub(crate) fn answer_of_connect_error(error: &endpoint::ConnectError) -> ProbeAnswer {
     use iroh::endpoint::{AuthenticationError, ConnectError, ConnectingError};
 
     match error {

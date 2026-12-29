@@ -392,7 +392,8 @@ pub(super) fn note_rival_holds(
 
 /// What the answer of a probe before a claim says, with the holders that we know and the refusals before it. Only a
 /// public mesh counts refusals: the ports of a private ladder arbitrate at the bind. An ask with no way has no cause,
-/// so it is never a refusal.
+/// so it is never a refusal. A dial that failed on this side ended before the time of the ask, so it is no free reading,
+/// and it counts with the refusals.
 fn probe_reading(
     state: &mut EventLoopState,
     answer: beacon::WhoAnswer,
@@ -405,7 +406,11 @@ fn probe_reading(
     if answer == beacon::WhoAnswer::NoWay {
         return Probe::ReadNothing;
     }
-    if public && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused) {
+    let ended_early = matches!(
+        answer.cause(),
+        Some(beacon::Cause::DialOrAlpnRefused | beacon::Cause::DialFailed)
+    );
+    if public && ended_early {
         return match state.takeover.note_refusal(now) {
             Refusal::TooEarly => Probe::Refused,
             Refusal::LongEnough => Probe::RefusedLongEnough,
@@ -1290,7 +1295,7 @@ mod tests {
     use crate::util::jitter::Spread;
     use crate::util::{clock, tuning};
     use crate::{beacon, gossip, lookup, protocol, testing};
-    use iroh::endpoint::Connection;
+    use iroh::endpoint::{Connection, presets};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh_gossip::net::Gossip;
     use iroh_gossip::proto;
@@ -2880,15 +2885,24 @@ mod tests {
         tokio::join!(read, write);
     }
 
+    /// The answer of one ask before a claim, from the member with this `state`.
+    async fn answer_of_one_ask(
+        params: &beacon::RendezvousParams,
+        state: &state::EventLoopState,
+    ) -> beacon::WhoAnswer {
+        let ask = state.claim_readings.ask();
+        let mut probe = beacon::spawn_rival_probe(params, testing::endpoint_id(4), ask).await;
+        assert!(probe.is_some(), "the ask starts");
+        let (_ask, answer) = beacon::probe_outcome_closed(&mut probe).await.into_parts();
+        answer
+    }
+
     /// The gate that one ask before a claim gives to the member with this `state`.
     async fn gate_of_one_ask(
         params: &beacon::RendezvousParams,
         state: &mut state::EventLoopState,
     ) -> super::ClaimGate {
-        let ask = state.claim_readings.ask();
-        let mut probe = beacon::spawn_rival_probe(params, testing::endpoint_id(4), ask).await;
-        assert!(probe.is_some(), "the ask starts");
-        let (_ask, answer) = beacon::probe_outcome_closed(&mut probe).await.into_parts();
+        let answer = answer_of_one_ask(params, state).await;
         let public = params.bind_ports.is_empty();
         super::gate_of_verdict(
             state,
@@ -2989,6 +3003,241 @@ mod tests {
                 "the ask over a slow way finds the holder"
             );
         });
+    }
+
+    /// Another program with the key of a rendezvous. It serves none of our protocols, so it refuses each dial.
+    struct OtherProgram {
+        endpoint: iroh::Endpoint,
+        accepts: task::JoinHandle<()>,
+    }
+
+    impl OtherProgram {
+        async fn on(relay: &iroh::RelayUrl, secret: &iroh::SecretKey) -> Self {
+            let relays = iroh::RelayMap::from(relay.clone());
+            let builder = iroh::Endpoint::builder(presets::Minimal)
+                .secret_key(secret.clone())
+                .relay_mode(iroh::RelayMode::Custom(relays));
+            let served = vec![b"another-program/1".to_vec()];
+            let bound = builder.clear_ip_transports().alpns(served).bind().await;
+            let endpoint = bound.expect("the other program binds");
+            endpoint.online().await;
+            let listener = endpoint.clone();
+            let accepts = task::spawn(async move {
+                while let Some(incoming) = listener.accept().await {
+                    let _ = incoming.await;
+                }
+            });
+            Self { endpoint, accepts }
+        }
+
+        async fn stop(self) {
+            self.endpoint.close().await;
+            let _ = self.accepts.await;
+        }
+    }
+
+    /// What an ask reads when the program at the id refuses it: over the relay itself, and over a way to that relay that
+    /// holds each byte for `delay`.
+    async fn answers_beside_another_program(
+        delay: Duration,
+    ) -> (beacon::WhoAnswer, beacon::WhoAnswer) {
+        let (relay, _server) = lookup::test_relay::spawn_plain()
+            .await
+            .expect("a local relay");
+        let near = rendezvous_on(relay.clone(), iroh::SecretKey::generate());
+        let program = OtherProgram::on(&relay, &near.secret).await;
+        let way = OwnWay::to(&relay, delay).await;
+        let far = rendezvous_on(way.url.clone(), near.secret.clone());
+        let state = testing::fresh_state();
+
+        let answers = (
+            answer_of_one_ask(&near, &state).await,
+            answer_of_one_ask(&far, &state).await,
+        );
+
+        way.cut().await;
+        program.stop().await;
+        answers
+    }
+
+    /// **A refusal is a word of the far side, so it proves a way to it.** Over a fast relay the refusal is back before
+    /// the asker knows that its relay is connected. It is a refusal then too, and not an ask with no way.
+    #[test]
+    fn an_ask_that_another_program_refuses_reads_a_refusal() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let answers =
+                Box::pin(answers_beside_another_program(Duration::from_millis(200))).await;
+
+            let refused = beacon::WhoAnswer::Unknown(beacon::Cause::DialOrAlpnRefused);
+            assert_eq!(
+                answers,
+                (refused, refused),
+                "the refusal over a fast relay, and over a slow one"
+            );
+        });
+    }
+
+    /// **A joiner beside another program that refuses our protocol takes the role.** It claims at the first heal tick
+    /// after its grace: the refusals went on for long enough by then.
+    #[test]
+    fn a_joiner_beside_another_program_claims_after_its_grace() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (answer, _slow) = Box::pin(answers_beside_another_program(Duration::ZERO)).await;
+            let mut member = FreeAsker::joiner(tuning::BEACON_COHOST_GRACE);
+            member.finds = answer;
+            member.takes = Duration::ZERO;
+
+            let claim = member
+                .asks_before_a_claim_within(tuning::heal_interval() + tuning::RECLAIM_INTERVAL * 2);
+
+            assert!(claim.is_some(), "no claim after {} asks", member.asks);
+            assert!(
+                member.now - member.started >= tuning::BEACON_COHOST_GRACE,
+                "a claim in the grace"
+            );
+        });
+    }
+
+    /// **An ask that hears no word says "nobody" only when its relay connected in its time.** Nobody serves the id. The
+    /// relay connects after 4 times the delay of its way: at once, in the time of the ask, and after it.
+    #[test]
+    fn an_ask_that_hears_no_word_reads_nobody_only_with_a_relay() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = lookup::test_relay::spawn_plain()
+                .await
+                .expect("a local relay");
+            let secret = iroh::SecretKey::generate();
+            let after = async |delay| {
+                let way = OwnWay::to(&relay, delay).await;
+                let params = rendezvous_on(way.url.clone(), secret.clone());
+                let answer = answer_of_one_ask(&params, &testing::fresh_state()).await;
+                way.cut().await;
+                answer
+            };
+
+            let answers = tokio::join!(
+                after(Duration::ZERO),
+                after(Duration::from_millis(900)),
+                after(Duration::from_millis(1400)),
+            );
+
+            let nobody = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+            assert_eq!(
+                answers,
+                (nobody, nobody, beacon::WhoAnswer::NoWay),
+                "a relay that connects at once, after 3.6 s and after 5.6 s"
+            );
+        });
+    }
+
+    /// **A dial that ends on this side is no word of the far side.** The id has no address and nothing can resolve it, so
+    /// the dial fails at once. With a way that says so, and with a relay that is not connected yet it is no reading.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn a_dial_that_fails_on_this_side_is_no_refusal() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = lookup::test_relay::spawn_plain()
+                .await
+                .expect("a local relay");
+            let way = OwnWay::to(&relay, Duration::from_millis(200)).await;
+            let mut on_a_relay = rendezvous_on(way.url.clone(), iroh::SecretKey::generate());
+            on_a_relay.bind_options = on_a_relay.bind_options.bind(lookup::Bind::Loopback);
+            let on_no_relay = beacon::RendezvousParams {
+                bootstrap_relay: None,
+                ..on_a_relay.clone()
+            };
+            let contest: beacon::HolderContest = beacon::HolderContest::default();
+            let mut answers = Vec::new();
+            for params in [&on_no_relay, &on_a_relay] {
+                let nowhere = iroh::EndpointAddr::new(params.id);
+                let node = testing::endpoint_id(4);
+                let mut probe = beacon::spawn_probe_at(params, node, contest.ask(), nowhere).await;
+                let (_ask, answer) = beacon::probe_outcome_closed(&mut probe).await.into_parts();
+                answers.push(answer);
+            }
+
+            way.cut().await;
+            assert_eq!(
+                answers,
+                [
+                    beacon::WhoAnswer::Unknown(beacon::Cause::DialFailed),
+                    beacon::WhoAnswer::NoWay
+                ],
+                "with a way that needs no relay, and before the relay is connected"
+            );
+        });
+    }
+
+    /// What a member holds after one answer to an ask before a claim.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Moved {
+        gate: super::ClaimGate,
+        /// Whether a free reading is kept for the next ask.
+        keeps_a_free_reading: bool,
+        /// Whether the next ask follows after the wait of a refused one.
+        follows_a_refusal: bool,
+        /// Whether the wait that an earlier holder left is over.
+        ends_the_back_off: bool,
+    }
+
+    /// **Each way that an ask can end moves what the table in `docs/architecture.md` says, and nothing else.** The member
+    /// kept a free reading before, and it waits because it found a holder before that.
+    #[test]
+    fn each_end_of_an_ask_moves_its_own_state() {
+        use beacon::{Cause, WhoAnswer};
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = clock::Instant::now();
+        let after = |answer| {
+            let mut state = testing::fresh_state();
+            state.claim_readings.read_free = true;
+            state
+                .probe_backoff
+                .note_verdict(true, now, Spread::new(0.0));
+            assert!(!state.probe_backoff.due(now), "the premise: it waits");
+            let gate =
+                super::gate_of_verdict(&mut state, answer, now, now, Spread::new(0.0), true, true);
+            Moved {
+                gate,
+                keeps_a_free_reading: state.claim_readings.read_free,
+                follows_a_refusal: state.takeover.holds_probe(),
+                ends_the_back_off: state.probe_backoff.due(now),
+            }
+        };
+        let held = |gate| Moved {
+            gate,
+            keeps_a_free_reading: false,
+            follows_a_refusal: false,
+            ends_the_back_off: false,
+        };
+        let free = || Moved {
+            ends_the_back_off: true,
+            ..held(super::ClaimGate::Claim)
+        };
+        let refused = || Moved {
+            follows_a_refusal: true,
+            ..held(super::ClaimGate::ProbeAgain)
+        };
+        let rival = WhoAnswer::Rival(testing::endpoint_id(7), beacon::BeaconNumber(1));
+
+        for (answer, moved) in [
+            (rival, held(super::ClaimGate::StayPeer)),
+            (
+                WhoAnswer::Reached(Cause::NoFrame),
+                held(super::ClaimGate::StayPeer),
+            ),
+            (
+                WhoAnswer::Reached(Cause::ProbeTaskEnded),
+                held(super::ClaimGate::StayPeer),
+            ),
+            (WhoAnswer::Ours, free()),
+            (WhoAnswer::Unknown(Cause::NoConnection), free()),
+            (WhoAnswer::Unknown(Cause::DialOrAlpnRefused), refused()),
+            (WhoAnswer::Unknown(Cause::DialFailed), refused()),
+            (WhoAnswer::NoWay, held(super::ClaimGate::ProbeAgain)),
+        ] {
+            assert_eq!(after(answer), moved, "after {answer:?}");
+        }
     }
 
     /// A mesh with a lookup beside the relay finds a holder with no relay, so 2 asks that find nobody claim, also when
