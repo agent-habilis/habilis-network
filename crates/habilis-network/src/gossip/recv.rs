@@ -2277,7 +2277,7 @@ mod first_contact_tests {
         AuthorKey, Channel, ContentHash, MeshId, Message, MessageKind, Nickname,
     };
     use crate::testing::{
-        address_json_with_seal, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
+        self, address_json_with_seal, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
         test_key,
     };
     use crate::transport::MeshSender;
@@ -2324,7 +2324,7 @@ mod first_contact_tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, atomic};
     use std::time::{Duration, Instant as std_Instant};
-    use std::{future, iter, mem, net};
+    use std::{future, mem, net};
     use tokio::sync::{broadcast, mpsc};
     use tokio::{task as tokio_task, time as tokio_time};
     struct Inert;
@@ -2382,7 +2382,12 @@ mod first_contact_tests {
 
     impl Node {
         async fn spawn() -> Self {
+            Self::spawn_with(iroh::SecretKey::generate()).await
+        }
+
+        async fn spawn_with(key: iroh::SecretKey) -> Self {
             let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                .secret_key(key)
                 .bind()
                 .await
                 .expect("bind a local endpoint");
@@ -7888,15 +7893,10 @@ mod first_contact_tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
 
-            let node = Node::spawn().await;
+            let [key, ours] = testing::keys_in_order();
+            let node = Node::spawn_with(ours).await;
             let context = node.context();
             let mut state = fresh_state();
-            let key = loop {
-                let key = iroh::SecretKey::generate();
-                if key.public() < node.endpoint.id() {
-                    break key;
-                }
-            };
             let lower = key.public();
             let signer = Identity::generate();
             let address = iroh::EndpointAddr::new(lower);
@@ -8016,11 +8016,8 @@ mod first_contact_tests {
     #[test]
     fn a_newcomer_and_a_member_at_its_cap_do_not_wait_for_each_other() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let node = Node::spawn().await;
-            let own = node.endpoint.id();
-            let mut keys = iter::repeat_with(iroh::SecretKey::generate);
-            let higher = keys.find(|key| key.public() > own).expect("a higher id");
-            let lower = keys.find(|key| key.public() < own).expect("a lower id");
+            let [lower, ours, higher] = testing::keys_in_order();
+            let node = Node::spawn_with(ours).await;
 
             let (free, full, newcomer, linked) = tokio::join!(
                 first_offer(&node, &higher, 0, true),
@@ -8042,14 +8039,10 @@ mod first_contact_tests {
     #[test]
     fn a_member_that_a_newcomer_hears_during_its_wait_is_offered_at_its_end() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let node = Node::spawn().await;
-            let own = node.endpoint.id();
-            let mut lower =
-                iter::repeat_with(iroh::SecretKey::generate).filter(|key| key.public() < own);
-            let members = [("bob", true), ("carol", false)].map(|(name, greeted)| {
-                let key = lower.next().expect("a lower id");
-                (name, greeted, key, Identity::generate())
-            });
+            let [bob, carol, ours] = testing::keys_in_order();
+            let node = Node::spawn_with(ours).await;
+            let members = [("bob", true, bob), ("carol", false, carol)]
+                .map(|(name, greeted, key)| (name, greeted, key, Identity::generate()));
             let mut state = lane_state(&node, 0, false);
 
             for (name, greeted, key, member) in &members {
@@ -8071,16 +8064,11 @@ mod first_contact_tests {
     #[test]
     fn a_peer_info_that_makes_this_node_dial_is_not_broadcast_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let node = Node::spawn().await;
+            // Higher than ours, so the first-sighting tie-break does not defer the dial.
+            let [ours, key] = testing::keys_in_order();
+            let node = Node::spawn_with(ours).await;
             let context = node.context();
             let mut state = fresh_state();
-            // Higher than ours, so the first-sighting tie-break does not defer the dial.
-            let key = loop {
-                let key = iroh::SecretKey::generate();
-                if key.public() > node.endpoint.id() {
-                    break key;
-                }
-            };
             let peer = key.public();
             let address = iroh::EndpointAddr::new(peer);
             let card = peer_info_signed_by(&node, &key, &address, &Identity::generate());
@@ -8115,16 +8103,11 @@ mod first_contact_tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
 
-            let node = Node::spawn().await;
+            // Higher than ours, so the first-sighting tie-break does not defer it.
+            let [ours, key] = testing::keys_in_order();
+            let node = Node::spawn_with(ours).await;
             let context = node.context();
             let max_connections = context.max_connections;
-            // Higher than ours, so the first-sighting tie-break does not defer it.
-            let key = loop {
-                let key = iroh::SecretKey::generate();
-                if key.public() > node.endpoint.id() {
-                    break key;
-                }
-            };
             let newcomer = key.public();
             let signer = Identity::generate();
             let address = iroh::EndpointAddr::new(newcomer);

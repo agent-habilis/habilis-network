@@ -4259,7 +4259,7 @@ mod alive_clock_tests {
     use crate::protocol::{
         AppFrameParams, AppTag, AuthorKey, MeshId, Message, Nickname, peer_addr_error,
     };
-    use crate::testing::{endpoint_id, fresh_state, nick};
+    use crate::testing::{self, endpoint_id, fresh_state, nick};
     use crate::transport::{MeshSender, proven_endpoints};
     use crate::util::clock::Instant;
     use crate::util::tuning::ALIVE_INTERVAL;
@@ -4296,7 +4296,12 @@ mod alive_clock_tests {
 
     impl AliveRig {
         async fn spawn() -> (Self, EventLoopState) {
+            Self::spawn_with(SecretKey::generate()).await
+        }
+
+        async fn spawn_with(key: SecretKey) -> (Self, EventLoopState) {
             let endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(key)
                 .bind()
                 .await
                 .expect("bind a local endpoint");
@@ -4369,28 +4374,15 @@ mod alive_clock_tests {
             .count()
     }
 
-    /// Generate a peer secret key whose endpoint id sorts strictly after `own`, so the
-    /// simultaneous-open tie-break picks `DialPlan::Dial` on first sighting.
-    fn dialable_endpoint_key(own: iroh::EndpointId, mut seed: u8) -> SecretKey {
-        loop {
-            let key = SecretKey::from_bytes(&[seed; 32]);
-            if key.public() > own && key.public() != endpoint_id(9) {
-                return key;
-            }
-            seed = seed.wrapping_add(1);
-        }
-    }
-
-    fn foreign_peer_info_event(mesh: &MeshId, own: iroh::EndpointId, index: u8) -> Event {
+    fn foreign_peer_info_event(mesh: &MeshId, peer_key: &SecretKey, index: u8) -> Event {
         let signer = Identity::generate();
-        let peer_key = dialable_endpoint_key(own, index.wrapping_mul(17).wrapping_add(31));
         let address = EndpointAddr::new(peer_key.public());
         let mut json = peer_addr_error::endpoint_addr_to_json(&address);
         let seal = x25519_dalek::PublicKey::from([9u8; 32]);
         let seal_text: String = bs58::encode(seal.as_bytes()).into_string();
         json["seal"] = serde_json::Value::String(seal_text);
         json["number"] = serde_json::Value::from(1);
-        let proof = proven_endpoints::sign(&peer_key, mesh, &signer.author_key());
+        let proof = proven_endpoints::sign(peer_key, mesh, &signer.author_key());
         json["proof"] = serde_json::Value::String(proof);
         let body = MessageBody::try_new(&json.to_string()).expect("valid peerinfo body");
         let name = nick(&format!("peer-{index}"));
@@ -4409,7 +4401,10 @@ mod alive_clock_tests {
     fn foreign_peerinfo_below_graft_cap_keeps_alive_cadence() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             tokio_time::pause();
-            let (rig, mut state) = AliveRig::spawn().await;
+            // Each new member has a higher id than ours, so the first-sighting tie-break does not defer its dial.
+            let keys: [SecretKey; 7] = testing::keys_in_order();
+            let [ours, members @ ..] = keys;
+            let (rig, mut state) = AliveRig::spawn_with(ours).await;
             let mut alive = build_maintenance_intervals().await.alive;
             let mut anchors = TickAnchors::now();
             let mut app = InertApp;
@@ -4424,7 +4419,8 @@ mod alive_clock_tests {
                 tokio::select! {
                     biased;
                     () = time::sleep_until(next_foreign), if next_foreign <= end => {
-                        let event = foreign_peer_info_event(&rig.mesh, rig.endpoint.id(), foreign_index);
+                        let member = &members[usize::from(foreign_index) - 1];
+                        let event = foreign_peer_info_event(&rig.mesh, member, foreign_index);
                         foreign_index = foreign_index.wrapping_add(1);
                         let context = rig.context();
                         gossip::handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;

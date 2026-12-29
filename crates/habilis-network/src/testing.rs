@@ -6,6 +6,7 @@
 
 use crate::transport::{self, webrtc};
 use iroh::protocol::{ProtocolHandler, RouterBuilder};
+use std::array;
 #[cfg(feature = "host")]
 use std::net;
 use std::time::Duration;
@@ -166,6 +167,14 @@ pub(crate) fn addresses_of_each_kind(endpoint: EndpointId, numbers: Range<u16>) 
 /// The key of the endpoint [`endpoint_id`] of `seed`.
 pub(crate) fn endpoint_key(seed: u8) -> SecretKey {
     SecretKey::from_bytes(&[seed; 32])
+}
+
+/// New keys in the order of their endpoint ids. A test gives each end of a pair its key, so the end that it looks at
+/// has the lower or the higher id in each run.
+pub(crate) fn keys_in_order<const N: usize>() -> [SecretKey; N] {
+    let mut keys = array::from_fn(|_| SecretKey::generate());
+    keys.sort_unstable_by_key(SecretKey::public);
+    keys
 }
 
 /// The JSON body of the `PeerInfo` that `signer` signs for its endpoint at `address`: with the proof of

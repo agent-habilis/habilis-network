@@ -143,8 +143,6 @@ fn take_step(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    #[cfg(feature = "host")]
-    use std::iter;
     use std::time::Duration;
 
     use iroh::endpoint::{Connection, presets};
@@ -221,11 +219,13 @@ mod tests {
 
     #[cfg(feature = "host")]
     async fn offers_one_session_for_a_loss(role: Role) {
-        let node = testing::LaneNode::with_udp().await;
-        let local = node.endpoint.id();
-        let is_other_end = |peer: &iroh::EndpointId| (local > *peer) == (role == Role::Higher);
-        let mut ids = iter::repeat_with(|| iroh::SecretKey::generate().public());
-        let peer = ids.find(is_other_end).expect("an id on that side of ours");
+        let [low, high] = testing::keys_in_order();
+        let (ours, theirs) = match role {
+            Role::Lower => (low, high),
+            Role::Higher => (high, low),
+        };
+        let node = testing::LaneNode::with_udp_and_key(ours).await;
+        let peer = theirs.public();
         let context = node.context();
         let mut state = node.state();
         state.bind_peer_endpoint(
@@ -393,13 +393,10 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                let node = testing::LaneNode::with_udp().await;
-                let local = node.endpoint.id();
                 // Only the lower id of a pair has a watcher.
-                let mut keys = iter::repeat_with(iroh::SecretKey::generate);
-                let key = keys.find(|key| key.public() > local);
-                let key = key.expect("an id above ours");
-                let peer = key.public();
+                let [ours, key] = testing::keys_in_order();
+                let (local, peer) = (ours.public(), key.public());
+                let node = testing::LaneNode::with_udp_and_key(ours).await;
                 let limit = Duration::from_secs(10);
 
                 // 2 endpoints have the id of the peer: a send reaches the direct one, and the gossip link

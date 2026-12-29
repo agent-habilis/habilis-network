@@ -1477,9 +1477,13 @@ mod tests {
 
     /// An endpoint on loopback, closed at the end of the test whatever the test does with it.
     async fn loopback_endpoint() -> iroh::Endpoint {
+        loopback_endpoint_with(iroh::SecretKey::generate()).await
+    }
+
+    async fn loopback_endpoint_with(key: iroh::SecretKey) -> iroh::Endpoint {
         let endpoint = lookup::build_endpoint(
             &meshes::LookupOpts::loopback(),
-            None,
+            Some(key),
             None,
             Vec::new(),
             lookup::TransportHandles::default(),
@@ -1509,6 +1513,11 @@ mod tests {
     impl Member {
         async fn new(params: &beacon::RendezvousParams) -> Self {
             Self::with_endpoint(params, loopback_endpoint().await).await
+        }
+
+        /// A member with the id of `key`: it has the lower or the higher id of a contest, as the test needs it.
+        async fn with_key(params: &beacon::RendezvousParams, key: iroh::SecretKey) -> Self {
+            Self::with_endpoint(params, loopback_endpoint_with(key).await).await
         }
 
         async fn with_endpoint(
@@ -1810,13 +1819,10 @@ mod tests {
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
             params.bootstrap_relay = Some(relay);
-            let mut holder = Member::new(&params).await;
+            let [ours, rival] = testing::keys_in_order();
+            let mut holder = Member::with_key(&params, ours).await;
             holder.claim(&params).await;
-            let mut rival = iroh::SecretKey::generate().public();
-            while rival < holder.endpoint.id() {
-                rival = iroh::SecretKey::generate().public();
-            }
-            let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
+            let answer = beacon::WhoAnswer::Rival(rival.public(), beacon::BeaconNumber(1));
 
             let first = holder.sockets();
             holder.apply(&params, answer).await;
@@ -2527,10 +2533,10 @@ mod tests {
             let custom = meshes::RelayChoice::Custom(vec![relay.clone()]);
             params.lookups = meshes::LookupOpts::new(custom);
             params.bootstrap_relay = Some(relay);
-            let mut holder = Member::new(&params).await;
+            let [ours, rival] = testing::keys_in_order();
+            let mut holder = Member::with_key(&params, ours).await;
             holder.claim(&params).await;
-            let rival = an_id_above(holder.endpoint.id());
-            let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
+            let answer = beacon::WhoAnswer::Rival(rival.public(), beacon::BeaconNumber(1));
             holder.apply(&params, answer).await;
             holder.apply(&params, answer).await;
             assert!(holder.rendezvous.is_some(), "the holder claims 2 times");
@@ -2564,10 +2570,10 @@ mod tests {
                 let custom = meshes::RelayChoice::Custom(vec![relay.clone()]);
                 params.lookups = meshes::LookupOpts::new(custom);
                 params.bootstrap_relay = Some(relay.clone());
-                let mut holder = Member::new(&params).await;
+                let [ours, rival] = testing::keys_in_order();
+                let mut holder = Member::with_key(&params, ours).await;
                 holder.claim(&params).await;
-                let rival = an_id_above(holder.endpoint.id());
-                let answer = beacon::WhoAnswer::Rival(rival, beacon::BeaconNumber(1));
+                let answer = beacon::WhoAnswer::Rival(rival.public(), beacon::BeaconNumber(1));
 
                 let mut beacons = Vec::new();
                 let mut late = Vec::new();
@@ -2608,16 +2614,6 @@ mod tests {
         held.task.abort();
         while !held.task.is_finished() {
             time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-
-    /// An id that loses the rendezvous against `own`.
-    fn an_id_above(own: iroh::EndpointId) -> iroh::EndpointId {
-        loop {
-            let id = iroh::SecretKey::generate().public();
-            if id > own {
-                return id;
-            }
         }
     }
 
@@ -5888,23 +5884,15 @@ mod tests {
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
             params.bootstrap_relay = Some(relay);
-            let mut holder = Member::new(&params).await;
+            let [lower, ours, higher] = testing::keys_in_order();
+            let mut holder = Member::with_key(&params, ours).await;
             holder.claim(&params).await;
-            let own = holder.endpoint.id();
-            let mut lower = iroh::SecretKey::generate().public();
-            while lower >= own {
-                lower = iroh::SecretKey::generate().public();
-            }
-            let mut higher = iroh::SecretKey::generate().public();
-            while higher <= own {
-                higher = iroh::SecretKey::generate().public();
-            }
 
             let claims_again = holder
                 .apply_as(
                     CoHostPolicy::Eager,
                     &params,
-                    beacon::WhoAnswer::Rival(higher, beacon::BeaconNumber(1)),
+                    beacon::WhoAnswer::Rival(higher.public(), beacon::BeaconNumber(1)),
                 )
                 .await;
             assert_eq!(
@@ -5916,7 +5904,7 @@ mod tests {
                 .apply_as(
                     CoHostPolicy::Eager,
                     &params,
-                    beacon::WhoAnswer::Rival(lower, beacon::BeaconNumber(1)),
+                    beacon::WhoAnswer::Rival(lower.public(), beacon::BeaconNumber(1)),
                 )
                 .await;
             assert_eq!(

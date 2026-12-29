@@ -119,8 +119,6 @@ mod tests {
     use iroh_gossip::net::Gossip as irohgossip_Gossip;
     use iroh_gossip::proto;
     use n0_future::time::Instant as n0future_Instant;
-    #[cfg(feature = "iroh-test-utils")]
-    use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
     use std::sync::{Arc, Mutex as std_Mutex, mpsc as std_mpsc};
     use std::time::Instant as std_Instant;
@@ -400,21 +398,7 @@ mod tests {
 
     /// Offline: loopback only, no relay, no address lookup.
     pub(super) async fn endpoint() -> (Endpoint, WebRtcHandle) {
-        let key = SecretKey::generate();
-        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
-        let transport = handle.transport();
-        let builder = Endpoint::builder(presets::Minimal)
-            .secret_key(key)
-            .relay_mode(RelayMode::Disabled);
-        let builder = builder
-            .clear_address_lookup()
-            .add_custom_transport(transport);
-        let on_loopback = builder
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0));
-        let listening = on_loopback.expect("a loopback address");
-        let endpoint: Endpoint = listening.bind().await.expect("bind loopback endpoint");
-        (endpoint, handle)
+        endpoint_with(SecretKey::generate()).await
     }
 
     /// **A test endpoint is on loopback only.** A process of the host that kept the port of an earlier holder dials an
@@ -1372,10 +1356,7 @@ mod tests {
                             .expect("bind endpoint with relay")
                     }
                 };
-                let (mut low_key, mut high_key) = (SecretKey::generate(), SecretKey::generate());
-                if low_key.public() > high_key.public() {
-                    mem::swap(&mut low_key, &mut high_key);
-                }
+                let [low_key, high_key] = testing::keys_in_order();
                 let low_hub = WebRtcHandle::new(WebRtcTransport::new(low_key.public()));
                 let low = bind(low_key, &low_hub).await;
                 let high_hub = WebRtcHandle::new(WebRtcTransport::new(high_key.public()));
@@ -3453,19 +3434,11 @@ mod tests {
                     }
                 }
 
-                let (endpoint, handle) = endpoint().await;
                 // Only the lower id offers, so the peer's key must be above ours.
-                // The id of our endpoint is random: with 255 seeds, one run in 256 found no key above it.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() > endpoint.id())
-                    .expect("a key above ours");
+                let [ours, theirs] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
                 let builder = Endpoint::builder(presets::Minimal)
-                    .secret_key(key)
+                    .secret_key(theirs)
                     .relay_mode(RelayMode::Disabled)
                     .clear_address_lookup();
                 let server: Endpoint = builder.bind().await.expect("bind a loopback server");
@@ -3566,18 +3539,11 @@ mod tests {
                     }
                 }
 
-                let (endpoint, handle) = endpoint().await;
                 // The peer's key must be below ours, so that we are the higher id and wait to be dialled.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() < endpoint.id())
-                    .expect("a key below ours");
+                let [theirs, ours] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
                 let builder = Endpoint::builder(presets::Minimal)
-                    .secret_key(key)
+                    .secret_key(theirs)
                     .relay_mode(RelayMode::Disabled)
                     .clear_address_lookup();
                 let server: Endpoint = builder.bind().await.expect("bind a loopback server");
@@ -3686,19 +3652,11 @@ mod tests {
                     }
                 }
 
-                let (endpoint, handle) = endpoint().await;
                 // Only the lower id offers, so the peer's key must be above ours.
-                // The id of our endpoint is random: with 255 seeds, one run in 256 found no key above it.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() > endpoint.id())
-                    .expect("a key above ours");
+                let [ours, theirs] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
                 let builder = Endpoint::builder(presets::Minimal)
-                    .secret_key(key)
+                    .secret_key(theirs)
                     .relay_mode(RelayMode::Disabled)
                     .clear_address_lookup();
                 let server: Endpoint = builder.bind().await.expect("bind a loopback server");
@@ -3782,17 +3740,10 @@ mod tests {
                 use crate::protocol::MeshId;
                 use crate::protocol::identity::Identity;
 
-                let (endpoint, handle) = endpoint().await;
                 // Only the lower id offers, so the peer's key must be above ours.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() > endpoint.id())
-                    .expect("a key above ours");
-                let (server, _server_hub) = endpoint_with(key).await;
+                let [ours, theirs] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
+                let (server, _server_hub) = endpoint_with(theirs).await;
                 let peer = server.id();
 
                 let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
@@ -3866,18 +3817,10 @@ mod tests {
                 use crate::protocol::identity::Identity;
                 use crate::transport::ceiling::DialPlan;
 
-                let (endpoint, handle) = endpoint().await;
                 // Only the lower id offers unless a frame is held, and here the peer is the lower id.
-                // The id of our endpoint is random, so many seeds are tried.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() < endpoint.id())
-                    .expect("a key below ours");
-                let (server, server_hub) = endpoint_with(key).await;
+                let [theirs, ours] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
+                let (server, server_hub) = endpoint_with(theirs).await;
                 let server_admission = SignalAdmission::new(8);
                 let router = serve(&server, &server_hub, &server_admission);
 
@@ -4345,18 +4288,10 @@ mod tests {
                 use crate::protocol::MeshId;
                 use crate::protocol::identity::Identity;
 
-                let (endpoint, handle) = endpoint().await;
                 // Only the lower id offers unless a frame is held, and here the peer is the lower id.
-                // The id of our endpoint is random, so many seeds are tried.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() < endpoint.id())
-                    .expect("a key below ours");
-                let (server, server_hub) = endpoint_with(key).await;
+                let [theirs, ours] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
+                let (server, server_hub) = endpoint_with(theirs).await;
                 let server_admission = SignalAdmission::new(8);
                 let router = serve(&server, &server_hub, &server_admission);
 
@@ -4644,22 +4579,15 @@ mod tests {
                 use crate::protocol::identity::Identity;
                 use crate::transport::probe::PathKind;
 
-                let (endpoint, handle) = endpoint().await;
+                // The peer's key must be below ours: we are the higher id, so a session is offered here
+                // only for a held frame, which the test uses to attach one.
+                let [theirs, ours] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
                 // The answerer of the session nudges this endpoint, the offerer, on the nudge ALPN.
                 let nudge_router = Router::builder(endpoint.clone())
                     .accept(NUDGE_ALPN, NudgeAcceptor)
                     .spawn();
-                // The peer's key must be below ours: we are the higher id, so a session is offered here
-                // only for a held frame, which the test uses to attach one.
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() < endpoint.id())
-                    .expect("a key below ours");
-                let (server, server_hub) = endpoint_with(key).await;
+                let (server, server_hub) = endpoint_with(theirs).await;
                 let server_admission = SignalAdmission::new(8);
                 let router = serve(&server, &server_hub, &server_admission);
 
@@ -4747,20 +4675,13 @@ mod tests {
                 use crate::protocol::identity::Identity;
                 use crate::transport::probe::PathKind;
 
-                let (endpoint, handle) = endpoint().await;
+                let [theirs, ours] = testing::keys_in_order();
+                let (endpoint, handle) = endpoint_with(ours).await;
                 // The answerer of the session nudges this endpoint, the offerer, on the nudge ALPN.
                 let nudge_router = Router::builder(endpoint.clone())
                     .accept(NUDGE_ALPN, NudgeAcceptor)
                     .spawn();
-                let key = (1u16..=u16::MAX)
-                    .map(|seed| {
-                        let mut bytes = [0u8; 32];
-                        bytes[..2].copy_from_slice(&seed.to_le_bytes());
-                        SecretKey::from_bytes(&bytes)
-                    })
-                    .find(|key| key.public() < endpoint.id())
-                    .expect("a key below ours");
-                let (server, server_hub) = endpoint_with(key).await;
+                let (server, server_hub) = endpoint_with(theirs).await;
                 let server_admission = SignalAdmission::new(8);
                 let router = serve(&server, &server_hub, &server_admission);
 

@@ -62,19 +62,23 @@ pub(crate) struct LaneNode {
 impl LaneNode {
     /// A node with no UDP: it meets each peer over a session.
     pub(crate) async fn start() -> Self {
-        Self::bind(UdpTransport::Absent).await
+        Self::bind(UdpTransport::Absent, SecretKey::generate()).await
     }
 
     /// A node with UDP: it can dial the IP address of a peer.
     pub(crate) async fn with_udp() -> Self {
-        Self::bind(UdpTransport::Present).await
+        Self::with_udp_and_key(SecretKey::generate()).await
     }
 
-    async fn bind(udp: UdpTransport) -> Self {
+    /// Like [`Self::with_udp`], for a test that needs the node to have the lower or the higher id of a pair.
+    pub(crate) async fn with_udp_and_key(key: SecretKey) -> Self {
+        Self::bind(UdpTransport::Present, key).await
+    }
+
+    async fn bind(udp: UdpTransport, key: SecretKey) -> Self {
         use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
         use iroh::endpoint::presets;
 
-        let key = SecretKey::generate();
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
         let base = iroh::Endpoint::builder(presets::Minimal).secret_key(key);
