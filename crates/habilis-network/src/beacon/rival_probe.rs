@@ -22,8 +22,9 @@ use super::{
     Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
 };
 
-use n0_future::task;
+use n0_future::{task, time};
 use std::future;
+use std::pin::pin;
 /// A public probe-before-claim running **off** the event loop.
 ///
 /// The probe answers one question — does a beacon already serve this
@@ -770,9 +771,8 @@ async fn spawn_ask(
             // beacon arrived another way); the verdict is simply stale.
             let _ = tx.send(answer);
             if let Some(bound) = unowned {
-                bound.close().await;
+                close_and_tell(bound.close(), closing).await;
             }
-            drop(closing);
         }
         .instrument(probe_span),
     );
@@ -785,6 +785,18 @@ async fn spawn_ask(
         void: false,
         closed: Some(closed),
     })
+}
+
+/// Runs `close` to its end, and drops `closing` when it ends or after [`RENDEZVOUS_CLOSE`],
+/// whichever comes first. The end of the run waits for that drop, so a slow close cannot hold a
+/// departure. The close itself goes on: one that is cut short leaves its endpoint half closed.
+pub(super) async fn close_and_tell(close: impl Future<Output = ()>, closing: oneshot::Sender<()>) {
+    let mut close = pin!(close);
+    let is_closed = time::timeout(RENDEZVOUS_CLOSE, &mut close).await.is_ok();
+    drop(closing);
+    if !is_closed {
+        close.await;
+    }
 }
 
 /// The probe of a private ladder: one throwaway prober for each busy rung, and a rung that answers

@@ -3982,3 +3982,34 @@ fn a_pending_rendezvous_bind_finishes_off_loop_and_aborts_cleanly_on_teardown() 
         "a pending rendezvous bind reached runtime drop with an open endpoint:\n{errors}"
     );
 }
+
+/// **A slow close of a prober holds the end of the run for [`tuning::RENDEZVOUS_CLOSE`] at most, and
+/// still runs to its end.** The answer of the probe goes out before the close, so the run can end
+/// while the close goes on, and `Node::leave` has room for one such budget only.
+#[test]
+fn a_slow_close_of_a_prober_ends_the_wait_at_the_bound_and_goes_on() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        tokio_time::pause();
+        let close_takes = tuning::RENDEZVOUS_CLOSE * 3;
+        let started = tokio_time::Instant::now();
+        let (closing, closed) = oneshot::channel();
+        let task = tokio_task::spawn(rival_probe::close_and_tell(
+            tokio_time::sleep(close_takes),
+            closing,
+        ));
+
+        let _ = closed.await;
+        assert_eq!(
+            started.elapsed().as_secs(),
+            tuning::RENDEZVOUS_CLOSE.as_secs(),
+            "the wait for a slow close ends at the bound"
+        );
+
+        task.await.expect("the close task ends");
+        assert!(
+            started.elapsed() >= close_takes,
+            "the close was cut short at {:?}",
+            started.elapsed()
+        );
+    });
+}
