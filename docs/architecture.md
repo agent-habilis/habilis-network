@@ -376,7 +376,7 @@ The split keeps bootstrap alive after the creator leaves: any member can take th
 A member that may host the beacon probes the public rendezvous, and claims it after two free readings in a row.
 On a public mesh, three rules of `daemon/takeover.rs` keep two members from claiming together:
 
-- **A new holder ends each claim under way.** The first `PeerInfo` flag of a holder drops the kept free reading, the wait for a turn and the answer of a probe that is still out. So a claim after that holder left needs two readings that started after it came.
+- **A new holder ends each claim under way.** The first `PeerInfo` flag of a holder drops the kept free reading, the wait for a turn and the answer of a probe that is still out. So the readings behind a claim after that holder left all started after it came.
 - **A refused dial is not "nobody".** A beacon that closes refuses each dial in milliseconds, for up to `RENDEZVOUS_CLOSE` (4 s). A refusal drops the kept free reading, and the next probe starts 1 s later, or at the heal tick when the back-off holds it. Refusals for 5 s (`REFUSED_LONG_ENOUGH`), with or without free readings between them, lead to a claim, so an endpoint that refuses for ever blocks nobody.
 - **Members take turns.** The rank of a member is the number of live members with a lower proven endpoint id. Rank 0 claims at once, and each next rank waits 2 s more (`CLAIM_TURN_STEP`). Rank 3 and above share the last turn, 6 s and a random part of 2 s. Nobody waits for a lower member: one that never claims costs the wait. A turn that the process slept through is dropped.
 
@@ -468,7 +468,7 @@ The tab offers again when its rendezvous link drops, and again on the next heal 
 A joiner that claims on an old free reading holds a newer claim than the members that claimed before it.
 The relay serves the newer claim, so only an older holder can read it, and it reads it at its next ask.
 Let P be the heal interval (15 s).
-An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) later. An ask that gets no answer is later: the prober closes before the answer is sent, and a close in the middle of a handshake drains for about 3 s, so an `Unknown` reaches the contest about 8 s after the start (measured: 8.0 s, 6 of 6 asks in one run on 3 hosts).
+An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) later. An ask that gets no answer is not later than that: the answer goes out before the prober closes. A close in the middle of a handshake drains for about 3 s, and the end of the run waits at most `RENDEZVOUS_CLOSE` for it.
 The model in `beacon/holder_contest.rs` counts periods of P.
 The period model takes it that the relay serves a claim in the period of the claim.
 Under that condition, for 2 holders it ends the contest within 4 periods (60 s), on each relay rule that it tries.
