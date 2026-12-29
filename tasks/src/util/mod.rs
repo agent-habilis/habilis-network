@@ -14,14 +14,16 @@ pub(crate) mod webdriver;
 mod json;
 mod metadata;
 mod paths;
+mod plain_env;
 mod reachable;
 mod reexec;
 mod skip;
 mod wait;
 
 pub(crate) use json::json_to_string;
-pub(crate) use metadata::{metadata, target_dir};
+pub(crate) use metadata::{Metadata, metadata, target_dir};
 pub(crate) use paths::repo_root;
+pub(crate) use plain_env::exec_plain;
 pub(crate) use reachable::reachable;
 #[cfg(not(all(feature = "mesh", feature = "bench")))]
 pub(crate) use reexec::reexec_with_feature;

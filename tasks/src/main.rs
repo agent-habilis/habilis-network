@@ -149,6 +149,9 @@ enum Task {
 }
 
 fn main() -> ExitCode {
+    if let Some(error) = util::exec_plain() {
+        return fail(&format!("cannot run the task runner again: {error}"));
+    }
     let cli = Cli::parse();
     let sh = match Shell::new() {
         Ok(sh) => sh,
@@ -193,18 +196,18 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
             budget,
             args,
         } => {
-            let in_diff = scope.is_changed();
-            let Some(scope) = scope.resolve(sh)? else {
+            let Some(resolved) = scope.resolve(sh)? else {
                 return Ok(());
             };
-            let options = mutants::Options {
+            let options = mutants::Options::new(
+                &scope,
+                &resolved,
                 list,
                 shard,
-                in_diff,
-                budget: budget.map(Duration::from_mins),
-                extra: args,
-            };
-            mutants::run(sh, &scope, &options)
+                budget.map(Duration::from_mins),
+                args,
+            );
+            mutants::run(sh, &resolved, &options)
         }
         Task::Ffi => ffi::run(sh),
         Task::BuildWasm => wasm::build_peer(sh),
