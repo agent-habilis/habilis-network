@@ -624,104 +624,97 @@ mod signing {
 }
 
 mod prop {
-    use proptest::collection::vec as arb_vec;
-    use proptest::strategy::Strategy;
-    use proptest::{prop_assert, prop_assert_eq, proptest};
+    use arbitrary::{Result, Unstructured};
+    use habilis_network_property::{Property, text};
 
     use super::super::{
-        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageKind, Nickname,
-        VERSION,
+        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageError, MessageKind,
+        Nickname, VERSION,
     };
+    use crate::generate::{message_body, nickname};
 
-    use crate::proptest_support;
-    fn arb_ascii_body() -> impl Strategy<Value = String> {
-        arb_vec(0x20u8..0x7eu8, 0..200)
-            .prop_map(|bytes| String::from_utf8(bytes).expect("a serialized message is UTF-8 JSON"))
+    /// The C0 controls that a body refuses: each one but tab, newline and carriage return.
+    const CONTROLS: &str = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+
+    fn app_message(author: &Nickname, body: MessageBody) -> Message {
+        let tag = AppTag::try_new("app_msg").expect("a valid app tag");
+        let params = AppFrameParams {
+            tag,
+            to: None,
+            corr: None,
+            body,
+        };
+        Message::new_app(&super::sid(), author, params)
     }
 
-    fn arb_nickname() -> impl Strategy<Value = Nickname> {
-        "[a-z]{3,8}-[a-z]{3,8}".prop_map(|raw| {
-            Nickname::try_new(&raw).expect("the raw fixture nickname is a valid nickname")
-        })
+    fn sent_and_parsed(message: &Message) -> Message {
+        let bytes = message
+            .serialize()
+            .expect("the fixture message is well formed, so it serializes");
+        Message::parse(&bytes).expect("the bytes just serialized are a valid message")
     }
 
-    proptest! {
-        #![proptest_config(proptest_support::config())]
-        #[test]
-        fn prop_message_round_trip(
-            body in arb_ascii_body(),
-            author in arb_nickname(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let body = MessageBody::try_new(&body).expect("the fixture body is within the body size limit");
-            let message = Message::new_app(&super::sid(), &author, AppFrameParams { tag: AppTag::try_new("app_msg").expect("a valid app tag"), to: None, corr: None, body });
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(&parsed.body, &message.body);
-            prop_assert_eq!(&parsed.author, &message.author);
-            prop_assert_eq!(&parsed.version, VERSION);
-            prop_assert_eq!(parsed.kind, MessageKind::app_broadcast("app_msg"));
-                }
+    fn round_trip(input: &mut Unstructured<'_>, max_chars: usize) -> Result<()> {
+        let author = nickname(input)?;
+        let message = app_message(&author, message_body(input, max_chars)?);
+        let parsed = sent_and_parsed(&message);
+        assert_eq!(parsed.body, message.body);
+        assert_eq!(parsed.author, message.author);
+        assert_eq!(parsed.version, VERSION);
+        assert_eq!(parsed.kind, MessageKind::app_broadcast("app_msg"));
+        Ok(())
+    }
 
-        #[test]
-        fn prop_presence_round_trip(is_join: bool) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let test_nick = Nickname::from("test-nick");
-            let message = if is_join {
-                Message::new_joined(&super::sid(), &test_nick)
+    #[test]
+    fn prop_message_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(1024).check(|input| round_trip(input, 200));
+    }
+
+    #[test]
+    fn prop_presence_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(8).check(|input| {
+            let author = Nickname::from("test-nick");
+            let message = if input.arbitrary()? {
+                Message::new_joined(&super::sid(), &author)
             } else {
-                Message::new_left(&super::sid(), &test_nick)
+                Message::new_left(&super::sid(), &author)
             };
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(parsed.kind, message.kind);
-                }
+            assert_eq!(sent_and_parsed(&message).kind, message.kind);
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn prop_control_chars_rejected(
-            // C0 controls excluding the allowed tab/newline/cr.
-            body in "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]{1,10}",
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            prop_assert!(MessageBody::try_new(&body).is_err());
-                }
+    #[test]
+    fn prop_control_chars_rejected() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(64).check(|input| {
+            let body = text(input, 1..=10, CONTROLS)?;
+            assert!(MessageBody::try_new(&body).is_err(), "{body:?}");
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn prop_unicode_body_round_trip(
-            // `\P{C}` excludes every category-C scalar (all
-            // controls included), so `new` can't reject here and the
-            // `.unwrap()` is safe. This fuzzes the multibyte round-trip.
-            body in "\\P{C}{0,50}",
-            author in arb_nickname(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let body = MessageBody::try_new(&body).expect("the fixture body is within the body size limit");
-            let expected = body.clone();
-            let message = Message::new_app(&super::sid(), &author, AppFrameParams { tag: AppTag::try_new("app_msg").expect("a valid app tag"), to: None, corr: None, body });
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(&parsed.body, &expected);
-                }
+    #[test]
+    fn prop_unicode_body_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(512).check(|input| round_trip(input, 50));
+    }
 
-        #[test]
-        fn prop_serialized_size_within_limit(
-            body in arb_ascii_body(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let message = Message::new_app(
-                &super::sid(),
-                &Nickname::from("nick-name"),
-                AppFrameParams {
-                    tag: AppTag::try_new("app_msg").expect("a valid app tag"),
-                    to: None,
-                    corr: None,
-                    body: MessageBody::try_new(&body).expect("the fixture body is within the body size limit"),
-                },
-            );
-            if let Ok(bytes) = message.serialize() {
-                prop_assert!(bytes.len() <= MAX_MESSAGE_SIZE);
+    /// A body as large as the frame limit, so that both sides of the limit occur.
+    #[test]
+    fn prop_serialized_size_within_limit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(16 * 1024).check(|input| {
+            let body = message_body(input, MAX_MESSAGE_SIZE)?;
+            match app_message(&Nickname::from("nick-name"), body).serialize() {
+                Ok(bytes) => assert!(bytes.len() <= MAX_MESSAGE_SIZE, "{}", bytes.len()),
+                Err(MessageError::Oversize { bytes }) => assert!(bytes > MAX_MESSAGE_SIZE),
+                Err(error) => panic!("a body does not fail for {error}"),
             }
-                }
+            Ok(())
+        });
     }
 }
 

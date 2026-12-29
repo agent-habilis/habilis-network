@@ -692,92 +692,88 @@ fn mesh_id_round_trips_max_byte_name() {
 }
 
 mod prop {
-    use super::LockedMesh;
-    use proptest::array::{uniform16, uniform32};
-    use proptest::strategy::Strategy;
-    use proptest::{
-        bool as arb_bool, prop_assert, prop_assert_eq, prop_assert_ne, prop_assume, proptest,
-    };
+    use arbitrary::Error;
+    use habilis_network_property::Property;
 
-    use super::{Mesh, MeshConfig, MeshName, SEED_LEN};
+    use super::{LockedMesh, Mesh, MeshConfig, MeshName};
     use crate::crypto::Seed;
+    use crate::generate::{mesh_config, mesh_name, seed};
 
-    use crate::proptest_support;
-    use proptest::option;
-    fn arb_seed() -> impl Strategy<Value = [u8; SEED_LEN]> {
-        uniform32(0u8..)
-    }
-
-    fn arb_name() -> impl Strategy<Value = MeshName> {
-        "[a-z][a-z0-9_-]{0,31}".prop_map(|raw| {
-            MeshName::try_new(&raw).expect("the raw fixture name is a valid mesh name")
-        })
-    }
-
-    fn arb_config() -> impl Strategy<Value = MeshConfig> {
-        (arb_bool::ANY, option::of(uniform16(0u8..))).prop_map(build_config)
-    }
-
-    fn build_config((public, verifier): (bool, Option<[u8; 16]>)) -> MeshConfig {
-        let mut config = if public {
-            MeshConfig::public_preset()
-        } else {
-            MeshConfig::loopback()
+    /// Built as the id on the wire, since `Mesh::try_new` refuses a secret config.
+    fn assert_round_trip(seed: Seed, name: &MeshName, config: &MeshConfig) {
+        let locked = LockedMesh {
+            name: name.clone(),
+            seed,
+            config: config.clone(),
         };
-        config.password = verifier;
-        config
+        let decoded: LockedMesh = locked.to_string().parse().expect("decode failed");
+        assert_eq!(decoded.seed(), &seed);
+        assert_eq!(decoded.name(), name);
+        assert_eq!(decoded.config(), config);
     }
 
-    proptest! {
-        #![proptest_config(proptest_support::config())]
-        #[test]
-        fn prop_round_trip(
-            seed in arb_seed(),
-            name in arb_name(),
-            config in arb_config(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            // Built as the id on the wire, since `Mesh::try_new` refuses a secret config.
-            let wire = Seed::new(seed);
-            let locked = LockedMesh { name: name.clone(), seed: wire, config: config.clone() };
-            let decoded: LockedMesh = locked.to_string().parse().expect("decode failed");
-            prop_assert_eq!(decoded.seed(), &wire);
-            prop_assert_eq!(decoded.name(), &name);
-            prop_assert_eq!(decoded.config(), &config);
-                }
+    fn open_id(seed: Seed, name: MeshName) -> String {
+        Mesh::try_new(seed, name, MeshConfig::loopback())
+            .expect("the fixture seed, name and loopback config form a valid mesh")
+            .to_string()
+    }
 
-        #[test]
-        fn prop_bare_base58(seed in arb_seed(), name in arb_name()) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let id = Mesh::try_new(Seed::new(seed), name, MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            prop_assert!(!id.contains("://"));
-            prop_assert!(id.is_ascii());
-            prop_assert!(!id.is_empty());
-                }
+    #[test]
+    fn a_password_of_zeros_on_a_loopback_mesh_round_trips() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut config = MeshConfig::loopback();
+        config.password = Some([0; 16]);
+        let name = MeshName::try_new("a").expect("one letter is a mesh name");
+        assert_round_trip(Seed::new([0; 32]), &name, &config);
+    }
 
-        #[test]
-        fn prop_deterministic(
-            seed in arb_seed(),
-            name in arb_name(),
-            config in arb_config(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let locked = LockedMesh { name, seed: Seed::new(seed), config };
-            prop_assert_eq!(locked.to_string(), locked.to_string());
-                }
+    #[test]
+    fn prop_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            assert_round_trip(seed(input)?, &mesh_name(input)?, &mesh_config(input)?);
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn prop_distinct_seeds_distinct_ids(
-            seed_a in arb_seed(),
-            seed_b in arb_seed(),
-            name in arb_name(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            prop_assume!(seed_a != seed_b);
-            let one = Mesh::try_new(Seed::new(seed_a), name.clone(), MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            let two = Mesh::try_new(Seed::new(seed_b), name, MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            prop_assert_ne!(one, two);
-                }
+    #[test]
+    fn prop_bare_base58() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let id = open_id(seed(input)?, mesh_name(input)?);
+            assert!(!id.contains("://"), "{id}");
+            assert!(id.is_ascii(), "{id}");
+            assert!(!id.is_empty(), "an id has text");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_deterministic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let locked = LockedMesh {
+                seed: seed(input)?,
+                name: mesh_name(input)?,
+                config: mesh_config(input)?,
+            };
+            assert_eq!(locked.to_string(), locked.to_string());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_distinct_seeds_distinct_ids() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let (one, two) = (seed(input)?, seed(input)?);
+            if one == two {
+                return Err(Error::IncorrectFormat);
+            }
+            let name = mesh_name(input)?;
+            assert_ne!(open_id(one, name.clone()), open_id(two, name));
+            Ok(())
+        });
     }
 }
 

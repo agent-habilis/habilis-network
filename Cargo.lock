@@ -1764,7 +1764,6 @@ dependencies = [
  "habilis-network-test-tracing",
  "habilis-network-util",
  "iroh-base",
- "proptest",
  "rand 0.9.4",
  "serde",
  "serde_json",
