@@ -75,7 +75,10 @@ fn the_raised_part_is_the_round_trip_or_more_up_to_the_cap() {
         u64::from(part) == cap_ms() && loss > 750,
         "a loss past the loss cap"
     );
-    kani::cover!(u64::from(part) < cap_ms(), "a part under the cap");
+    kani::cover!(
+        u64::from(part) == rounded && rounded < cap_ms() && loss == 0,
+        "a link with no loss costs its round trip"
+    );
 }
 
 /// The contract of `averaged_loss`: the average moves toward the sample and does not pass it, so two values under the

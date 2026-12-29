@@ -11,8 +11,8 @@ fn any_fraction() -> JitterFraction {
     JitterFraction::new(fraction)
 }
 
-/// The contract of `new`: each fraction outside the range, and one that is not a number, always panics, and each
-/// other one is kept as it is.
+/// The contract of `new`: each fraction outside the range, and one that is not a number, always panics, and no other
+/// one does. What it makes is in the range.
 #[kani::proof_for_contract(JitterFraction::new)]
 fn a_fraction_panics_exactly_outside_its_range() {
     let fraction: f64 = kani::any();
