@@ -199,7 +199,11 @@ pub(crate) async fn ask_who(
         biased;
         dialed = prober.connect(target, BEACON_WHO_ALPN) => match dialed {
             Ok(connection) => connection,
-            Err(_) => return nobody(Cause::DialOrAlpnRefused),
+            Err(error) => {
+                // Every error of the dial is this one cause; the text tells them apart.
+                tracing::debug!(target: "habilis_network::beacon", %error, "ask who: the dial failed");
+                return nobody(Cause::DialOrAlpnRefused);
+            }
         },
         () = &mut end => return nobody(Cause::NoConnection),
     };

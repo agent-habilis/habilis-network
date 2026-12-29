@@ -132,6 +132,7 @@ mod tests {
         DirectCounts, DirectState, Duration, EndpointId, EventLoopState, KeyOfError, PingRound,
         Reach, RivalFlag,
     };
+    use crate::daemon::cohost_arm;
     use crate::daemon::state::{Overlay, PeerInfoFlood, RendezvousFlag, Standing};
     use crate::protocol::{
         AppFrameParams, AuthorKey, MeshId, Message, MessageBody, MessageId, Nickname, UnixSecs,
@@ -838,7 +839,7 @@ mod tests {
             "a node with no member key answers no request"
         );
     }
-    use crate::util::clock::Instant;
+    use crate::util::clock::{Instant, SystemTime};
     use crate::util::jitter::Spread;
     use crate::util::tuning::{KNOWN_ENDPOINTS_CAP, QUIET_CAP, RELINK_COOLDOWN};
     use n0_future::time::Instant as TokioInstant;
@@ -927,6 +928,68 @@ mod tests {
 
         assert_eq!(state.next_holder_probe, Some(far), "the ask stays");
         assert!(state.rival_holder_known(now), "the flag is remembered");
+    }
+
+    /// A new holder ends the claim that we work towards: when it leaves, a claim needs readings
+    /// that started after it came. Its flag repeats with each `PeerInfo`, and a repeat ends
+    /// nothing.
+    #[test]
+    fn the_flag_of_a_new_holder_ends_our_claim_and_a_repeat_does_not() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (low, high) = lower_and_higher();
+        let now = Instant::now();
+        let signer = AuthorKey::from([9u8; 32]);
+        let mut state = fresh_state();
+        state.claim_readings.read_free = true;
+        state
+            .takeover
+            .wait_for_turn(now, SystemTime::now(), Duration::ZERO);
+
+        state.note_rival_beacon_flag(high, signer, low, held_flag(), now);
+
+        assert!(
+            !state.claim_readings.read_free,
+            "the free reading is older than the holder"
+        );
+        assert_eq!(state.takeover.due_at(), None, "our turn is gone");
+        assert!(
+            state.takeover.take_holder_came().is_some(),
+            "the loop ends the probe that is out"
+        );
+
+        state.note_rival_beacon_flag(high, signer, low, held_flag(), now);
+        assert!(
+            state.takeover.take_holder_came().is_none(),
+            "the same holder again"
+        );
+    }
+
+    /// No probe before a claim starts while the takeover waits: for its turn, or after a refusal.
+    #[test]
+    fn no_probe_starts_while_the_takeover_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let now = Instant::now();
+        let mut state = fresh_state();
+        assert!(cohost_arm::may_probe_to_claim(&state, now), "nothing waits");
+
+        state
+            .takeover
+            .wait_for_turn(now, SystemTime::now(), Duration::ZERO);
+        assert!(
+            !cohost_arm::may_probe_to_claim(&state, now),
+            "its turn comes"
+        );
+        state.forget_rendezvous_verdict();
+        assert!(
+            cohost_arm::may_probe_to_claim(&state, now),
+            "a reopen ends it"
+        );
+
+        state.takeover.probe_again_after(now);
+        assert!(
+            !cohost_arm::may_probe_to_claim(&state, now),
+            "a refused probe"
+        );
     }
 
     /// A flag read while we hold nothing is remembered, and moves no ask: there is none.

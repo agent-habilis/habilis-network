@@ -20,6 +20,7 @@ use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::config::CoHostPolicy;
 use super::handler_ctx::HandlerCtx;
 use super::state::EventLoopState;
+use super::takeover::Refusal;
 use crate::beacon;
 use crate::gossip::event::NodeEvent;
 use crate::util::clock::Instant;
@@ -389,8 +390,32 @@ pub(super) fn note_rival_holds(
     state.note_holder_outside_mesh(answer.rival(), Instant::now());
 }
 
+/// What the answer of a probe before a claim says, with the holders that we know and the refusals before it. Only a
+/// public mesh counts refusals: the ports of a private ladder arbitrate at the bind. An ask with no way has no cause,
+/// so it is never a refusal.
+fn probe_reading(
+    state: &mut EventLoopState,
+    answer: beacon::WhoAnswer,
+    now: Instant,
+    public: bool,
+) -> Probe {
+    if verdict_after_known_holders(beacon::holder_is_there(answer), state, now) {
+        return Probe::FoundRival;
+    }
+    if answer == beacon::WhoAnswer::NoWay {
+        return Probe::ReadNothing;
+    }
+    if public && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused) {
+        return match state.takeover.note_refusal(now) {
+            Refusal::TooEarly => Probe::Refused,
+            Refusal::LongEnough => Probe::RefusedLongEnough,
+        };
+    }
+    Probe::ReadFree
+}
+
 /// What the answer of a probe before a claim lets this member do, read at `now`. The state keeps the
-/// reading and the wait of the next probe.
+/// reading, the refusals and the wait of the next probe.
 ///
 /// One free verdict is not enough to claim: one probe can read "free" while a live holder is slow to
 /// answer (a lost datagram, a holder in the middle of a bind), and claiming on it stands up a second
@@ -399,27 +424,32 @@ pub(super) fn note_rival_holds(
 /// reclaim window is open, and else at the next heal tick that may claim.
 ///
 /// Both ticks start probes, and every claim on a probe passes here, so the grace of a joiner is asked here:
-/// until it `may_host`, each free reading is a first one. On a private ladder no probe comes before a claim:
-/// the bind of the port takes the rung or finds it taken.
+/// until it `may_host`, each free reading is a first one, and refusals claim nothing. On a private ladder no
+/// probe comes before a claim: the bind of the port takes the rung or finds it taken.
 ///
 /// A probe that had no way to a holder is no reading: it moves no wait, and the next probe is a first one.
+/// A refused dial of a public mesh is no free reading either, and the next probe comes soon.
 pub(super) fn gate_of_verdict(
     state: &mut EventLoopState,
     answer: beacon::WhoAnswer,
     now: Instant,
     spread: Spread,
     may_host: bool,
+    public: bool,
 ) -> ClaimGate {
-    let found_rival = verdict_after_known_holders(beacon::holder_is_there(answer), state, now);
-    let probe = if found_rival {
-        Probe::FoundRival
-    } else if answer == beacon::WhoAnswer::NoWay {
-        Probe::ReadNothing
+    let found = probe_reading(state, answer, now, public);
+    let probe = if found == Probe::RefusedLongEnough && !may_host {
+        Probe::Refused
     } else {
-        Probe::ReadFree
+        found
     };
-    if probe != Probe::ReadNothing {
-        state.probe_backoff.note_verdict(found_rival, now, spread);
+    if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
+        state
+            .probe_backoff
+            .note_verdict(probe == Probe::FoundRival, now, spread);
+    }
+    if probe == Probe::Refused {
+        state.takeover.probe_again_after(now);
     }
     let before = if may_host && state.claim_readings.read_free {
         Reading::Free
@@ -427,6 +457,10 @@ pub(super) fn gate_of_verdict(
         Reading::NoneKept
     };
     let gate = ClaimGate::after(probe, before);
+    // A free reading alone does not end the refusals: the two in turn would never claim.
+    if matches!(gate, ClaimGate::StayPeer | ClaimGate::Claim) {
+        state.takeover.end_refusals();
+    }
     state.claim_readings.read_free = gate.reading_after() == Reading::Free;
     if state.claim_readings.read_free {
         state.holder_reading.note_free();
@@ -723,10 +757,12 @@ pub(super) fn cohost_after_a_yield(policy: CoHostPolicy) -> CoHostPolicy {
 }
 /// Whether a member that does not hold the rendezvous may probe it in order to claim it. Not
 /// while it knows a holder: its own shed makes the shared id read free for a moment, and a claim
-/// on that reading stands up the second holder again. And not while the answer of a door holds the
-/// claim back: the holder that it names is on its way.
+/// on that reading stands up the second holder again. Not while the answer of a door holds the
+/// claim back: the holder that it names is on its way. And not while its takeover waits.
 pub(super) fn may_probe_to_claim(state: &EventLoopState, now: Instant) -> bool {
-    !state.rival_holder_known(now) && !state.door_links.holds_claim(now)
+    !state.rival_holder_known(now)
+        && !state.door_links.holds_claim(now)
+        && !state.takeover.holds_probe()
 }
 
 /// A probe that was already in flight when a holder became known must not decide a claim.
@@ -1239,7 +1275,7 @@ mod tests {
     use crate::daemon::cohost_arm::{LadderFacts, StartupWait};
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, HealAnchor};
-    use crate::daemon::{cohost_arm, config, door_links, state};
+    use crate::daemon::{cohost_arm, config, door_links, state, takeover};
     use crate::gossip::app::{AppClass, InboundApp, NodeApp};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
@@ -1476,6 +1512,8 @@ mod tests {
                 .await
                 .expect("subscribe without a bootstrap")
                 .split();
+            // These tests have no peers: a `Join` must fail each time, not only when the actor is gone by then.
+            gossip.shutdown().await.expect("the gossip actor stops");
             let mut state = testing::fresh_state();
             state.rungs = beacon::RungWatch::detached();
             Self {
@@ -2195,7 +2233,7 @@ mod tests {
         ) -> Option<(beacon::ProbePurpose, beacon::WhoAnswer)> {
             let mut probe = Some(beacon::RivalProbe::answered(ask, answer));
             super::awaited_answer(
-                beacon::probe_outcome(&mut probe).await,
+                beacon::probe_outcome_closed(&mut probe).await,
                 &self.state,
                 self.rendezvous.as_ref(),
                 &mut beacon::HolderProber::default(),
@@ -2211,6 +2249,14 @@ mod tests {
     #[test]
     fn an_answer_counts_only_for_the_state_that_its_ask_started_for() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "rendezvous re-graft request failed",
+            );
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "presence/plumbing broadcast failed",
+            );
             ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::gossip",
                 "heal: hard re-bootstrap edge",
@@ -2302,6 +2348,10 @@ mod tests {
         use crate::lookup::test_relay;
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "rendezvous re-graft request failed",
+            );
             let (first, _first) = test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second) = test_relay::spawn_plain().await.expect("a local relay");
             let list = [first, second];
@@ -2443,7 +2493,7 @@ mod tests {
                     assert!(given.is_ok(), "the ask gives its endpoint back");
                 }
                 let mut probe = Some(beacon::RivalProbe::answered(old, beacon::WhoAnswer::Ours));
-                let outcome = beacon::probe_outcome(&mut probe).await;
+                let outcome = beacon::probe_outcome_closed(&mut probe).await;
 
                 let read = super::awaited_answer(outcome, &state, None, &mut prober, &mut closes);
 
@@ -2463,10 +2513,6 @@ mod tests {
         use crate::lookup::test_relay;
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             let custom = meshes::RelayChoice::Custom(vec![relay.clone()]);
@@ -2503,10 +2549,6 @@ mod tests {
         use crate::lookup::test_relay;
 
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
-                "iroh::socket::transports::relay::actor",
-                "Another endpoint connected with the same endpoint id",
-            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             for (off_loop, ends) in [(false, false), (true, false), (true, true)] {
                 let mut params = public_params();
@@ -2842,8 +2884,16 @@ mod tests {
         let ask = state.claim_readings.ask();
         let mut probe = beacon::spawn_rival_probe(params, testing::endpoint_id(4), ask).await;
         assert!(probe.is_some(), "the ask starts");
-        let (_ask, answer) = beacon::probe_outcome(&mut probe).await.into_parts();
-        super::gate_of_verdict(state, answer, clock::Instant::now(), Spread::new(0.0), true)
+        let (_ask, answer) = beacon::probe_outcome_closed(&mut probe).await.into_parts();
+        let public = params.bind_ports.is_empty();
+        super::gate_of_verdict(
+            state,
+            answer,
+            clock::Instant::now(),
+            Spread::new(0.0),
+            true,
+            public,
+        )
     }
 
     /// A holder of a new rendezvous that lives on a relay of this host.
@@ -2898,7 +2948,7 @@ mod tests {
             "iroh::socket::transports::relay::actor",
             "Failed to connect to relay server",
         );
-        ::habilis_network_test_tracing::allow_warn(
+        ::habilis_network_test_tracing::expect_warn(
             "iroh::net_report::reportgen",
             "probe failed: Failed to run HTTPS probe",
         );
@@ -2988,7 +3038,7 @@ mod tests {
             )
             .await;
             assert!(probe.is_some(), "the ask starts");
-            let (_ask, answer) = beacon::probe_outcome(&mut probe).await.into_parts();
+            let (_ask, answer) = beacon::probe_outcome_closed(&mut probe).await.into_parts();
 
             assert_eq!(answer, beacon::WhoAnswer::NoWay, "the ask had no way");
             for _ in 0..10 {
@@ -3012,7 +3062,7 @@ mod tests {
         let now = clock::Instant::now();
         let mut state = testing::fresh_state();
         let mut gate =
-            |answer| super::gate_of_verdict(&mut state, answer, now, Spread::new(0.0), true);
+            |answer| super::gate_of_verdict(&mut state, answer, now, Spread::new(0.0), true, true);
 
         let gates = [nobody, no_way, nobody, nobody].map(&mut gate);
         gate(somebody);
@@ -3022,7 +3072,7 @@ mod tests {
             gates,
             [
                 super::ClaimGate::WaitForSecondReading,
-                super::ClaimGate::AskAgain,
+                super::ClaimGate::ProbeAgain,
                 super::ClaimGate::WaitForSecondReading,
                 super::ClaimGate::Claim,
             ],
@@ -3031,6 +3081,33 @@ mod tests {
         assert!(
             !state.probe_backoff.due(now),
             "the wait after a holder was found stays"
+        );
+    }
+
+    /// **A joiner in its grace claims nothing on refusals, and it claims when the grace ends.** The row of refusals
+    /// goes on through the grace, so the joiner does not wait for a second row.
+    #[test]
+    fn a_joiner_in_its_grace_claims_on_refusals_only_after_the_grace() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let refused = beacon::WhoAnswer::Unknown(beacon::Cause::DialOrAlpnRefused);
+        let start = clock::Instant::now();
+        let mut state = testing::fresh_state();
+        let mut gate = |second: u64, may_host: bool| {
+            let now = start + Duration::from_secs(second);
+            super::gate_of_verdict(&mut state, refused, now, Spread::new(0.0), may_host, true)
+        };
+
+        for second in 0..=8 {
+            assert_eq!(
+                gate(second, false),
+                super::ClaimGate::ProbeAgain,
+                "in the grace, at {second} s"
+            );
+        }
+        assert_eq!(
+            gate(9, true),
+            super::ClaimGate::Claim,
+            "the grace ended, and the row is older than 5 s"
         );
     }
 
@@ -3081,6 +3158,10 @@ mod tests {
         next_heal: clock::Instant,
         /// The ask that runs, and when it ends.
         asking: Option<(beacon::Ask, clock::Instant)>,
+        /// What each ask finds.
+        finds: beacon::WhoAnswer,
+        /// How long an ask runs before its close.
+        takes: Duration,
         /// How long the close of the endpoint of an ask takes.
         close: Duration,
         asks: u32,
@@ -3119,10 +3200,22 @@ mod tests {
                 now,
                 next_heal: now + to_heal,
                 asking: None,
+                finds: beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection),
+                takes: tuning::HEAL_PROBE,
                 close: Duration::from_secs(1),
                 asks: 0,
                 slept: Duration::ZERO,
                 wall_at_start: wall,
+            }
+        }
+
+        /// The same, with asks that end at once and find `finds`.
+        fn failing_at_once(to_heal: Duration, finds: beacon::WhoAnswer) -> Self {
+            Self {
+                finds,
+                takes: Duration::ZERO,
+                close: Duration::ZERO,
+                ..Self::new(to_heal)
             }
         }
 
@@ -3157,17 +3250,26 @@ mod tests {
                 .take_if(|(ask, _ends)| super::is_awaited(*ask, &self.state, None));
             if self.asking.is_some_and(|(_ask, ends)| self.now >= ends) {
                 self.asking = None;
-                let nobody = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
                 let spread = Spread::new(0.0);
-                let gate =
-                    super::gate_of_verdict(&mut self.state, nobody, self.now, spread, may_host);
+                let gate = super::gate_of_verdict(
+                    &mut self.state,
+                    self.finds,
+                    self.now,
+                    spread,
+                    may_host,
+                    true,
+                );
                 return Some(gate);
             }
             let heals = self.heals();
             self.state.note_known_holder(self.now);
             let window = self.state.reclaim_until;
             let mut asks = window.is_some_and(|deadline| self.now < deadline);
-            if heals {
+            let due = self
+                .state
+                .takeover
+                .take_due(self.now, clock::SystemTime::now());
+            if heals || due == Some(takeover::Due::Probe) {
                 let waits =
                     !self.state.probe_backoff.due(self.now) || self.state.just_woke(self.now);
                 asks |= may_host && !waits;
@@ -3175,7 +3277,7 @@ mod tests {
             if asks && self.asking.is_none() && super::may_probe_to_claim(&self.state, self.now) {
                 self.asks += 1;
                 let ask = self.state.claim_readings.ask();
-                self.asking = Some((ask, self.now + tuning::HEAL_PROBE + self.close));
+                self.asking = Some((ask, self.now + self.takes + self.close));
             }
             None
         }
@@ -3229,6 +3331,41 @@ mod tests {
     /// Each phase of the heal tick, in steps of a second.
     fn heal_phases() -> impl Iterator<Item = Duration> {
         (0..tuning::heal_interval().as_secs()).map(Duration::from_secs)
+    }
+
+    /// An ask with no way to a holder is no refused dial. However long such asks go on, they claim nothing. A row of
+    /// refused dials claims.
+    #[test]
+    fn asks_with_no_way_claim_nothing_and_refused_dials_do() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let refused = beacon::WhoAnswer::Unknown(beacon::Cause::DialOrAlpnRefused);
+        for to_heal in heal_phases() {
+            let claims = |finds| {
+                let mut member = FreeAsker::failing_at_once(to_heal, finds);
+                let claim = member.asks_before_a_claim_within(tuning::heal_interval() * 10);
+                assert!(member.asks > 1, "the premise: the member asks again");
+                claim.is_some()
+            };
+
+            assert!(claims(refused), "refused dials, a heal tick in {to_heal:?}");
+            assert!(
+                !claims(beacon::WhoAnswer::NoWay),
+                "asks with no way claim, with a heal tick in {to_heal:?}"
+            );
+        }
+    }
+
+    /// An ask with no way can end at once. The next one waits for the next heal tick, so a member with no network does
+    /// not ask in a loop.
+    #[test]
+    fn a_member_with_no_way_asks_once_in_a_heal_interval() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut member =
+            FreeAsker::failing_at_once(tuning::heal_interval(), beacon::WhoAnswer::NoWay);
+
+        let claim = member.asks_before_a_claim_within(tuning::heal_interval() * 10);
+
+        assert_eq!((claim, member.asks), (None, 10), "10 heal ticks, 10 asks");
     }
 
     /// A holder says goodbye. The member claims after 2 asks, whatever the time to its next heal tick.
@@ -4385,6 +4522,10 @@ mod tests {
     #[test]
     fn a_watch_of_silence_that_started_in_the_window_claims_when_it_ends() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "rendezvous re-graft request failed",
+            );
             let (_silent, port) = silent_socket();
             let mut joiner = LoneOnALadder::new(port).await;
             joiner.member.state.arm_reclaim(clock::Instant::now());
@@ -4433,8 +4574,12 @@ mod tests {
     #[test]
     fn the_end_of_a_watch_of_silence_gives_1_claim_and_no_later_re_graft() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "rendezvous re-graft request failed",
+            );
             // Both rungs are silent, so the claim has no rung to take.
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::beacon",
                 "no rendezvous port is free",
             );
@@ -4479,6 +4624,10 @@ mod tests {
     #[test]
     fn a_rung_that_refuses_our_protocol_is_passed_at_its_first_answer() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "rendezvous re-graft request failed",
+            );
             let port = testing::free_rung_port();
             let other = lookup::build_endpoint(
                 &meshes::LookupOpts::loopback(),
@@ -5232,6 +5381,13 @@ mod tests {
                 ::habilis_network_test_tracing::init(),
                 4,
                 async move {
+                    // The relay tells the older endpoint of an id. A beacon that closed is gone before the next one connects.
+                    if !matches!(before, FirstBeacon::Closed) {
+                        ::habilis_network_test_tracing::expect_warn(
+                            "iroh::socket::transports::relay::actor",
+                            "Another endpoint connected with the same endpoint id",
+                        );
+                    }
                     assert!(
                         Box::pin(joins_the_next_beacon(before)).await,
                         "the joiner waits for a beacon that is gone: {before:?}"
@@ -6179,8 +6335,8 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // The gossip of a test member ends after it is built, so a `Join` can fail.
-                habilis_network_test_tracing::allow_warn(
+                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                habilis_network_test_tracing::expect_warn(
                     "habilis_network::transport",
                     "graft request failed",
                 );
@@ -6401,7 +6557,7 @@ mod tests {
             2,
             async {
                 // The gossip of a test member ends after it is built, so a `Join` can fail.
-                habilis_network_test_tracing::allow_warn(
+                habilis_network_test_tracing::expect_warn(
                     "habilis_network::beacon",
                     "was not asked for",
                 );
@@ -6658,8 +6814,8 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // The gossip of a test member ends after it is built, so a `Join` can fail.
-                habilis_network_test_tracing::allow_warn(
+                // The gossip of a test member is gone once it is built, so a `Join` cannot be sent.
+                habilis_network_test_tracing::expect_warn(
                     "habilis_network::beacon",
                     "was not asked for",
                 );

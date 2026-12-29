@@ -274,10 +274,12 @@ impl Forwarder {
         }
     }
 
-    /// The inbound gate refused a cell: it came over the relay, and this node does not take the relay.
+    /// The inbound gate refused a cell: it came over the relay, and this node does not take the relay. That is
+    /// normal in this design: the first cells of a hop can come before its connection has a direct path. So it is a
+    /// debug line, like [`Self::note_normal_drop`].
     pub(super) fn note_inbound_refusal(&self, hop: UnderlayId, connection: &Connection) {
         if let Some(total) = self.count_drop() {
-            tracing::warn!(
+            tracing::debug!(
                 target: LOG_TARGET,
                 total,
                 reason = "cell arrived over the relay",

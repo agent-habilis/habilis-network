@@ -634,20 +634,9 @@ async fn on_relay(url: &str, transport: Vec<Transport>) -> StreamNode {
     StreamNode::bind(&options).await.expect("bind a relay node")
 }
 
-/// The relay logs a client that resets while the relay is still accepting its upgrade. These tests
-/// close their two nodes while that upgrade may still run, so the line can come; it is the relay's
-/// own log, not an error of ours, so the guard must not fail on it.
-fn allow_relay_upgrade_reset() {
-    habilis_network_test_tracing::allow_warn(
-        "iroh_relay::server::http_server",
-        "error accepting upgraded connection",
-    );
-}
-
 #[test]
 fn a_relay_transport_stream_admits_a_consumer_with_no_direct_path() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -682,7 +671,6 @@ fn a_relay_transport_stream_admits_a_consumer_with_no_direct_path() {
 #[test]
 fn a_webrtc_only_consumer_reads_over_the_data_channel() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -715,7 +703,6 @@ fn a_webrtc_only_consumer_reads_over_the_data_channel() {
 #[test]
 fn opens_to_one_node_at_one_time_all_read() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -765,7 +752,6 @@ fn opens_to_one_node_at_one_time_all_read() {
 #[test]
 fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -813,7 +799,6 @@ fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
 #[test]
 fn a_consumer_with_no_lane_to_a_webrtc_only_producer_fails_fast() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -857,7 +842,6 @@ fn a_stream_node_with_webrtc_serves_the_nudge_of_a_peer() {
 #[test]
 fn a_webrtc_only_consumer_of_a_producer_without_webrtc_fails_fast() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -881,7 +865,6 @@ fn a_webrtc_only_consumer_of_a_producer_without_webrtc_fails_fast() {
 #[test]
 fn a_consumer_without_relay_payload_refuses_a_relay_only_pair() {
     let guard = habilis_network_test_tracing::init();
-    allow_relay_upgrade_reset();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
@@ -968,7 +951,6 @@ async fn hash_relays(list: &[&iroh::RelayUrl]) -> (Vec<iroh::RelayUrl>, Vec<iroh
 fn a_hash_minted_right_after_the_bind_names_the_relay_that_the_node_stays_on() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-        allow_relay_upgrade_reset();
         let (behind, _slow_relay) = test_relay::spawn_plain().await.expect("relay");
         let slow = slow_front(&behind, Duration::from_millis(400)).await;
         let (fast, _fast_relay) = test_relay::spawn_plain().await.expect("relay");
@@ -992,12 +974,7 @@ fn a_hash_minted_right_after_the_bind_names_the_relay_that_the_node_stays_on() {
 fn a_hash_names_a_live_relay_when_the_first_relay_is_down() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-        allow_relay_upgrade_reset();
-        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
+        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
         let down: iroh::RelayUrl = "http://127.0.0.1:1/".parse().expect("a URL");
         let (live, _relay) = test_relay::spawn_plain().await.expect("relay");
 

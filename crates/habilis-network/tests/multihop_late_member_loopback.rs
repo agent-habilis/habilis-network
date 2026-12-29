@@ -43,10 +43,6 @@ const JOINERS: [&str; 9] = [
 /// Long enough for the cuts to take effect, for the gossip view to settle, and for the topology to
 /// hold the route.
 const STEP_DEADLINE: Duration = Duration::from_mins(3);
-/// The WARN that the underlay logs for a hop that stays on the relay for longer than the stuck limit.
-const STUCK_TARGET: &str = "habilis_network_iroh_multihop_transport::underlay";
-const STUCK_TEXT: &str =
-    "multihop underlay stays on the relay: this hop is not advertised as a link";
 /// The cause that the eviction line carries when a gossip neighbor took the unit.
 const NEIGHBOR_CAUSE: &str = "cause=\"a gossip neighbor\"";
 /// The line that an eviction at the ceiling logs, on the transport target.
@@ -405,8 +401,6 @@ fn a_node_at_its_cap_dials_nobody_for_a_new_member_and_pins_the_first_send() {
             rosters_hold(&everyone, JOINERS.len(), Duration::from_mins(1)).await,
             "the ten members never formed a mesh"
         );
-        habilis_network_test_tracing::allow_warn(STUCK_TARGET, STUCK_TEXT);
-        habilis_network_test_tracing::allow_relay_cell_refusal();
 
         // The state to wait for is the one in which alice has done all that she does for the new
         // member: her gossip view holds 8 of the 9 others, and her topology holds a route to the

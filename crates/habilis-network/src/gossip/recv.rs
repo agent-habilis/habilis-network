@@ -2515,7 +2515,7 @@ mod first_contact_tests {
     /// the only address that it has for the other is the rendezvous when `at_the_rendezvous`.
     fn each_node_of_dup_is_told(first_heard: usize, at_the_rendezvous: bool) {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::lifecycle",
                 "uses your nickname dup",
             );
@@ -2571,7 +2571,7 @@ mod first_contact_tests {
     #[test]
     fn an_older_run_with_no_link_to_the_newer_reads_that_it_is_superseded() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::lifecycle",
                 "a newer run of our member is active",
             );
@@ -2600,7 +2600,7 @@ mod first_contact_tests {
     #[test]
     fn a_run_that_asks_after_an_answer_went_on_the_mesh_is_told_as_well() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::allow_warn(
+            ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::lifecycle",
                 "a newer run of our member is active",
             );

@@ -995,6 +995,7 @@ async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
         cancel: None,
         ask: ask_before_claim(),
         void: false,
+        closed: None,
     };
     (probe, endpoint)
 }
@@ -1268,7 +1269,9 @@ async fn answer_of_a_record_read_after(delay: std_Duration) -> (ProbePurpose, Wh
     )
     .await
     .expect("a probe");
-    super::probe_outcome(&mut Some(probe)).await.into_parts()
+    super::probe_outcome_closed(&mut Some(probe))
+        .await
+        .into_parts()
 }
 
 /// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
@@ -1369,7 +1372,9 @@ fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
         .await
         .expect("a probe");
 
-        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await.into_parts();
+        let (purpose, answer) = super::probe_outcome_closed(&mut Some(probe))
+            .await
+            .into_parts();
 
         assert_eq!(
             purpose,
@@ -1596,6 +1601,7 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             cancel: None,
             ask: ask_before_claim(),
             void: false,
+            closed: None,
         };
 
         probe.abort_and_close().await;
@@ -4300,6 +4306,42 @@ fn a_holder_prober_reuses_one_endpoint_across_probes_and_closes_on_retire() {
     );
 }
 
+/// **A probe answers at once, and closes its prober after that.** Nobody serves the id on the relay, so the
+/// close of the prober waits for a peer that is not there. A member that got the answer after that close
+/// claimed on a reading some seconds old, beside another member that had claimed by then.
+#[cfg(feature = "host")]
+#[test]
+fn a_probe_answers_before_its_prober_is_closed() {
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.bootstrap_relay = Some(relay);
+            let node = SecretKey::generate().public();
+
+            let mut probe = spawn_rival_probe(&params, node, ask_before_claim())
+                .await
+                .expect("the prober binds");
+            let answer = (&mut probe.rx).await.expect("the probe answers");
+            let closed = probe.task.is_finished() || probe.endpoints[0].is_closed();
+            probe.abort_and_close().await;
+
+            assert_eq!(
+                answer,
+                WhoAnswer::Unknown(Cause::NoConnection),
+                "nobody serves the id"
+            );
+            assert!(!closed, "the answer waited for the close of the prober");
+        },
+    );
+}
+
 /// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
 /// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
 /// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
@@ -4314,6 +4356,10 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
         ::habilis_network_test_tracing::init(),
         4,
         async {
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
@@ -4348,7 +4394,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_1),
             )
             .await;
-            let (_, answer_1) = super::probe_outcome(&mut probe_1).await.into_parts();
+            let (_, answer_1) = super::probe_outcome_closed(&mut probe_1).await.into_parts();
             assert_eq!(answer_1, WhoAnswer::Ours, "probe 1 sees beacon A as Ours");
             holder_prober.accept_pending(params.bootstrap_relay.as_ref(), &mut closes);
             assert!(
@@ -4383,7 +4429,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_2),
             )
             .await;
-            let (_, answer_2) = super::probe_outcome(&mut probe_2).await.into_parts();
+            let (_, answer_2) = super::probe_outcome_closed(&mut probe_2).await.into_parts();
 
             holder_prober.close().await;
             for closed in closes {
@@ -4498,6 +4544,37 @@ fn a_dial_that_comes_before_the_router_is_answered_after_it() {
             answer,
             lookup::ProbeAnswer::Ours,
             "the dial waited for the router and met our protocol"
+        );
+    });
+}
+
+/// **A slow close of a prober holds the end of the run for [`tuning::RENDEZVOUS_CLOSE`] at most, and
+/// still runs to its end.** The answer of the probe goes out before the close, so the run can end
+/// while the close goes on, and `Node::leave` has room for one such budget only.
+#[test]
+fn a_slow_close_of_a_prober_ends_the_wait_at_the_bound_and_goes_on() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        tokio_time::pause();
+        let close_takes = tuning::RENDEZVOUS_CLOSE * 3;
+        let started = tokio_time::Instant::now();
+        let (closing, closed) = oneshot::channel();
+        let task = tokio_task::spawn(rival_probe::close_and_tell(
+            tokio_time::sleep(close_takes),
+            closing,
+        ));
+
+        let _ = closed.await;
+        assert_eq!(
+            started.elapsed().as_secs(),
+            tuning::RENDEZVOUS_CLOSE.as_secs(),
+            "the wait for a slow close ends at the bound"
+        );
+
+        task.await.expect("the close task ends");
+        assert!(
+            started.elapsed() >= close_takes,
+            "the close was cut short at {:?}",
+            started.elapsed()
         );
     });
 }

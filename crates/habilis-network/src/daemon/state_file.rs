@@ -663,7 +663,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::{env, fs, io, process};
     /// The variants of a public error hold a boxed source, so no third-party type is named in
     /// the public API. This builds them that way.
@@ -817,12 +817,8 @@ mod tests {
         let next = state_file.try_write(1, true, &own);
         let landed = path.exists();
         let _ = fs::remove_file(&path);
-        // The writer of the daemon, with the count of the process: its first write fails only when that count is still
-        // among the taken names.
-        ::habilis_network_test_tracing::allow_warn(
-            "habilis_network::lifecycle",
-            "state file write failed",
-        );
+        // The writer of the daemon, with the count of the process, which is past the taken names.
+        super::TEMP_COUNT.fetch_max(super::TEMP_TRIES, Ordering::Relaxed);
         state_file.write(1, true);
         state_file.write(1, true);
         let keeps = |taken: &&PathBuf| fs::read_to_string(taken).ok().as_deref() == Some("keep me");

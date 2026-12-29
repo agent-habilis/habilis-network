@@ -21,8 +21,9 @@ use super::{
     rung_is_busy,
 };
 
-use n0_future::task;
+use n0_future::{task, time};
 use std::future;
+use std::pin::pin;
 /// A public probe-before-claim running **off** the event loop.
 ///
 /// The probe answers one question — does a beacon already serve this
@@ -231,6 +232,9 @@ pub(crate) struct RivalProbe {
     pub(crate) ask: Ask,
     /// Nobody reads the answer ([`Self::void`]).
     pub(crate) void: bool,
+    /// Ends when the task has closed its prober, which can be after the answer. `None` when the
+    /// close, if there is one, comes before the answer.
+    pub(crate) closed: Option<oneshot::Receiver<()>>,
 }
 
 impl RivalProbe {
@@ -246,6 +250,7 @@ impl RivalProbe {
             cancel: None,
             ask,
             void: false,
+            closed: None,
         }
     }
 
@@ -317,7 +322,12 @@ pub(crate) fn end_ask(probe: &mut Option<RivalProbe>, closes: &mut Vec<oneshot::
 /// claiming blind is the one outcome the probe exists to prevent.
 ///
 /// [`recv_opt`]: crate::daemon::event_loop
-pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> AskOutcome {
+/// The prober can still be closing when the answer is there. Its close goes to `closes`, which a
+/// departure waits for.
+pub(crate) async fn probe_outcome(
+    probe: &mut Option<RivalProbe>,
+    closes: &mut Vec<oneshot::Receiver<()>>,
+) -> AskOutcome {
     let Some(active) = probe.as_mut() else {
         return future::pending().await;
     };
@@ -326,6 +336,8 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> AskOutcome 
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
     let void = active.void;
+    prune_finished_closes(closes);
+    closes.extend(active.closed.take());
     *probe = None;
     if void {
         // The free slot is all that comes of it.
@@ -334,10 +346,21 @@ pub(crate) async fn probe_outcome(probe: &mut Option<RivalProbe>) -> AskOutcome 
     AskOutcome::new(ask, answer)
 }
 
+/// [`probe_outcome`] for a test that has no loop: it waits for the close of the prober too.
+#[cfg(test)]
+pub(crate) async fn probe_outcome_closed(probe: &mut Option<RivalProbe>) -> AskOutcome {
+    let mut closes = Vec::new();
+    let outcome = probe_outcome(probe, &mut closes).await;
+    for closed in closes {
+        let _ = closed.await;
+    }
+    outcome
+}
+
 /// [`probe_outcome`] for a probe before a claim: whether a holder serves the id.
 #[cfg(test)]
 pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
-    let (_, answer) = probe_outcome(probe).await.into_parts();
+    let (_, answer) = probe_outcome_closed(probe).await.into_parts();
     holder_is_there(answer)
 }
 
@@ -421,6 +444,7 @@ pub(crate) async fn spawn_rival_probe(
                 cancel: None,
                 ask,
                 void: false,
+                closed: None,
             });
         }
     };
@@ -748,6 +772,7 @@ async fn spawn_ask(
         ready.iter().cloned().collect()
     };
     let (cancel, cancelled) = oneshot::channel();
+    let (closing, closed): (oneshot::Sender<()>, oneshot::Receiver<()>) = oneshot::channel();
     // The span names the member that probes, so the `connect-probe finished` line of `lookup`,
     // which knows only the throwaway prober, carries it too.
     let probe_span = tracing::info_span!(
@@ -764,25 +789,30 @@ async fn spawn_ask(
                 // must still close below.
                 _ = cancelled => (WhoAnswer::Reached(Cause::Cancelled), true),
             };
-            if is_reused {
+            // An endpoint that nobody takes over closes below.
+            let unowned = if is_reused {
                 // Owned by `HolderProber` on the event loop; leave open.
+                None
             } else if !was_cancelled
                 && purpose == ProbePurpose::OfHolder
                 && answer == WhoAnswer::Ours
                 && let Some(prober_tx) = prober_tx
                 && let Some(bound) = prober.take()
             {
-                if let Err((_, bound)) = prober_tx.send((rung, bound)) {
-                    bound.close().await;
-                }
-            } else if let Some(bound) = prober.take() {
-                bound.close().await;
-            }
-            // The slot of the probe stays taken until the verdict is read, so any close comes first:
-            // no second throwaway endpoint lives beside one that is still closing.
+                let returned = prober_tx.send((rung, bound)).err();
+                returned.map(|(_, endpoint)| endpoint)
+            } else {
+                prober.take()
+            };
+            // The answer goes out before the close, which takes some seconds when the dial reached
+            // nobody. A member that waits for it claims on an old reading, beside a member that
+            // claimed meanwhile.
             // A closed receiver means the loop moved on (departure, or the
             // beacon arrived another way); the verdict is simply stale.
             let _ = tx.send(answer);
+            if let Some(bound) = unowned {
+                close_and_tell(bound.close(), closing).await;
+            }
         }
         .instrument(probe_span),
     );
@@ -793,7 +823,20 @@ async fn spawn_ask(
         cancel: Some(cancel),
         ask,
         void: false,
+        closed: Some(closed),
     })
+}
+
+/// Runs `close` to its end, and drops `closing` when it ends or after [`RENDEZVOUS_CLOSE`],
+/// whichever comes first. The end of the run waits for that drop, so a slow close cannot hold a
+/// departure. The close itself goes on: one that is cut short leaves its endpoint half closed.
+pub(super) async fn close_and_tell(close: impl Future<Output = ()>, closing: oneshot::Sender<()>) {
+    let mut close = pin!(close);
+    let is_closed = time::timeout(RENDEZVOUS_CLOSE, &mut close).await.is_ok();
+    drop(closing);
+    if !is_closed {
+        close.await;
+    }
 }
 
 /// The probe of a private ladder: one throwaway prober for each busy rung, and a rung that answers
@@ -824,6 +867,7 @@ async fn spawn_ladder_probe(
             cancel: None,
             ask,
             void: false,
+            closed: None,
         });
     }
     let lookups = beacon_lookups(params);
@@ -896,6 +940,7 @@ async fn spawn_ladder_probe(
         cancel: Some(cancel),
         ask,
         void: false,
+        closed: None,
     })
 }
 

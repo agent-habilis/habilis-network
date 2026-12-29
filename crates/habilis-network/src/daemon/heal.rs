@@ -739,12 +739,10 @@ mod tests {
         use crate::daemon::event_loop::ctx_parts::CtxParts;
         use crate::testing::LaneNode;
 
-        ::habilis_network_test_tracing::allow_warn(
+        ::habilis_network_test_tracing::expect_warn(
             "habilis_network::gossip",
             "heal: hard re-bootstrap edge",
         );
-        // The endpoint closes while the re-graft still dials the rendezvous that nobody holds.
-        ::habilis_network_test_tracing::allow_warn("iroh_gossip::net", "dial failed");
         let node = LaneNode::start().await;
         let topic_id = proto::TopicId::from_bytes([9u8; 32]);
         let topic = split::subscribe_mesh(
@@ -803,6 +801,7 @@ mod tests {
     #[test]
     fn only_a_resume_edge_opens_the_wake_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn("iroh_gossip::net", "dial failed");
             Box::pin(woken_member(async |state, context, params| {
                 let mut probe = None;
                 let tick = tick_after(Duration::from_secs(15));
@@ -948,7 +947,7 @@ mod tests {
                 run_heal(woke, state, context, params, None, &mut unread).await;
                 let read = time::timeout(
                     Duration::from_millis(500),
-                    beacon::probe_outcome(&mut unread),
+                    beacon::probe_outcome_closed(&mut unread),
                 )
                 .await;
                 assert!(read.is_err(), "nothing reads its verdict");
@@ -978,6 +977,7 @@ mod tests {
             cancel: Some(cancel),
             ask: ClaimReadings::default().ask(),
             void: false,
+            closed: None,
         }
     }
 

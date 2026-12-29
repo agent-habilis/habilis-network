@@ -69,6 +69,7 @@ mod probe_backoff;
 pub(crate) mod registry;
 /// The graceful-exit path, split out of `event_loop`.
 mod shutdown;
+mod takeover;
 pub use daemon_holder::DaemonHolder;
 pub use foreign_file::ForeignFile;
 pub use setup_error::SetupError;

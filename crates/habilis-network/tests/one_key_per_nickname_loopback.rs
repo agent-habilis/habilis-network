@@ -217,7 +217,10 @@ async fn heard_from_holders(alpha: &mut Member, beta: &mut Member, observer: &mu
 fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_each_other() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::allow_warn("habilis_network::lifecycle", "your nickname dup");
+        habilis_network_test_tracing::expect_warn(
+            "habilis_network::lifecycle",
+            "your nickname dup",
+        );
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let mut alpha = Member::create("dup", &relay).await;
         let mut beta = Member::join("dup", &alpha).await;
@@ -291,7 +294,7 @@ fn a_second_key_under_a_nickname_is_not_admitted_and_the_two_holders_do_not_see_
 fn a_holder_of_a_nickname_is_told_by_the_other_holder_with_no_other_member_there() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::allow_warn(
+        habilis_network_test_tracing::expect_warn(
             "habilis_network::lifecycle",
             "Another node uses your nickname dup",
         );

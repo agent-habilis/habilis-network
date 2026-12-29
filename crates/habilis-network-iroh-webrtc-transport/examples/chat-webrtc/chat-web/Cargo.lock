@@ -975,21 +975,21 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "anyhow",
  "futures",
@@ -1395,7 +1395,7 @@ dependencies = [
 [[package]]
 name = "iroh"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=d7ce6f938939dc92095c462ae886ea58b5c631e2#d7ce6f938939dc92095c462ae886ea58b5c631e2"
+source = "git+https://github.com/agent-habilis/iroh?rev=830ccd20341d36bdb97cfd58d001e53d35edf378#830ccd20341d36bdb97cfd58d001e53d35edf378"
 dependencies = [
  "backon",
  "blake3",
@@ -1444,7 +1444,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=d7ce6f938939dc92095c462ae886ea58b5c631e2#d7ce6f938939dc92095c462ae886ea58b5c631e2"
+source = "git+https://github.com/agent-habilis/iroh?rev=830ccd20341d36bdb97cfd58d001e53d35edf378#830ccd20341d36bdb97cfd58d001e53d35edf378"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1462,7 +1462,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=d7ce6f938939dc92095c462ae886ea58b5c631e2#d7ce6f938939dc92095c462ae886ea58b5c631e2"
+source = "git+https://github.com/agent-habilis/iroh?rev=830ccd20341d36bdb97cfd58d001e53d35edf378#830ccd20341d36bdb97cfd58d001e53d35edf378"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1512,7 +1512,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.0.3"
-source = "git+https://github.com/agent-habilis/iroh?rev=d7ce6f938939dc92095c462ae886ea58b5c631e2#d7ce6f938939dc92095c462ae886ea58b5c631e2"
+source = "git+https://github.com/agent-habilis/iroh?rev=830ccd20341d36bdb97cfd58d001e53d35edf378#830ccd20341d36bdb97cfd58d001e53d35edf378"
 dependencies = [
  "blake3",
  "bytes",
@@ -1893,7 +1893,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.19.1"
-source = "git+https://github.com/agent-habilis/net-tools?rev=e02960255ef2f5b2ba4aa3d4cf195e0b8673f370#e02960255ef2f5b2ba4aa3d4cf195e0b8673f370"
+source = "git+https://github.com/agent-habilis/net-tools?rev=9c136e3660951f9e88beb266e5d01cda6622000d#9c136e3660951f9e88beb266e5d01cda6622000d"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1929,7 +1929,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=2b2252ce483cd9a5f88296fa7989bc54324a0bdf#2b2252ce483cd9a5f88296fa7989bc54324a0bdf"
+source = "git+https://github.com/agent-habilis/noq?rev=5ae15e836a5078c5cb7b54c2d8a70b70f032fb37#5ae15e836a5078c5cb7b54c2d8a70b70f032fb37"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -1950,7 +1950,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.1.0"
-source = "git+https://github.com/agent-habilis/noq?rev=2b2252ce483cd9a5f88296fa7989bc54324a0bdf#2b2252ce483cd9a5f88296fa7989bc54324a0bdf"
+source = "git+https://github.com/agent-habilis/noq?rev=5ae15e836a5078c5cb7b54c2d8a70b70f032fb37#5ae15e836a5078c5cb7b54c2d8a70b70f032fb37"
 dependencies = [
  "aes-gcm",
  "bytes",

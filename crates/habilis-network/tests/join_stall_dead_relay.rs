@@ -92,8 +92,8 @@ async fn spawn(kind: SetupKind, nick: &str, sink: Arc<Stalls>) -> Node<Probe> {
 fn a_joiner_with_a_dead_relay_says_no_relay_once_and_a_creator_says_nothing() {
     let guard = habilis_network_test_tracing::init();
     // The dead relay is the subject: iroh warns at each dial of it.
-    guard.allow_warn("iroh::net_report::reportgen", "probe failed");
-    guard.allow_warn(
+    guard.expect_warn("iroh::net_report::reportgen", "probe failed");
+    guard.expect_warn(
         "iroh::socket::transports::relay::actor",
         "Failed to connect to relay server",
     );

@@ -886,8 +886,9 @@ mod node_tests {
     #[test]
     fn a_peer_that_refuses_each_underlay_offer_is_left_to_rest() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // On a slow host the hop is on the relay for long enough to become stuck.
-            ::habilis_network_test_tracing::allow_warn(
+            // No offer lands, so the hop stays on the relay and becomes stuck. The test waits for that line, so that
+            // it comes on a fast host as on a slow one.
+            ::habilis_network_test_tracing::expect_warn(
                 "habilis_network_iroh_multihop_transport::underlay",
                 "multihop underlay stays on the relay",
             );
@@ -916,6 +917,14 @@ mod node_tests {
             }
             time::sleep(Duration::from_secs(5)).await;
             let offers = offerer.admission.rounds_begun();
+            let stuck_by = Instant::now() + tuning::MULTIHOP_RELAY_STUCK * 2;
+            while !::habilis_network_test_tracing::saw_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "multihop underlay stays on the relay",
+            ) {
+                assert!(Instant::now() < stuck_by, "the hop did not become stuck");
+                time::sleep(Duration::from_millis(20)).await;
+            }
             let (leaves_first, stays) = if offerer.endpoint.id() == alice_leg.endpoint.id() {
                 (bob, alice)
             } else {

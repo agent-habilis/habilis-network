@@ -8,7 +8,6 @@
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
 mod filling_relay;
-mod relay_noise;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -226,29 +225,29 @@ async fn wait_for_roster(
     time::timeout(left, formed).await.is_ok()
 }
 
-fn allow_relay_warnings(outage: Outage) {
-    if matches!(outage, Outage::Down) {
-        // The ask of the holder can be in its handshake with the first relay at the moment when
-        // the test stops that relay. Only this case stops a relay.
-        habilis_network_test_tracing::allow_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to handshake with relay server: Stream closed by server",
-        );
+/// The warnings of iroh that prove that the joiner met the outage.
+fn expect_relay_warnings(outage: Outage) {
+    let actor = "iroh::socket::transports::relay::actor";
+    let report = "iroh::net_report::reportgen";
+    let expected: &[(&str, &str)] = match outage {
+        Outage::Full => &[
+            (actor, "Failed to connect to relay server"),
+            ("iroh_relay::server::http_server", "relay full"),
+        ],
+        Outage::Refused => &[
+            (report, "probe failed"),
+            (actor, "Failed to connect to relay server"),
+        ],
+        Outage::Silent => &[],
+        Outage::Down => &[
+            (report, "probe failed"),
+            (actor, "Failed to connect to relay server"),
+            (actor, "Lost connection to relay server"),
+        ],
+    };
+    for (target, text) in expected {
+        habilis_network_test_tracing::expect_warn(target, text);
     }
-    relay_noise::allow_a_relay_client_that_left_mid_handshake();
-    habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Failed to connect to relay server",
-    );
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Lost connection to relay server",
-    );
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Dropped datagram(s): ActiveRelayActor closed",
-    );
 }
 
 /// The first relay of the list and the URL that names it.
@@ -368,10 +367,7 @@ fn another_lookup_ran() -> bool {
 async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     let _serial = SERIAL.lock().await;
     habilis_network_test_tracing::clear_captured_logs();
-    allow_relay_warnings(outage);
-    if matches!(outage, Outage::Full) {
-        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
-    }
+    expect_relay_warnings(outage);
     let Formed {
         state,
         _second_server,

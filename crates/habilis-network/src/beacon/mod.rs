@@ -89,6 +89,8 @@ pub(crate) use rendezvous_bind::{
     spawn_public_bind,
 };
 pub(crate) use rendezvous_params::RendezvousParams;
+#[cfg(test)]
+pub(crate) use rival_probe::probe_outcome_closed;
 pub(crate) use rival_probe::{
     HolderProber, ProbePurpose, RivalProbe, end_ask, holder_is_there, probe_outcome,
     spawn_holder_probe_with, spawn_later_rung_probe, spawn_rival_probe,

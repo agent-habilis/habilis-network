@@ -1203,13 +1203,14 @@ fn the_address_of_a_peer_has_one_source() {
 
 /// A process that is not a node of the test can dial a port of the test. An example is a member of another mesh of the
 /// host, which looks for its rendezvous at a port that the holder left. The router of the node logs a WARN for that dial,
-/// and the guard of the test does not count it.
+/// and the guard allows none: a test that can meet such a dial names this WARN.
 #[test]
-fn a_dial_of_a_stranger_with_an_unknown_protocol_fails_no_test() {
+fn a_dial_of_a_stranger_with_an_unknown_protocol_is_a_warn_of_the_router() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use iroh::protocol::Router;
 
         use super::{TransportHandles, build_endpoint};
+        ::habilis_network_test_tracing::expect_warn("iroh::protocol", "error 120");
 
         let bind = || async {
             let handles = TransportHandles::default();
