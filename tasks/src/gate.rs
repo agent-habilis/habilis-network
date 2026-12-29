@@ -256,11 +256,29 @@ pub(crate) const STEPS: &[Step] = &[
         args: &[],
     },
     // Not covered by the workspace row: `blob` is off by default, so its ticket
-    // round-trips and the loopback offload→fetch test never run there.
+    // round-trips and the loopback offload→fetch test never run there. These rows run only the
+    // tests that exist with `blob`, because the workspace row runs all other tests.
     Step {
         kind: Kind::Test,
         scope: Scope::Crate("habilis-network"),
-        args: &["--features", "blob"],
+        args: &[
+            "--features",
+            "blob",
+            "--lib",
+            "--",
+            "blob::",
+            "lookup::relay::tests::blob_tickets::",
+        ],
+    },
+    Step {
+        kind: Kind::Test,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "blob", "--test", "blob_constructors"],
+    },
+    Step {
+        kind: Kind::Test,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "blob", "--doc", "--", "blob::"],
     },
     // Not covered by the workspace row either: the loopback suite is behind
     // `required-features = ["native"]`. It stands up two real endpoints and
@@ -331,10 +349,12 @@ pub(crate) fn select(kind: Kind, packages: &[String]) -> Vec<&'static Step> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use xshell::Shell;
 
     use super::{Kind, STEPS, Scope};
-    use crate::util::metadata;
+    use crate::util::{metadata, repo_root};
 
     /// Workspace members that never build for wasm32, each with its reason. Every other member
     /// needs a wasm32 clippy row of its own: that row is what puts `-D
@@ -384,6 +404,45 @@ mod tests {
             missing.is_empty(),
             "no wasm32 clippy row, and not native-only: {missing:?}. Add a `Kind::WasmClippy` \
              step to `STEPS` and a line to `ci.yml`, or list the crate in `NATIVE_ONLY` with a reason"
+        );
+    }
+
+    /// The blob test rows run `blob::`, `lookup::relay::tests::blob_tickets::` and the test file
+    /// `blob_constructors`. A test behind `blob` in another place would run in no row.
+    #[test]
+    fn each_file_with_code_behind_blob_is_one_that_the_blob_rows_cover() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let grep = Command::new("git")
+            .current_dir(repo_root())
+            .args(["grep", "--untracked", "-l", r#"feature = "blob""#, "--"])
+            .args(["crates/habilis-network/src", "crates/habilis-network/tests"])
+            .output()
+            .expect("git runs");
+        let files = String::from_utf8_lossy(&grep.stdout);
+        let outside: Vec<&str> = files
+            .lines()
+            .filter_map(|file| file.strip_prefix("crates/habilis-network/"))
+            .filter(|file| !file.starts_with("src/blob/"))
+            .collect();
+        let test_files = include_str!("../../crates/habilis-network/Cargo.toml")
+            .lines()
+            .filter(|line| line.starts_with("required-features") && line.contains(r#""blob""#))
+            .count();
+
+        assert_eq!(
+            outside,
+            [
+                "src/lib.rs",
+                "src/lookup/relay.rs",
+                "src/ops.rs",
+                "src/transport/mod.rs",
+                "src/transport/payload_path.rs",
+            ],
+            "if the new file holds a test, add it to a blob test row in `STEPS` and in `ci.yml`"
+        );
+        assert_eq!(
+            test_files, 1,
+            "a second test file that needs `blob` runs in no row until a row names it"
         );
     }
 
