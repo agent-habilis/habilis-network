@@ -29,7 +29,6 @@ mod gate;
 mod kani;
 mod matrix;
 mod mutants;
-mod outside_reads;
 mod scope;
 mod selection;
 mod util;

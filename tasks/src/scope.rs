@@ -7,13 +7,12 @@
 use clap::Args;
 use xshell::{Cmd, Shell};
 
-use crate::outside_reads::outside_reads;
-use crate::selection::{Member, Selection, owner};
+use crate::selection::{Member, Selection};
 use crate::util::{Metadata, metadata, output};
 
 use xshell::cmd;
 
-use std::{env, error, fs, io};
+use std::{env, error};
 #[derive(Args, Clone, Default)]
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
@@ -26,10 +25,10 @@ pub(crate) struct Scope {
     /// Only the crates that the diff touches, the crates that depend on them, and `tasks`.
     ///
     /// The diff is the one against the merge base with `--base`, plus the staged, unstaged
-    /// and untracked files. A change under `tasks/`, to a `Cargo.toml`, or to a file that no
-    /// crate folder holds, selects the whole workspace. Markdown, `LICENSE`, `docs/`, `scripts/`,
-    /// `.changeset/` and the `TypeScript` half (`packages/`, its root files and the
-    /// `TypeScript` examples) select nothing, unless a crate includes the file.
+    /// and untracked files. A Rust file below `crates/` selects its crate. Markdown, `LICENSE`,
+    /// `docs/`, `scripts/`, `.changeset/` and the `TypeScript` half (`packages/`, its root
+    /// files and the `TypeScript` examples) select nothing, but for the word list that the
+    /// protocol crate includes. Each other file selects the whole workspace.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
     /// The commit that `--changed` compares with, through the merge base with `HEAD`. A recent
@@ -78,14 +77,14 @@ impl Scope {
             self.validate(sh)?;
             return Ok(Some(self.clone()));
         }
-        let members = selection_members(sh, &metadata(sh)?)?;
+        let members = selection_members(&metadata(sh)?);
         let files = changed_files(sh, self.base())?;
         match Selection::of(&members, &files) {
             Selection::Workspace => {
                 output::status(
                     "Changed",
                     &format!(
-                        "{} files; a tasks/ file or one outside every crate: the whole workspace",
+                        "{} files; one that is not a Rust file of a crate: the whole workspace",
                         files.len()
                     ),
                 );
@@ -136,9 +135,8 @@ impl Scope {
 }
 
 /// What the selection needs of each member.
-fn selection_members(sh: &Shell, data: &Metadata) -> Result<Vec<Member>, Box<dyn error::Error>> {
-    let mut members: Vec<Member> = data
-        .packages
+fn selection_members(data: &Metadata) -> Vec<Member> {
+    data.packages
         .iter()
         .map(|package| {
             let dir = package
@@ -156,34 +154,9 @@ fn selection_members(sh: &Shell, data: &Metadata) -> Result<Vec<Member>, Box<dyn
                     .iter()
                     .map(|dependency| dependency.name.clone())
                     .collect(),
-                reads: Some(Vec::new()),
             }
         })
-        .collect();
-    let sources = git(sh)
-        .args(["ls-files", "-z", "--cached", "--others"])
-        .args(["--exclude-standard", "--", "*.rs"])
-        .quiet()
-        .read()?;
-    for source in sources.split('\0') {
-        let Some(name) = owner(&members, source).map(str::to_owned) else {
-            continue;
-        };
-        let text = match fs::read_to_string(sh.current_dir().join(source)) {
-            Ok(text) => text,
-            // Deleted and not staged: git still lists it, and the diff names it.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for member in members.iter_mut().filter(|member| member.name == name) {
-            let found = outside_reads(source, &member.dir, &text);
-            member.reads = member.reads.take().zip(found).map(|(mut reads, found)| {
-                reads.extend(found);
-                reads
-            });
-        }
-    }
-    Ok(members)
+        .collect()
 }
 
 /// The workspace member names, from cargo rather than a list here that would
@@ -281,28 +254,138 @@ mod tests {
     use xshell::Shell;
 
     use super::{Scope, changed_files, diff_text, selection_members};
-    use crate::selection::Selection;
+    use crate::selection::{Member, Selection};
     use crate::util::{metadata, repo_root};
 
-    /// `habilis-network-protocol` includes a file of `packages/`, which otherwise selects
-    /// nothing. So this shows that the reads of the real sources reach the selection.
+    /// The markers of a read of another file. Each is split, so that the guard does not take
+    /// this list for a read.
+    const READS: [&str; 5] = [
+        concat!("include_str", "!"),
+        concat!("include_bytes", "!"),
+        concat!("include", "!"),
+        concat!("#[", "path"),
+        concat!("CARGO_MANIFEST", "_DIR\""),
+    ];
+
+    /// The text of the read that starts `text`: the brackets of a macro or an attribute, or the
+    /// rest of the statement.
+    fn read_expression<'a>(marker: &str, text: &'a str) -> &'a str {
+        if marker == READS[4] {
+            return text.split(';').next().unwrap_or(text);
+        }
+        let mut depth = 0_u32;
+        for (at, next) in text.char_indices() {
+            match next {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth <= 1 => return &text[..at],
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        text
+    }
+
+    /// The paths, from the workspace root, that the source `file` of the crate in `dir` reads.
+    fn targets(dir: &str, file: &str, text: &str) -> Vec<String> {
+        let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let mut found = Vec::new();
+        for marker in READS {
+            for (at, _) in text.match_indices(marker) {
+                let read = read_expression(marker, &text[at + marker.len()..]);
+                let from_crate = marker == READS[4] || read.contains(READS[4]);
+                // A `join` chain takes one part per literal, `concat!` glues them.
+                let glue = if read.contains(".join(") { "/" } else { "" };
+                let literal = read
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|part| !READS[4].starts_with(part) || part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(glue);
+                if literal.is_empty() {
+                    continue;
+                }
+                let base = if from_crate { dir } else { folder };
+                let mut parts: Vec<&str> = Vec::new();
+                for part in base.split('/').chain(literal.split('/')) {
+                    match part {
+                        ".." => drop(parts.pop()),
+                        "" | "." => {}
+                        name => parts.push(name),
+                    }
+                }
+                found.push(parts.join("/"));
+            }
+        }
+        found
+    }
+
+    /// Whether a change of `target` alone leaves out the crate that reads it.
+    fn is_missed(members: &[Member], reader: &str, target: &str) -> bool {
+        match Selection::of(members, &[target.to_owned()]) {
+            Selection::Workspace => false,
+            Selection::Crates(names) => !names.iter().any(|name| name == reader),
+            Selection::Nothing => true,
+        }
+    }
+
+    fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("a source folder") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                if !path.ends_with("target") && !path.ends_with("node_modules") {
+                    rust_files(&path, found);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// The path rule of `--changed` does not read the sources. So no crate may read a file that
+    /// the rule would not run it for.
     #[test]
-    fn a_file_that_a_crate_of_the_workspace_includes_selects_that_crate() {
+    fn no_crate_reads_a_file_whose_change_leaves_it_out() {
         let _guard = ::habilis_network_test_tracing::init();
         let sh = Shell::new().expect("a shell");
         sh.change_dir(repo_root());
         let data = metadata(&sh).expect("cargo metadata runs");
-        let members = selection_members(&sh, &data).expect("the sources read");
-        let changed = ["packages/habilis-network-api/src/wordlist.ts".to_owned()];
+        let members = selection_members(&data);
+        let mut missed = Vec::new();
+        for member in &members {
+            let mut files = Vec::new();
+            rust_files(&repo_root().join(&member.dir), &mut files);
+            for path in files {
+                let file = path.strip_prefix(repo_root()).expect("below the root");
+                let file = file.to_string_lossy();
+                let text = fs::read_to_string(&path).expect("a source file");
+                for target in targets(&member.dir, &file, &text) {
+                    if is_missed(&members, &member.name, &target) {
+                        missed.push(format!("{file} reads {target}"));
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "add a rule for these reads: {missed:#?}");
+    }
 
-        let Selection::Crates(names) = Selection::of(&members, &changed) else {
-            panic!("the file must select crates, not all or none");
-        };
-
-        assert!(
-            names.iter().any(|name| name == "habilis-network-protocol"),
-            "the crate that includes the file is not selected: {names:?}"
+    /// The guard itself: a read of a Markdown file after another attribute, and a path that
+    /// `concat!` glues from the folder of the crate.
+    #[test]
+    fn the_guard_finds_a_read_that_the_rule_would_miss() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let text = concat!(
+            "#[cfg(test)]\nconst A: &str = include_str",
+            "!(\"../README.md\");\nconst B: &str = include_str",
+            "!(concat!(env!(\"CARGO_MANIFEST",
+            "_DIR\"), \"/../../docs/wo\", \"rds.txt\"));"
         );
+        let found = targets("crates/engine", "crates/engine/src/lib.rs", text);
+        assert!(
+            found.contains(&"crates/engine/README.md".to_owned()),
+            "{found:?}"
+        );
+        assert!(found.contains(&"docs/words.txt".to_owned()), "{found:?}");
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -449,7 +532,6 @@ mod tests {
             .args([
                 "--exact",
                 "scope::tests::the_changed_files_are_each_kind_of_change_since_the_base",
-                "scope::tests::a_file_that_a_crate_of_the_workspace_includes_selects_that_crate",
             ])
             .env("GIT_DIR", other.join(".git"))
             .env("GIT_WORK_TREE", &other)
@@ -463,6 +545,6 @@ mod tests {
             "a git command of the test wrote to the repository of GIT_DIR"
         );
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(text.contains("2 passed"), "a reader did not pass: {text}");
+        assert!(text.contains("1 passed"), "a reader did not pass: {text}");
     }
 }
