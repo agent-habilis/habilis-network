@@ -1184,7 +1184,8 @@ impl MembershipApp {
                 false
             }
             InspectTest::HomeRelays { reply } => {
-                let relays = context.endpoint.addr().relay_urls().cloned().collect();
+                let relays: Vec<iroh::RelayUrl> =
+                    context.endpoint.addr().relay_urls().cloned().collect();
                 let _ = reply.send(relays);
                 false
             }
