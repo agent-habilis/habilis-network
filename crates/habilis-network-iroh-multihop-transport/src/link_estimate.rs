@@ -152,6 +152,8 @@ fn rounded_rtt_ms(rtt: Duration) -> u64 {
 
 /// The rounded round trip raised by the loss, capped. The loss is capped at [`LOSS_MAX_PERMILLE`], so the
 /// divisor is at least 250 squared.
+#[cfg_attr(kani, kani::ensures(|part: &u32| *part <= NATIVE_LINK_MAX - NATIVE_LINK_FLOOR))]
+#[cfg_attr(kani, kani::ensures(|part: &u32| u64::from(*part) >= rounded_ms.min(u64::from(NATIVE_LINK_MAX - NATIVE_LINK_FLOOR))))]
 fn raised_part(rounded_ms: u64, loss_permille: u64) -> u32 {
     let delivered = 1_000 - loss_permille.min(LOSS_MAX_PERMILLE);
     let raised = rounded_ms.saturating_mul(1_000_000) / (delivered * delivered);
@@ -167,6 +169,9 @@ fn sampled_loss(previous: u64, sent: u64, lost: u64) -> u64 {
 
 /// The average that takes `sample` with a weight of a quarter, rounded toward the sample so that the
 /// average reaches it, whichever way it moves.
+#[cfg_attr(kani, kani::requires(previous <= LOSS_MAX_PERMILLE && sample <= LOSS_MAX_PERMILLE))]
+#[cfg_attr(kani, kani::ensures(|average: &u64| previous.min(sample) <= *average && *average <= previous.max(sample)))]
+#[cfg_attr(kani, kani::ensures(|average: &u64| (*average == previous) == (sample == previous)))]
 fn averaged_loss(previous: u64, sample: u64) -> u64 {
     let weighted = previous * 3 + sample;
     if sample >= previous {
@@ -183,6 +188,8 @@ fn decayed_loss(loss_permille: u64) -> u64 {
 
 /// The cost of a link: the floor of the node that advertises it, plus the measured part, or
 /// [`UNKNOWN_PART`] when there is none.
+#[cfg_attr(kani, kani::ensures(|cost: &u32| LinkMetric::new(*cost).is_usable()))]
+#[cfg_attr(kani, kani::ensures(|cost: &u32| *cost >= floor.min(LinkMetric::INFINITE.get() - 1)))]
 pub(crate) fn link_cost(floor: u32, measured: Option<u32>) -> u32 {
     // A finite floor stays a finite cost: the graph drops a link of the infinite cost.
     let finite_max = LinkMetric::INFINITE.get() - 1;
