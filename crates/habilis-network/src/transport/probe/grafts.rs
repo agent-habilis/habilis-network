@@ -339,7 +339,7 @@ pub(crate) async fn graft_proven(
 /// gets another `ensure_direct`, subject to the relink cooldown. While the relay
 /// may carry payload there is no probe to hold a graft, so the tick fills the
 /// active view instead, one member per tick (see `fill_active_view`): a low
-/// priority request, which a full member refuses, or the `Join` of a starved node. The
+/// priority request, which a full member refuses, or a `Join` where `graft_request` says so. The
 /// rendezvous is skipped: it accepts no unicast, so it cannot be probed; its
 /// link is gated on the beacon's side.
 ///

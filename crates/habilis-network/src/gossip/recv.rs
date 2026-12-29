@@ -1837,7 +1837,8 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
 /// The rule was made for a graft that was a `Join`: a full peer accepts a `Join` by
 /// evicting a random neighbor, so a graft moved two links. A graft is a low priority
 /// request now, and a full peer refuses it, so that reason is gone (a starved node
-/// still sends a `Join`, paced by `STARVED`). The rule stays
+/// still sends a `Join`, paced by `STARVED`, but from the paced grafts and not from
+/// this `PeerInfo` graft). The rule stays
 /// because the measurements of the churn (0.8 link-ups per member per minute at
 /// N = 24 and G = 8) were made with it. Whether to drop it is open: it would let
 /// a `PeerInfo` fill the last slot too, and it needs a new run to show the effect.
