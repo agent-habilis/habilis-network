@@ -135,8 +135,8 @@ iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh"
 # consumer to carry a patch table. The fork holds the upstream tags with our iroh
 # pins and n0-mainline 0.8, which upstream takes after the tag. n0 will not point
 # their crates at ours, so delete the fork when the iroh pins become unnecessary.
-iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "7816e3d2f9784b3db0064ba7524fa90962135387" }
-iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "7816e3d2f9784b3db0064ba7524fa90962135387" }
+iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "48e72a6ccafed5f9563c971a3878cac7a8445ad9" }
+iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "48e72a6ccafed5f9563c971a3878cac7a8445ad9" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
