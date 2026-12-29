@@ -247,6 +247,11 @@ pub(crate) const STEPS: &[Step] = &[
     },
     Step {
         kind: Kind::WasmClippy,
+        scope: Scope::Crate("habilis-network-property"),
+        args: &[],
+    },
+    Step {
+        kind: Kind::WasmClippy,
         scope: Scope::Crate("habilis-network-browser-tokio"),
         args: &[],
     },
