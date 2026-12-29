@@ -32,6 +32,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       # The whole history: the wire-vectors step diffs the pull request against its base.
@@ -319,6 +320,7 @@ jobs:
   wasm:
     name: Wasm
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
@@ -454,6 +456,7 @@ jobs:
     if: always()
     needs: [test-shard, test-blob]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: All test rows passed
         env:
@@ -466,6 +469,7 @@ jobs:
   test-shard:
     name: Test (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -528,6 +532,7 @@ jobs:
   test-blob:
     name: Test (blob)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
@@ -568,6 +573,7 @@ jobs:
   test-features:
     name: Test (features)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v6
@@ -632,6 +638,7 @@ jobs:
   typescript:
     name: TypeScript
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
@@ -656,6 +663,7 @@ jobs:
   staticlib:
     name: FFI staticlib
     runs-on: macos-15
+    timeout-minutes: 35
 
     steps:
       - uses: actions/checkout@v6
@@ -681,6 +689,7 @@ jobs:
   util-macos:
     name: Util (macOS)
     runs-on: macos-15
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v6
@@ -702,6 +711,7 @@ jobs:
   light-cycles-native:
     name: light-cycles (native)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: crates/habilis-network-netplay/examples/light-cycles/native
@@ -756,6 +766,7 @@ jobs:
   light-cycles-web:
     name: light-cycles (web)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # The wasm crate, not `web/` — most steps below are cargo invocations.
     defaults:
       run:
