@@ -3895,12 +3895,6 @@ mod tests {
             ::habilis_network_test_tracing::init(),
             4,
             async {
-                // TODO(pure): the loser of the crossed pair closes during the handshake.
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh::protocol",
-                    "Accepting incoming connection ended with error: aborted by peer: the application or \
-             application protocol caused the connection to be closed during the handshake",
-                );
                 let (first, first_hub) = endpoint().await;
                 let (second, second_hub) = endpoint().await;
                 let ((lower, lower_hub), (higher, higher_hub)) = if first.id() < second.id() {

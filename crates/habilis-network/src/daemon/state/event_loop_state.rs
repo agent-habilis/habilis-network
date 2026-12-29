@@ -18,6 +18,7 @@ use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
+use crate::daemon::takeover::Takeover;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -829,6 +830,8 @@ pub struct EventLoopState {
     /// or the roster removal of the member, takes it out again. While it is not empty and we do
     /// not hold the rendezvous, we do not probe to claim it.
     pub(crate) rival_holders: HashMap<AuthorKey, EndpointId>,
+    /// The claim of the public rendezvous that this member works towards.
+    pub(crate) takeover: Takeover,
     /// How many links to other members make this node release the rendezvous.
     /// A field, not a constant, so a test can set it.
     pub(crate) rendezvous_release_links: usize,
@@ -1218,6 +1221,7 @@ impl EventLoopState {
             rendezvous_dwell_until: None,
             beacon_notes: BTreeSet::new(),
             rival_holders: HashMap::new(),
+            takeover: Takeover::default(),
             rendezvous_release_links: tuning::RENDEZVOUS_RELEASE_LINKS,
             probe_backoff: ProbeBackoff::default(),
             local_udp_transport: UdpTransport::Present,
@@ -2364,7 +2368,12 @@ impl EventLoopState {
         if !flag.proven || sender == own {
             return;
         }
-        self.rival_holders.insert(signer, sender);
+        if self.rival_holders.insert(signer, sender) != Some(sender) {
+            // What was read before this holder came says nothing once it leaves. A flag repeats
+            // with each `PeerInfo`, so only the first one counts.
+            self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+            self.takeover.holder_came();
+        }
         // It is in the mesh: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&sender);
         self.door_links.take_join(sender);
@@ -2408,6 +2417,23 @@ impl EventLoopState {
         }
         self.ask_hurried_at = Some(now);
         self.next_holder_probe = Some(now);
+    }
+
+    /// How many live members have a lower endpoint id than `own`: the turn of this member to claim
+    /// the rendezvous. Only a proven id counts, as only a proven holder is believed.
+    pub(crate) fn members_below(&self, own: EndpointId) -> usize {
+        // A member that restarted has two keys and one endpoint for a while: it counts once.
+        let below: HashSet<EndpointId> = self
+            .peers
+            .iter()
+            .filter_map(|key| {
+                self.proven_endpoints
+                    .trusted(key)
+                    .or_else(|| self.proven_endpoints.get(key))
+            })
+            .filter(|endpoint| *endpoint < own)
+            .collect();
+        below.len()
     }
 
     /// Whether some member is known to hold the rendezvous.
@@ -2613,6 +2639,7 @@ impl EventLoopState {
     /// holder's.
     pub(crate) fn forget_rendezvous_verdict(&mut self) {
         self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.takeover.reset();
         self.probe_backoff.reset();
         if let Some(rendezvous) = self.rendezvous_id {
             self.webrtc_admission.forget_refusal(rendezvous);

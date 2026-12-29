@@ -88,8 +88,6 @@ fn one_walk_that_meets_a_silent_rung_binds_nothing_and_costs_one_attempt() {
 #[test]
 fn a_walk_that_meets_another_meshs_beacon_binds_the_next_rung_at_once() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // TODO(pure): the dial meets another identity on purpose here.
-        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let (squat, ports) = ladder_of_two();
         let first = ports[0];
         drop(squat);
@@ -165,8 +163,6 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
             answer
         }
 
-        // TODO(pure): the dial meets another identity on purpose here.
-        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
@@ -945,6 +941,7 @@ async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
         cancel: None,
         purpose: ProbePurpose::BeforeClaim,
         void: false,
+        closed: None,
     };
     (probe, endpoint)
 }
@@ -1210,7 +1207,7 @@ async fn answer_of_a_record_read_after(delay: std_Duration) -> (ProbePurpose, Wh
     let probe = super::spawn_holder_probe(&params, SecretKey::generate().public(), own, services)
         .await
         .expect("a probe");
-    super::probe_outcome(&mut Some(probe)).await
+    super::probe_outcome_closed(&mut Some(probe)).await
 }
 
 /// **A DHT read that ends after the old budget of 5 s is still the answer of the record.** A holder
@@ -1306,7 +1303,7 @@ fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
                 .await
                 .expect("a probe");
 
-        let (purpose, answer) = super::probe_outcome(&mut Some(probe)).await;
+        let (purpose, answer) = super::probe_outcome_closed(&mut Some(probe)).await;
 
         assert_eq!(
             purpose,
@@ -1527,6 +1524,7 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             cancel: None,
             purpose: ProbePurpose::BeforeClaim,
             void: false,
+            closed: None,
         };
 
         probe.abort_and_close().await;
@@ -1899,8 +1897,6 @@ fn a_joiner_finds_a_beacon_that_binds_after_its_setup_within_one_probe() {
 #[test]
 fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at_setup() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // TODO(pure): the dial meets another identity on purpose here.
-        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let met = dial_of_the_rendezvous_after_the_bind(true, false).await;
         assert_eq!(
             met.result,
@@ -1930,8 +1926,6 @@ fn a_dial_of_the_rendezvous_does_not_meet_another_mesh_that_holds_a_rung_free_at
 #[test]
 fn a_dial_that_starts_before_the_beacon_binds_has_no_address_and_not_another_identity() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // TODO(pure): the dial meets another identity on purpose here.
-        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let met = dial_of_the_rendezvous_after_the_bind(true, true).await;
         let early = met
             .early
@@ -2030,8 +2024,6 @@ async fn rival_verdict_past_another_meshs_rung(foreign_lower: bool) -> Option<bo
 #[test]
 fn the_rival_probe_of_a_ladder_finds_the_beacon_past_the_rung_of_another_mesh() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        // TODO(pure): the dial meets another identity on purpose here.
-        ::habilis_network_test_tracing::allow_warn("iroh::protocol", "UnknownIssuer");
         let mut verdicts = Vec::new();
         for round in 0..8 {
             verdicts.push(rival_verdict_past_another_meshs_rung(round % 2 == 0).await);
@@ -3805,6 +3797,42 @@ fn a_holder_prober_reuses_one_endpoint_across_probes_and_closes_on_retire() {
     );
 }
 
+/// **A probe answers at once, and closes its prober after that.** Nobody serves the id on the relay, so the
+/// close of the prober waits for a peer that is not there. A member that got the answer after that close
+/// claimed on a reading some seconds old, beside another member that had claimed by then.
+#[cfg(feature = "host")]
+#[test]
+fn a_probe_answers_before_its_prober_is_closed() {
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::RelayChoice;
+
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let mut params = public_params();
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
+            params.bootstrap_relay = Some(relay);
+            let node = SecretKey::generate().public();
+
+            let mut probe = spawn_rival_probe(&params, node)
+                .await
+                .expect("the prober binds");
+            let answer = (&mut probe.rx).await.expect("the probe answers");
+            let closed = probe.task.is_finished() || probe.endpoints[0].is_closed();
+            probe.abort_and_close().await;
+
+            assert_eq!(
+                answer,
+                WhoAnswer::Unknown(Cause::NoConnection),
+                "nobody serves the id"
+            );
+            assert!(!closed, "the answer waited for the close of the prober");
+        },
+    );
+}
+
 /// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
 /// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
 /// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
@@ -3818,6 +3846,10 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
         ::habilis_network_test_tracing::init(),
         4,
         async {
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::socket::transports::relay::actor",
+                "Another endpoint connected with the same endpoint id",
+            );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
             params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
@@ -3851,7 +3883,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_1),
             )
             .await;
-            let (_, answer_1) = super::probe_outcome(&mut probe_1).await;
+            let (_, answer_1) = super::probe_outcome_closed(&mut probe_1).await;
             assert_eq!(answer_1, WhoAnswer::Ours, "probe 1 sees beacon A as Ours");
             holder_prober.accept_pending(params.bootstrap_relay.as_ref(), &mut closes);
             assert!(
@@ -3885,7 +3917,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
                 Some(slot_2),
             )
             .await;
-            let (_, answer_2) = super::probe_outcome(&mut probe_2).await;
+            let (_, answer_2) = super::probe_outcome_closed(&mut probe_2).await;
 
             holder_prober.close().await;
             for closed in closes {
@@ -3942,4 +3974,35 @@ fn a_pending_rendezvous_bind_finishes_off_loop_and_aborts_cleanly_on_teardown() 
         !errors.contains("Endpoint dropped without calling"),
         "a pending rendezvous bind reached runtime drop with an open endpoint:\n{errors}"
     );
+}
+
+/// **A slow close of a prober holds the end of the run for [`tuning::RENDEZVOUS_CLOSE`] at most, and
+/// still runs to its end.** The answer of the probe goes out before the close, so the run can end
+/// while the close goes on, and `Node::leave` has room for one such budget only.
+#[test]
+fn a_slow_close_of_a_prober_ends_the_wait_at_the_bound_and_goes_on() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        tokio_time::pause();
+        let close_takes = tuning::RENDEZVOUS_CLOSE * 3;
+        let started = tokio_time::Instant::now();
+        let (closing, closed) = oneshot::channel();
+        let task = tokio_task::spawn(rival_probe::close_and_tell(
+            tokio_time::sleep(close_takes),
+            closing,
+        ));
+
+        let _ = closed.await;
+        assert_eq!(
+            started.elapsed().as_secs(),
+            tuning::RENDEZVOUS_CLOSE.as_secs(),
+            "the wait for a slow close ends at the bound"
+        );
+
+        task.await.expect("the close task ends");
+        assert!(
+            started.elapsed() >= close_takes,
+            "the close was cut short at {:?}",
+            started.elapsed()
+        );
+    });
 }

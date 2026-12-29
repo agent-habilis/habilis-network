@@ -1466,10 +1466,6 @@ mod tests {
     #[test]
     fn a_cell_that_arrives_on_a_relay_selected_path_is_dropped() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network_iroh_multihop_transport::underlay",
-                "reason=\"cell arrived over the relay\"",
-            );
             let (url, _server) = test_support::relay_server().await;
             let from = relay_node(5, &url, true).await;
             let mut to = relay_node(6, &url, false).await;

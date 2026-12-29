@@ -399,13 +399,6 @@ mod tests {
     #[test]
     fn a_record_that_the_first_put_lost_is_published_again_within_the_delay() {
         let guard = ::habilis_network_test_tracing::init();
-        // What the publisher and the DHT client say while no node answers.
-        guard.allow_error("n0_mainline::core", "Could not bootstrap the routing table");
-        guard.allow_warn(
-            "iroh_mainline_address_lookup",
-            "dht bootstrap probe returned not ready",
-        );
-        guard.allow_warn("iroh_mainline_address_lookup", "pkarr publish error");
         ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
             let socket = UdpSocket::bind("127.0.0.1:0").expect("a free port");
             let port = socket.local_addr().expect("a bound socket").port();

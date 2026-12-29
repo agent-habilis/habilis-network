@@ -157,23 +157,6 @@ fn logged(node: &str, needle: &str) -> bool {
 }
 
 async fn a_joiner_whose_relay_is_out_of_reach(cut: Cut) {
-    // The cut relay makes iroh warn.
-    habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Failed to connect to relay server",
-    );
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Lost connection to relay server",
-    );
-    // The leave of a node closes its relay actor, and a datagram that is still queued is dropped:
-    // iroh warns of it. CI showed it once, after the test body, by the order of its log lines (the
-    // line has no time). The test waits `QUIET` before it leaves, and keeps this allow as the net.
-    habilis_network_test_tracing::allow_warn(
-        "iroh::socket::transports::relay::actor",
-        "Dropped datagram(s): ActiveRelayActor closed",
-    );
     let (real, _server) = test_relay::spawn_plain().await.expect("local relay");
     let (relay, gate) = spawn_gated_relay(&real, cut).await;
 

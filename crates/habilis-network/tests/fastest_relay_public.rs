@@ -216,7 +216,6 @@ fn two_members_on_different_fastest_relays_form_a_mesh() {
         "habilis_network=info,habilis_network::lookup=debug",
     );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::allow_warn("iroh::net_report::reportgen", "probe failed");
         let meeting = DelayedRelay::spawn(FAR_MS).await;
         let second = DelayedRelay::spawn(NEAR_MS).await;
         let third = DelayedRelay::spawn(FAR_MS).await;

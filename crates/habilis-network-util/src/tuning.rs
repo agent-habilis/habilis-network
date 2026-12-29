@@ -1276,6 +1276,35 @@ pub const SETUP_RUNG_READ: Duration = Duration::from_millis(250);
 /// as "usually 3 seconds". 4s clears that with headroom.
 pub const RENDEZVOUS_CLOSE: Duration = Duration::from_secs(4);
 
+/// How long the dials of the rendezvous must be refused in a row before a member takes them for
+/// "nobody". A beacon that closes refuses each dial in milliseconds until its endpoint is gone,
+/// which takes up to [`RENDEZVOUS_CLOSE`]; one second is the margin.
+pub const REFUSED_LONG_ENOUGH: Duration = RENDEZVOUS_CLOSE.saturating_add(Duration::from_secs(1));
+
+/// The wait after a refused probe of the rendezvous before the next one: each probe binds an
+/// endpoint and registers at the relay, and a refusal costs it no time.
+pub const REFUSED_PROBE_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest time between two refused dials of one row. With one free reading between them, the
+/// next refusal comes after two heal ticks (30 s) and at most two probes ([`HEAL_PROBE`], 5 s each):
+/// 40 s, and 5 s of margin.
+pub const REFUSED_LONGEST_GAP: Duration = Duration::from_secs(45);
+
+/// How far apart the members claim a free rendezvous (`daemon::takeover`). The claim of one must
+/// reach the others in this time: a bind, and a `PeerInfo` over gossip. Both together took less
+/// than 0.1 s on one host; the rest is for a real relay.
+pub const CLAIM_TURN_STEP: Duration = Duration::from_secs(2);
+
+/// The last turn to claim, which every member with this many lower ids or more shares.
+pub const CLAIM_TURN_RANKS: u32 = 3;
+
+// A holder that closes and answers nothing at all reads as free. Only the time of the two readings
+// that a claim needs keeps the claim behind its close.
+const _: () = assert!(
+    HEAL_PROBE.as_millis() * 2 > RENDEZVOUS_CLOSE.as_millis(),
+    "two free readings take longer than the close of a beacon"
+);
+
 /// The wait of the loop after it broadcast `Left`, so that the peers get the frame before the
 /// endpoints close. Part of [`NODE_LEAVE`].
 pub const LEFT_PROPAGATION: Duration = Duration::from_millis(500);

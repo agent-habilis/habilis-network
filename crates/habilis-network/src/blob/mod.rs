@@ -446,16 +446,6 @@ mod tests {
                 use crate::lookup::test_relay::spawn_plain;
                 use crate::protocol::meshes::RelayChoice;
                 use iroh::Watcher as _;
-                // Dropping the home relay is the point of the test, so its probes and its
-                // sockets fail on purpose.
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh::net_report::reportgen",
-                    "probe failed",
-                );
-                ::habilis_network_test_tracing::allow_warn(
-                    "iroh_relay::server::http_server",
-                    "error accepting upgraded connection",
-                );
                 let (url_a, relay_a) = spawn_plain().await.expect("relay a");
                 let (url_b, relay_b) = spawn_plain().await.expect("relay b");
                 let mut lookups = LookupOpts::loopback();
@@ -2408,7 +2398,7 @@ mod tests {
     fn a_failed_hedge_dial_leaves_the_first_dial_waiting() {
         let guard = ::habilis_network_test_tracing::init();
         // The hedge endpoint is closed, and the address book of a closed endpoint says so.
-        guard.allow_warn("habilis_network::lookup", "no lookup services");
+        guard.expect_warn("habilis_network::lookup", "no lookup services");
         ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
             let (server, ticket, src) = ticket_behind_proxy(
                 "blob-test-failed-hedge-dial",

@@ -393,8 +393,6 @@ mod tests {
     #[test]
     fn a_tick_after_a_failed_offer_does_not_offer_again_at_once() {
         let guard = ::habilis_network_test_tracing::init();
-        // The member does not speak the signal protocol: that is how the offer fails.
-        guard.allow_warn("iroh::protocol", "Ignoring connection");
         ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
             let endpoint = loopback_endpoint().await;
             let underlay = UnderlayWebRtc {

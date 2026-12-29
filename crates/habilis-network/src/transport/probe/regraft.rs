@@ -812,7 +812,7 @@ mod tests {
     fn the_fill_tick_keeps_the_refusal_of_a_peer_whose_path_it_did_not_prove_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             // The `Join` dials a peer that does not exist: the dial fails, and says so.
-            ::habilis_network_test_tracing::allow_warn("iroh_gossip::net", "dial failed");
+            ::habilis_network_test_tracing::expect_warn("iroh_gossip::net", "dial failed");
             let node = Node::spawn().await;
             let context = node.context();
             let now = Instant::now();

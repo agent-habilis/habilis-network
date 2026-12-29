@@ -5718,7 +5718,7 @@ mod tests {
     #[test]
     fn a_daemon_whose_lock_file_a_twin_holds_leaves_the_chunk_folder_at_its_end() {
         let guard = ::habilis_network_test_tracing::init();
-        guard.allow_warn(
+        guard.expect_warn(
             "habilis_network::lifecycle",
             "another daemon of this nickname holds a new one",
         );
