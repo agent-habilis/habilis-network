@@ -203,9 +203,10 @@ pub(crate) async fn handle_gossip_event(
         Some(Ok(Event::Lagged)) => {
             // Upstream reports the lag and keeps the subscription open (it
             // does not close it, whatever its docs say): the split counts it
-            // on the transport handle, and this arm only tells the user. A
+            // on the transport handle, and this arm only tells the user. The
+            // messages of the gap can be lost. The links are not: gossip then
+            // gives this subscription each neighbor change that it missed. A
             // terminal `None` is another event, handled below.
-            state.standing.insert(Standing::Lagged);
             context.sink.emit(NodeEvent::Info(
                 "Event stream lagged, some messages may have been missed".to_owned(),
             ));
@@ -218,8 +219,7 @@ pub(crate) async fn handle_gossip_event(
             tracing::warn!(target: "habilis_network::gossip", %error, "gossip error");
         }
         None => {
-            // Terminal: the actor closed this subscription (lag
-            // eviction) or died. The heal arm re-subscribes; meanwhile
+            // Terminal: the actor closed this subscription or died. The heal arm re-subscribes; meanwhile
             // IPC msg/poll keep serving the local buffer.
             //
             // `warn`, not `error`: this is recovered automatically, and the

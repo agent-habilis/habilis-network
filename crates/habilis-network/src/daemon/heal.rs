@@ -272,34 +272,6 @@ async fn adopt_subscription(
     }
 }
 
-/// The heal tick after a lag: subscribe a second time, which makes gossip name each present
-/// neighbor, then drop the lagged subscription. The node never leaves the topic. At most 1 new
-/// subscription per tick.
-pub(super) async fn relink_after_lag(
-    env: &ResubscribeEnv<'_>,
-    state: &mut EventLoopState,
-    app: &mut dyn NodeApp,
-    link: GossipLink<'_>,
-) {
-    if !state.standing.contains(&Standing::Lagged) {
-        return;
-    }
-    let subscribed =
-        gossip::split::subscribe_mesh(env.gossip, env.params.topic_id, env.params.id, []).await;
-    match subscribed {
-        Ok((sender, receiver)) => {
-            state.standing.remove(&Standing::Lagged);
-            tracing::info!(target: "habilis_network::gossip", "subscribed again after a lag");
-            let fresh = (sender, gossip::split::spawn_split(receiver));
-            adopt_subscription(env, state, app, link.sender, link.receiver, fresh).await;
-        }
-        // A dead actor ends the stream too, and that path handles it.
-        Err(error) => {
-            tracing::warn!(target: "habilis_network::gossip", %error, "resubscribe after a lag failed");
-        }
-    }
-}
-
 /// Re-open the gossip topic after its stream terminally ended, for example
 /// when the actor dropped the subscription. A lag does not end the stream:
 /// the topic reports it and keeps the subscription (the split counts it),
@@ -451,7 +423,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(feature = "host")]
-    use super::{GossipLink, ResubscribeEnv, relink_after_lag, resubscribe_tick, run_heal};
+    use super::{GossipLink, ResubscribeEnv, resubscribe_tick, run_heal};
     #[cfg(feature = "host")]
     use crate::beacon;
     #[cfg(feature = "host")]
@@ -621,19 +593,20 @@ mod tests {
         (endpoint, gossip, router)
     }
 
-    /// A node with 2 real neighbors, after a lag that dropped the `NeighborDown` of the one that
-    /// left.
+    /// A node with real neighbors, after a lag of its subscription during which one of them left
+    /// and another one came.
     #[cfg(feature = "host")]
     struct Lagged {
         gone: iroh::Endpoint,
         stays: iroh::Endpoint,
-        sender: MeshSender,
-        _peers: [(Gossip, Router); 2],
-        _topic: GossipTopic,
+        came: iroh::Endpoint,
+        saw_lag: bool,
+        _peers: [(Gossip, Router); 3],
+        _topics: [GossipTopic; 2],
     }
 
     #[cfg(feature = "host")]
-    async fn lose_a_neighbor_down_in_a_lag(
+    async fn change_the_links_in_a_lag(
         node: &LaneNode,
         parts: &CtxParts<'_>,
         topic_id: proto::TopicId,
@@ -644,6 +617,7 @@ mod tests {
         book.add_endpoint_info(node.endpoint.addr());
         let (gone, gone_gossip, gone_router) = loopback_peer(&book).await;
         let (stays, stays_gossip, stays_router) = loopback_peer(&book).await;
+        let (came, came_gossip, came_router) = loopback_peer(&book).await;
         let node_id = node.endpoint.id();
 
         // The subscription that stalls, and a second one that reads all the time.
@@ -674,17 +648,30 @@ mod tests {
             != Event::NeighborUp(node_id)
         {}
 
-        // The reader stops here. Messages fill its queue, then b leaves.
+        // The reader stops here. Messages fill its queue, then b leaves and d joins.
         send_numbers(&mut stays_topic, 0..8).await;
         until_message(7, "message 7 on the probe", &mut probe).await;
         drop(gone_topic);
         while next_event("NeighborDown for b on the probe", &mut probe).await
             != Event::NeighborDown(gone.id())
         {}
-        send_numbers(&mut stays_topic, 8..600).await;
-        until_message(599, "message 599 on the probe", &mut probe).await;
+        let came_topic = came_gossip
+            .subscribe(topic_id, vec![node_id])
+            .await
+            .expect("d joins");
+        while next_event("NeighborUp for d on the probe", &mut probe).await
+            != Event::NeighborUp(came.id())
+        {}
+        // 1 at a time: with 2 paths to the node, a later number can come before an earlier one.
+        // So the probe sees each of them before the next goes out, and all are in the queue of
+        // the stalled reader when it reads again.
+        for number in 8..600 {
+            send_numbers(&mut stays_topic, number..number + 1).await;
+            until_message(number, "each message on the probe", &mut probe).await;
+        }
 
         let last = 599u32.to_le_bytes();
+        let mut saw_lag = false;
         loop {
             let event = next_event("message 599 on the stalled stream", &mut stalled).await;
             if let Event::Received(message) = &event {
@@ -692,6 +679,7 @@ mod tests {
                     break;
                 }
             } else {
+                saw_lag |= event == Event::Lagged;
                 let context = parts.handler_ctx(&sender);
                 gossip::handle_gossip_event(Some(Ok(event)), state, app, &context).await;
             }
@@ -699,9 +687,14 @@ mod tests {
         Lagged {
             gone,
             stays,
-            sender,
-            _peers: [(gone_gossip, gone_router), (stays_gossip, stays_router)],
-            _topic: stays_topic,
+            came,
+            saw_lag,
+            _peers: [
+                (gone_gossip, gone_router),
+                (stays_gossip, stays_router),
+                (came_gossip, came_router),
+            ],
+            _topics: [stays_topic, came_topic],
         }
     }
 
@@ -764,11 +757,12 @@ mod tests {
         });
     }
 
-    /// A lag drops the oldest events, a `NeighborDown` among them. The node subscribes again, and
-    /// ends with the neighbors that gossip has.
+    /// A lag drops the oldest events of a subscription, a `NeighborDown` and a `NeighborUp` among
+    /// them. Gossip then gives the same subscription the changes that it missed, so the node makes
+    /// no new one. The test is red with an iroh-gossip that does not.
     #[cfg(feature = "host")]
     #[test]
-    fn a_neighbor_down_lost_in_a_lag_does_not_stay_linked() {
+    fn a_lag_that_swallows_link_changes_leaves_the_links_right_with_no_new_subscription() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::gossip",
@@ -782,59 +776,30 @@ mod tests {
             let topic_id = proto::TopicId::from_bytes([9u8; 32]);
             let params = rendezvous_params(topic_id);
             let parts = ctx_parts(&node, &params);
-            let env = ResubscribeEnv {
-                gossip: &node.gossip,
-                params: &params,
-                parts: &parts,
-            };
-            let unused = node
-                .gossip
-                .subscribe(proto::TopicId::from_bytes([10u8; 32]), vec![])
-                .await
-                .expect("a stream to replace");
-            let mut receiver = split::spawn_split(unused.split().1);
             let mut state = node.state();
             let (inbound, _unread) = mpsc::channel(1);
             let mut app = membership::MembershipApp::new(inbound);
-            let mut room =
-                lose_a_neighbor_down_in_a_lag(&node, &parts, topic_id, &mut state, &mut app).await;
+
+            let room =
+                change_the_links_in_a_lag(&node, &parts, topic_id, &mut state, &mut app).await;
+
             assert!(
-                state.standing.contains(&Standing::Lagged),
+                room.saw_lag,
                 "the reader never lagged, so the test shows nothing"
             );
-            assert!(
-                state.linked_endpoints.contains(&room.gone.id()),
-                "the lag kept the NeighborDown, so the test shows nothing"
-            );
-
-            let mut attempts = 0;
-            let link = GossipLink {
-                sender: &mut room.sender,
-                receiver: &mut receiver,
-                attempts: &mut attempts,
-            };
-            relink_after_lag(&env, &mut state, &mut app, link).await;
-            while state.unconfirmed_links.contains(&room.stays.id()) {
-                let event = within("NeighborUp for c on the new stream", receiver.next()).await;
-                let context = parts.handler_ctx(&room.sender);
-                gossip::handle_gossip_event(event, &mut state, &mut app, &context).await;
-            }
-            let context = parts.handler_ctx(&room.sender);
-            run_heal(NO_GAP, &mut state, &context, &params, &mut None).await;
-
             assert!(
                 !state.linked_endpoints.contains(&room.gone.id()),
                 "the neighbor that left during the lag is still linked"
             );
             assert!(
+                state.linked_endpoints.contains(&room.came.id()),
+                "the neighbor that came during the lag is not linked"
+            );
+            assert!(
                 state.linked_endpoints.contains(&room.stays.id()),
                 "a neighbor that stayed was taken down"
             );
-            assert!(
-                !state.standing.contains(&Standing::Lagged),
-                "the node is no longer lagged after the heal"
-            );
-            for endpoint in [room.gone, room.stays, node.endpoint.clone()] {
+            for endpoint in [room.gone, room.stays, room.came, node.endpoint.clone()] {
                 endpoint.close().await;
             }
         });

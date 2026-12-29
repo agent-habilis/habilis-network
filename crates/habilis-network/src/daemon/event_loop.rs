@@ -84,8 +84,7 @@ use super::daemon_lock::DaemonLock;
 use super::door_links::{self, answer_knock, holder_room, take_door_answer};
 use super::handler_ctx::HandlerCtx;
 use super::heal::{
-    GossipLink, ResubscribeEnv, apply_rung_change, relink_after_lag, resubscribe_tick, retry_join,
-    run_heal,
+    GossipLink, ResubscribeEnv, apply_rung_change, resubscribe_tick, retry_join, run_heal,
 };
 #[cfg(feature = "host")]
 use super::keep_fresh::KeepFresh;
@@ -1251,8 +1250,7 @@ struct EventLoop<Driver: NodeDriver> {
     receiver: gossip::split::MeshReceiver<GossipReceiver>,
     /// The gossip frontend, kept so the loop can re-subscribe the topic
     /// after the stream terminally ends (see the heal arm) — without it
-    /// a closed subscription (e.g. lag-evicted by the actor) would
-    /// leave the daemon permanently deaf.
+    /// a closed subscription would leave the daemon permanently deaf.
     gossip: net::Gossip,
     endpoint: Endpoint,
     mesh: MeshId,
@@ -1909,22 +1907,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.rendezvous,
                 &mut self.rival_probe,
                 &mut self.pending_bind,
-            )
-            .await;
-            // After `run_heal`, which takes down what the last new subscription did not name.
-            relink_after_lag(
-                &ResubscribeEnv {
-                    gossip: &self.gossip,
-                    params: &self.rendezvous_params,
-                    parts: &self.parts,
-                },
-                &mut self.state,
-                &mut self.app,
-                GossipLink {
-                    sender: &mut self.sender,
-                    receiver: &mut self.receiver,
-                    attempts: &mut self.resubscribe_attempts,
-                },
             )
             .await;
         } else {
