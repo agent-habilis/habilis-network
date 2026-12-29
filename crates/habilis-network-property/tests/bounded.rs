@@ -75,7 +75,12 @@ fn a_unicode_character_skips_no_case() {
 #[test]
 fn the_numbers_jump_the_surrogates() {
     let _guard = ::habilis_network_test_tracing::init();
-    for (bytes, expected) in [([2, 0xcf, 0xff], '\u{D7FF}'), ([2, 0xd0, 0x00], '\u{E000}')] {
+    for (bytes, expected) in [
+        ([2, 0xcf, 0xff], '\u{D7FF}'),
+        ([2, 0xd0, 0x00], '\u{E000}'),
+        // The first number past the range of width 3 starts the range again.
+        ([2, 0xf0, 0x00], '\u{800}'),
+    ] {
         assert_eq!(unicode_char(&mut Unstructured::new(&bytes)), Ok(expected));
     }
 }
