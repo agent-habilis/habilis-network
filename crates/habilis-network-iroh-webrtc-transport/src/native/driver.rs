@@ -342,11 +342,7 @@ pub(crate) async fn drive_session(
             }
             outbound = out_rx.recv() => {
                 let Some(datagram) = outbound else {
-                    // Detached. Close DTLS so the far side ends its session
-                    // now, not when ICE consent times out. (str0m's data
-                    // channel close is local only: it sends no reset.)
-                    let _ = rtc.close();
-                    flush_transmits(&mut rtc, &socket).await;
+                    close(&mut rtc, &socket).await;
                     break SessionEnd::Closed("detached");
                 };
                 if let Some(mut channel) = rtc.channel(channel_id) {
@@ -412,6 +408,18 @@ pub(crate) async fn drive_session(
 /// changes the text only turns this debug line back into a warning.
 fn closed_by_peer(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("connection closed")
+}
+
+/// Ends a negotiated session that no driver took.
+pub(crate) async fn close_unused(mut session: NegotiatedSession) {
+    close(&mut session.rtc, &session.socket).await;
+}
+
+/// Close DTLS so the far side ends its session now, not when ICE consent times out. (str0m's data
+/// channel close is local only: it sends no reset.)
+async fn close(rtc: &mut Rtc, socket: &UdpSocket) {
+    let _ = rtc.close();
+    flush_transmits(rtc, socket).await;
 }
 
 /// Send everything str0m has queued, ignoring events: after a local close the

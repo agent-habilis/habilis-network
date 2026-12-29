@@ -89,10 +89,11 @@ impl WebRtcTransport {
         // generation when it ends, and a session that fails immediately does
         // that while this call is still returning — against an empty registry,
         // that removal is lost and the record below becomes permanent.
-        let reservation = self
-            .registry
-            .reserve(remote)
-            .ok_or(AttachError::AlreadyAttached(remote))?;
+        let Some(reservation) = self.registry.reserve(remote) else {
+            // The far side has its channel open already.
+            tokio::spawn(driver::close_unused(session));
+            return Err(AttachError::AlreadyAttached(remote));
+        };
         let generation = reservation.generation();
         let task = tokio::spawn(driver::drive_session(
             session,

@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use habilis_network_iroh_webrtc_transport::{
-    IceConfig, WEBRTC_TRANSPORT_ID, WebRtcTransport, answer_with, custom_addr, offer_with,
+    AttachError, IceConfig, WEBRTC_TRANSPORT_ID, WebRtcTransport, answer_with, custom_addr,
+    offer_with,
 };
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -181,6 +182,48 @@ fn a_detach_ends_a_quiet_session_of_the_far_side_too() -> anyhow::Result<()> {
             );
             time::sleep(Duration::from_millis(10)).await;
         }
+        Ok(())
+    })
+}
+
+/// The far side of a refused attach is open already. It hears at once that no session comes.
+#[test]
+fn a_refused_attach_ends_the_session_of_the_far_side() -> anyhow::Result<()> {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run(guard, async {
+        let id_client = SecretKey::generate().public();
+        let id_server = SecretKey::generate().public();
+        let transport_server = WebRtcTransport::new(id_server);
+        let mut clients = Vec::new();
+        for refused in [false, true] {
+            let (pending_offer, offer_env) = offer_with(id_client, &IceConfig::host_only()).await?;
+            let (pending_answer, answer_env) =
+                answer_with(id_server, &offer_env, &IceConfig::host_only()).await?;
+            let (client_session, server_session) = tokio::join!(
+                pending_offer.complete(&answer_env, JSEP_DEADLINE),
+                pending_answer.complete(JSEP_DEADLINE),
+            );
+            // A new transport of the same id, as after a restart of the client.
+            let transport_client = WebRtcTransport::new(id_client);
+            transport_client.attach(id_server, client_session?)?;
+            let attached = transport_server.attach(id_client, server_session?);
+            let refusal = refused.then_some(AttachError::AlreadyAttached(id_client));
+            assert_eq!(attached.err(), refusal, "the server holds 1 session");
+            clients.push(transport_client);
+        }
+
+        let started = Instant::now();
+        while clients[1].has_session(&id_server) {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the far side of the refused session still holds it"
+            );
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            clients[0].has_session(&id_server) && transport_server.has_session(&id_client),
+            "the session that was there stays"
+        );
         Ok(())
     })
 }
