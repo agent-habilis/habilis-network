@@ -839,7 +839,7 @@ mod tests {
             .collect();
         for kind in [None, Some("standup".to_owned())] {
             let oversize = JoinOptions {
-                topic: kind.clone(),
+                topic: kind,
                 lookup: vec![Lookup::Relay],
                 relay_urls: urls.clone(),
                 ..options()

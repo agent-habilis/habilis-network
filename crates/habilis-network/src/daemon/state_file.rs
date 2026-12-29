@@ -582,6 +582,69 @@ fn tmp_sibling(path: &Path) -> PathBuf {
     path.with_file_name(file_name)
 }
 
+/// Why a state file cannot be read as a snapshot.
+///
+/// # Examples
+///
+/// A state file that exists but cannot be read is an error, not a missing file.
+///
+/// ```
+/// use std::path::Path;
+///
+/// use habilis_network::runtime::state_file::read_snapshot;
+///
+/// assert!(read_snapshot(Path::new("/")).is_err());
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+#[must_use]
+pub enum StateFileError {
+    /// The file exists but cannot be read.
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// The read error.
+        source: Box<dyn error::Error + Send + Sync>,
+    },
+    /// The file is not valid JSON.
+    Unparsable {
+        /// The file.
+        path: PathBuf,
+        /// The parse error.
+        source: Box<dyn error::Error + Send + Sync>,
+    },
+    /// The file lacks a field the snapshot needs.
+    MissingField {
+        /// The file.
+        path: PathBuf,
+        /// The field and its type, for example: bool field `ready`.
+        what: &'static str,
+    },
+}
+
+impl fmt::Display for StateFileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable { path, .. } => write!(formatter, "reading {}", path.display()),
+            Self::Unparsable { path, .. } => write!(formatter, "parsing {}", path.display()),
+            Self::MissingField { path, what } => {
+                write!(formatter, "state file {} missing {what}", path.display())
+            }
+        }
+    }
+}
+
+impl error::Error for StateFileError {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Unreadable { source, .. } | Self::Unparsable { source, .. } => {
+                Some(source.as_ref())
+            }
+            Self::MissingField { .. } => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod wire_vectors;
 
@@ -1448,68 +1511,5 @@ mod tests {
             "a malformed snapshot reads as an error"
         );
         let _ = fs::remove_file(&path);
-    }
-}
-
-/// Why a state file cannot be read as a snapshot.
-///
-/// # Examples
-///
-/// A state file that exists but cannot be read is an error, not a missing file.
-///
-/// ```
-/// use std::path::Path;
-///
-/// use habilis_network::runtime::state_file::read_snapshot;
-///
-/// assert!(read_snapshot(Path::new("/")).is_err());
-/// ```
-#[derive(Debug)]
-#[non_exhaustive]
-#[must_use]
-pub enum StateFileError {
-    /// The file exists but cannot be read.
-    Unreadable {
-        /// The file.
-        path: PathBuf,
-        /// The read error.
-        source: Box<dyn error::Error + Send + Sync>,
-    },
-    /// The file is not valid JSON.
-    Unparsable {
-        /// The file.
-        path: PathBuf,
-        /// The parse error.
-        source: Box<dyn error::Error + Send + Sync>,
-    },
-    /// The file lacks a field the snapshot needs.
-    MissingField {
-        /// The file.
-        path: PathBuf,
-        /// The field and its type, for example: bool field `ready`.
-        what: &'static str,
-    },
-}
-
-impl fmt::Display for StateFileError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unreadable { path, .. } => write!(formatter, "reading {}", path.display()),
-            Self::Unparsable { path, .. } => write!(formatter, "parsing {}", path.display()),
-            Self::MissingField { path, what } => {
-                write!(formatter, "state file {} missing {what}", path.display())
-            }
-        }
-    }
-}
-
-impl error::Error for StateFileError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        match self {
-            Self::Unreadable { source, .. } | Self::Unparsable { source, .. } => {
-                Some(source.as_ref())
-            }
-            Self::MissingField { .. } => None,
-        }
     }
 }
