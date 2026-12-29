@@ -128,7 +128,7 @@ pub(crate) const STEPS: &[Step] = &[
     // it. `--no-default-features` is the portable half: no `host`, so no IPC
     // listener, no state file, no process helpers.
     //
-    // Not `--all-targets`: the unit tests pull proptest and insta, which are
+    // Not `--all-targets`: the unit tests pull test-only crates such as insta, which are
     // host-only dev-deps. The one wasm test target is named on the next row.
     Step {
         kind: Kind::WasmCheck,
