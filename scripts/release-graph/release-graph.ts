@@ -6,10 +6,10 @@ const TEST_ONLY = new Set(["arbitrary", "derive_arbitrary", "habilis-network-pro
 
 /** The packages of `cargo tree --prefix none` output that must not be in it. */
 export function shipped(tree: string): string[] {
-  const names = tree
-    .split("\n")
-    .map((line) => line.trim().split(" ")[0])
-    .filter((name) => name !== "" && !TEST_ONLY.has(name));
+  const names = tree.split("\n").flatMap((line) => {
+    const [name] = line.trim().split(" ");
+    return name === undefined || name === "" || TEST_ONLY.has(name) ? [] : [name];
+  });
   return [...new Set(names)];
 }
 
