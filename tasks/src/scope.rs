@@ -267,7 +267,7 @@ mod tests {
     use xshell::Shell;
 
     use super::{Scope, changed_files, diff_text, selection_members};
-    use crate::selection::{Member, Selection};
+    use crate::selection::{Member, Selection, owner};
     use crate::util::{metadata, repo_root};
 
     /// The markers of a read of another file. Each is split, so that the guard does not take
@@ -299,7 +299,8 @@ mod tests {
     }
 
     /// The paths, from the workspace root, that the source `file` of the crate in `dir` reads.
-    fn targets(dir: &str, file: &str, text: &str) -> Vec<String> {
+    /// `None` for a macro or an attribute with no string literal.
+    fn targets(dir: &str, file: &str, text: &str) -> Vec<Option<String>> {
         let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
         let mut found = Vec::new();
         for marker in READS {
@@ -316,6 +317,10 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(glue);
                 if literal.is_empty() {
+                    // The folder of the crate alone is no read.
+                    if marker != READS[4] {
+                        found.push(None);
+                    }
                     continue;
                 }
                 let base = if from_crate { dir } else { folder };
@@ -327,7 +332,7 @@ mod tests {
                         name => parts.push(name),
                     }
                 }
-                found.push(parts.join("/"));
+                found.push(Some(parts.join("/")));
             }
         }
         found
@@ -340,6 +345,25 @@ mod tests {
             Selection::Crates(names) => !names.iter().any(|name| name == reader),
             Selection::Nothing => true,
         }
+    }
+
+    /// The reads of `file` that the path rule cannot be right about.
+    fn faults(members: &[Member], reader: &Member, file: &str, text: &str) -> Vec<String> {
+        targets(&reader.dir, file, text)
+            .into_iter()
+            .filter_map(|target| {
+                let Some(target) = target else {
+                    return Some(format!("{file} has a read with no string literal"));
+                };
+                // The guard does not scan a source file that no crate folder holds.
+                let unscanned = Path::new(&target)
+                    .extension()
+                    .is_some_and(|extension| extension == "rs")
+                    && owner(members, &target).is_none();
+                (unscanned || is_missed(members, &reader.name, &target))
+                    .then(|| format!("{file} reads {target}"))
+            })
+            .collect()
     }
 
     fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -365,6 +389,7 @@ mod tests {
         let data = metadata(&sh).expect("cargo metadata runs");
         let members = selection_members(&data);
         let mut missed = Vec::new();
+        let mut reads = Vec::new();
         for member in &members {
             let mut files = Vec::new();
             rust_files(&repo_root().join(&member.dir), &mut files);
@@ -372,13 +397,17 @@ mod tests {
                 let file = path.strip_prefix(repo_root()).expect("below the root");
                 let file = file.to_string_lossy();
                 let text = fs::read_to_string(&path).expect("a source file");
-                for target in targets(&member.dir, &file, &text) {
-                    if is_missed(&members, &member.name, &target) {
-                        missed.push(format!("{file} reads {target}"));
-                    }
-                }
+                reads.extend(targets(&member.dir, &file, &text).into_iter().flatten());
+                missed.extend(faults(&members, member, &file, &text));
             }
         }
+        // A scan that finds nothing would also report no fault.
+        assert!(
+            reads
+                .iter()
+                .any(|read| read == "packages/habilis-network-api/src/wordlist.ts"),
+            "the scan does not find the word list: {reads:#?}"
+        );
         assert!(missed.is_empty(), "add a rule for these reads: {missed:#?}");
     }
 
@@ -395,10 +424,33 @@ mod tests {
         );
         let found = targets("crates/engine", "crates/engine/src/lib.rs", text);
         assert!(
-            found.contains(&"crates/engine/README.md".to_owned()),
+            found.contains(&Some("crates/engine/README.md".to_owned())),
             "{found:?}"
         );
-        assert!(found.contains(&"docs/words.txt".to_owned()), "{found:?}");
+        assert!(
+            found.contains(&Some("docs/words.txt".to_owned())),
+            "{found:?}"
+        );
+    }
+
+    /// Neither the path of a macro that the scan cannot read, nor a source file that no crate
+    /// folder holds, can be followed.
+    #[test]
+    fn the_guard_refuses_a_read_that_it_cannot_follow() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let engine = Member {
+            name: "engine".to_owned(),
+            dir: "crates/engine".to_owned(),
+            dependencies: Vec::new(),
+        };
+        let members = [engine.clone()];
+        for text in [
+            concat!("include_str", "!(_path!());"),
+            concat!("include", "!(\"../../../shared/table.rs\");"),
+        ] {
+            let found = faults(&members, &engine, "crates/engine/src/lib.rs", text);
+            assert_eq!(found.len(), 1, "{text}: {found:?}");
+        }
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
