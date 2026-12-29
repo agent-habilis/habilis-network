@@ -23,12 +23,13 @@ pub(crate) struct Scope {
     /// `-p habilis-network-util` runs neither that nor any wasm pass.
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
-    /// Only the crates that the diff touches, and the crates that depend on them.
+    /// Only the crates that the diff touches, the crates that depend on them, and `tasks`.
     ///
     /// The diff is the one against the merge base with `--base`, plus the staged, unstaged
-    /// and untracked files. A change under `tasks/`, or to a file that no crate holds or includes,
-    /// selects the whole workspace. Markdown, `LICENSE`, `docs/`, `scripts/`, `.changeset/` and
-    /// the `TypeScript` half (`packages/` and its root files) select nothing.
+    /// and untracked files. A change under `tasks/`, to a `Cargo.toml`, or to a file that no
+    /// crate folder holds, selects the whole workspace. Markdown, `LICENSE`, `docs/`, `scripts/`,
+    /// `.changeset/` and the `TypeScript` half (`packages/`, its root files and the
+    /// `TypeScript` examples) select nothing, unless a crate includes the file.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
     /// The commit that `--changed` compares with, through the merge base with `HEAD`. A recent
@@ -153,7 +154,7 @@ fn selection_members(sh: &Shell, data: &Metadata) -> Result<Vec<Member>, Box<dyn
                     .iter()
                     .map(|dependency| dependency.name.clone())
                     .collect(),
-                reads: Vec::new(),
+                reads: Some(Vec::new()),
             }
         })
         .collect();
@@ -174,9 +175,11 @@ fn selection_members(sh: &Shell, data: &Metadata) -> Result<Vec<Member>, Box<dyn
             Err(error) => return Err(error.into()),
         };
         for member in members.iter_mut().filter(|member| member.name == name) {
-            member
-                .reads
-                .extend(outside_reads(source, &member.dir, &text));
+            let found = outside_reads(source, &member.dir, &text);
+            member.reads = member.reads.take().zip(found).map(|(mut reads, found)| {
+                reads.extend(found);
+                reads
+            });
         }
     }
     Ok(members)
