@@ -393,6 +393,9 @@ mod tests {
     #[test]
     fn a_tick_after_a_failed_offer_does_not_offer_again_at_once() {
         let guard = ::habilis_network_test_tracing::init();
+        // The offer dials the underlay of the member, whose router accepts only the forward
+        // protocol: its refusal of the signal protocol is how the offer fails.
+        guard.expect_warn("iroh::protocol", "peer doesn't support any known protocol");
         ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
             let endpoint = loopback_endpoint().await;
             let underlay = UnderlayWebRtc {
