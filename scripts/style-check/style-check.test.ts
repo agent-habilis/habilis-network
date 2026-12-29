@@ -18,7 +18,9 @@ afterAll(() => rmSync(work, { recursive: true, force: true }));
 function check(file: string, content: string, allow = ""): { status: number; out: string } {
   const repo = mkdtempSync(path.join(work, "repo-"));
   mkdirSync(path.join(repo, "scripts", "style-check"), { recursive: true });
-  copyFileSync(path.join(here, "style-check.ts"), path.join(repo, "scripts", "style-check", "style-check.ts"));
+  for (const source of ["style-check.ts", "imports.ts", "lexeme.ts"]) {
+    copyFileSync(path.join(here, source), path.join(repo, "scripts", "style-check", source));
+  }
   if (allow) writeFileSync(path.join(repo, "scripts", "style-check", "style-check.allow"), `${allow}\n`);
   mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
   // A doc example in the demo crate, so the crate_example rule does not fire on every case.
@@ -106,7 +108,17 @@ test("glob: inside braces", () => {
   expectExit("src/a.rs", "use inner::{*, Thing};", 1);
 });
 test("glob: explicit import", () => {
-  expectExit("src/a.rs", "use inner::{Thing, other::Other};", 0);
+  expectExit("src/a.rs", "use inner::{Thing, Other};", 0);
+});
+test("import_granularity: 2 imports of one module fail", () => {
+  expectExit("src/a.rs", "use std::fmt;\nuse std::mem;", 1);
+  expectExit("src/a.rs", "use std::{fmt, mem};", 0);
+});
+test("import_granularity: a nested path fails, and the glob rule stays silent on it", () => {
+  const run = check("src/a.rs", "use inner::{Thing, other::Other};");
+  expect(run.status, run.out).toBe(1);
+  expect(run.out).toContain("[import_granularity]");
+  expect(run.out).not.toContain("[glob]");
 });
 test("glob: a comment that holds a glob", () => {
   expectExit("src/a.rs", "// use super::*;", 0);

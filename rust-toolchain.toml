@@ -1,16 +1,14 @@
 [toolchain]
-# Single source of truth for the toolchain on every env (local + CI), for build, lint and
-# format alike, and for Kani. A dated nightly, because rustfmt.toml (imports_granularity) and
-# the rustc lint non_exhaustive_omitted_patterns need one, and the date is the one that Kani
-# (`kani-verifier`, pinned in ci.yml) pins, so one toolchain builds, lints and proves. Moving
-# the date is a named commit that moves to the nightly of a Kani release: rerun the clippy rows
-# of ci.yml on both dates first. CI reads this file via
+# Single source of truth for the toolchain on every env (local + CI): build, lint, format and Kani.
+# It is the dated beta that Kani 0.69.0 (`kani-verifier`, pinned in ci.yml) pins, so one Rust version
+# builds, lints, tests and proves. Moving the date is a named commit that moves to the toolchain of a
+# new Kani release: rerun the clippy rows of ci.yml on both dates first. CI reads this file via
 # actions-rust-lang/setup-rust-toolchain — do not duplicate the version in the workflows.
-# This nightly is rustc 1.100.0-nightly (Kani 0.68), so it gets no compiler fix after August
-# until the date moves. `cargo install --git` ignores this file and builds
-# with the installer's own toolchain, so no code may need a nightly-only feature. The -Zcrate-attr
-# check of ci.yml is a CI flag, not code.
-channel = "nightly-2026-08-21"
+# This is rustc 1.102.0-beta.1, so it gets no compiler fix until the date moves. `cargo install --git`
+# ignores this file and builds with the installer's own toolchain, so no code may need an unstable
+# feature or a std item newer than the `rust-version` of Cargo.toml. RUSTC_BOOTSTRAP=1 stands only in
+# the two omitted-patterns steps of ci.yml: that lint is unstable.
+channel = "beta-2026-12-22"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

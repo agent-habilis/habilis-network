@@ -84,13 +84,15 @@ jobs:
       # target_arch drops it, so the wasm32 crates are checked on their own.
       - name: Omitted patterns
         env:
+          # The lint is unstable, and the toolchain is a beta. No other step sets this.
+          RUSTC_BOOTSTRAP: "1"
           RUSTFLAGS: -Zcrate-attr=feature(non_exhaustive_omitted_patterns_lint) -D non_exhaustive_omitted_patterns
         run: cargo check --workspace --all-targets
 
       # The rules of the Rust style guide that no lint checks (issue #29).
       - name: Style rules without a lint
         run: |
-          bun test scripts/style-check/style-check.test.ts
+          bun test scripts/style-check
           bun scripts/style-check/style-check.ts
 
       # Every script is TypeScript run with Bun (AGENTS.md, "Scripts").
@@ -342,6 +344,8 @@ jobs:
       # build for wasm32 (see the step of the same name in the `lint` job).
       - name: Omitted patterns (wasm32)
         env:
+          # The lint is unstable, and the toolchain is a beta. No other step sets this.
+          RUSTC_BOOTSTRAP: "1"
           RUSTFLAGS: -Zcrate-attr=feature(non_exhaustive_omitted_patterns_lint) -D non_exhaustive_omitted_patterns
         run: |
           cargo check --target wasm32-unknown-unknown -p habilis-network-bench-wasm
@@ -695,8 +699,7 @@ jobs:
         run: cargo test -p habilis-network-util
 
   # `crates/habilis-network-netplay/examples/light-cycles/native/` is its own cargo
-  # workspace (`visage-rust-tui` uses native generators, a nightly-only feature,
-  # which the root nightly toolchain allows). Not covered by anything
+  # workspace. Not covered by anything
   # above; the root CI doesn't touch `chat-webrtc` either, so this is the first
   # example to get its own job, not a gap being left open.
   light-cycles-native:
