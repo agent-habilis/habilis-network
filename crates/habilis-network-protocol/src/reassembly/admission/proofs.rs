@@ -51,12 +51,12 @@ impl PartialGroups for Slots {
         *group
     }
 
-    fn stalest_first(&self, key: &Key) -> impl Iterator<Item = (Key, usize)> {
-        let (author, own) = *key;
+    fn stalest_first(&self, may_go: impl Fn(&Key) -> bool) -> impl Iterator<Item = (Key, usize)> {
         let slots = *self;
         (0..3).filter_map(move |slot| {
             let bytes = slots.bytes[slot]?;
-            (slots.authors[slot] == author && slot != own).then_some(((author, slot), bytes))
+            let key = (slots.authors[slot], slot);
+            may_go(&key).then_some((key, bytes))
         })
     }
 
@@ -102,7 +102,8 @@ fn ledger_of(slots: &Slots) -> ByteLedger<TwoAuthors> {
 }
 
 /// One step of an induction: the ledger counts the groups exactly before the admission and after it, an admitted shard
-/// fits both budgets, a refused one changes nothing, and an author evicts only its own other groups.
+/// fits both budgets, a refused one changes nothing, and an author evicts only its own other groups. The step ends before
+/// the charge, which `ByteLedger::charge` adds.
 #[kani::proof]
 #[kani::unwind(5)]
 fn an_admission_keeps_the_ledger_equal_to_the_groups_and_inside_the_budgets() {

@@ -6,9 +6,9 @@ use super::byte_ledger::{AuthorBytes, ByteLedger};
 /// The partial groups of a store, behind a seam so a proof can use a small map.
 pub(super) trait PartialGroups {
     /// The author and the id of a group.
-    type Key: Clone;
+    type Key: Clone + PartialEq;
     /// The signer of the shards of a group.
-    type Author: Copy;
+    type Author: Copy + PartialEq;
     /// A partial group.
     type Group;
 
@@ -16,14 +16,18 @@ pub(super) trait PartialGroups {
     fn author_of(key: &Self::Key) -> Self::Author;
     /// The bytes that `group` is charged.
     fn bytes_of(group: &Self::Group) -> usize;
-    /// The other groups of the author of `key` with the bytes each is charged, the stalest first.
-    fn stalest_first(&self, key: &Self::Key) -> impl Iterator<Item = (Self::Key, usize)>;
+    /// The groups that `may_go` accepts with the bytes each is charged, the stalest first.
+    fn stalest_first(
+        &self,
+        may_go: impl Fn(&Self::Key) -> bool,
+    ) -> impl Iterator<Item = (Self::Key, usize)>;
     /// Takes the group `key` out.
     fn remove(&mut self, key: &Self::Key) -> Option<Self::Group>;
 }
 
 /// Makes room for `charge` more bytes in the group `key`, by the plan of [`budget_plan::plan`]: an admitted shard
-/// evicts the groups of the plan, and a refused one changes nothing. Returns the plan, for the log.
+/// evicts the groups of the plan, and a refused one changes nothing. Only the other groups of the same author may go.
+/// The caller charges the shard. Returns the plan, for the log.
 pub(super) fn admit<Groups, Map>(
     groups: &mut Groups,
     ledger: &mut ByteLedger<Map>,
@@ -39,7 +43,9 @@ where
         author: ledger.held_by(&Groups::author_of(key)),
         total: ledger.total,
     };
-    let plan = budget_plan::plan(budgets, held, charge, || groups.stalest_first(key));
+    let may_go =
+        |other: &Groups::Key| Groups::author_of(other) == Groups::author_of(key) && other != key;
+    let plan = budget_plan::plan(budgets, held, charge, || groups.stalest_first(may_go));
     if let BudgetPlan::Admit { evict: victims } = &plan {
         for victim in victims {
             evict(groups, ledger, victim);

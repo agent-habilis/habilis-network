@@ -89,12 +89,15 @@ impl PartialGroups for HashMap<GroupKey, PartialGroup> {
 
     /// Lazy: each step scans for the stalest group not yielded yet, so a breach that evicts `k` groups allocates for
     /// `k` keys.
-    fn stalest_first(&self, key: &GroupKey) -> impl Iterator<Item = (GroupKey, usize)> {
+    fn stalest_first(
+        &self,
+        may_go: impl Fn(&GroupKey) -> bool,
+    ) -> impl Iterator<Item = (GroupKey, usize)> {
         let mut yielded: Vec<GroupKey> = Vec::new();
         iter::from_fn(move || {
             let candidates = self
                 .iter()
-                .filter(|(other, _)| other.0 == key.0 && *other != key && !yielded.contains(other));
+                .filter(|(other, _)| may_go(other) && !yielded.contains(other));
             let (stalest, group) = candidates.min_by_key(|(_, group)| group.last_seen)?;
             yielded.push(stalest.clone());
             Some((stalest.clone(), group.bytes))
