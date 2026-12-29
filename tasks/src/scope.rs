@@ -360,6 +360,7 @@ mod tests {
         write(&dir, "ignored", "ignored\n");
         let sh = Shell::new().expect("a shell");
         sh.change_dir(&dir);
+        sh.set_var("GIT_CONFIG_GLOBAL", "/dev/null");
 
         let since_base = changed_files(&sh, "base").expect("git answers");
         let since_later = changed_files(&sh, "later").expect("git answers");
