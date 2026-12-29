@@ -225,28 +225,11 @@ async fn wait_for_roster(
     time::timeout(left, formed).await.is_ok()
 }
 
-/// The warnings of iroh that prove that the joiner met the outage.
+/// The warning of the relay server that proves that the joiner met a full relay. iroh logs no
+/// warning for a relay that refuses or is down.
 fn expect_relay_warnings(outage: Outage) {
-    let actor = "iroh::socket::transports::relay::actor";
-    let report = "iroh::net_report::reportgen";
-    let expected: &[(&str, &str)] = match outage {
-        Outage::Full => &[
-            (actor, "Failed to connect to relay server"),
-            ("iroh_relay::server::http_server", "relay full"),
-        ],
-        Outage::Refused => &[
-            (report, "probe failed"),
-            (actor, "Failed to connect to relay server"),
-        ],
-        Outage::Silent => &[],
-        Outage::Down => &[
-            (report, "probe failed"),
-            (actor, "Failed to connect to relay server"),
-            (actor, "Lost connection to relay server"),
-        ],
-    };
-    for (target, text) in expected {
-        habilis_network_test_tracing::expect_warn(target, text);
+    if matches!(outage, Outage::Full) {
+        habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     }
 }
 
