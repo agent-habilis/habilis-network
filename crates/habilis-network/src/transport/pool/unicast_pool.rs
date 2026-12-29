@@ -390,11 +390,7 @@ impl UnicastPool {
     /// The frames written to pooled connections so far, as they went on the wire.
     #[cfg(test)]
     pub(crate) fn sent_frames(&self) -> Vec<Vec<u8>> {
-        self.inner
-            .tap
-            .lock()
-            .map(|tap| tap.clone())
-            .unwrap_or_default()
+        self.inner.tap.lock().map_or_default(|tap| tap.clone())
     }
 
     /// A detached pool with no endpoint — every operation is a no-op. The
@@ -1331,13 +1327,7 @@ impl UnicastPool {
                     .duration_since(started)
                     .unwrap_or_default();
                 #[cfg(test)]
-                let took = took
-                    + self
-                        .inner
-                        .clock_jump
-                        .lock()
-                        .map(|jump| *jump)
-                        .unwrap_or_default();
+                let took = took + self.inner.clock_jump.lock().map_or_default(|jump| *jump);
                 // A dial that stood still in a freeze says nothing of the peer.
                 if took <= DIAL_TIMEOUT.saturating_mul(2) {
                     self.inner

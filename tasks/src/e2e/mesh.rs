@@ -205,8 +205,7 @@ pub(super) fn logs_contain(needle: &str) -> bool {
 pub(super) fn drain_logs() -> String {
     log_buffer()
         .lock()
-        .map(|mut buffer| mem::take(&mut *buffer))
-        .unwrap_or_default()
+        .map_or_default(|mut buffer| mem::take(&mut *buffer))
 }
 
 // ── the native peer ─────────────────────────────────────────────────────

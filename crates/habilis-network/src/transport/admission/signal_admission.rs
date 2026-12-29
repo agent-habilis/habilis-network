@@ -165,8 +165,7 @@ impl SignalAdmission {
             inner
                 .slots
                 .get(&peer)
-                .map(|slot| slot.conns.clone())
-                .unwrap_or_default()
+                .map_or_default(|slot| slot.conns.clone())
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
@@ -182,8 +181,7 @@ impl SignalAdmission {
             inner
                 .slots
                 .get(&peer)
-                .map(|slot| slot.conns.clone())
-                .unwrap_or_default()
+                .map_or_default(|slot| slot.conns.clone())
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());

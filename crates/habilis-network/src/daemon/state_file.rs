@@ -577,10 +577,7 @@ pub fn read_snapshot(path: &Path) -> Result<Option<ReadySnapshot>, StateFileErro
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {
-    let mut file_name = path
-        .file_name()
-        .map(ffi::OsStr::to_os_string)
-        .unwrap_or_default();
+    let mut file_name = path.file_name().map_or_default(ffi::OsStr::to_os_string);
     file_name.push(format!(".tmp.{}", process::id()));
     path.with_file_name(file_name)
 }

@@ -24,9 +24,6 @@ pub(crate) fn door_secret(source: Keying<'_>, relay: &RelayUrl) -> SecretKey {
 fn canonical_relay(relay: &RelayUrl) -> String {
     let host = relay.host_str().unwrap_or_default().trim_end_matches('.');
     let port = relay.port_or_known_default().unwrap_or_default();
-    let query = relay
-        .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
+    let query = relay.query().map_or_default(|query| format!("?{query}"));
     format!("{}://{host}:{port}{}{query}", relay.scheme(), relay.path())
 }

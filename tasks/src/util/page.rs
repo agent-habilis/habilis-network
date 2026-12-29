@@ -53,8 +53,7 @@ pub(crate) fn wait_ready(
 pub(crate) fn rand_token() -> u64 {
     time::SystemTime::now()
         .duration_since(time::UNIX_EPOCH)
-        .map(|since| since.subsec_nanos().into())
-        .unwrap_or_default()
+        .map_or_default(|since| since.subsec_nanos().into())
 }
 
 #[cfg(test)]

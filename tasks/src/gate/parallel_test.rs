@@ -52,8 +52,7 @@ impl Executable {
         let stem = self
             .path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
         match stem.rsplit_once('-') {
             Some((name, _hash)) => name.to_owned(),
             None => stem,

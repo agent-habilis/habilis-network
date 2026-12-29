@@ -1030,8 +1030,7 @@ async fn advertise_links(
     let held = state
         .underlay_webrtc
         .as_ref()
-        .map(|underlay| underlay_webrtc::held_members(state, underlay))
-        .unwrap_or_default();
+        .map_or_default(|underlay| underlay_webrtc::held_members(state, underlay));
     let stuck: HashSet<EndpointId> = handle.stuck_hops().map(AppId::get).collect();
     let members = advertised_members(&state.linked_endpoints, &held, &stuck);
     // The tick measures each link again; a vector between two ticks keeps the costs that went

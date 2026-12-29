@@ -6,8 +6,10 @@
 # actions-rust-lang/setup-rust-toolchain — do not duplicate the version in the workflows.
 # This is rustc 1.102.0-beta.1, so it gets no compiler fix until the date moves. `cargo install --git`
 # ignores this file and builds with the installer's own toolchain, so no code may need an unstable
-# feature or a std item newer than the `rust-version` of Cargo.toml. RUSTC_BOOTSTRAP=1 stands only in
-# the two omitted-patterns steps of ci.yml: that lint is unstable.
+# feature or a std item newer than the `rust-version` of Cargo.toml. The beta refuses an unstable
+# feature, clippy `incompatible_msrv` refuses a newer std item, and no gate builds the workspace on
+# that `rust-version`. RUSTC_BOOTSTRAP=1 stands only in the two omitted-patterns steps of ci.yml:
+# that lint is unstable.
 channel = "beta-2026-12-22"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-unknown-unknown"]

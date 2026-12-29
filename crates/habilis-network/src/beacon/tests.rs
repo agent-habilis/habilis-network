@@ -1699,21 +1699,17 @@ fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
 
         let held_rung = beacon.as_ref().and_then(|held| held.rung_in(&rungs));
         let on = held_rung.map(|index| rungs[index]);
-        let known: Vec<u16> = peer
-            .remote_info(params.id)
-            .await
-            .map(|info| {
-                info.addrs()
-                    .filter_map(|info| {
-                        if let iroh::TransportAddr::Ip(socket) = info.addr() {
-                            Some(socket.port())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let known: Vec<u16> = peer.remote_info(params.id).await.map_or_default(|info| {
+            info.addrs()
+                .filter_map(|info| {
+                    if let iroh::TransportAddr::Ip(socket) = info.addr() {
+                        Some(socket.port())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
         let entry = book
             .get_endpoint_info(params.id)
             .expect("an entry")

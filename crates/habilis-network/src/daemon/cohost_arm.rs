@@ -1485,8 +1485,7 @@ mod tests {
         fn sockets(&self) -> Vec<net::SocketAddr> {
             self.rendezvous
                 .as_ref()
-                .map(|held| held.endpoint.bound_sockets())
-                .unwrap_or_default()
+                .map_or_default(|held| held.endpoint.bound_sockets())
         }
     }
 
