@@ -150,12 +150,8 @@ enum Task {
 }
 
 fn main() -> ExitCode {
-    if let Some(status) = util::rerun_plain() {
-        return match status.map(|status| status.code().and_then(|code| u8::try_from(code).ok())) {
-            Ok(Some(code)) => ExitCode::from(code),
-            Ok(None) => ExitCode::FAILURE,
-            Err(error) => fail(&format!("cannot run the task runner again: {error}")),
-        };
+    if let Some(error) = util::exec_plain() {
+        return fail(&format!("cannot run the task runner again: {error}"));
     }
     let cli = Cli::parse();
     let sh = match Shell::new() {
