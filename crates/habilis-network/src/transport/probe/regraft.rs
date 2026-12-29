@@ -656,7 +656,7 @@ mod tests {
             let mut full = Peer::spawn(1, Vec::new(), None).await;
             let third = Peer::spawn(5, vec![full.id()], Some(&full)).await;
             full.linked(third.id()).await;
-            // The node has 1 real neighbor, so gossip asks for more with low priority.
+            // The node is short and not alone: it has 1 real neighbor.
             let mut neighbor = Peer::spawn(5, Vec::new(), None).await;
             let node = Node::spawn().await;
             let mut state = fresh_state();

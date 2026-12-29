@@ -114,7 +114,8 @@ uuid = { version = "1", features = ["v4"] }
 # the off position lives here and the engine re-adds what it wants by name.
 #
 # The fork is upstream v1.7.0 with a setting for the root page of the relay, the
-# noq fork and our CI runners. Its own history names each difference.
+# noq fork, our CI runners and the fixes of the main branch of the fork, ported
+# (agent-habilis/iroh#11). Its own history names each difference.
 iroh = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "c9a728e74925b7c1530b602f806d14372b7e1d3d", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 # The dependency-light half of iroh: keys, endpoint addresses, relay URLs — no
 # QUIC, TLS or DNS. `habilis-network-protocol` depends on this rather than `iroh` so the
