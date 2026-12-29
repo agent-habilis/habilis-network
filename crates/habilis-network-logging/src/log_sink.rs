@@ -192,12 +192,10 @@ impl LogSink {
                 };
             }
             Err(error) => {
-                // Not `eprintln!`: it panics when stderr itself is on a full disk.
-                let _ = writeln!(
-                    io::stderr(),
+                warn_on_stderr(&format!(
                     "warning: cannot open log file {}: {error}; logging to stderr",
                     path.display()
-                );
+                ));
                 drain_to_stderr(&mut state);
             }
         }
@@ -217,6 +215,18 @@ pub fn flush_pending_to_stderr() {
             drain_to_stderr(&mut state);
         }
     }
+}
+
+/// Writes `line` to stderr. Not `eprintln!`: it panics when stderr itself is on a full disk.
+#[cfg(not(test))]
+fn warn_on_stderr(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// Writes `line` to the output of the test. The test harness captures `eprintln!` only.
+#[cfg(test)]
+fn warn_on_stderr(line: &str) {
+    eprintln!("{line}");
 }
 
 fn drain_to_stderr(state: &mut State) {
