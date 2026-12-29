@@ -410,11 +410,12 @@ A contract is the `requires` and the `ensures` of a function. Kani proves it onc
 
 - A contract states a property that the harness of a caller uses. Name that harness in the doc of the `proof_for_contract` harness. If no harness uses the contract, write a plain proof. A `panics_if` contract is the exception: its own harness is the proof.
 - Do not write a contract that only repeats the body.
-- Write each clause as `#[cfg_attr(kani, kani::requires(...))]`, so that the normal build does not see it. A clause calls only code that the normal build compiles.
+- Write each clause as `#[cfg_attr(kani, kani::requires(...))]`, so that the normal build does not see it. A clause can call a specification helper under `#[cfg(kani)]`: put the helper in the `proofs` module.
 - A clause cannot panic. Use checked or saturating arithmetic in it: Kani fails a clause that overflows.
 - A plain harness does not check a `requires`. Only a `stub_verified` harness checks that the caller obeys it.
 - `stub_verified` needs `kani::Arbitrary` for the return type and for each value that `modifies` names. A function that returns a `Vec` gets no contract.
-- For a function that must panic on a bad input, use `panics_if`, not `should_panic`. `should_panic` passes when 1 input panics. `panics_if` also fails when the function returns on a bad input.
+- For a function that must panic on a bad input, use `panics_if`, not `should_panic`. `should_panic` passes when 1 input panics. `panics_if(<condition>)` says that the function panics if and only if the condition holds, so its harness fails when the function returns on a bad input, and also when it panics on a good one (an overflow, an index).
+- Add `panics_only_if(<condition>)` when a function can panic on more inputs than it must: `panics_if` then names the inputs that must panic, and `panics_only_if` names all inputs that can.
 
 ### Sizing
 
