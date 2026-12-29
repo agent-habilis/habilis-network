@@ -197,10 +197,10 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
             budget,
             args,
         } => {
-            let in_diff = scope.is_changed().then(|| scope.base().to_owned());
-            let Some(scope) = scope.resolve(sh)? else {
+            let Some(resolved) = scope.resolve(sh)? else {
                 return Ok(());
             };
+            let in_diff = scope.diff_base(&resolved);
             let options = mutants::Options {
                 list,
                 shard,
@@ -208,7 +208,7 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
                 budget: budget.map(Duration::from_mins),
                 extra: args,
             };
-            mutants::run(sh, &scope, &options)
+            mutants::run(sh, &resolved, &options)
         }
         Task::Ffi => ffi::run(sh),
         Task::BuildWasm => wasm::build_peer(sh),

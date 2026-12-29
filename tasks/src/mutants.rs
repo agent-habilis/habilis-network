@@ -23,7 +23,7 @@ mod mutant_crate;
 mod options;
 
 use crate::TaskOutcome;
-use crate::scope::{Scope, merge_base};
+use crate::scope::{Scope, diff_text};
 use crate::util::{output, repo_root};
 pub(crate) use mutant_crate::{MUTANT_CRATES, MutantCrate, Stage};
 pub(crate) use options::Options;
@@ -264,8 +264,7 @@ fn shard_of(
 
 /// Write the diff against the merge base with `reference` to `work`, for `--in-diff`.
 fn write_diff(sh: &Shell, work: &Path, reference: &str) -> Result<PathBuf, Box<dyn Error>> {
-    let base = merge_base(sh, reference)?;
-    let diff = cmd!(sh, "git diff {base}").quiet().read()?;
+    let diff = diff_text(sh, reference)?;
     let path = work.join("git.diff");
     fs::write(&path, format!("{diff}\n"))?;
     Ok(path)

@@ -43,9 +43,11 @@ impl Scope {
         &self.packages
     }
 
-    /// Whether the scope asks for the diff (`--changed`), before `resolve` turns it into crates.
-    pub(crate) const fn is_changed(&self) -> bool {
-        self.changed
+    /// The commit whose diff narrows the mutants, for the scope that `resolve` made from this one.
+    /// `None` for the whole workspace: what selected it, such as a lockfile, can change the
+    /// outcome of any mutant, and a diff without a line of a crate would run none.
+    pub(crate) fn diff_base(&self, resolved: &Self) -> Option<String> {
+        (self.changed && !resolved.packages.is_empty()).then(|| self.base().to_owned())
     }
 
     /// The commit that `--changed` compares with.
@@ -232,6 +234,28 @@ fn changed_files(sh: &Shell, reference: &str) -> Result<Vec<String>, Box<dyn err
     Ok(files)
 }
 
+/// The diff against the merge base with `reference`, the untracked files included.
+pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn error::Error>> {
+    let base = merge_base(sh, reference)?;
+    let mut diff = cmd!(sh, "git diff {base}").quiet().read()?;
+    let untracked = cmd!(sh, "git ls-files --others --exclude-standard -z")
+        .quiet()
+        .read()?;
+    for file in untracked.split('\0').filter(|path| !path.is_empty()) {
+        // `--no-index` exits with 1 when the two differ, which a new file always does.
+        let output = cmd!(sh, "git diff --no-index /dev/null {file}")
+            .quiet()
+            .ignore_status()
+            .output()?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(format!("cannot diff the untracked file {file}: {}", output.status).into());
+        }
+        diff.push('\n');
+        diff.push_str(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
+    }
+    Ok(diff)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -240,7 +264,7 @@ mod tests {
 
     use xshell::Shell;
 
-    use super::{changed_files, selection_members};
+    use super::{Scope, changed_files, diff_text, selection_members};
     use crate::selection::Selection;
     use crate::util::{metadata, repo_root};
 
@@ -336,6 +360,36 @@ mod tests {
         git(dir, &["tag", tag]);
     }
 
+    /// With `--in-diff`, a change that selects the workspace but touches no line of a crate
+    /// under mutation runs 0 mutants and passes.
+    #[test]
+    fn a_diff_narrows_the_mutants_only_when_the_selection_is_some_crates() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let changed = Scope {
+            changed: true,
+            ..Scope::default()
+        };
+        let some_crates = Scope {
+            packages: vec!["habilis-network-util".to_owned()],
+            ..Scope::default()
+        };
+
+        assert_eq!(
+            changed.diff_base(&some_crates).as_deref(),
+            Some("origin/main")
+        );
+        assert_eq!(
+            changed.diff_base(&Scope::default()),
+            None,
+            "the whole workspace"
+        );
+        assert_eq!(
+            Scope::default().diff_base(&some_crates),
+            None,
+            "no --changed"
+        );
+    }
+
     #[test]
     fn the_changed_files_are_each_kind_of_change_since_the_base() {
         if ran_again_without_git_env(
@@ -364,9 +418,15 @@ mod tests {
 
         let since_base = changed_files(&sh, "base").expect("git answers");
         let since_later = changed_files(&sh, "later").expect("git answers");
+        let diff = diff_text(&sh, "base").expect("git answers");
         fs::remove_dir_all(&dir).expect("the scratch folder goes away");
 
         let after_later = ["deleted", "new-name", "renamed", "staged", "untracked"];
+        assert!(
+            diff.contains("+++ b/untracked\n") && diff.contains("\n+untracked"),
+            "the diff holds the new file that git does not track: {diff}"
+        );
+        assert!(!diff.contains("ignored\n+"), "and no ignored file: {diff}");
         assert_eq!(since_later, after_later, "the base is the reference");
         assert_eq!(
             since_base[0], "committed",
