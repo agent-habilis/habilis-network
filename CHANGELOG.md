@@ -1,3 +1,19 @@
+## 0.11.3 (2026-12-29)
+
+### Fixes
+
+#### Members take turns to take over a lost beacon, so two of them seldom claim it together
+
+When the holder of a public rendezvous left, two members could claim it in the same instant, or one could claim it while the last holder was still closing. The relay then served only one of the two. Now the members take turns by endpoint id, a new holder ends the claims of the others, and one refused dial no longer counts as a free rendezvous: only refusals for 5 s do. Two members that do not know each other can still claim together, and the later contest leaves one. A member also acts on the answer of its probe at once, and no longer 3 s later. A takeover can come up to 8 s later when the members with the lowest ids cannot claim.
+
+#### A cell that a mesh refuses because it came over the relay is a debug line, not a warning
+
+The first cells of a hop can come before its connection has a direct path. A mesh whose transport list has no `relay` refuses them, which is normal, and nobody has to act on it. The counter of refused cells is unchanged.
+
+#### A datagram for a relay connection that just closed for idleness is sent, not dropped
+
+iroh closes a connection to a relay that is not the home relay after 60 s without traffic. A datagram sent in that moment was lost, with a warning. It now opens the connection again. A relay handshake that the peer abandons is a debug line in the relay server, not a warning.
+
 ## 0.11.2 (2026-12-28)
 
 ### Fixes
