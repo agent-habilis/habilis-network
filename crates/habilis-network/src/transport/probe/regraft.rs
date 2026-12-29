@@ -594,7 +594,8 @@ mod tests {
                 received: counters.msgs_ctrl_recv.get(),
                 sent: counters.msgs_ctrl_sent.get(),
             };
-            // The test that does not wait for a dial has dropped the receiver.
+            // The receiver is a field of the `Peer`, which reads it only in `answered`: the send
+            // fails only when the peer is gone.
             let _unwatched = self.dials.send(dial);
             ProtocolHandler::accept(&self.gossip, connection).await
         }
@@ -664,7 +665,10 @@ mod tests {
 
         /// Wait for the connection of `from`, then until this member has received a control
         /// message and sent one since: the request of `from` and the answer to it. The counters
-        /// are of the whole member, not of 1 peer.
+        /// are of the whole member, not of 1 peer. They are enough here: they are read when the
+        /// connection is accepted, before gossip has it, and the only other traffic is with the 1
+        /// neighbor (shuffles, and a retry of its join). Should that end the wait early, the 3 s of
+        /// [`Self::changes`] that follow still cover the request.
         async fn answered(&mut self, from: EndpointId) {
             let counters = Arc::clone(self.gossip.metrics());
             let dials = &mut self.dials;
