@@ -100,11 +100,15 @@ struct Watched {
     last: (Option<String>, Option<String>),
 }
 
-/// Samples both ends for `span`.
-async fn watch(lower: &Member, higher: &Member, span: Duration) -> Watched {
+/// Samples both ends for `span`. `row_began` goes from step to step, so that a time in the row that
+/// crosses 2 steps counts as one.
+async fn watch(
+    (lower, higher): (&Member, &Member),
+    span: Duration,
+    row_began: &mut Option<Instant>,
+) -> Watched {
     let started = Instant::now();
     let mut watched = Watched::default();
-    let mut row_began = None;
     while started.elapsed() < span {
         let (low, high) = tokio::join!(lower.reading_of(higher), higher.reading_of(lower));
         let low = low.expect("the lower id knows the higher id");
@@ -116,7 +120,7 @@ async fn watch(lower: &Member, higher: &Member, span: Duration) -> Watched {
             let began = *row_began.get_or_insert_with(Instant::now);
             watched.longest_row = watched.longest_row.max(began.elapsed());
         } else {
-            row_began = None;
+            *row_began = None;
         }
         watched.last = (low.kind, high.kind);
         time::sleep(SAMPLE).await;
@@ -163,19 +167,21 @@ fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
 
         // A send opens the connection that the path watcher of the lower id reads.
         tokio::join!(lower.send_to(&higher), higher.send_to(&lower));
-        let linked = watch(&lower, &higher, Duration::from_secs(6)).await;
+        let pair = (&lower, &higher);
+        let mut row_began = None;
+        let linked = watch(pair, Duration::from_secs(6), &mut row_began).await;
 
         tokio::join!(
             lower.block_ip_to(&higher, true),
             higher.block_ip_to(&lower, true)
         );
-        let lost = watch(&lower, &higher, Duration::from_secs(12)).await;
+        let lost = watch(pair, Duration::from_secs(12), &mut row_began).await;
 
         tokio::join!(
             lower.block_ip_to(&higher, false),
             higher.block_ip_to(&lower, false)
         );
-        let back = watch(&lower, &higher, Duration::from_secs(12)).await;
+        let back = watch(pair, Duration::from_secs(12), &mut row_began).await;
 
         let (left_lower, left_higher) = tokio::join!(
             lower.membership.node.leave(),
