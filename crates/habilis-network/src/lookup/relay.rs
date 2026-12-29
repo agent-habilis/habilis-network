@@ -1938,10 +1938,6 @@ mod tests {
     #[test]
     fn a_follower_does_not_walk_while_the_relay_of_a_move_in_place_connects() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
-            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3385,10 +3381,6 @@ mod tests {
             ::habilis_network_test_tracing::expect_warn(
                 "iroh::socket::transports::relay::actor",
                 "Lost connection to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh_relay::server::http_server",
-                "error accepting upgraded connection",
             );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (home, dead) = spawn_switchable_relay(&behind).await;
