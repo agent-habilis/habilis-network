@@ -422,7 +422,7 @@ It claims after 2 free answers in a row, and the second ask starts at the next r
 The reclaim window (`RECLAIM_WINDOW`) says when the first of the 2 asks can start, and the second one follows it after the window too, however long the first one took.
 An ask gives an answer only if its prober had a way to a holder: its relay is connected, or a lookup of the mesh finds a holder with no relay (mDNS or the DHT) and the prober has an address that another host can reach.
 With no way the ask is no reading (`no_way`). It claims nothing and moves no wait, and the count of free answers starts again. A holder that reads it keeps its beacon and the counts of its contest.
-The time of an ask counts from the connection of its relay, and from its start when the relay does not connect in that time (`HEAL_PROBE`).
+An ask ends when 2 times are over: 5 s from its start (`HEAL_PROBE`), and 4 s for the answer of the holder from the connection of its relay (`HOLDER_ANSWER`).
 So in a mesh with the relay only, no ask leads to a claim while the relay is away. With mDNS or the DHT beside it a member can claim then, and the contest ends a second holder when the relay is back.
 A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
 An answer that names a member of the mesh owes no return to the rendezvous.

@@ -3436,8 +3436,8 @@ mod tests {
         }
     }
 
-    /// The slowest ask: its relay connects at the end of the time that it has, and the budget of the ask counts from there.
-    const SLOWEST_ASK: Duration = tuning::HEAL_PROBE.saturating_mul(2);
+    /// The slowest ask: its relay connects at the end of the time that it has, and the time of the holder counts from there.
+    const SLOWEST_ASK: Duration = tuning::HEAL_PROBE.saturating_add(tuning::HOLDER_ANSWER);
 
     /// The window of a goodbye is over when a slow first ask ends. The second ask starts at the next reclaim tick.
     #[test]
@@ -3493,13 +3493,13 @@ mod tests {
     }
 
     /// A joiner reads the rendezvous as free in the window of its start. Its second ask starts at the next reclaim tick,
-    /// so a relay that connects slowly costs the time of the connection, 2 times, and no heal tick.
+    /// so a relay that connects slowly costs 2 longer asks, and no heal tick.
     #[test]
     fn the_second_ask_of_a_joiner_does_not_wait_for_a_heal_tick() {
         let _guard = ::habilis_network_test_tracing::init();
-        for connects_in in [0, 200, 700, 1_000, 4_900].map(Duration::from_millis) {
+        for connects_in in [0, 1_000, 1_300, 2_000, 4_900].map(Duration::from_millis) {
             let mut member = FreeAsker::joiner(tuning::BEACON_COHOST_GRACE);
-            member.takes = tuning::HEAL_PROBE + connects_in;
+            member.takes = tuning::HEAL_PROBE.max(connects_in + tuning::HOLDER_ANSWER);
             let bound = (member.takes + tuning::RECLAIM_INTERVAL * 2) * 2;
 
             assert_eq!(

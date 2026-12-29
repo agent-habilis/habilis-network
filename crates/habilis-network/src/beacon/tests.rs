@@ -15,7 +15,7 @@ use n0_future::stream;
 
 use super::{
     Cause, Contest, DoorPlan, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer,
-    claim, releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
+    beacon_who, claim, releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
@@ -1315,6 +1315,41 @@ fn a_holder_whose_record_read_ends_after_11_s_hears_unknown() {
             WhoAnswer::Unknown(Cause::NoRecord),
             "a get that ends after the read wait of the probe is cut"
         );
+    });
+}
+
+/// **An ask ends when 2 times are over.** The whole ask has its budget from the start, and the holder has
+/// [`tuning::HOLDER_ANSWER`] for its answer from the connection of the relay. So a relay that connects soon costs no
+/// time, and one that connects late takes none from the holder.
+#[test]
+fn an_ask_gives_the_holder_its_time_and_costs_a_fast_relay_nothing() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        tokio_time::pause();
+        let ends_after = async |connects_in: Option<u64>| {
+            let started = tokio_time::Instant::now();
+            let relay_connects = async {
+                match connects_in {
+                    Some(millis) => tokio_time::sleep(std_Duration::from_millis(millis)).await,
+                    None => future::pending().await,
+                }
+            };
+            beacon_who::budget_ends(relay_connects, tuning::HEAL_PROBE).await;
+            started.elapsed().as_millis()
+        };
+        for (connects_in, ends) in [
+            (Some(0), 5_000),
+            (Some(300), 5_000),
+            (Some(1_000), 5_000),
+            (Some(1_300), 5_300),
+            (Some(4_900), 8_900),
+            (None, 5_000),
+        ] {
+            let took = ends_after(connects_in).await;
+            assert!(
+                took.abs_diff(ends) <= 2,
+                "an ask with a relay that connects after {connects_in:?} ms ends after {took} ms, not {ends}"
+            );
+        }
     });
 }
 

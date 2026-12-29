@@ -751,6 +751,20 @@ pub const POLL_LONG_MIN_CYCLE: Duration = Duration::from_secs(1);
 /// cadence).
 pub const HEAL_PROBE: Duration = Duration::from_secs(5);
 
+/// The time that a holder has for its answer to an ask, from the connection of the relay of the prober. An ask ends
+/// when this time and [`HEAL_PROBE`] from its start are both over, so a relay that connects within 1 s costs nothing.
+///
+/// It follows the dial, which starts with the ask. With no answer, the first packet goes out at 0, and again at about
+/// 1, 3 and 7 s (`initial_rtt` of 333 ms in `noq-proto/src/config/transport.rs`: the first wait is 3 of them, and each
+/// one doubles). A packet that finds no connection waits for it. So [`HEAL_PROBE`] holds 3 packets and 2 s for the
+/// last answer, and a later relay still leaves the holder 4 s, the longest wait between two of these packets.
+pub const HOLDER_ANSWER: Duration = Duration::from_secs(4);
+
+const _: () = assert!(
+    HOLDER_ANSWER.as_millis() < HEAL_PROBE.as_millis(),
+    "a relay that connects soon costs an ask no time"
+);
+
 /// The budget of the probe of a holder that reads the record of the rendezvous id in the DHT, in
 /// place of [`HEAL_PROBE`]. A get of a long-lived DHT client ended in 4.4 to 4.8 s when it ended at
 /// all, and 14 of 17 gets of one run did not end in 5 s: each was cut and heard as no record, and the
@@ -837,9 +851,10 @@ pub fn starvation_threshold() -> Duration {
 /// half an interval more passed.
 ///
 /// When the last word ends, a member that holds nothing asks at once who serves the rendezvous, and claims it after 2
-/// free readings in a row. An ask that finds nobody takes the time in which its relay connects and [`HEAL_PROBE`], and
-/// each ask starts at the next reclaim tick. So the claim comes at most 2 x (5 + 0.4) = 10.8 s and 2 of these
-/// connections after the end of the last word. With a relay that connects at once:
+/// free readings in a row. An ask that finds nobody takes [`HEAL_PROBE`] when its relay connects within 1 s, and at most
+/// [`HEAL_PROBE`] and [`HOLDER_ANSWER`] (9 s) when it connects later. Each ask starts at the next reclaim tick. So the
+/// claim comes at most 2 x (5 + 0.4) = 10.8 s after the end of the last word, and 2 x (9 + 0.4) = 18.8 s with the
+/// slowest relay. With a relay that connects within 1 s:
 /// - 11.3 s after a holder starts to leave (0.5 s for its goodbye);
 /// - 55.8 s after the last frame of a holder that says nothing any more.
 pub const HOLDER_WORD: Duration = Duration::from_secs(45);

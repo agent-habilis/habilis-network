@@ -12,7 +12,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time;
 
 use crate::lookup;
-use crate::util::tuning::HEAL_PROBE;
+use crate::util::tuning::{HEAL_PROBE, HOLDER_ANSWER};
 
 /// ALPN of the question. Wire-load-bearing: both ends must agree, so it moves only with a
 /// deliberate protocol break.
@@ -194,7 +194,7 @@ pub(crate) async fn ask_who(
     own: EndpointId,
     budget: Duration,
 ) -> WhoAnswer {
-    let mut end = pin!(budget_ends(prober, budget));
+    let mut end = pin!(budget_ends(lookup::relay_connects(prober), budget));
     let connection = tokio::select! {
         biased;
         dialed = prober.connect(target, BEACON_WHO_ALPN) => match dialed {
@@ -217,16 +217,16 @@ pub(crate) async fn ask_who(
     frame.map_or_else(|answer| answer, |frame| answer_of(&frame, own))
 }
 
-/// Ends with the budget of an ask from `prober`. The dial starts at once, but over a relay it goes out only
-/// when the relay is connected, so the budget counts from then. A prober whose relay does not connect in the
-/// budget has the budget from its start.
-async fn budget_ends(prober: &Endpoint, budget: Duration) {
-    if time::timeout(budget, lookup::relay_connects(prober))
-        .await
-        .is_ok()
-    {
-        time::sleep(budget).await;
-    }
+/// Ends when both times of an ask are over: `budget` from its start, and [`HOLDER_ANSWER`] from the end of
+/// `relay_connects`. The dial starts at once, but over a relay it goes out only when the relay is connected. A
+/// prober whose relay does not connect in `budget` has no more than that.
+pub(super) async fn budget_ends(relay_connects: impl Future<Output = ()>, budget: Duration) {
+    let holder_answers = async {
+        if time::timeout(budget, relay_connects).await.is_ok() {
+            time::sleep(HOLDER_ANSWER.min(budget)).await;
+        }
+    };
+    tokio::join!(time::sleep(budget), holder_answers);
 }
 
 /// The answer that a frame gives to the member `own`: the frame is what [`frame_of`] writes, and nothing else.
