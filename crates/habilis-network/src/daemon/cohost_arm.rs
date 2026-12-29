@@ -5257,10 +5257,9 @@ mod tests {
         use crate::lookup::test_relay;
         use crate::protocol::MeshId;
         use crate::protocol::identity::Identity;
-        use crate::testing::{fresh_state, nick};
+        use crate::testing::{self, fresh_state, nick};
         use crate::transport::{
-            IceProfile, MESH_WEBRTC_SIGNAL_ALPN, MeshSender, SignalAdmission, UdpTransport,
-            WebRtcSignalAcceptor,
+            IceProfile, MeshSender, SignalAdmission, UdpTransport, WebRtcSignalAcceptor,
         };
 
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -5283,10 +5282,10 @@ mod tests {
         let first_router = Router::builder(first.clone());
         let first_router = match before {
             FirstBeacon::Silent | FirstBeacon::Closed => {
-                first_router.accept(MESH_WEBRTC_SIGNAL_ALPN, silent)
+                testing::serve_signal(first_router, silent)
             }
             FirstBeacon::Attached => {
-                first_router.accept(MESH_WEBRTC_SIGNAL_ALPN, answering(&first, first_hub))
+                testing::serve_signal(first_router, answering(&first, first_hub))
             }
         };
         let first_router = first_router.spawn();
@@ -5347,9 +5346,7 @@ mod tests {
         }
         let (second, second_hub) = endpoint_on_the_relay(key, &relay).await;
         let signal = answering(&second, second_hub.clone());
-        let second_router = Router::builder(second.clone())
-            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
-            .spawn();
+        let second_router = testing::serve_signal(Router::builder(second.clone()), signal).spawn();
         super::note_rival_holds(
             &mut state,
             &context,
@@ -5415,10 +5412,8 @@ mod tests {
 
         use crate::daemon::event_loop::tick_gap::TickGap;
         use crate::daemon::heal;
-        use crate::testing::{LaneNode, endpoint_id};
-        use crate::transport::{
-            IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
-        };
+        use crate::testing::{self, LaneNode, endpoint_id};
+        use crate::transport::{IceProfile, SignalAdmission, WebRtcSignalAcceptor};
 
         let host = LaneNode::with_udp().await;
         let signal = WebRtcSignalAcceptor::new(
@@ -5429,9 +5424,7 @@ mod tests {
             SignalAdmission::new(tuning::MAX_CONNECTIONS),
             IceProfile { host_only: true },
         );
-        let router = Router::builder(host.endpoint.clone())
-            .accept(MESH_WEBRTC_SIGNAL_ALPN, signal)
-            .spawn();
+        let router = testing::serve_signal(Router::builder(host.endpoint.clone()), signal).spawn();
         let joiner = LaneNode::with_udp().await;
         let mut context = joiner.context();
         context.rendezvous_id = host.endpoint.id();

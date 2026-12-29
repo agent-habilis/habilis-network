@@ -479,8 +479,7 @@ mod tests {
     ) -> Router {
         let signal = acceptor(endpoint, handle, admission, deadlines);
         let router = Router::builder(endpoint.clone());
-        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+        let router = testing::serve_signal(router, signal);
         router.spawn()
     }
 
@@ -493,8 +492,7 @@ mod tests {
     ) -> Router {
         let signal = acceptor(endpoint, handle, admission, quick());
         let router = Router::builder(endpoint.clone());
-        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+        let router = testing::serve_signal(router, signal);
         let router = router.accept(transport::UNICAST_ALPN, HoldUnicast);
         router.spawn()
     }
@@ -1095,8 +1093,7 @@ mod tests {
                 );
                 let signal = signal.deadlines(quick());
                 let router = Router::builder(server.clone());
-                let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-                let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+                let router = testing::serve_signal(router, signal);
                 let gate = super::super::DirectOnlyGossip::new(
                     server_gossip.clone(),
                     PayloadPath::DirectOnly,
@@ -1253,8 +1250,7 @@ mod tests {
                     IceProfile { host_only: true },
                 );
                 let router = Router::builder(server.clone());
-                let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-                let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+                let router = testing::serve_signal(router, signal);
                 let router = router.accept(
                     GOSSIP_ALPN,
                     super::super::DirectOnlyGossip::new(
@@ -1401,8 +1397,7 @@ mod tests {
                     IceProfile { host_only: true },
                 );
                 let router = Router::builder(high.clone());
-                let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-                let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+                let router = testing::serve_signal(router, signal);
                 let high_router: Router = router.spawn();
 
                 let low_on_relay = EndpointAddr::new(low.id()).with_relay_url(relay_url.clone());
@@ -1504,8 +1499,7 @@ mod tests {
                     IceProfile { host_only: true },
                 );
                 let router = Router::builder(server.clone());
-                let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-                let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+                let router = testing::serve_signal(router, signal);
                 let router = router.accept(HOLD_ALPN, Hold);
                 let router: Router = router.spawn();
 
@@ -1618,8 +1612,7 @@ mod tests {
                     IceProfile { host_only: true },
                 );
                 let router = Router::builder(server.clone());
-                let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
-                let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+                let router = testing::serve_signal(router, signal);
                 let router = router.accept(
                     GOSSIP_ALPN,
                     super::super::DirectOnlyGossip::new(
@@ -1991,9 +1984,8 @@ mod tests {
                     offered: offered_tx,
                     closed: closed_tx,
                 };
-                let router = Router::builder(server.clone())
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, watcher)
-                    .spawn();
+                let router =
+                    testing::serve_signal(Router::builder(server.clone()), watcher).spawn();
                 let (client, client_hub) = endpoint().await;
 
                 let book = lookup::address_book(&client);
@@ -2049,9 +2041,7 @@ mod tests {
                     offered: offered_tx,
                     closed: closed_tx,
                 };
-                let router = Router::builder(lower.clone())
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, watcher)
-                    .spawn();
+                let router = testing::serve_signal(Router::builder(lower.clone()), watcher).spawn();
                 let book = lookup::address_book(&higher);
                 let rounds = SignalAdmission::new(4);
                 let open = Box::pin(open_session(
@@ -2117,9 +2107,11 @@ mod tests {
     ) -> (Router, mpsc::UnboundedReceiver<()>) {
         let (decided, decisions) = mpsc::unbounded_channel();
         let acceptor = acceptor(endpoint, handle, admission, deadlines);
-        let router = Router::builder(endpoint.clone())
-            .accept(MESH_WEBRTC_SIGNAL_ALPN, ToldAcceptor { acceptor, decided })
-            .spawn();
+        let router = testing::serve_signal(
+            Router::builder(endpoint.clone()),
+            ToldAcceptor { acceptor, decided },
+        )
+        .spawn();
         (router, decisions)
     }
 
@@ -2342,10 +2334,8 @@ mod tests {
                 }
 
                 let (server, _server_hub) = endpoint().await;
-                let router: Router = Router::builder(server.clone())
-                    .accept(NUDGE_ALPN, NudgeAcceptor)
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, BlackHole)
-                    .spawn();
+                let router: Router =
+                    testing::serve_signal(Router::builder(server.clone()), BlackHole).spawn();
 
                 let (client, client_hub) = endpoint().await;
                 let started = std_Instant::now();
@@ -2450,9 +2440,9 @@ mod tests {
             async {
                 for code in [Some(SIGNAL_FAILED), Some(CAP_REFUSED), None] {
                     let (server, _server_hub) = endpoint().await;
-                    let router: Router = Router::builder(server.clone())
-                        .accept(MESH_WEBRTC_SIGNAL_ALPN, Fails { code })
-                        .spawn();
+                    let router: Router =
+                        testing::serve_signal(Router::builder(server.clone()), Fails { code })
+                            .spawn();
                     let (client, client_hub) = endpoint().await;
                     let book = lookup::address_book(&client);
                     let rounds = SignalAdmission::new(4);
@@ -2510,9 +2500,9 @@ mod tests {
             2,
             async {
                 let (server, _server_hub) = endpoint().await;
-                let router: Router = Router::builder(server.clone())
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, Fails { code: None })
-                    .spawn();
+                let router: Router =
+                    testing::serve_signal(Router::builder(server.clone()), Fails { code: None })
+                        .spawn();
                 let (client, client_hub) = endpoint().await;
                 let book = lookup::address_book(&client);
                 let rounds = SignalAdmission::new(4);
@@ -2612,9 +2602,9 @@ mod tests {
             2,
             async {
                 let (server, _server_hub) = endpoint().await;
-                let router: Router = Router::builder(server.clone())
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, Fails { code: None })
-                    .spawn();
+                let router: Router =
+                    testing::serve_signal(Router::builder(server.clone()), Fails { code: None })
+                        .spawn();
                 let (client, client_hub) = endpoint().await;
                 let book = lookup::address_book(&client);
                 let rounds = SignalAdmission::new(4);
@@ -2754,9 +2744,8 @@ mod tests {
             code,
             ended,
         };
-        let router: Router = Router::builder(server.clone())
-            .accept(MESH_WEBRTC_SIGNAL_ALPN, answers)
-            .spawn();
+        let router: Router =
+            testing::serve_signal(Router::builder(server.clone()), answers).spawn();
         let (client, client_hub) = endpoint().await;
         let book = lookup::address_book(&client);
 
@@ -3294,13 +3283,12 @@ mod tests {
             async {
                 let (node, node_hub) = endpoint_with_lookup().await;
                 let admission = SignalAdmission::new(MAX_CONNECTIONS);
-                let router: Router = Router::builder(node.clone())
-                    .accept(
-                        MESH_WEBRTC_SIGNAL_ALPN,
-                        acceptor(&node, &node_hub, &admission, quick()),
-                    )
-                    .accept(transport::UNICAST_ALPN, EchoUnicast)
-                    .spawn();
+                let router: Router = testing::serve_signal(
+                    Router::builder(node.clone()),
+                    acceptor(&node, &node_hub, &admission, quick()),
+                )
+                .accept(transport::UNICAST_ALPN, EchoUnicast)
+                .spawn();
                 let mut state = testing::fresh_state();
                 state.webrtc = Some(node_hub.clone());
                 state.webrtc_admission = admission;
@@ -4010,10 +3998,8 @@ mod tests {
                     release: Mutex::new(Some(release)),
                     inner: acceptor(&server, &server_hub, &server_admission, quick()),
                 };
-                let router: Router = Router::builder(server.clone())
-                    .accept(NUDGE_ALPN, NudgeAcceptor)
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
-                    .spawn();
+                let router: Router =
+                    testing::serve_signal(Router::builder(server.clone()), gated).spawn();
 
                 let victim_server: Endpoint = Endpoint::builder(presets::Minimal)
                     .relay_mode(RelayMode::Disabled)
@@ -5811,10 +5797,7 @@ mod tests {
             gate,
             seen,
         };
-        let router: Router = Router::builder(server.clone())
-            .accept(NUDGE_ALPN, NudgeAcceptor)
-            .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
-            .spawn();
+        let router: Router = testing::serve_signal(Router::builder(server.clone()), gated).spawn();
         let earlier_hub = Box::pin(half_dead_session(key.public(), server.id(), &hub)).await;
         let offer = SilentOffer::new(key, server.addr()).await;
         open.send(true).expect("the acceptor waits at the gate");
@@ -6001,10 +5984,8 @@ mod tests {
                     gate,
                     seen,
                 };
-                let lower_router: Router = Router::builder(lower.clone())
-                    .accept(NUDGE_ALPN, NudgeAcceptor)
-                    .accept(MESH_WEBRTC_SIGNAL_ALPN, gated)
-                    .spawn();
+                let lower_router: Router =
+                    testing::serve_signal(Router::builder(lower.clone()), gated).spawn();
 
                 let offer = higher_admission
                     .try_admit_offer(lower.id(), &higher_hub)

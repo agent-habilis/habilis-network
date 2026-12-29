@@ -4,7 +4,8 @@
 //! made [`StateInit`] painful to extend: one new field meant editing six test
 //! modules that had no reason to know about it. One home instead.
 
-use crate::transport;
+use crate::transport::{self, webrtc};
+use iroh::protocol::{ProtocolHandler, RouterBuilder};
 #[cfg(feature = "host")]
 use std::net;
 use std::time::Duration;
@@ -236,6 +237,15 @@ pub(crate) fn longest_mesh_id() -> MeshId {
 /// twice and assert on identity.
 pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
     endpoint_key(seed).public()
+}
+
+/// Registers `signal` as the signal acceptor of a router, and the nudge with it:
+/// the peer that answers an offer of this node dials the nudge when the session
+/// attaches, and a node that does not serve it rejects that dial with a WARN.
+pub(crate) fn serve_signal(router: RouterBuilder, signal: impl ProtocolHandler) -> RouterBuilder {
+    router
+        .accept(transport::MESH_WEBRTC_SIGNAL_ALPN, signal)
+        .accept(webrtc::NUDGE_ALPN, webrtc::NudgeAcceptor)
 }
 
 /// A relay url for a loopback listener that never accepts: the relay

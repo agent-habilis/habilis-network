@@ -735,12 +735,11 @@ mod tests {
                 SignalAdmission::new(4),
                 IceProfile { host_only: true },
             );
-            let router: Router = Router::builder(server.clone())
-                .accept(
-                    MESH_WEBRTC_SIGNAL_ALPN,
-                    UnderlaySignalGate::new(acceptor, allowed.clone()),
-                )
-                .spawn();
+            let router: Router = testing::serve_signal(
+                Router::builder(server.clone()),
+                UnderlaySignalGate::new(acceptor, allowed.clone()),
+            )
+            .spawn();
             let client = loopback_endpoint().await;
 
             let refused = client
@@ -790,12 +789,11 @@ mod tests {
                 SignalAdmission::new(4),
                 IceProfile { host_only: true },
             );
-            let router: Router = Router::builder(server.clone())
-                .accept(
-                    MESH_WEBRTC_SIGNAL_ALPN,
-                    UnderlaySignalGate::new(acceptor, allowed.clone()),
-                )
-                .spawn();
+            let router: Router = testing::serve_signal(
+                Router::builder(server.clone()),
+                UnderlaySignalGate::new(acceptor, allowed.clone()),
+            )
+            .spawn();
             let client = loopback_endpoint().await;
             let handle = lookup::build_webrtc_handle(client.id());
             let book = lookup::address_book(&client);
