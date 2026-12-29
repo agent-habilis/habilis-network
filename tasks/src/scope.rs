@@ -234,9 +234,13 @@ fn changed_files(sh: &Shell, reference: &str) -> Result<Vec<String>, Box<dyn err
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::{env, fs, process};
+
     use xshell::Shell;
 
-    use super::selection_members;
+    use super::{changed_files, selection_members};
     use crate::selection::Selection;
     use crate::util::{metadata, repo_root};
 
@@ -258,6 +262,158 @@ mod tests {
         assert!(
             names.iter().any(|name| name == "habilis-network-protocol"),
             "the crate that includes the file is not selected: {names:?}"
+        );
+    }
+
+    /// Run `test` again in a process with no `GIT_*` variable, and say so. A git hook sets
+    /// `GIT_DIR`, and a git command in a scratch folder then writes to the real repository.
+    fn ran_again_without_git_env(test: &str) -> bool {
+        let inherited: Vec<_> = env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| name.to_string_lossy().starts_with("GIT_"))
+            .collect();
+        if inherited.is_empty() {
+            return false;
+        }
+        let mut command = Command::new(env::current_exe().expect("the test program"));
+        command.args(["--exact", test]);
+        for name in inherited {
+            command.env_remove(name);
+        }
+        let output = command.output().expect("the test program runs");
+        let report = String::from_utf8_lossy(&output.stdout);
+        // A wrong name runs no test and still succeeds.
+        assert!(
+            report.contains("1 passed"),
+            "{test} in a clean process: {report}"
+        );
+        true
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            // The config of a person can sign each tag, or run hooks.
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// An empty repository in a new folder of the temp folder.
+    fn scratch_repository(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("tasks-{name}-{}", process::id()));
+        fs::create_dir_all(&dir).expect("a scratch folder");
+        git(&dir, &["init", "-q"]);
+        dir
+    }
+
+    fn write(dir: &Path, file: &str, text: &str) {
+        fs::write(dir.join(file), text).expect("a scratch file");
+    }
+
+    fn commit(dir: &Path, tag: &str) {
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", tag]);
+        git(dir, &["tag", tag]);
+    }
+
+    #[test]
+    fn the_changed_files_are_each_kind_of_change_since_the_base() {
+        if ran_again_without_git_env(
+            "scope::tests::the_changed_files_are_each_kind_of_change_since_the_base",
+        ) {
+            return;
+        }
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch_repository("changed");
+        write(&dir, ".gitignore", "ignored\n");
+        write(&dir, "renamed", "a text that the rename keeps\n");
+        write(&dir, "deleted", "deleted\n");
+        write(&dir, "committed", "one\n");
+        commit(&dir, "base");
+        write(&dir, "committed", "two\n");
+        commit(&dir, "later");
+        git(&dir, &["mv", "renamed", "new-name"]);
+        fs::remove_file(dir.join("deleted")).expect("the file goes away");
+        write(&dir, "staged", "staged\n");
+        git(&dir, &["add", "staged"]);
+        write(&dir, "untracked", "untracked\n");
+        write(&dir, "ignored", "ignored\n");
+        let sh = Shell::new().expect("a shell");
+        sh.change_dir(&dir);
+
+        let since_base = changed_files(&sh, "base").expect("git answers");
+        let since_later = changed_files(&sh, "later").expect("git answers");
+        fs::remove_dir_all(&dir).expect("the scratch folder goes away");
+
+        let after_later = ["deleted", "new-name", "renamed", "staged", "untracked"];
+        assert_eq!(since_later, after_later, "the base is the reference");
+        assert_eq!(
+            since_base[0], "committed",
+            "the commit after the base counts"
+        );
+        assert_eq!(
+            since_base[1..],
+            after_later,
+            "with each change that is not committed"
+        );
+    }
+
+    #[test]
+    fn the_git_tests_leave_the_repository_of_git_dir_unchanged() {
+        if ran_again_without_git_env(
+            "scope::tests::the_git_tests_leave_the_repository_of_git_dir_unchanged",
+        ) {
+            return;
+        }
+        let _guard = ::habilis_network_test_tracing::init();
+        let other = scratch_repository("other");
+        write(&other, "own", "own\n");
+        commit(&other, "own");
+        let state = |dir: &Path| {
+            let log = git(dir, &["log", "--all", "--oneline"]);
+            [log, git(dir, &["status", "--porcelain"])]
+        };
+        let before = state(&other);
+
+        let output = Command::new(env::current_exe().expect("the test program"))
+            .args([
+                "--exact",
+                "scope::tests::the_changed_files_are_each_kind_of_change_since_the_base",
+            ])
+            .env("GIT_DIR", other.join(".git"))
+            .output()
+            .expect("the test program runs");
+        let after = state(&other);
+        fs::remove_dir_all(&other).expect("the scratch folder goes away");
+
+        assert_eq!(
+            after, before,
+            "a git command of the test wrote to the repository of GIT_DIR"
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("1 passed"),
+            "the git half did not pass: {text}"
         );
     }
 }
