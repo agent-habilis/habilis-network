@@ -665,9 +665,13 @@ mod tests {
             let _gate = pool.hold_next_dial();
             let probing = pool.clone();
             let probe = tokio::spawn(async move { probing.probe_connection(server).await });
-            while admission.has_room(testing::endpoint_id(8)) {
-                task::yield_now().await;
-            }
+            time::timeout(Duration::from_secs(10), async {
+                while admission.has_room(testing::endpoint_id(8)) {
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the probe takes a unit");
             probe.abort();
             let _ = probe.await;
             assert!(

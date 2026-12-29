@@ -6208,9 +6208,13 @@ mod first_contact_tests {
                     .send(Ok(Event::Received(delivered)))
                     .expect("the splitter reads the topic");
             }
-            while receiver.high_water() < frames.len() {
-                tokio_task::yield_now().await;
-            }
+            tokio_time::timeout(Duration::from_secs(10), async {
+                while receiver.high_water() < frames.len() {
+                    tokio_task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the splitter queues each message");
 
             super::drain_queued(&mut receiver, &mut state, &mut Inert, &context).await;
 

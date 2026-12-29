@@ -392,6 +392,21 @@ mod tests {
         true
     }
 
+    /// Whether a frame that is sent now reaches the loop. The clock runs while the frame travels,
+    /// because a send can wait for a timer of the transport, for its pacing or for a lost packet. It
+    /// stands still before and after.
+    async fn a_frame_arrives(
+        connection: &Connection,
+        frames: &mut mpsc::Receiver<UnicastFrame>,
+    ) -> bool {
+        tokio_time::resume();
+        let sender = connection.clone();
+        let _sending = task::spawn(async move { send_by_hand(&sender, b"frame").await });
+        let arrived = time::timeout(Duration::from_secs(3), frames.recv()).await;
+        tokio_time::pause();
+        matches!(arrived, Ok(Some(_)))
+    }
+
     /// Send one frame on the wire of this module, by hand: the length and the frame, then `HELD`,
     /// the commit, and the end. It says whether the end came.
     async fn send_by_hand(connection: &Connection, bytes: &[u8]) -> bool {
@@ -517,26 +532,21 @@ mod tests {
     #[test]
     fn a_stream_restarts_the_accept_side_idle_timeout() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (connection, router, client, mut frames) = connected(Duration::from_secs(8)).await;
+            let (connection, router, client, mut frames) = connected(Duration::from_secs(20)).await;
             tokio_time::pause();
-
-            advance_secs(5).await;
-            let _sending = {
-                let connection = connection.clone();
-                task::spawn(async move { send_by_hand(&connection, b"frame").await })
-            };
-            // Real I/O carries the frame to the acceptor: yield until it lands.
-            while frames.try_recv().is_err() {
-                task::yield_now().await;
-            }
-
-            advance_secs(5).await;
+            advance_secs(10).await;
             assert!(
-                connection.close_reason().is_none(),
-                "five seconds after a stream is inside the timeout"
+                a_frame_arrives(&connection, &mut frames).await,
+                "ten seconds are inside the timeout"
             );
 
-            advance_secs(7).await;
+            advance_secs(12).await;
+            assert!(
+                a_frame_arrives(&connection, &mut frames).await,
+                "twelve seconds after a stream are inside the timeout"
+            );
+
+            advance_secs(21).await;
             assert!(closed_soon(&connection).await, "never closed");
             assert!(
                 closed_by_the_acceptor(&connection),
