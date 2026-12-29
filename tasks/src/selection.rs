@@ -4,19 +4,21 @@
 //! the changed paths (from git), so the rules can be tested with literals.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-/// A path at the workspace root, or a folder of it, that every crate builds with. A change there
-/// selects the whole workspace.
-const ROOT_FILES: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    "clippy.toml",
-    "rustfmt.toml",
-    // The workflow runs the jobs of every task: a change to it can break the Kani job as much as a crate can.
-    ".github/workflows/ci.yml",
-];
-const ROOT_DIRS: &[&str] = &[".cargo/", "tasks/"];
+/// Each file that a crate includes from outside of its folder, with that crate. A test of
+/// `scope.rs` scans the sources, so an include that has no row fails the gate.
+const INCLUDED_FILES: &[(&str, &str)] = &[(
+    "packages/habilis-network-api/src/wordlist.ts",
+    "habilis-network-protocol",
+)];
+/// Folders that no `cargo task` step reads, outside of every crate.
+const UNREAD_DIRS: &[&str] = &[".changeset/", "docs/", "packages/", "scripts/"];
+/// Root files that no `cargo task` step reads: the licence, and the setup of the `TypeScript` half.
+const UNREAD_FILES: &[&str] = &["LICENSE", "bun.lock", "bunfig.toml", "package.json"];
+/// The folder of the task runner. It defines what each step runs, so a change there is a change to
+/// every crate.
+const TASKS_DIR: &str = "tasks/";
 
 /// One workspace member, as much of it as the selection needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,24 +34,28 @@ pub(crate) struct Member {
 /// What a diff asks the task to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Selection {
-    /// A root-level or `tasks/` change: the whole workspace.
+    /// A `tasks/` change, or a path that no rule knows: the whole workspace.
     Workspace,
     /// The changed crates and everything that depends on them, sorted by name.
     Crates(Vec<String>),
-    /// No file belongs to a member.
+    /// No file that a step reads.
     Nothing,
 }
 
 impl Selection {
     /// Map the changed paths (relative to the workspace root, `/`-separated) to a selection.
     pub(crate) fn of(members: &[Member], changed: &[String]) -> Self {
-        if changed.iter().any(|path| is_root_path(path)) {
-            return Self::Workspace;
+        let mut selected: BTreeSet<&str> = BTreeSet::new();
+        for path in changed {
+            match owner(members, path).or_else(|| includer(path)) {
+                _ if path.starts_with(TASKS_DIR) => return Self::Workspace,
+                Some(name) => {
+                    selected.insert(name);
+                }
+                None if is_unread(path) => {}
+                None => return Self::Workspace,
+            }
         }
-        let mut selected: BTreeSet<&str> = changed
-            .iter()
-            .filter_map(|path| owner(members, path))
-            .collect();
         // Fixpoint over the reverse edges: a crate joins when it depends on one that is in.
         loop {
             let before = selected.len();
@@ -73,8 +79,21 @@ impl Selection {
     }
 }
 
-fn is_root_path(path: &str) -> bool {
-    ROOT_FILES.contains(&path) || ROOT_DIRS.iter().any(|dir| path.starts_with(dir))
+/// The crate that includes a file which its folder does not hold.
+fn includer(path: &str) -> Option<&'static str> {
+    INCLUDED_FILES
+        .iter()
+        .find(|(file, _)| *file == path)
+        .map(|(_, name)| *name)
+}
+
+/// Whether no step reads the path. Only a path that no crate holds or includes is asked.
+fn is_unread(path: &str) -> bool {
+    let extension = Path::new(path).extension();
+    extension.is_some_and(|extension| extension == "md")
+        || UNREAD_FILES.contains(&path)
+        || (path.starts_with("tsconfig") && extension.is_some_and(|extension| extension == "json"))
+        || UNREAD_DIRS.iter().any(|dir| path.starts_with(dir))
 }
 
 /// The member whose folder holds the path. The longest folder wins, so a crate nested in another
@@ -137,7 +156,7 @@ mod tests {
     #[test]
     fn a_folder_that_only_shares_a_name_prefix_is_not_the_member() {
         let selection = Selection::of(&members(), &paths(&["crates/utility/src/lib.rs"]));
-        assert_eq!(selection, Selection::Nothing);
+        assert_eq!(selection, Selection::Workspace);
     }
 
     #[test]
@@ -196,11 +215,32 @@ mod tests {
         assert_eq!(selection, crates(&["leaf"]));
     }
 
+    /// A crate can include a file from any folder, so a path that no rule knows can be an input
+    /// of any crate.
     #[test]
-    fn files_that_no_member_holds_select_nothing() {
+    fn a_path_that_no_rule_knows_selects_the_workspace() {
+        for path in ["examples/x/src/main.rs", "a-new-root-file.toml"] {
+            let selection = Selection::of(&members(), &paths(&[path]));
+            assert_eq!(selection, Selection::Workspace, "{path}");
+        }
+    }
+
+    #[test]
+    fn files_that_no_step_reads_select_nothing() {
         let selection = Selection::of(
             &members(),
-            &paths(&["README.md", "docs/a.md", "examples/x/src/main.rs"]),
+            &paths(&[
+                "README.md",
+                "docs/a.md",
+                "scripts/a/a.ts",
+                ".changeset/a.md",
+                "LICENSE",
+                "packages/habilis-network-api/src/index.ts",
+                "package.json",
+                "bun.lock",
+                "bunfig.toml",
+                "tsconfig.base.json",
+            ]),
         );
         assert_eq!(selection, Selection::Nothing);
         assert_eq!(Selection::of(&members(), &[]), Selection::Nothing);

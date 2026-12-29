@@ -20,7 +20,7 @@ mod skip;
 mod wait;
 
 pub(crate) use json::json_to_string;
-pub(crate) use metadata::{metadata, target_dir};
+pub(crate) use metadata::{Metadata, metadata, target_dir};
 pub(crate) use paths::repo_root;
 pub(crate) use reachable::reachable;
 #[cfg(not(all(feature = "mesh", feature = "bench")))]

@@ -8,7 +8,7 @@ use clap::Args;
 use xshell::Shell;
 
 use crate::selection::{Member, Selection};
-use crate::util::{metadata, output};
+use crate::util::{Metadata, metadata, output};
 
 use xshell::cmd;
 
@@ -25,9 +25,9 @@ pub(crate) struct Scope {
     /// Only the crates that the diff touches, and the crates that depend on them.
     ///
     /// The diff is the one against the merge base with `origin/main`, plus the staged, unstaged
-    /// and untracked files. A change at the workspace root (`Cargo.toml`, `Cargo.lock`,
-    /// `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `.github/workflows/ci.yml`) or under `tasks/` selects
-    /// the whole workspace. A diff that touches no crate runs nothing.
+    /// and untracked files. A change under `tasks/`, or to a file that no crate holds or includes,
+    /// selects the whole workspace. Markdown, `LICENSE`, `docs/`, `scripts/`, `.changeset/` and
+    /// the `TypeScript` half (`packages/` and its root files) select nothing.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
 }
@@ -66,35 +66,14 @@ impl Scope {
             return Ok(Some(self.clone()));
         }
         let data = metadata(sh)?;
-        let members: Vec<Member> = data
-            .packages
-            .iter()
-            .map(|package| {
-                let dir = package
-                    .manifest_path
-                    .parent()
-                    .and_then(|parent| parent.strip_prefix(&data.workspace_root).ok())
-                    // Git names paths with `/`; a Windows manifest path uses `\`.
-                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                Member {
-                    name: package.name.clone(),
-                    dir,
-                    dependencies: package
-                        .dependencies
-                        .iter()
-                        .map(|dependency| dependency.name.clone())
-                        .collect(),
-                }
-            })
-            .collect();
+        let members = selection_members(&data);
         let files = changed_files(sh)?;
         match Selection::of(&members, &files) {
             Selection::Workspace => {
                 output::status(
                     "Changed",
                     &format!(
-                        "{} files; a root or tasks/ file: the whole workspace",
+                        "{} files; a tasks/ file or one outside every crate: the whole workspace",
                         files.len()
                     ),
                 );
@@ -113,7 +92,7 @@ impl Scope {
             Selection::Nothing => {
                 output::caution(
                     "Skipping",
-                    &format!("{} changed files, none in a workspace crate", files.len()),
+                    &format!("{} changed files, none that a step reads", files.len()),
                 );
                 Ok(None)
             }
@@ -142,6 +121,31 @@ impl Scope {
         output::detail(&format!("workspace crates: {}", members.join(", ")));
         Err(format!("no such crate in this workspace: {}", unknown.join(", ")).into())
     }
+}
+
+/// What the selection needs of each member.
+fn selection_members(data: &Metadata) -> Vec<Member> {
+    data.packages
+        .iter()
+        .map(|package| {
+            let dir = package
+                .manifest_path
+                .parent()
+                .and_then(|parent| parent.strip_prefix(&data.workspace_root).ok())
+                // Git names paths with `/`; a Windows manifest path uses `\`.
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            Member {
+                name: package.name.clone(),
+                dir,
+                dependencies: package
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.name.clone())
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 /// The workspace member names, from cargo rather than a list here that would
@@ -189,4 +193,86 @@ fn changed_files(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, slice};
+
+    use xshell::{Shell, cmd};
+
+    use super::selection_members;
+    use crate::selection::Selection;
+    use crate::util::{metadata, repo_root};
+
+    /// The path, relative to the workspace root, that `literal` names in the file `source`.
+    fn resolve(source: &str, literal: &str) -> String {
+        let mut parts: Vec<&str> = source.split('/').collect();
+        parts.pop();
+        for part in literal.split('/') {
+            match part {
+                ".." => {
+                    parts.pop();
+                }
+                "." => {}
+                name => parts.push(name),
+            }
+        }
+        parts.join("/")
+    }
+
+    /// The string literals of the include macros of a source text.
+    fn included(text: &str) -> Vec<&str> {
+        ["include_str", "include_bytes", "include"]
+            .iter()
+            .flat_map(|name| {
+                let after: Vec<&str> = text.split(format!("{name}!(").as_str()).skip(1).collect();
+                after
+            })
+            .filter_map(|rest| rest.trim_start().strip_prefix('"'))
+            .filter_map(|rest| rest.split('"').next())
+            .collect()
+    }
+
+    /// An include can leave the folder of its crate. Then the diff of that file must still select
+    /// the crate, or `--changed` is green for a crate that it did not build.
+    #[test]
+    fn a_file_that_a_crate_includes_selects_that_crate() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sh = Shell::new().expect("a shell");
+        sh.change_dir(repo_root());
+        let members = selection_members(&metadata(&sh).expect("cargo metadata runs"));
+        let sources = cmd!(sh, "git ls-files -z -- *.rs")
+            .quiet()
+            .read()
+            .expect("git lists the sources");
+        let mut escapes = 0;
+        for member in &members {
+            let folder = format!("{}/", member.dir);
+            for source in sources.split('\0').filter(|path| path.starts_with(&folder)) {
+                let text = fs::read_to_string(repo_root().join(source)).expect("a source file");
+                for literal in included(&text) {
+                    let target = resolve(source, literal);
+                    if target.starts_with(&folder) {
+                        continue;
+                    }
+                    escapes += 1;
+                    let selected = match Selection::of(&members, slice::from_ref(&target)) {
+                        Selection::Workspace => true,
+                        Selection::Crates(names) => names.contains(&member.name),
+                        Selection::Nothing => false,
+                    };
+                    assert!(
+                        selected,
+                        "{source} includes {target}, and a change there does not select {}",
+                        member.name
+                    );
+                }
+            }
+        }
+        assert!(
+            escapes > 0,
+            "the scan found no include at all, so it proves nothing"
+        );
+    }
 }
