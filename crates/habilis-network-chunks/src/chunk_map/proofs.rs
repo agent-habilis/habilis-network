@@ -7,6 +7,10 @@ use crate::{CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, chunk_count, chunk_map};
 static LONG_CHUNK: [u8; CHUNK_BYTES_USIZE + 1] = [0; CHUNK_BYTES_USIZE + 1];
 
 /// Any hash, in place of blake3.
+#[expect(
+    dead_code,
+    reason = "only a `kani::stub` attribute names it, and rustc counts no attribute as a use"
+)]
 fn any_hash(_bytes: &[u8]) -> ChunkHash {
     ChunkHash::from_bytes([kani::any(); 32])
 }

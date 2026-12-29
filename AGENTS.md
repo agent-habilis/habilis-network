@@ -335,7 +335,7 @@ Issue #29 records each decision.
 
 ### Remaining `#[expect]` attributes
 
-Twenty-one `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and two that suppress `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
+Twenty-two `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and three that suppress `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
 
 | File | Lint | Reason |
 | --- | --- | --- |
@@ -359,6 +359,7 @@ Twenty-one `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (t
 | `habilis-network/src/daemon/event_loop.rs` (`quit_channel`, no `host`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with signals, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`setup_mesh_inner`) | `clippy::too_many_lines` | the setup is one assembly of the mesh, in the order that its parts need |
 | `habilis-network/src/daemon/state/event_loop_state.rs` (field `key_lock`) | `dead_code` | the field is held for the lock it carries, and it is never read |
+| `habilis-network-chunks/src/chunk_map/proofs.rs` (`any_hash`) | `dead_code` | only a `kani::stub` attribute names the function, and rustc counts no attribute as a use |
 | `tasks/src/mutants/mutant_crate.rs` (`Stage::Gate`, outside tests) | `dead_code` | no crate is at the gate yet; a clean baseline moves a crate there by one line |
 
 ### Rules of the guide that do not apply
@@ -414,6 +415,7 @@ A contract is the `requires` and the `ensures` of a function. Kani proves it onc
 - A clause cannot panic. Use checked or saturating arithmetic in it: Kani fails a clause that overflows.
 - A plain harness does not check a `requires`. Only a `stub_verified` harness checks that the caller obeys it.
 - `stub_verified` needs `kani::Arbitrary` for the return type and for each value that `modifies` names. A function that returns a `Vec` gets no contract.
+- A function that only a `#[kani::stub(<fn>, <stand-in>)]` names carries `#[expect(dead_code, reason = "...")]`: rustc counts no attribute as a use, and the Kani job builds with `-D warnings`.
 - For a function that must panic on a bad input, use `panics_if`, not `should_panic`. `should_panic` passes when 1 input panics. `panics_if(<condition>)` says that the function panics if and only if the condition holds, so its harness fails when the function returns on a bad input, and also when it panics on a good one (an overflow, an index).
 - Add `panics_only_if(<condition>)` when a function can panic on more inputs than it must: `panics_if` then names the inputs that must panic, and `panics_only_if` names all inputs that can.
 
