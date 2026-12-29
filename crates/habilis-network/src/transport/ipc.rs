@@ -148,80 +148,103 @@ mod tests {
     // ── property-based tests ───────────────────────────────────────
 
     mod prop {
-        use crate::util;
-        use proptest::collection::vec as arb_vec;
-        use proptest::strategy::Strategy;
-        use proptest::{prop_assert, prop_assert_eq, proptest};
+        use arbitrary::{Result, Unstructured};
+        use habilis_network_property::{Property, collection, text};
 
         use crate::protocol::MeshId;
         use crate::transport::ipc::json_reply;
+        use crate::util;
 
-        use crate::proptest_support;
-        fn arb_ascii_body() -> impl Strategy<Value = String> {
-            arb_vec(0x20u8..0x7eu8, 0..200).prop_map(|bytes| {
-                String::from_utf8(bytes).expect("printable ascii bytes are valid utf-8")
-            })
+        /// The characters that JSON escapes.
+        const ESCAPED: &str = "\"\\/\n\r\t";
+        const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+        fn printable(input: &mut Unstructured<'_>) -> Result<String> {
+            let bytes = collection(input, 0..=199, |input| input.int_in_range(0x20_u8..=0x7d))?;
+            Ok(bytes.into_iter().map(char::from).collect())
         }
 
-        fn arb_mesh() -> impl Strategy<Value = MeshId> {
-            "[1-9A-HJ-NP-Za-km-z]{4,24}".prop_map(|label| MeshId::from(label.as_str()))
+        fn mesh(input: &mut Unstructured<'_>) -> Result<MeshId> {
+            Ok(MeshId::from(text(input, 4..=24, BASE58)?.as_str()))
         }
 
-        proptest! {
-            #![proptest_config(proptest_support::config())]
-            // ── JSON response validity ────────────────────────────
+        fn parsed(json: &str) -> serde_json::Value {
+            serde_json::from_str(json).expect("the json the ipc reply writes parses")
+        }
 
-            #[test]
-            fn prop_json_ok_always_valid(id in arb_ascii_body()) {
-                let _guard = ::habilis_network_test_tracing::init();
-                let json = json_reply::json_ok(&id);
-                let parsed: serde_json::Value = serde_json::from_str(&json).expect("the json the ipc reply writes parses");
-                prop_assert!(parsed["ok"] == true);
-                prop_assert_eq!(&parsed["id"], &id as &str);
-                        }
+        fn assert_ok_reply(id: &str) {
+            let reply = parsed(&json_reply::json_ok(id));
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["id"], id);
+        }
 
-            #[test]
-            fn prop_json_error_always_valid(message in arb_ascii_body()) {
-                let _guard = ::habilis_network_test_tracing::init();
-                let json = json_reply::json_error(&message);
-                let parsed: serde_json::Value = serde_json::from_str(&json).expect("the json the ipc reply writes parses");
-                prop_assert!(parsed["ok"] == false);
-                prop_assert_eq!(&parsed["error"], &message as &str);
-                        }
+        fn assert_error_reply(message: &str) {
+            let reply = parsed(&json_reply::json_error(message));
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["error"], message);
+        }
 
-            // ── Injection safety ──────────────────────────────────
+        // ── JSON response validity ────────────────────────────
 
-            #[test]
-            fn prop_json_ok_injection_safe(id in r#"["\\/\n\r\t]{1,50}"#) {
-                let _guard = ::habilis_network_test_tracing::init();
-                let json = json_reply::json_ok(&id);
-                let parsed: serde_json::Value = serde_json::from_str(&json).expect("the json the ipc reply writes parses");
-                prop_assert_eq!(&parsed["id"], &id as &str);
-                        }
+        #[test]
+        fn prop_json_ok_always_valid() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(256).check(|input| {
+                assert_ok_reply(&printable(input)?);
+                Ok(())
+            });
+        }
 
-            #[test]
-            fn prop_json_error_injection_safe(message in r#"["\\/\n\r\t]{1,50}"#) {
-                let _guard = ::habilis_network_test_tracing::init();
-                let json = json_reply::json_error(&message);
-                let parsed: serde_json::Value = serde_json::from_str(&json).expect("the json the ipc reply writes parses");
-                prop_assert_eq!(&parsed["error"], &message as &str);
-                        }
+        #[test]
+        fn prop_json_error_always_valid() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(256).check(|input| {
+                assert_error_reply(&printable(input)?);
+                Ok(())
+            });
+        }
 
-            // ── Socket prefix ─────────────────────────────────────
+        // ── Injection safety ──────────────────────────────────
 
-            #[test]
-            fn prop_mesh_prefix_max_16_chars(mesh in arb_mesh()) {
-                let _guard = ::habilis_network_test_tracing::init();
+        #[test]
+        fn prop_json_ok_injection_safe() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(128).check(|input| {
+                assert_ok_reply(&text(input, 1..=50, ESCAPED)?);
+                Ok(())
+            });
+        }
+
+        #[test]
+        fn prop_json_error_injection_safe() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(128).check(|input| {
+                assert_error_reply(&text(input, 1..=50, ESCAPED)?);
+                Ok(())
+            });
+        }
+
+        // ── Socket prefix ─────────────────────────────────────
+
+        #[test]
+        fn prop_mesh_prefix_max_16_chars() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(64).check(|input| {
+                let prefix = util::mesh_prefix(mesh(input)?.as_str());
+                assert!(prefix.chars().count() <= 16, "{prefix}");
+                Ok(())
+            });
+        }
+
+        #[test]
+        fn prop_mesh_prefix_is_prefix_of_input() {
+            let _guard = ::habilis_network_test_tracing::init();
+            Property::new(64).check(|input| {
+                let mesh = mesh(input)?;
                 let prefix = util::mesh_prefix(mesh.as_str());
-                prop_assert!(prefix.chars().count() <= 16);
-                        }
-
-            #[test]
-            fn prop_mesh_prefix_is_prefix_of_input(mesh in arb_mesh()) {
-                let _guard = ::habilis_network_test_tracing::init();
-                let prefix = util::mesh_prefix(mesh.as_str());
-                prop_assert!(mesh.as_str().starts_with(&prefix));
-                        }
+                assert!(mesh.as_str().starts_with(&prefix), "{prefix}");
+                Ok(())
+            });
         }
     }
 

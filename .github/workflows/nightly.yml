@@ -87,3 +87,6 @@ jobs:
         run: |
           echo "PROPERTY_SEED=$PROPERTY_SEED"
           cargo test -p habilis-network-protocol -p habilis-network -p habilis-network-netplay --lib --test convergence prop_
+          for example in native/game web/wasm; do
+            cargo test --manifest-path "crates/habilis-network-netplay/examples/light-cycles/$example/Cargo.toml" --lib prop_
+          done

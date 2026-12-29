@@ -223,7 +223,8 @@ habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 iroh-relay = { workspace = true, features = ["server"] }
 # The test seam of the client identity: a test sets it for its own thread.
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native", "test-hooks"] }
-proptest.workspace = true
+arbitrary.workspace = true
+habilis-network-property = { path = "../habilis-network-property" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The local DHT that the test of the DHT lookup publishes to and resolves from, in place of the mainline network.
 # The same version as the one that `iroh-mainline-address-lookup` uses, so the graph holds one copy.

@@ -120,9 +120,8 @@ mod tests {
     use crate::dir::Dir;
     use crate::input::Input;
     use crate::round_descriptor::RoundDescriptor;
-    use proptest::prelude::{
-        Arbitrary, Just, Strategy, prop, prop_assert_eq, prop_oneof, proptest,
-    };
+    use arbitrary::Unstructured;
+    use habilis_network_property::{Property, collection};
 
     /// Runs `count` ticks with nobody steering.
     fn coast(desc: &RoundDescriptor, count: u16) -> World {
@@ -211,58 +210,63 @@ mod tests {
         }
     }
 
-    fn arbitrary_dir() -> impl Strategy<Value = Dir> {
-        prop_oneof![
-            Just(Dir::Up),
-            Just(Dir::Right),
-            Just(Dir::Down),
-            Just(Dir::Left),
-        ]
+    /// A round of 2 to 4 players with a generated seed.
+    fn round(input: &mut Unstructured<'_>) -> arbitrary::Result<(usize, RoundDescriptor)> {
+        let seed: u64 = input.arbitrary()?;
+        let player_count = input.int_in_range(2..=4)?;
+        let roster: Vec<String> = (0..player_count).map(|i| format!("p{i}")).collect();
+        Ok((player_count, RoundDescriptor::derive(seed, roster)))
     }
 
-    proptest! {
-        /// The determinism contract, as a property: same descriptor, same
-        /// input script, same world — down to the checksum the session
-        /// uses to detect desync.
-        #[test]
-        fn stepping_is_a_pure_function_of_its_inputs(
-            seed in u64::arbitrary(),
-            player_count in 2usize..5,
-            script in prop::collection::vec(
-                prop::collection::vec(prop::option::of(arbitrary_dir()), 2..5),
-                1..80,
-            ),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let roster: Vec<String> = (0..player_count).map(|i| format!("p{i}")).collect();
-            let desc = RoundDescriptor::derive(seed, roster);
+    fn steer(input: &mut Unstructured<'_>) -> arbitrary::Result<Option<Dir>> {
+        let dirs = [
+            None,
+            Some(Dir::Up),
+            Some(Dir::Right),
+            Some(Dir::Down),
+            Some(Dir::Left),
+        ];
+        input.choose(&dirs).copied()
+    }
+
+    /// The determinism contract, as a property: same descriptor, same
+    /// input script, same world — down to the checksum the session
+    /// uses to detect desync.
+    #[test]
+    fn prop_stepping_is_a_pure_function_of_its_inputs() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(512).check(|input| {
+            let (player_count, desc) = round(input)?;
+            let script = collection(input, 1..=79, |input| collection(input, 2..=4, steer))?;
 
             let run = || {
                 let mut world = World::spawn(&desc);
                 for frame in &script {
                     let inputs: Vec<Input> = (0..player_count)
-                        .map(|i| Input { steer: frame.get(i).copied().flatten() })
+                        .map(|i| Input {
+                            steer: frame.get(i).copied().flatten(),
+                        })
                         .collect();
                     step(&mut world, &inputs);
                 }
                 world
             };
-            prop_assert_eq!(run().checksum(), run().checksum());
-                }
+            assert_eq!(run().checksum(), run().checksum());
+            Ok(())
+        });
+    }
 
-        #[test]
-        fn a_finished_outcome_never_reverts_to_in_progress(
-            seed in u64::arbitrary(),
-            player_count in 2usize..5,
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let roster: Vec<String> = (0..player_count).map(|i| format!("p{i}")).collect();
-            let desc = RoundDescriptor::derive(seed, roster);
+    #[test]
+    fn prop_a_finished_outcome_never_reverts_to_in_progress() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(32).check(|input| {
+            let (_, desc) = round(input)?;
 
             let at_100 = coast(&desc, 100);
             if outcome(&at_100) != Outcome::InProgress {
-                prop_assert_eq!(outcome(&at_100), outcome(&coast(&desc, 200)));
+                assert_eq!(outcome(&at_100), outcome(&coast(&desc, 200)));
             }
-                }
+            Ok(())
+        });
     }
 }
