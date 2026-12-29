@@ -245,7 +245,7 @@ pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn e
         // `--no-index` exits with 1 when the two differ, which a new file always does.
         let output = git(sh)
             .args(["diff", "--no-index", "--src-prefix=a/", "--dst-prefix=b/"])
-            .args(["/dev/null", file])
+            .args(["--", "/dev/null", file])
             .quiet()
             .ignore_status()
             .output()?;
@@ -570,6 +570,10 @@ mod tests {
             "the diff holds the new file that git does not track: {diff}"
         );
         assert!(!diff.contains("ignored\n+"), "and no ignored file: {diff}");
+        assert!(
+            diff.contains("+++ b/committed\n"),
+            "a tracked file has the path that `--in-diff` reads: {diff}"
+        );
         assert_eq!(since_later, after_later, "the base is the reference");
         assert_eq!(
             since_base[0], "committed",
@@ -580,6 +584,24 @@ mod tests {
             after_later,
             "with each change that is not committed"
         );
+    }
+
+    #[test]
+    fn an_untracked_file_that_starts_with_a_dash_is_a_path_in_the_diff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = scratch_repository("dash");
+        write(&dir, "committed", "one\n");
+        commit(&dir, "base");
+        write(&dir, "--notes", "dashes\n");
+        let sh = Shell::new().expect("a shell");
+        sh.change_dir(&dir);
+        sh.set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+
+        let diff = diff_text(&sh, "base");
+        fs::remove_dir_all(&dir).expect("the scratch folder goes away");
+
+        let diff = diff.expect("git takes the name as a path");
+        assert!(diff.contains("+++ b/--notes\n"), "the file is new: {diff}");
     }
 
     /// Each reader of this repository also runs as in a git hook of another repository.
