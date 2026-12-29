@@ -446,6 +446,9 @@ Such an ask ends before the time that a holder has for its answer, so it is not 
 An ask ends when 2 times are over: 5 s from its start (`HEAL_PROBE`), and 4 s for the answer of the holder from the connection of its relay (`HOLDER_ANSWER`).
 So in a mesh with the relay only, no ask leads to a claim while the relay is away. With mDNS or the DHT beside it a member can claim then, and the contest ends a second holder when the relay is back.
 A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
+The grace gives the members that have links the time to claim first.
+The asks of each of them start and end at times of their own, and a member with no link learns of their claim only from its next ask.
+With no grace it can claim close to one of them, and the mesh then has 2 holders until the contest ends.
 An answer that names a member of the mesh owes no return to the rendezvous.
 
 **An answer counts only for the state that its ask started for.**
