@@ -459,7 +459,18 @@ mod tests {
                     "the used connection is direct"
                 );
 
+                assert_eq!(
+                    state.path_watches.kind(peer),
+                    Some(PathKind::Ip),
+                    "the report"
+                );
+
                 used.close(0u32.into(), b"unused");
+                assert_eq!(
+                    state.path_watches.kind(peer),
+                    None,
+                    "the report of an ended connection is no fact of the pair"
+                );
                 on_pair_moved(PairMoved { peer }, &mut state, &context);
                 assert_eq!(
                     (

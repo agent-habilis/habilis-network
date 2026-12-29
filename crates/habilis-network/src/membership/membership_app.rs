@@ -433,6 +433,19 @@ pub enum Inspect {
     },
 }
 
+/// What the session policy reads of a pair. The kinds are the names of the path kinds, such as `Ip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub struct PairReading {
+    /// The path kind that the policy decides on, or `None` when nothing is known.
+    pub kind: Option<String>,
+    /// The last report of the path watcher while its connection is open, else `None`.
+    pub watched: Option<String>,
+    /// Whether the pair is proven direct.
+    pub proven: bool,
+}
+
 /// Test-only reads of the member's identity, logs and rung.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -468,6 +481,14 @@ pub enum InspectTest {
     SendsStartedHandled {
         /// Gets the count.
         reply: oneshot::Sender<u64>,
+    },
+    /// Tests only: what the session policy reads of the pair with the member `peer`: the path kind that it decides on,
+    /// the last report of the path watcher, and whether the pair is proven direct.
+    PairReading {
+        /// The peer, by nickname.
+        peer: String,
+        /// Gets the reading, or `UnknownPeer` when no member has that nickname.
+        reply: oneshot::Sender<Result<PairReading, UnknownPeer>>,
     },
     /// Tests only: how many dials this node made to the member `peer` since it started, direct or
     /// through a route. A send over a warm connection is not a dial. A peer that the node does not
@@ -1223,6 +1244,19 @@ impl MembershipApp {
                     .ok()
                     .map_or(0, |address| state.unicast_pool.dials_to(address.id));
                 let _ = reply.send(dials);
+            }
+            InspectTest::PairReading { peer, reply } => {
+                let answer: Result<PairReading, UnknownPeer> =
+                    known_peer(state, &peer).map(|address| {
+                        let kind = state.pair_path_kind(address.id);
+                        let watched = state.path_watches.kind(address.id);
+                        PairReading {
+                            kind: kind.map(|kind| format!("{kind:?}")),
+                            watched: watched.map(|last| format!("{last:?}")),
+                            proven: state.direct.get(&address.id) == Some(&DirectState::Direct),
+                        }
+                    });
+                let _ = reply.send(answer);
             }
             InspectTest::SelectedRung { peer, reply } => {
                 let id = known_peer(state, &peer).ok().map(|address| address.id);
