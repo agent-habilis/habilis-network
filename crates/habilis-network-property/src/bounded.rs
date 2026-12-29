@@ -2,7 +2,8 @@ use std::ops::RangeInclusive;
 
 use arbitrary::{Error, Result, Unstructured};
 
-/// A vector whose length is in `length`, each length as likely as the others.
+/// A vector whose length is in `length`. Each length of the range can occur. When the size of the
+/// range is no power of 2, the lengths in the low part of the range come more often.
 ///
 /// # Errors
 /// The error of `item`.
