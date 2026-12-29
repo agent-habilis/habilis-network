@@ -43,7 +43,7 @@ const PROOF_FEATURES: &[(&str, &str)] = &[
 ];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
-const INSTALL: &str = "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup";
+const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
 
 /// Run the proofs of the crates in `scope`, with `extra` passed to `cargo kani` as it is.
 pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
@@ -225,7 +225,7 @@ fn stream_kani(
     })
 }
 
-/// The flags that verify the harnesses on every core: `--jobs` with the terse output that Kani 0.68
+/// The flags that verify the harnesses on every core: `--jobs` with the terse output that Kani 0.69
 /// requires for it. None when `extra` sets either itself, so a caller can still ask for one thread or
 /// the full output of one harness.
 fn parallel(extra: &[String]) -> &'static [&'static str] {
@@ -457,7 +457,7 @@ mod tests {
     fn each_call_is_guarded_on_its_own_count() {
         let call = |name: &str| {
             format!(
-                "Thread 0: Checking harness {name}...\nThread 0: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+                "Thread 0: Checking harness {name}...\nThread 0: \nThread 0: VERIFICATION RESULT:\nThread 0:  ** 1 of 1 cover properties satisfied\nThread 0: VERIFICATION:- SUCCESSFUL\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
             )
         };
         let outputs = [
@@ -510,7 +510,7 @@ mod tests {
         assert!(!names_a_harness(&flags(&["--jobs"])));
     }
 
-    /// The text that a real `cargo kani --harness <no match>` prints on stdout, captured from Kani 0.68.
+    /// The text that a real `cargo kani --harness <no match>` prints on stdout, captured from Kani 0.69.
     #[test]
     fn the_text_of_a_filter_that_matches_nothing_is_the_one_kani_prints() {
         assert!(
