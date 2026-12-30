@@ -3,8 +3,8 @@
 use crate::chunk_map::ChunkMapBuilder;
 use crate::{CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkHash, chunk_count, chunk_map};
 
-/// A chunk one byte longer than the longest that a file has.
-static LONG_CHUNK: [u8; CHUNK_BYTES_USIZE + 1] = [0; CHUNK_BYTES_USIZE + 1];
+/// The length of a chunk one byte longer than the longest that a file has.
+const LONG_CHUNK: usize = CHUNK_BYTES_USIZE + 1;
 
 /// Any hash, in place of blake3.
 #[expect(
@@ -25,9 +25,10 @@ fn a_push_panics_exactly_for_a_misplaced_or_too_long_chunk() {
         size: kani::any(),
         short_chunk_seen: kani::any(),
     };
-    let len: usize = kani::any_where(|len: &usize| *len <= LONG_CHUNK.len());
+    let len: usize = kani::any_where(|len: &usize| *len <= LONG_CHUNK);
+    let bytes: Vec<u8> = vec![0; LONG_CHUNK];
 
-    builder.push(&LONG_CHUNK[..len]);
+    builder.push(&bytes[..len]);
 
     kani::cover!(
         len == 0 && builder.short_chunk_seen,
