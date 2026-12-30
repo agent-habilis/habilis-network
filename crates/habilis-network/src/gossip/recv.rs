@@ -2604,6 +2604,82 @@ mod first_contact_tests {
         });
     }
 
+    /// A write of an observer ends the same way before and after its `PeerInfo` named it: the slice that came first is
+    /// dropped by the mark, and a later one is not taken. A member that no `PeerInfo` named keeps its slices.
+    #[test]
+    fn a_slice_of_an_observer_is_dropped_before_and_after_its_mark() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Channel, MessageBody};
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let session = Identity::generate();
+            let other = Identity::generate();
+            let slice = |author: &Identity, channel: Channel, version: u64| {
+                let body = format!(r#"{{"version":{version},"value":{{"turn":"{version}"}}}}"#);
+                Message::new_channel_event(
+                    &node.mesh,
+                    &nick("writer"),
+                    MessageBody::from(body.as_str()),
+                    channel,
+                )
+                .sign(author)
+            };
+            let mut state = fresh_state();
+            for author in [&session, &other] {
+                state.peers.insert(author.author_key());
+            }
+            let mut app = Inert;
+            let channels = [Channel::State, Channel::Meta];
+            for channel in channels {
+                for author in [&session, &other] {
+                    let frame = slice(author, channel, 1);
+                    let event = ChannelEvent {
+                        channel,
+                        message: &frame,
+                        surfaceable: false,
+                        live: true,
+                    };
+                    let outcome = dispatch_channel(event, &mut state, &mut app, &context);
+                    assert!(
+                        matches!(outcome, Some(SliceIngest::Applied)),
+                        "the premise: the store takes a slice of a member: {outcome:?}"
+                    );
+                }
+            }
+
+            assert!(state.note_observer(session.author_key()), "the mark is new");
+            assert!(
+                !state.note_observer(session.author_key()),
+                "a second PeerInfo changes nothing"
+            );
+
+            for channel in channels {
+                let frame = slice(&session, channel, 2);
+                let event = ChannelEvent {
+                    channel,
+                    message: &frame,
+                    surfaceable: false,
+                    live: true,
+                };
+                assert!(
+                    dispatch_channel(event, &mut state, &mut app, &context).is_none(),
+                    "a write of an observer is not taken"
+                );
+                let view = state.view(channel).to_string();
+                assert!(
+                    !view.contains(&session.author_key().to_string()),
+                    "the slice of before the mark stayed: {view}"
+                );
+                assert!(
+                    view.contains(&other.author_key().to_string()),
+                    "the mark of one key dropped the slice of another: {view}"
+                );
+            }
+            node.endpoint.close().await;
+        });
+    }
+
     /// A tag that seals, to a key with no known seal key, is not built: the error names the key, and
     /// a later call can succeed once the `PeerInfo` has come. A tag that does not seal needs no key.
     #[test]

@@ -31,7 +31,11 @@ use crate::daemon::event_loop;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::DirectState;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::member_role::MemberRole;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::ops;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::ops::MergeCtx;
 use crate::transport;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::transport::Resend;
@@ -56,6 +60,8 @@ use n0_future::task;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use std::error;
 use std::fmt;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use std::mem;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use std::net;
 /// The one `App`-frame tag a member sends: a whole UTF-8 text, broadcast or
@@ -395,6 +401,16 @@ pub enum MessagingTest {
         /// The body of the message.
         body: MessageBody,
         /// Gets `Ok` when the send is delivered, or the error text.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Tests only: a `merge` on `channel` as a node that ignores its observer role would send it,
+    /// so that a test sees what the other members do with the write of an observer.
+    ForcedMerge {
+        /// The channel of the write.
+        channel: Channel,
+        /// The RFC 7386 merge to apply.
+        merge: serde_json::Value,
+        /// Gets `Ok` when the write went out, or the error text.
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Tests only: ping every member and answer with the round trip time in
@@ -1071,6 +1087,24 @@ impl MembershipApp {
         context: &HandlerCtx<'_>,
     ) -> bool {
         match request {
+            MessagingTest::ForcedMerge {
+                channel,
+                merge,
+                reply,
+            } => {
+                let role = mem::replace(&mut state.role, MemberRole::Member);
+                let sender = context.sender.clone().acting_as(MemberRole::Member);
+                let mut merge_context = MergeCtx::from(context);
+                merge_context.sender = &sender;
+                let merged = broadcast_state_merge(
+                    state,
+                    StateMergeParams::new(merge_context, channel, merge),
+                )
+                .await;
+                state.role = role;
+                let _ = reply.send(merged.map_err(|error| reply_text(&error)));
+                false
+            }
             MessagingTest::SendCold { to, body, reply } => {
                 let to = match recipient_key(state, to) {
                     Ok(to) => to,
