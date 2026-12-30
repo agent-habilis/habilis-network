@@ -31,7 +31,10 @@ static LATE: Mutex<Late> = Mutex::new(Late {
     ended: None,
     events: Vec::new(),
 });
-static CAPTURED: Mutex<String> = Mutex::new(String::new());
+static CAPTURED: Mutex<Captured> = Mutex::new(Captured {
+    text: String::new(),
+    start: 0,
+});
 
 #[cfg(not(target_arch = "wasm32"))]
 type Cleanup = Pin<Box<dyn Future<Output = ()>>>;
@@ -128,7 +131,7 @@ where
 /// after the other entry points.
 #[must_use]
 pub fn captured_logs() -> String {
-    CAPTURED.lock().clone()
+    CAPTURED.lock().text.clone()
 }
 
 /// Empties the text that [`captured_logs`] returns, for a test that reads the
@@ -364,11 +367,40 @@ impl<'writer> MakeWriter<'writer> for Capture {
     }
 }
 
+/// The capture buffer. A place in it counts every byte and every clear since the start of the process, so a place
+/// from before a clear never points into later text.
+struct Captured {
+    text: String,
+    /// The place of the first byte of `text`.
+    start: usize,
+}
+
+impl Captured {
+    /// The place after the last byte.
+    fn end(&self) -> usize {
+        self.start + self.text.len()
+    }
+
+    fn clear(&mut self) {
+        // The clear takes a place too: an event just before it has the end of the old text as its place.
+        self.start = self.end() + 1;
+        self.text.clear();
+    }
+
+    /// The text before `place`, or nothing if `place` is from before a clear.
+    fn before(&self, place: usize) -> Option<&str> {
+        self.text.get(..place.checked_sub(self.start)?)
+    }
+}
+
 struct CaptureWriter;
 
 impl io::Write for CaptureWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        CAPTURED.lock().push_str(&String::from_utf8_lossy(bytes));
+        CAPTURED
+            .lock()
+            .text
+            .push_str(&String::from_utf8_lossy(bytes));
         Ok(bytes.len())
     }
 
@@ -418,6 +450,7 @@ impl Drop for Guard {
             LATE.lock().ended = Some(self.slot.thread.clone());
         }
         if thread::panicking() {
+            eprint!("{}", captured_context(None));
             return;
         }
         let problems = self.slot.problems();
@@ -438,19 +471,21 @@ const LINES_AFTER: usize = 20;
 
 /// The captured lines around the first unexpected event, for a failure of a test that [`init_capturing`]
 /// set up. That buffer reaches no output, so without this text a failure shows only the offending line.
-/// `event_at` is the length of the buffer when that event came. With no such event, these are the last lines.
+/// `event_at` is the end of the buffer when that event came. With no such event, or if its lines were cleared,
+/// these are the last lines. The buffer is shared by the tests of a binary, so the lines can come from a test that
+/// runs beside this one.
 fn captured_context(event_at: Option<usize>) -> String {
     if INSTALLED.get() != Some(&Mode::Capture) {
         return String::new();
     }
     let captured = CAPTURED.lock();
-    let lines: Vec<&str> = captured.lines().collect();
-    let before = event_at.and_then(|at| captured.get(..at));
+    let lines: Vec<&str> = captured.text.lines().collect();
+    let before = event_at.and_then(|at| captured.before(at));
     let wanted: usize = before.map_or(lines.len(), |text| text.lines().count() + LINES_AFTER);
     let end = wanted.min(lines.len());
     let shown = &lines[end.saturating_sub(CONTEXT_LINES)..end];
     format!(
-        "\n{} of {} captured lines, up to line {end}:\n{}",
+        "\n{} of {} captured lines, up to line {end}:\n{}\n",
         shown.len(),
         lines.len(),
         shown.join("\n")
@@ -600,7 +635,7 @@ impl<S: Subscriber> Layer<S> for Catch {
         if level == Level::WARN && of_the_host {
             return;
         }
-        let captured_at = CAPTURED.lock().len();
+        let captured_at = CAPTURED.lock().end();
         let logged = || Logged {
             level,
             target: target.clone(),
