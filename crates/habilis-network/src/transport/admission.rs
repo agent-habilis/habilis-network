@@ -270,6 +270,56 @@ mod tests {
         }
     }
 
+    /// Each step is a turn-away at a second, and the wait in seconds that it earns: 0 for a first one.
+    fn check_turn_aways(steps: &[(u64, u64)]) {
+        let stranger = peer(37);
+        let mut backoff = RefusalBackoff::default();
+        let start = Instant::now();
+        for &(second, wait) in steps {
+            let now = start + Duration::from_secs(second);
+            assert_eq!(
+                backoff.note_stranger(stranger, now),
+                wait == 0,
+                "whether the turn-away at {second} s is a first one"
+            );
+            let length = Duration::from_secs(wait);
+            assert_eq!(
+                backoff.on_cooldown(
+                    &stranger,
+                    now + length.saturating_sub(Duration::from_millis(1))
+                ),
+                wait > 0,
+                "just before the end of a wait of {wait} s from {second} s on"
+            );
+            assert!(
+                !backoff.on_cooldown(&stranger, now + length),
+                "at the end of a wait of {wait} s from {second} s on"
+            );
+        }
+    }
+
+    /// A turn-away is one in a row with a recent one, also when the wait of an earlier row is long over.
+    #[test]
+    fn a_turn_away_after_a_recent_one_waits_when_an_earlier_wait_is_long_over() {
+        let _guard = ::habilis_network_test_tracing::init();
+        check_turn_aways(&[(0, 0), (1, 30), (330, 0), (331, 60)]);
+    }
+
+    /// The same at the top of the ladder, where the earlier wait is the longest one.
+    #[test]
+    fn a_turn_away_after_a_recent_one_waits_when_the_longest_wait_is_long_over() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let climb = [(0, 0), (0, 30), (30, 60), (90, 120), (210, 240), (450, 300)];
+        check_turn_aways(&[&climb[..], &[(1049, 0), (1050, 300)]].concat());
+    }
+
+    /// A record that is forgotten takes its wait with it, so the next row starts with the first wait.
+    #[test]
+    fn a_row_of_turn_aways_long_after_the_last_one_starts_with_the_first_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        check_turn_aways(&[(0, 0), (1, 30), (400, 0), (401, 30)]);
+    }
+
     /// A refusal at the cap and a turn-away are two reasons, so neither makes the wait of the other longer.
     #[test]
     fn a_refusal_and_a_turn_away_do_not_double_the_wait_of_each_other() {

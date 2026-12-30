@@ -46,9 +46,10 @@ impl Stranger {
         now.saturating_duration_since(self.at) < tuning::CAP_REFUSAL_COOLDOWN_MAX
     }
 
+    /// Whether nothing of the record counts any more. A first turn-away keeps an earlier wait, so the wait can be long
+    /// over while the turn-away is recent.
     fn is_forgotten(&self, now: Instant) -> bool {
-        self.wait
-            .map_or(!self.is_recent(now), |wait| wait.is_forgotten(now))
+        !self.is_recent(now) && self.wait.is_none_or(|wait| wait.is_forgotten(now))
     }
 }
 
