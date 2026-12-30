@@ -13,16 +13,38 @@ use crate::util::{Metadata, metadata, output};
 use xshell::cmd;
 
 use std::{env, error};
+
+/// What a task covers, after [`Scope::resolve`].
+#[derive(Clone, Copy)]
+pub(crate) enum Packages<'names> {
+    Workspace,
+    /// The `-p` names: cargo builds these crates only. `features` are the ones that they have
+    /// in the whole workspace, as `crate/feature`: with `-p` alone, a test file behind a feature
+    /// that another member turns on compiles empty.
+    Named {
+        crates: &'names [String],
+        features: &'names [String],
+    },
+    /// The crates that `--changed` selects. A `-p` build of them would compile their
+    /// dependencies with other features than a run of the whole workspace does.
+    Changed(&'names [String]),
+}
+
 #[derive(Args, Clone, Default)]
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
     ///
+    /// Cargo builds this crate only, with the features that it has in the whole workspace. It is
+    /// the fast loop: the members that the crate depends on can have fewer features, so
+    /// `--changed` or the full run decides.
     /// The task keeps the steps that concern the named crates and drops the
     /// rest, so `-p habilis-network` still runs the `blob` feature pass and
     /// `-p habilis-network-util` runs neither that nor any wasm pass.
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
     /// Only the crates that the diff touches, the crates that depend on them, and `tasks`.
+    /// Cargo still builds the whole workspace, which compiles only what the diff made stale,
+    /// and the task runs the tests of those crates.
     ///
     /// The diff is the one against the merge base with `--base`, plus the staged, unstaged
     /// and untracked files. A Rust file below `crates/` selects its crate. Markdown, `LICENSE`,
@@ -31,6 +53,9 @@ pub(crate) struct Scope {
     /// protocol crate includes. Each other file selects the whole workspace.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
+    /// What [`Packages::Named`] carries. [`Self::with_features`] reads it from cargo.
+    #[arg(skip)]
+    features: Vec<String>,
     /// The commit that `--changed` compares with, through the merge base with `HEAD`. A recent
     /// green commit gives a shorter loop on a long branch.
     #[arg(long, value_name = "REF", requires = "changed")]
@@ -40,6 +65,31 @@ pub(crate) struct Scope {
 impl Scope {
     pub(crate) fn packages(&self) -> &[String] {
         &self.packages
+    }
+
+    /// The scope with the crates that `--changed` selected. It stays a `--changed` scope, so
+    /// that cargo does not build these crates alone.
+    fn of_selected(&self, names: Vec<String>) -> Self {
+        Self {
+            packages: names,
+            ..self.clone()
+        }
+    }
+
+    /// Whether cargo builds less than the whole workspace, so that a test file can compile empty.
+    pub(crate) fn builds_less(&self) -> bool {
+        matches!(self.selection(), Packages::Named { .. })
+    }
+
+    pub(crate) fn selection(&self) -> Packages<'_> {
+        match (self.packages.is_empty(), self.changed) {
+            (true, _) => Packages::Workspace,
+            (false, true) => Packages::Changed(&self.packages),
+            (false, false) => Packages::Named {
+                crates: &self.packages,
+                features: &self.features,
+            },
+        }
     }
 
     /// The scope of `--changed` with no `--base`.
@@ -65,10 +115,10 @@ impl Scope {
 
     /// Package selection for a command that understands `--workspace`.
     pub(crate) fn flags(&self) -> Vec<String> {
-        if self.packages.is_empty() {
-            return vec!["--workspace".to_owned()];
+        match self.selection() {
+            Packages::Workspace | Packages::Changed(_) => vec!["--workspace".to_owned()],
+            Packages::Named { .. } => self.package_flags(),
         }
-        self.package_flags()
     }
 
     /// Package selection for a command that does not — `cargo fmt`.
@@ -104,10 +154,7 @@ impl Scope {
                     "Changed",
                     &format!("{} files select {}", files.len(), names.join(", ")),
                 );
-                Ok(Some(Self {
-                    packages: names,
-                    ..Self::default()
-                }))
+                Ok(Some(self.of_selected(names)))
             }
             Selection::Nothing => {
                 output::caution(
@@ -117,6 +164,15 @@ impl Scope {
                 Ok(None)
             }
         }
+    }
+
+    /// The scope with the features that a `-p` run passes to its rows. Only a task that builds
+    /// calls it: cargo needs the sources of each dependency to name them.
+    pub(crate) fn with_features(mut self, sh: &Shell) -> Result<Self, Box<dyn error::Error>> {
+        if !self.changed && !self.packages.is_empty() {
+            self.features = features_of(&workspace_tree(sh)?, &self.packages)?;
+        }
+        Ok(self)
     }
 
     /// Reject an unknown crate before any step runs.
@@ -181,7 +237,7 @@ fn members(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
 
 /// A `git` command that reads the repository of its folder. `GIT_DIR` and its kind, which a
 /// git hook sets, win over the folder, and the run is then narrow or empty with no error.
-fn git(sh: &Shell) -> Cmd<'_> {
+pub(crate) fn git(sh: &Shell) -> Cmd<'_> {
     let mut command = cmd!(sh, "git");
     for (name, _) in env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -257,6 +313,36 @@ pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn e
     Ok(diff)
 }
 
+/// 1 line for each member, `name version (path)|features`, with the features that a build of the
+/// whole workspace gives it. `cargo metadata` does not say this: it also counts other targets.
+fn workspace_tree(sh: &Shell) -> Result<String, xshell::Error> {
+    let format = "{p}|{f}";
+    cmd!(
+        sh,
+        "cargo tree --workspace -e normal,build,dev --depth 0 --prefix none --format {format}"
+    )
+    .quiet()
+    .read()
+}
+
+/// The features of the named crates in `tree`, as `--features` takes them.
+fn features_of(tree: &str, names: &[String]) -> Result<Vec<String>, String> {
+    let mut features = Vec::new();
+    for name in names {
+        let (_, list) = tree
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(name))
+            .find_map(|line| line.rsplit_once('|'))
+            .ok_or_else(|| format!("cargo tree has no line for {name}"))?;
+        features.extend(
+            list.split(',')
+                .filter(|feature| !feature.is_empty())
+                .map(|feature| format!("{name}/{feature}")),
+        );
+    }
+    Ok(features)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -265,7 +351,9 @@ mod tests {
 
     use xshell::Shell;
 
-    use super::{Scope, changed_files, diff_text, selection_members};
+    use super::{
+        Packages, Scope, changed_files, diff_text, features_of, selection_members, workspace_tree,
+    };
     use crate::selection::{Member, Selection, owner};
     use crate::util::{metadata, repo_root};
 
@@ -503,6 +591,87 @@ mod tests {
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", tag]);
         git(dir, &["tag", tag]);
+    }
+
+    #[test]
+    fn the_crates_of_a_changed_scope_are_not_the_names_of_a_person() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+
+        let resolved = Scope::of_changed().of_selected(names.clone());
+
+        assert!(
+            matches!(resolved.selection(), Packages::Changed(selected) if selected == names),
+            "a `-p` selection would build the crates alone"
+        );
+    }
+
+    #[test]
+    fn only_the_names_of_a_person_narrow_the_flags_of_a_command() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+        let by_hand = Scope {
+            packages: names.clone(),
+            ..Scope::default()
+        };
+
+        assert_eq!(
+            Scope::of_changed().of_selected(names).flags(),
+            ["--workspace"]
+        );
+        assert_eq!(by_hand.flags(), ["-p", "habilis-network-util"]);
+    }
+
+    #[test]
+    fn a_named_crate_gets_the_features_of_its_line_in_the_tree() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tree = "one v1.0.0 (/a)|default,x\n\ntwo v1.0.0 (/b)|\none-more v1.0.0 (/c)|y\n";
+        let names = ["one".to_owned(), "two".to_owned()];
+
+        assert_eq!(
+            features_of(tree, &names).expect("both have a line"),
+            ["one/default", "one/x"]
+        );
+        assert!(features_of(tree, &["three".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn the_tree_of_the_workspace_has_the_features_that_other_members_turn_on() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sh = Shell::new().expect("a shell");
+        sh.change_dir(repo_root());
+        let names = [
+            "habilis-network".to_owned(),
+            "habilis-network-iroh-webrtc-transport".to_owned(),
+        ];
+
+        let features = features_of(&workspace_tree(&sh).expect("cargo tree"), &names)
+            .expect("both have a line");
+
+        let has = |feature: &str| features.iter().any(|found| found == feature);
+        assert!(has("habilis-network/iroh-test-utils"), "{features:?}");
+        assert!(
+            has("habilis-network-iroh-webrtc-transport/native"),
+            "{features:?}"
+        );
+        assert!(
+            !has("habilis-network-iroh-webrtc-transport/web"),
+            "{features:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_names_of_a_person_build_less_than_the_workspace() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+        let by_hand = Scope {
+            packages: names.clone(),
+            ..Scope::default()
+        };
+
+        assert!(by_hand.builds_less());
+        assert!(!Scope::of_changed().of_selected(names).builds_less());
+        assert!(!Scope::default().builds_less());
     }
 
     /// With `--in-diff`, a change that selects the workspace but touches no line of a crate
