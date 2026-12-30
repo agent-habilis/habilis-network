@@ -465,7 +465,19 @@ fn a_join_just_after_the_holder_left_ends_in_1_group() {
         let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         let mesh = creator.mesh();
-        // The close of a beacon at a leave logs nothing, so only the claims from here on are counted.
+        // A claim again of the creator logs the close of its old beacon. That line after the clear
+        // would make the count 1 too low, so every such close has to be logged by then.
+        let settled_by = Instant::now() + ORPHAN_DEADLINE;
+        while beacons_up() != 1 {
+            assert!(
+                Instant::now() < settled_by,
+                "the creator did not settle on 1 beacon within {ORPHAN_DEADLINE:?}:\n{}",
+                beacon_lines(&habilis_network_test_tracing::captured_logs())
+            );
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        // The creator still holds its beacon here, and the close of a beacon at a leave logs
+        // nothing: it is not in the count, which has only the claims from here on.
         habilis_network_test_tracing::clear_captured_logs();
         creator.leave().await;
 
