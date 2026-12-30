@@ -75,6 +75,15 @@ pub(crate) struct PairFacts {
     pub(crate) session: Session,
 }
 
+/// What a pass does to the want of a member before it offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassWant {
+    /// The pass marks an unprompted want first, as the 2 probe passes do.
+    Marked,
+    /// The pass marks nothing, as the retry of the sessions does.
+    Unmarked,
+}
+
 /// The gate that stops a pair before any session is weighed. A pinned pair is first, then a cold one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]

@@ -5,24 +5,29 @@ use crate::util::tuning;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
-use crate::transport::admission::SignalAdmission;
 use crate::transport::webrtc;
+use crate::transport::webrtc::session_policy::PassWant;
 
 /// The members of `lane` that a pass offers a session to: at most
-/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight. A member whose
-/// wait runs comes last: its offer is refused, and the place would go to nobody. It stays in the pass, because the
+/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight. A member that
+/// gets no offer now comes last: the place would go to nobody. The answer is a snapshot: 2
+/// members that both wait for the last free unit both read as ready, and the second one gets its offer at the next pass.
+/// Such a member stays in the pass, because the
 /// pass also takes a stale proof of a direct path back and moves a connection off the relay. The natives come before every browser
 /// and each group is ordered by id, as in `next_fill`, from a random start, so that the members of a mesh do not all
 /// offer to the same few. The others are left as they are: no mark, no want.
 pub(crate) fn plan_lane_offers(
+    state: &EventLoopState,
+    context: &HandlerCtx<'_>,
     lane: Vec<iroh::EndpointAddr>,
-    admission: &SignalAdmission,
+    want: PassWant,
 ) -> Vec<iroh::EndpointAddr> {
-    let budget = tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight());
+    let budget = tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(state.webrtc_admission.in_flight());
     let pick = lane_pick();
-    let (waiting, ready): (Vec<_>, Vec<_>) = lane
+    let local = context.endpoint.id();
+    let (ready, waiting): (Vec<_>, Vec<_>) = lane
         .into_iter()
-        .partition(|address| admission.offer_waits(&address.id));
+        .partition(|address| webrtc::negotiate_session::offers_now(state, local, address, want));
     let mut offers = Vec::new();
     for group in [ready, waiting] {
         offers.extend(order_offers(
@@ -103,7 +108,7 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
             .into_iter()
             .filter(|address| is_lane_offer(state, address))
             .collect();
-    for address in plan_lane_offers(lane, &state.webrtc_admission) {
+    for address in plan_lane_offers(state, context, lane, PassWant::Marked) {
         retry_one(state, context, address, false).await;
     }
 }

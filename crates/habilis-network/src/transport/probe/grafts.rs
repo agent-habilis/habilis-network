@@ -14,6 +14,7 @@ use crate::daemon::state::{DirectState, EventLoopState};
 use crate::transport::ceiling::DialReason;
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc::offer::Origin;
+use crate::transport::webrtc::session_policy::PassWant;
 use crate::transport::{RoundEpoch, webrtc};
 use crate::util::clock::Instant;
 
@@ -390,7 +391,7 @@ pub(crate) async fn retry_direct(
     for address in rest {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
-    for address in lanes::plan_lane_offers(lane, &state.webrtc_admission) {
+    for address in lanes::plan_lane_offers(state, context, lane, PassWant::Marked) {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
 }

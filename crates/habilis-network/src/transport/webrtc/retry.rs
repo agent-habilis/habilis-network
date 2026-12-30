@@ -1,5 +1,6 @@
 //! The retry tick: re-attempts the sessions a peer still lacks.
 
+use super::session_policy::PassWant;
 use super::{lane_needs, negotiate_session, session_policy};
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -73,7 +74,7 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     let (lane, rest): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let lane = probe::plan_lane_offers(lane, &state.webrtc_admission);
+    let lane = probe::plan_lane_offers(state, context, lane, PassWant::Unmarked);
     let mut offers: Vec<EndpointAddr> = rest;
     offers.extend(lane);
     for address in offers {
@@ -97,6 +98,15 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// node stays held back, and a peer with no link to a member offers by itself (see
 /// [`session_policy::waits_for_the_offer`]).
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
+    held_back_with(state, address, PassWant::Unmarked)
+}
+
+/// [`held_back`] as it reads after the pass did what `want` says.
+pub(crate) fn held_back_with(
+    state: &state::EventLoopState,
+    address: &EndpointAddr,
+    want: PassWant,
+) -> bool {
     let now = clock::Instant::now();
     let linked = state.linked_endpoints.contains(&address.id);
     if linked || state.lane_session_demanded(address.id, now) {
@@ -106,8 +116,9 @@ pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -
     let probe_failed = !state.relay_transport.relay_allowed()
         && state.direct.get(&address.id) == Some(&DirectState::RelayOnly);
     let sent_lately = state.unicast_pool.used_connection(address.id).is_some();
-    let unprompted = (probe_failed || state.lane_session_wanted(address.id, now))
-        && admission.session_fits_without_eviction(address.id);
+    let unprompted =
+        (probe_failed || want == PassWant::Marked || state.lane_session_wanted(address.id, now))
+            && admission.session_fits_without_eviction(address.id);
     // A peer that evicted us lately is left alone by every proactive dial, and the offer of a
     // session is one. A held frame is a send, and a send dials at once.
     admission.evicted_recently(address.id) || !(sent_lately || unprompted)

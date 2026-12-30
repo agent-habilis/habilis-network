@@ -463,8 +463,8 @@ impl SignalAdmission {
     }
 
     /// Whether an offer to `peer`, which has no session, is refused now because its wait runs. The admission refuses an
-    /// offer by time for these 2 reasons only. A peer that evicted this node lately is not one of them: its wait is a gate
-    /// of the caller, see [`Self::evicted_recently`].
+    /// offer by time for these 2 reasons only. A pass that gives a place away asks `webrtc::negotiate_session::offers_now`,
+    /// which reads the gates of the plan too.
     pub(crate) fn offer_waits(&self, peer: &EndpointId) -> bool {
         let now = Instant::now();
         let inner = self.lock();

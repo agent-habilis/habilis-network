@@ -4959,6 +4959,188 @@ mod tests {
         );
     }
 
+    /// Why the other members of a pass get no offer now.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum NotNow {
+        /// The member evicted this node lately.
+        EvictedUs,
+        /// The node is full, and nothing was sent to the member.
+        Full,
+        /// The member is served by a multihop route.
+        Pinned,
+    }
+
+    /// The passes that hand out the places of the offers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum OfferPass {
+        TopUp,
+        RetryDirect,
+        RetrySessions,
+    }
+
+    /// **A free place goes to a member that gets an offer now.** 200 members get none, each for the same reason, and 1
+    /// is ready. A pass that picks 1 of the 200 makes no offer at all.
+    #[test]
+    fn each_pass_gives_a_place_to_the_member_that_gets_an_offer() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let mut given_away = Vec::new();
+                for reason in [NotNow::EvictedUs, NotNow::Full, NotNow::Pinned] {
+                    for pass in [
+                        OfferPass::TopUp,
+                        OfferPass::RetryDirect,
+                        OfferPass::RetrySessions,
+                    ] {
+                        if !Box::pin(ready_member_gets_the_offer(reason, pass)).await {
+                            given_away.push((pass, reason));
+                        }
+                    }
+                }
+                assert_eq!(given_away, vec![], "the ready member got no offer");
+            },
+        );
+    }
+
+    /// 1 thing that can stop the offer to a member that is ready but for it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Nothing,
+        EvictedUs,
+        RefusedUs,
+        RoundsPaced,
+        RoundHeld,
+        Pinned,
+        NodeFull,
+    }
+
+    /// **Each reason alone stops the offer.** The first row is the same member with none of them.
+    #[test]
+    fn each_reason_alone_makes_a_member_not_ready() {
+        use super::session_policy::PassWant;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let (local, peer) = (testing::endpoint_id(1), testing::endpoint_id(7));
+        let pair = EndpointAddr::new(peer)
+            .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+        for (stop, ready) in [
+            (Stop::Nothing, true),
+            (Stop::EvictedUs, false),
+            (Stop::RefusedUs, false),
+            (Stop::RoundsPaced, false),
+            (Stop::RoundHeld, false),
+            (Stop::Pinned, false),
+            (Stop::NodeFull, false),
+        ] {
+            let mut state = testing::fresh_state();
+            state.local_udp_transport = UdpTransport::Present;
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.webrtc_admission = SignalAdmission::new(2);
+            let handle = WebRtcHandle::new(WebRtcTransport::new(local));
+            let holders = HashSet::from([testing::endpoint_id(8), testing::endpoint_id(9)]);
+            let admission = &state.webrtc_admission;
+            let mut round = None;
+            match stop {
+                Stop::Nothing => {}
+                Stop::EvictedUs => admission.note_evicted(peer),
+                Stop::RefusedUs => admission.note_refused(peer),
+                Stop::RoundsPaced => admission.wait_longest_since(peer, clock::Instant::now()),
+                Stop::RoundHeld => {
+                    let admitted = admission.try_admit_open(peer, &handle);
+                    round = Some(admitted.expect("a round"));
+                }
+                Stop::Pinned => {
+                    admission.set_neighbors(&holders);
+                    admission.plan_dial(peer, true, DialReason::Demand);
+                    admission.set_neighbors(&HashSet::new());
+                }
+                Stop::NodeFull => admission.set_neighbors(&holders),
+            }
+            assert_eq!(
+                negotiate_session::offers_now(&state, local, &pair, PassWant::Marked),
+                ready,
+                "{stop:?}"
+            );
+            drop(round);
+        }
+    }
+
+    /// Whether `pass` offers to the 1 member that is ready, with 200 others that get no offer for `reason`.
+    async fn ready_member_gets_the_offer(reason: NotNow, pass: OfferPass) -> bool {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (endpoint, handle) = endpoint().await;
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(250),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle);
+        state.local_udp_transport = UdpTransport::Present;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        if reason != NotNow::EvictedUs {
+            state.webrtc_admission = SignalAdmission::new(1);
+            let holder = HashSet::from([testing::endpoint_id(249)]);
+            state.webrtc_admission.set_neighbors(&holder);
+        }
+        let ready = testing::endpoint_id(201);
+        for number in 1..=201 {
+            let id = testing::endpoint_id(number);
+            let address = EndpointAddr::new(id)
+                .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+            let name = testing::nick(&format!("m{}", id.fmt_short()));
+            state.peer_endpoints.insert(name, address);
+            // The probe passes mark the want of a member themselves, so the ready one needs no send where a unit is free.
+            let marked = reason == NotNow::EvictedUs && pass != OfferPass::RetrySessions;
+            if reason == NotNow::Pinned || (id == ready && !marked) {
+                state.want_lane_session(id, clock::Instant::now());
+            }
+            match reason {
+                _ if id == ready => {}
+                NotNow::EvictedUs => state.webrtc_admission.note_evicted(id),
+                NotNow::Pinned => {
+                    let admission = &state.webrtc_admission;
+                    admission.plan_dial(id, true, DialReason::Demand);
+                }
+                NotNow::Full => {}
+            }
+        }
+
+        match pass {
+            OfferPass::TopUp => probe::top_up_lane_offers(&mut state, &context).await,
+            OfferPass::RetryDirect => probe::retry_direct(&mut state, &context, false).await,
+            OfferPass::RetrySessions => retry::retry_sessions(&mut state, &context),
+        }
+
+        let offered = state.webrtc_admission.holds_round(ready);
+        state.webrtc_admission.close();
+        endpoint.close().await;
+        offered
+    }
+
     /// A round that failed frees its slot, and the top-up must not spend it on the same peer: an
     /// offer that fails at once is then made again at once, without end. The alive tick retries.
     #[test]
