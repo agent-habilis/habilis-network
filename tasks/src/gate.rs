@@ -22,6 +22,9 @@ mod parallel_test;
 mod scope;
 mod step;
 
+/// The Bun checks of `ci.yml` that the local gate runs too.
+pub(crate) const SCRIPTS: &[&str] = &["scripts/release-graph/release-graph.ts"];
+
 /// `.github/workflows/ci.yml`, transcribed. Keep the two in step: if they
 /// disagree, this file is the one that is wrong, because CI is what gates the
 /// branch.

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { expect, test } from "bun:test";
 
 import { shipped } from "./release-graph";
@@ -14,3 +15,12 @@ test("a package that ships is a fault, named one time", () => {
 test("empty output is no fault", () => {
   expect(shipped("")).toEqual([]);
 });
+
+test("the real command fails when a release build turns the fixtures on", () => {
+  const script = path.join(import.meta.dir, "release-graph.ts");
+  const argv = [process.execPath, script, "--features", "habilis-network-protocol/test-fixtures"];
+  const run = Bun.spawnSync(argv, { cwd: path.join(import.meta.dir, "..", ".."), stderr: "pipe" });
+  const errors = run.stderr.toString();
+  expect(run.exitCode, errors).toBe(1);
+  expect(errors).toContain("in a release build: habilis-network-protocol");
+}, 60_000);

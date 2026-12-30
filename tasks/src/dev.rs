@@ -65,9 +65,18 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
     lint(sh, scope)?;
     doc(sh, scope)?;
     check(sh, scope)?;
+    scripts(sh)?;
     wasm::run(sh, scope)?;
     test(sh, scope)?;
     output::status("Finished", "the gate is green");
+    Ok(())
+}
+
+fn scripts(sh: &Shell) -> TaskOutcome {
+    for &script in gate::SCRIPTS {
+        output::status("Running", script);
+        cmd!(sh, "bun {script}").quiet().run()?;
+    }
     Ok(())
 }
 
