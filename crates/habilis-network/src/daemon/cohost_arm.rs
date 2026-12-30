@@ -1286,13 +1286,14 @@ mod tests {
                 .await
                 .expect("subscribe without a bootstrap")
                 .split();
-            // These tests have no peers: a `Join` must fail each time, not only when the actor is gone by then.
-            gossip.shutdown().await.expect("the gossip actor stops");
+            let sender = MeshSender::new(gossip_sender);
+            // These tests have no peers: a `Join` must fail each time.
+            testing::stop_gossip(&gossip, &sender).await;
             let mut state = testing::fresh_state();
             state.rungs = beacon::RungWatch::detached();
             Self {
                 endpoint,
-                sender: MeshSender::new(gossip_sender),
+                sender,
                 mesh: MeshId::from("test"),
                 author: testing::nick("member"),
                 identity: Identity::generate(),
