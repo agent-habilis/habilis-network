@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { countImportGranularity } from "./imports.ts";
-import { LEXEME } from "./lexeme.ts";
+import { replaceLexemes } from "./lexeme.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -43,7 +43,7 @@ const ANYHOW_TYPE_ALIAS = /\btype (\w+)(?:<[^=]*>)?\s*=\s*(?:::)?anyhow::Result\
 
 /** Text with line comments and block comments blanked, so a commented-out signature counts nothing. */
 function stripComments(text: string): string {
-  return text.replace(LEXEME, (lexeme) => {
+  return replaceLexemes(text, (lexeme) => {
     if (lexeme.startsWith("/*")) return " ";
     if (lexeme.startsWith("//")) return "";
     return lexeme;
@@ -52,7 +52,7 @@ function stripComments(text: string): string {
 
 /** Text with the body of each string literal blanked, so a string that holds a signature counts nothing. */
 function blankStrings(text: string): string {
-  return text.replace(LEXEME, (lexeme) => {
+  return replaceLexemes(text, (lexeme) => {
     if (lexeme.startsWith("/*") || lexeme.startsWith("//")) return lexeme;
     return /^b?r?#*"/.test(lexeme) ? "\"\"" : lexeme;
   });
@@ -134,7 +134,7 @@ function argCount(args: string): number {
 // catch_unwind (Z20): a panic must not cross into C, so the call is required inside an `extern "C"` fn, and in
 // a helper that a `// C boundary:` line marks above its fn. The nearest fn above the call decides it.
 function countCatchUnwindOutsideBoundary(raw: string): number {
-  const code = raw.replace(LEXEME, (lexeme) =>
+  const code = replaceLexemes(raw, (lexeme) =>
     /^(\/\/|\/\*|b?r?#*")/.test(lexeme) ? lexeme.replace(/[^\n]/g, " ") : lexeme,
   );
   const lines = raw.split("\n");
@@ -156,7 +156,7 @@ function countCatchUnwindOutsideBoundary(raw: string): number {
 // line above, so the reader sees why it is shared. Arc::clone of a handle is not counted.
 function countArcWithoutReason(raw: string): number {
   // Comments and strings become spaces, newlines kept, so a match maps to its line in `raw`.
-  const code = raw.replace(LEXEME, (lexeme) =>
+  const code = replaceLexemes(raw, (lexeme) =>
     /^(\/\/|\/\*|b?r?#*")/.test(lexeme) ? lexeme.replace(/[^\n]/g, " ") : lexeme,
   );
   const lines = raw.split("\n");
