@@ -354,7 +354,7 @@ mod tests {
 
     use xshell::Shell;
 
-    use super::{Kind, STEPS, Scope, Step};
+    use super::{Kind, ParallelTest, STEPS, Scope, Step};
     use crate::scope::Packages;
     use crate::util::{metadata, repo_root};
 
@@ -549,7 +549,10 @@ mod tests {
         for step in STEPS {
             let whole = step.command(Packages::Workspace);
             let changed = step.command(Packages::Changed(&names));
-            let by_hand = step.command(Packages::Named(&names));
+            let by_hand = step.command(Packages::Named {
+                crates: &names,
+                features: &[],
+            });
             match step.scope {
                 Scope::Workspace => {
                     assert_eq!(changed, whole, "--changed builds what the full run builds");
@@ -568,6 +571,52 @@ mod tests {
                     assert_eq!(by_hand, whole, "a row for 1 crate keeps its command");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_named_run_adds_the_features_to_each_workspace_row_with_no_set_of_its_own() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let crates = [String::from("a")];
+        let features = [String::from("a/x"), String::from("a/y")];
+        for step in STEPS {
+            let argv = step.command(Packages::Named {
+                crates: &crates,
+                features: &features,
+            });
+            let added = argv
+                .windows(2)
+                .any(|pair| pair == ["--features", "a/x,a/y"]);
+            let own_set = step
+                .args
+                .iter()
+                .any(|&arg| matches!(arg, "--all-features" | "--no-default-features"));
+            assert_eq!(
+                added,
+                matches!(step.scope, Scope::Workspace) && !own_set,
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// A row that stays 1 cargo call starts every test program that it builds, so a
+    /// `--changed` run would test the whole workspace.
+    #[test]
+    fn each_workspace_test_row_starts_its_programs_one_by_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = [String::from("habilis-network-util")];
+        let rows: Vec<Vec<String>> = STEPS
+            .iter()
+            .filter(|step| step.kind == Kind::Test && matches!(step.scope, Scope::Workspace))
+            .map(|step| step.command(Packages::Changed(&names)))
+            .collect();
+
+        assert!(!rows.is_empty(), "the workspace has a test row");
+        for argv in rows {
+            assert!(
+                ParallelTest::applies_to(&argv),
+                "no libtest argument and no `--no-run` in a workspace test row: {argv:?}"
+            );
         }
     }
 

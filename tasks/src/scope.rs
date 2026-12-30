@@ -13,12 +13,18 @@ use crate::util::{Metadata, metadata, output};
 use xshell::cmd;
 
 use std::{env, error};
+
 /// What a task covers, after [`Scope::resolve`].
 #[derive(Clone, Copy)]
 pub(crate) enum Packages<'names> {
     Workspace,
-    /// The `-p` names: cargo builds these crates only.
-    Named(&'names [String]),
+    /// The `-p` names: cargo builds these crates only. `features` are the ones that they have
+    /// in the whole workspace, as `crate/feature`: with `-p` alone, a test file behind a feature
+    /// that another member turns on compiles empty.
+    Named {
+        crates: &'names [String],
+        features: &'names [String],
+    },
     /// The crates that `--changed` selects. A `-p` build of them would compile their
     /// dependencies with other features than a run of the whole workspace does.
     Changed(&'names [String]),
@@ -28,6 +34,7 @@ pub(crate) enum Packages<'names> {
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
     ///
+    /// Cargo builds this crate only, with the features that it has in the whole workspace.
     /// The task keeps the steps that concern the named crates and drops the
     /// rest, so `-p habilis-network` still runs the `blob` feature pass and
     /// `-p habilis-network-util` runs neither that nor any wasm pass.
@@ -44,6 +51,9 @@ pub(crate) struct Scope {
     /// protocol crate includes. Each other file selects the whole workspace.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
+    /// What [`Packages::Named`] carries. [`Self::resolve`] reads it from cargo.
+    #[arg(skip)]
+    features: Vec<String>,
     /// The commit that `--changed` compares with, through the merge base with `HEAD`. A recent
     /// green commit gives a shorter loop on a long branch.
     #[arg(long, value_name = "REF", requires = "changed")]
@@ -68,7 +78,10 @@ impl Scope {
         match (self.packages.is_empty(), self.changed) {
             (true, _) => Packages::Workspace,
             (false, true) => Packages::Changed(&self.packages),
-            (false, false) => Packages::Named(&self.packages),
+            (false, false) => Packages::Named {
+                crates: &self.packages,
+                features: &self.features,
+            },
         }
     }
 
@@ -95,10 +108,10 @@ impl Scope {
 
     /// Package selection for a command that understands `--workspace`.
     pub(crate) fn flags(&self) -> Vec<String> {
-        if self.packages.is_empty() {
-            return vec!["--workspace".to_owned()];
+        match self.selection() {
+            Packages::Workspace | Packages::Changed(_) => vec!["--workspace".to_owned()],
+            Packages::Named { .. } => self.package_flags(),
         }
-        self.package_flags()
     }
 
     /// Package selection for a command that does not — `cargo fmt`.
@@ -114,7 +127,11 @@ impl Scope {
     pub(crate) fn resolve(&self, sh: &Shell) -> Result<Option<Self>, Box<dyn error::Error>> {
         if !self.changed {
             self.validate(sh)?;
-            return Ok(Some(self.clone()));
+            let mut scope = self.clone();
+            if !scope.packages.is_empty() {
+                scope.features = features_of(&workspace_tree(sh)?, &scope.packages)?;
+            }
+            return Ok(Some(scope));
         }
         let members = selection_members(&metadata(sh)?);
         let files = changed_files(sh, self.base())?;
@@ -285,6 +302,36 @@ pub(crate) fn diff_text(sh: &Shell, reference: &str) -> Result<String, Box<dyn e
     Ok(diff)
 }
 
+/// 1 line for each member, `name version (path)|features`, with the features that a build of the
+/// whole workspace gives it. `cargo metadata` does not say this: it also counts other targets.
+fn workspace_tree(sh: &Shell) -> Result<String, xshell::Error> {
+    let format = "{p}|{f}";
+    cmd!(
+        sh,
+        "cargo tree --workspace -e normal,build,dev --depth 0 --prefix none --format {format}"
+    )
+    .quiet()
+    .read()
+}
+
+/// The features of the named crates in `tree`, as `--features` takes them.
+fn features_of(tree: &str, names: &[String]) -> Result<Vec<String>, String> {
+    let mut features = Vec::new();
+    for name in names {
+        let (_, list) = tree
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(name))
+            .find_map(|line| line.rsplit_once('|'))
+            .ok_or_else(|| format!("cargo tree has no line for {name}"))?;
+        features.extend(
+            list.split(',')
+                .filter(|feature| !feature.is_empty())
+                .map(|feature| format!("{name}/{feature}")),
+        );
+    }
+    Ok(features)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -293,7 +340,9 @@ mod tests {
 
     use xshell::Shell;
 
-    use super::{Packages, Scope, changed_files, diff_text, selection_members};
+    use super::{
+        Packages, Scope, changed_files, diff_text, features_of, selection_members, workspace_tree,
+    };
     use crate::selection::{Member, Selection, owner};
     use crate::util::{metadata, repo_root};
 
@@ -543,6 +592,60 @@ mod tests {
         assert!(
             matches!(resolved.selection(), Packages::Changed(selected) if selected == names),
             "a `-p` selection would build the crates alone"
+        );
+    }
+
+    #[test]
+    fn only_the_names_of_a_person_narrow_the_flags_of_a_command() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+        let by_hand = Scope {
+            packages: names.clone(),
+            ..Scope::default()
+        };
+
+        assert_eq!(
+            Scope::of_changed().of_selected(names).flags(),
+            ["--workspace"]
+        );
+        assert_eq!(by_hand.flags(), ["-p", "habilis-network-util"]);
+    }
+
+    #[test]
+    fn a_named_crate_gets_the_features_of_its_line_in_the_tree() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tree = "one v1.0.0 (/a)|default,x\n\ntwo v1.0.0 (/b)|\none-more v1.0.0 (/c)|y\n";
+        let names = ["one".to_owned(), "two".to_owned()];
+
+        assert_eq!(
+            features_of(tree, &names).expect("both have a line"),
+            ["one/default", "one/x"]
+        );
+        assert!(features_of(tree, &["three".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn the_tree_of_the_workspace_has_the_features_that_other_members_turn_on() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let sh = Shell::new().expect("a shell");
+        sh.change_dir(repo_root());
+        let names = [
+            "habilis-network".to_owned(),
+            "habilis-network-iroh-webrtc-transport".to_owned(),
+        ];
+
+        let features = features_of(&workspace_tree(&sh).expect("cargo tree"), &names)
+            .expect("both have a line");
+
+        let has = |feature: &str| features.iter().any(|found| found == feature);
+        assert!(has("habilis-network/iroh-test-utils"), "{features:?}");
+        assert!(
+            has("habilis-network-iroh-webrtc-transport/native"),
+            "{features:?}"
+        );
+        assert!(
+            !has("habilis-network-iroh-webrtc-transport/web"),
+            "{features:?}"
         );
     }
 

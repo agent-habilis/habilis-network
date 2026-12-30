@@ -44,6 +44,8 @@ struct Executable {
     path: PathBuf,
     /// The directory of the owning package, where `cargo test` runs the binary.
     package_dir: PathBuf,
+    /// Built from a file below `tests/`.
+    test_file: bool,
 }
 
 impl Executable {
@@ -68,6 +70,8 @@ struct Finished {
     elapsed: Duration,
     tests: usize,
     output: String,
+    /// A file below `tests/` that has no test in this build.
+    empty_file: bool,
 }
 
 /// The packages of the workspace, from `cargo metadata --no-deps`: the members only, and only the
@@ -206,6 +210,7 @@ struct Message {
     profile: Option<Profile>,
     executable: Option<PathBuf>,
     manifest_path: Option<PathBuf>,
+    target: Option<Target>,
 }
 
 #[derive(serde::Deserialize)]
@@ -219,13 +224,16 @@ pub(crate) struct ParallelTest {
     arguments: Vec<String>,
     /// The crates whose test programs run. `None`: each program that the row builds.
     only: Option<Vec<String>>,
+    /// The row builds less than the whole workspace, so a test file can compile empty.
+    narrowed: bool,
 }
 
 impl ParallelTest {
-    pub(crate) fn new(arguments: Vec<String>, only: Option<&[String]>) -> Self {
+    pub(crate) fn new(arguments: Vec<String>, only: Option<&[String]>, narrowed: bool) -> Self {
         Self {
             arguments,
             only: only.map(<[String]>::to_vec),
+            narrowed,
         }
     }
 
@@ -265,6 +273,17 @@ impl ParallelTest {
             finished.push(report(run_binary(&executable)));
         }
         output::status("Finished", &summary(&finished, started.elapsed()));
+        let empty = empty_files(&finished);
+        if self.narrowed && !empty.is_empty() {
+            output::caution(
+                "Empty",
+                &format!(
+                    "{} test files ran 0 tests, the full run decides: {}",
+                    empty.len(),
+                    empty.join(", ")
+                ),
+            );
+        }
 
         let failed: Vec<&str> = finished
             .iter()
@@ -304,7 +323,14 @@ impl ParallelTest {
                 continue;
             };
             if is_test && !executables.iter().any(|known| known.path == path) {
-                executables.push(Executable { path, package_dir });
+                let test_file = message
+                    .target
+                    .is_some_and(|target| target.kind.iter().any(|kind| kind == "test"));
+                executables.push(Executable {
+                    path,
+                    package_dir,
+                    test_file,
+                });
             }
         }
         if let Some(only) = &self.only {
@@ -370,7 +396,9 @@ fn run_binary(executable: &Executable) -> Finished {
         .current_dir(&executable.package_dir)
         .env("CARGO_MANIFEST_DIR", &executable.package_dir)
         .output();
-    finish(executable.name(), started, result)
+    let mut finished = finish(executable.name(), started, result);
+    finished.empty_file = executable.test_file && ran_no_test(&finished.output);
+    finished
 }
 
 /// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them. Every failure
@@ -396,6 +424,7 @@ fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finishe
                 elapsed,
                 tests: count_tests(&text),
                 output: text,
+                empty_file: false,
             }
         }
         Err(error) => Finished {
@@ -404,8 +433,22 @@ fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finishe
             elapsed,
             tests: 0,
             output: format!("could not start: {error}"),
+            empty_file: false,
         },
     }
+}
+
+/// Whether a test binary has no test at all. An ignored test is one that it has.
+fn ran_no_test(text: &str) -> bool {
+    text.lines().any(|line| line == "running 0 tests")
+}
+
+fn empty_files(finished: &[Finished]) -> Vec<&str> {
+    finished
+        .iter()
+        .filter(|binary| binary.passed && binary.empty_file)
+        .map(|binary| binary.name.as_str())
+        .collect()
 }
 
 /// The tests a binary ran, from its `test result:` lines. A binary with doctests prints more than
@@ -456,10 +499,11 @@ fn summary(finished: &[Finished], wall: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use super::{
-        Executable, Package, ParallelTest, Target, count_tests, in_dirs, package_dirs,
-        selects_a_library,
+        Executable, Finished, Package, ParallelTest, Target, count_tests, empty_files, in_dirs,
+        package_dirs, ran_no_test, selects_a_library,
     };
 
     fn package(name: &str, kinds: &[&str]) -> Package {
@@ -477,6 +521,30 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_passed_test_file_with_no_test_is_named() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let binary = |name: &str, passed, empty_file| Finished {
+            name: name.to_owned(),
+            passed,
+            elapsed: Duration::ZERO,
+            tests: 0,
+            output: String::new(),
+            empty_file,
+        };
+        let finished = [
+            binary("gated", true, true),
+            binary("full", true, false),
+            binary("broken", false, true),
+        ];
+
+        assert_eq!(empty_files(&finished), ["gated"]);
+        assert!(ran_no_test("\nrunning 0 tests\n"));
+        assert!(!ran_no_test(
+            "running 2 tests\ntest result: ok. 0 passed; 2 ignored"
+        ));
     }
 
     #[test]
@@ -503,6 +571,7 @@ mod tests {
         let executable = Executable {
             path: PathBuf::from("/target/debug/deps/mesh_transport_lists-2bd6acf0153be7d3"),
             package_dir: PathBuf::from("/crates/habilis-network"),
+            test_file: false,
         };
 
         assert_eq!(executable.name(), "mesh_transport_lists");
@@ -548,6 +617,7 @@ mod tests {
             .map(|name| Executable {
                 path: PathBuf::from(format!("/target/{name}_suite-0123")),
                 package_dir: PathBuf::from(format!("/crates/{name}")),
+                test_file: false,
             })
             .into();
         let dirs = package_dirs(&arguments(&["two"]), &packages).expect("a workspace package");

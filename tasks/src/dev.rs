@@ -8,7 +8,7 @@ use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
 use crate::gate::{self, Kind, ParallelTest};
-use crate::scope::Scope;
+use crate::scope::{Packages, Scope};
 use crate::util::output;
 
 use crate::wasm;
@@ -42,7 +42,10 @@ pub(crate) fn test(sh: &Shell, scope: &Scope) -> TaskOutcome {
 pub(crate) fn doc(sh: &Shell, scope: &Scope) -> TaskOutcome {
     let packages = scope.flags();
     let args: &[&str] = &["--no-deps", "--all-features"];
-    output::status("Documenting", &subject(scope, args));
+    output::status(
+        "Documenting",
+        &[&packages.join(" "), " ", &args.join(" ")].concat(),
+    );
     // Scoped to this `Shell`, so it cannot leak into a later step. `RUSTFLAGS`
     // could not be set this way — see `wasm::run`.
     let _restore = sh.push_env("RUSTDOCFLAGS", "-D rustdoc::broken_intra_doc_links");
@@ -86,12 +89,19 @@ pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
     }
     for step in steps {
         let (verb, subject) = step.describe(scope.selection());
-        output::status(verb, &subject);
+        let only = step.runs_only(scope.selection());
+        let note = only
+            .filter(|_| kind == Kind::Test)
+            .map_or_else(String::new, |names| {
+                format!(" — only the test programs of {} start", names.join(", "))
+            });
+        output::status(verb, &[subject, note].concat());
         let argv = step.command(scope.selection());
         // A test row runs its binaries concurrently; the rows that name libtest arguments or
         // `--no-run` stay one cargo call.
         if kind == Kind::Test && ParallelTest::applies_to(&argv) {
-            ParallelTest::new(argv, step.runs_only(scope.selection())).run()?;
+            let narrowed = !matches!(scope.selection(), Packages::Workspace);
+            ParallelTest::new(argv, only, narrowed).run()?;
             continue;
         }
         cmd!(sh, "cargo {argv...}").quiet().run()?;

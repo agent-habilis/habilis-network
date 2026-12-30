@@ -21,11 +21,21 @@ impl Step {
         match self.scope {
             Scope::Workspace => match selection {
                 Packages::Workspace | Packages::Changed(_) => argv.push("--workspace".to_owned()),
-                Packages::Named(names) => argv.extend(
-                    names
+                Packages::Named { crates, features } => {
+                    argv.extend(
+                        crates
+                            .iter()
+                            .flat_map(|name| ["-p".to_owned(), name.clone()]),
+                    );
+                    // A row with its own feature set keeps it.
+                    let own_set = self
+                        .args
                         .iter()
-                        .flat_map(|name| ["-p".to_owned(), name.clone()]),
-                ),
+                        .any(|&arg| matches!(arg, "--all-features" | "--no-default-features"));
+                    if !own_set && !features.is_empty() {
+                        argv.extend(["--features".to_owned(), features.join(",")]);
+                    }
+                }
             },
             Scope::Crate(name) => {
                 argv.push("-p".to_owned());
@@ -54,9 +64,8 @@ impl Step {
     pub(crate) fn runs_only<'a>(&self, selection: Packages<'a>) -> Option<&'a [String]> {
         match (self.scope, selection) {
             (Scope::Workspace, Packages::Changed(names)) => Some(names),
-            (Scope::Workspace, Packages::Workspace | Packages::Named(_)) | (Scope::Crate(_), _) => {
-                None
-            }
+            (Scope::Workspace, Packages::Workspace | Packages::Named { .. })
+            | (Scope::Crate(_), _) => None,
         }
     }
 
