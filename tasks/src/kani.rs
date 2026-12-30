@@ -238,19 +238,20 @@ fn stream_kani(
     })
 }
 
-/// The flags that verify the harnesses on every core: `--jobs` with the terse output that Kani 0.69
-/// requires for it. None when `extra` sets either itself, so a caller can still ask for one thread or
-/// the full output of one harness.
+/// The flags that verify the harnesses on every core, without the ones that `extra` sets itself. Kani
+/// refuses more than one job with any format but the terse one, so a caller that sets the format gets no jobs.
 fn parallel(extra: &[String]) -> &'static [&'static str] {
-    let sets_own = extra.iter().any(|flag| {
+    let sets_format = extra.iter().any(|flag| flag.starts_with("--output-format"));
+    let sets_jobs = extra.iter().any(|flag| {
         flag.starts_with("--jobs")
-            || flag.starts_with("--output-format")
             || flag
                 .strip_prefix("-j")
                 .is_some_and(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
     });
-    if sets_own {
+    if sets_format {
         &[]
+    } else if sets_jobs {
+        &["--output-format=terse"]
     } else {
         &["--jobs", "--output-format=terse"]
     }
@@ -515,11 +516,20 @@ mod tests {
             &["-j", "4"],
             &["--jobs"],
             &["--jobs=4"],
-            &["--output-format=regular"],
+        ] {
+            assert_eq!(
+                parallel(&flags(own)),
+                ["--output-format=terse"],
+                "Kani refuses more than 1 job with its regular format: {own:?}"
+            );
+        }
+        for own in [
+            &["--output-format=regular"][..],
+            &["--jobs=1", "--output-format=terse"],
         ] {
             assert!(
                 parallel(&flags(own)).is_empty(),
-                "{own:?} is the caller's own setting"
+                "Kani refuses a flag that is there 2 times: {own:?}"
             );
         }
         assert_eq!(
