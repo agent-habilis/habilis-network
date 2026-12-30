@@ -1,6 +1,6 @@
 //! Negotiating a `WebRTC` session through the rendezvous.
 
-use super::offer::{Admitted, Offer, Origin};
+use super::offer::{Admitted, Offer, Place};
 use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;
@@ -10,6 +10,7 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 
@@ -191,13 +192,12 @@ pub(crate) fn offer_to_rendezvous(
     offer::spawn_offer_round(
         state,
         context,
-        rendezvous,
         target,
         handle,
         Admitted {
             guard,
             offer,
-            origin: Origin::Member,
+            place: Place::Member(DialReason::Demand),
         },
     );
 }

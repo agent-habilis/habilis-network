@@ -182,6 +182,7 @@ mod tests {
 
     use crate::testing::{endpoint_id, fresh_state, nick};
     use crate::topology::{PathLabel, PeerLink};
+    use crate::transport::ceiling::DialReason;
     use crate::transport::probe::PathKind;
     use crate::util::js_number::JsUint;
     use crate::util::tuning::MAX_CONNECTIONS;
@@ -442,7 +443,9 @@ mod tests {
         state.path_kinds.insert(carol, PathKind::Relay);
         state.webrtc_admission = SignalAdmission::new(1);
         state.webrtc_admission.note_success(dave);
-        state.webrtc_admission.plan_dial(carol, true);
+        state
+            .webrtc_admission
+            .plan_dial(carol, true, DialReason::Demand);
         assert_eq!(
             state.peer_path(carol),
             PathLabel::Multihop,

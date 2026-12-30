@@ -1,6 +1,6 @@
 //! Negotiating one `WebRTC` session with a peer.
 
-use super::offer::Origin;
+use super::offer::{Origin, Place};
 use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
@@ -9,6 +9,7 @@ use crate::transport::admission::RoundEpoch;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 use crate::daemon::state::DirectState;
@@ -142,11 +143,28 @@ pub(crate) fn negotiate_session_from(
     };
 
     let round = guard.epoch();
+    let place = match origin {
+        Origin::Door => Place::Door,
+        Origin::Member => Place::Member(offer_reason(state, peer)),
+    };
     let admitted = offer::Admitted {
         guard,
         offer,
-        origin,
+        place,
     };
-    offer::spawn_offer_round(state, context, peer, address, handle, admitted);
+    offer::spawn_offer_round(state, context, address, handle, admitted);
     Some(round)
+}
+
+/// Whether the session of an offer to `peer` may evict at the ceiling: a send asked for it, or a link
+/// or a connection of the peer is in use.
+fn offer_reason(state: &state::EventLoopState, peer: EndpointId) -> DialReason {
+    let asked: bool = state.lane_session_demanded(peer, clock::Instant::now())
+        || state.unicast_pool.used_connection(peer).is_some()
+        || state.linked_endpoints.contains(&peer);
+    if asked {
+        DialReason::Demand
+    } else {
+        DialReason::Unprompted
+    }
 }

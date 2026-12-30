@@ -8,6 +8,7 @@ use crate::transport::webrtc;
 use iroh::EndpointId;
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 
@@ -140,7 +141,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
             .await
             {
                 Ok(()) => {
-                    if !admission.note_success_of_round(peer, epoch) {
+                    if !admission.note_success_of_round(peer, epoch, DialReason::Demand) {
                         return;
                     }
                     // The acceptor of the other side nudges when it takes the

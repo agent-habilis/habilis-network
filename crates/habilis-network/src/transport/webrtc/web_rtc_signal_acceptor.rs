@@ -15,6 +15,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
 use crate::transport::admission::{Refusal, SignalAdmission};
+use crate::transport::ceiling::DialReason;
 
 use crate::lookup::EndpointError;
 
@@ -299,7 +300,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    if !admission.note_success_of_round(remote, epoch) {
+                    if !admission.note_success_of_round(remote, epoch, DialReason::Demand) {
                         connection.close(SIGNAL_ABORTED.into(), b"round given up");
                         return;
                     }

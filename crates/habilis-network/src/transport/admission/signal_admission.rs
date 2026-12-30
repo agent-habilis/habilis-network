@@ -530,8 +530,14 @@ impl SignalAdmission {
 
     /// The round `round` with `peer` ended in a session: it is no longer refusing us, so its wait
     /// starts over, and the session is registered. Only while that round holds the slot; returns
-    /// whether it did, see [`Inner::holds_or_drops`].
-    pub(crate) fn note_success_of_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+    /// whether it did, see [`Inner::holds_or_drops`]. At the ceiling it evicts only when `reason` is
+    /// [`ceiling::DialReason::Demand`].
+    pub(crate) fn note_success_of_round(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+        reason: ceiling::DialReason,
+    ) -> bool {
         let mut inner = self.lock();
         if !inner.holds_or_drops(peer, round) {
             return false;
@@ -539,7 +545,12 @@ impl SignalAdmission {
         inner.refused.forget(&peer);
         inner.failed_rounds.remove(&peer);
         inner.pace.attach(peer, Instant::now());
-        let evictions = inner.ceiling.register_session(peer, Instant::now());
+        let evictions = match reason {
+            ceiling::DialReason::Demand => inner.ceiling.register_session(peer, Instant::now()),
+            ceiling::DialReason::Unprompted => inner
+                .ceiling
+                .register_unprompted_session(peer, Instant::now()),
+        };
         let victims = inner.take_victims(&evictions, "a session");
         drop(inner);
         victims.end();
@@ -778,9 +789,14 @@ impl SignalAdmission {
     /// How a new dial to `peer` goes, decided under the lock of the table so that parallel dials
     /// cannot all take the last unit. `route` says whether multihop reaches the peer. A pinned peer
     /// reaches the path selector of the endpoint before the dial starts.
-    pub(crate) fn plan_dial(&self, peer: EndpointId, route: bool) -> ceiling::DialPlan {
+    pub(crate) fn plan_dial(
+        &self,
+        peer: EndpointId,
+        route: bool,
+        reason: ceiling::DialReason,
+    ) -> ceiling::DialPlan {
         let mut inner = self.lock();
-        let plan = inner.ceiling.plan_dial(peer, route);
+        let plan = inner.ceiling.plan_dial(peer, route, reason);
         inner.sync_pin(peer, "plan_dial");
         plan
     }

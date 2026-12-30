@@ -2,6 +2,7 @@
 
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
+use crate::transport::ceiling::DialReason;
 use crate::transport::{AdmissionGuard, RoundEpoch, SignalAdmission};
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
@@ -46,11 +47,20 @@ pub(crate) enum Origin {
     Member,
 }
 
-/// A round that was admitted: the slot that it holds, what it is for and who asked for it.
+/// How the session of a round takes its place in the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The session of a stranger: it evicts nobody, and it goes when no unit is free.
+    Door,
+    /// The session of a member. At the ceiling it evicts, or it becomes an extra, as the reason says.
+    Member(DialReason),
+}
+
+/// A round that was admitted: the slot that it holds, what it is for and how its session registers.
 pub(crate) struct Admitted {
     pub(crate) guard: AdmissionGuard,
     pub(crate) offer: Offer,
-    pub(crate) origin: Origin,
+    pub(crate) place: Place,
 }
 
 /// The shared tail of every offer: hold the admission slot in a spawned
@@ -65,7 +75,6 @@ pub(crate) struct Admitted {
 pub(crate) fn spawn_offer_round(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
-    peer: EndpointId,
     address: EndpointAddr,
     handle: WebRtcHandle,
     round: Admitted,
@@ -73,8 +82,9 @@ pub(crate) fn spawn_offer_round(
     let Admitted {
         guard,
         offer,
-        origin,
+        place,
     } = round;
+    let peer = address.id;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
     let admission = state.webrtc_admission.clone();
@@ -115,7 +125,7 @@ pub(crate) fn spawn_offer_round(
                 }
                 return;
             }
-            if !registers(&admission, peer, origin, epoch) {
+            if !registers(&admission, peer, place, epoch) {
                 return;
             }
             let _ = proven.send(probe::DirectOutcome {
@@ -128,7 +138,7 @@ pub(crate) fn spawn_offer_round(
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        if !registers(&admission, peer, origin, epoch) {
+        if !registers(&admission, peer, place, epoch) {
             return;
         }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
@@ -159,23 +169,23 @@ pub(crate) fn spawn_offer_round(
         .track(peer, epoch, task.abort_handle());
 }
 
-/// Put the session of a round of `origin` in the ledger. Returns whether it stays: the admission
+/// Put the session of a round in the ledger, in its `place`. Returns whether it stays: the admission
 /// table detaches one that does not, and a session of a door evicts nobody.
 fn registers(
     admission: &SignalAdmission,
     peer: EndpointId,
-    origin: Origin,
+    place: Place,
     epoch: RoundEpoch,
 ) -> bool {
-    match origin {
-        Origin::Member => admission.note_success_of_round(peer, epoch),
-        Origin::Door => admission.note_success_without_eviction(peer, epoch),
+    match place {
+        Place::Member(reason) => admission.note_success_of_round(peer, epoch, reason),
+        Place::Door => admission.note_success_without_eviction(peer, epoch),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, SignalAdmission, registers};
+    use super::{Place, SignalAdmission, registers};
     use crate::testing::{self, FakeHub};
     use crate::transport::Sessions;
 
@@ -190,7 +200,7 @@ mod tests {
         let _later = admission.try_admit(joiner, &hub).expect("a later round");
         hub.attach(joiner);
 
-        let kept = registers(&admission, joiner, Origin::Door, first.epoch());
+        let kept = registers(&admission, joiner, Place::Door, first.epoch());
 
         assert!(!kept, "a stale round registered");
         assert!(hub.has_session(&joiner), "the later round lost its session");
@@ -209,7 +219,7 @@ mod tests {
         }
         hub.attach(joiner);
 
-        let kept = registers(&admission, joiner, Origin::Door, round.epoch());
+        let kept = registers(&admission, joiner, Place::Door, round.epoch());
 
         assert!(!kept, "a session fitted over the cap");
         assert!(!hub.has_session(&joiner), "the session stays attached");

@@ -123,7 +123,7 @@ mod tests {
     use crate::lookup::test_relay;
     use crate::testing::FakeHub;
     use crate::transport::admission::RoundEpoch;
-    use crate::transport::ceiling::DialPlan;
+    use crate::transport::ceiling::{DialPlan, DialReason};
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
     #[cfg(feature = "iroh-test-utils")]
@@ -624,7 +624,7 @@ mod tests {
         admission.take_back_round(peer(1), first.epoch(), &hub);
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
 
         assert!(!kept, "the round was taken back");
         assert!(!hub.has_session(&peer(1)), "its session stays attached");
@@ -655,13 +655,14 @@ mod tests {
         let later = admission.try_admit(peer(1), &hub).expect("a later round");
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
         assert!(!kept, "a stale round registered");
         assert!(
             hub.has_session(&peer(1)),
             "the later round lost its session"
         );
-        let later_kept = admission.note_success_of_round(peer(1), later.epoch());
+        let later_kept =
+            admission.note_success_of_round(peer(1), later.epoch(), DialReason::Demand);
         assert!(later_kept, "the later round is refused");
     }
 
@@ -678,7 +679,7 @@ mod tests {
         let later_epoch = later.epoch();
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
 
         assert!(!kept, "a stale round registered");
         assert_eq!(admission.ledger().units, 1, "no ledger counts it");
@@ -687,7 +688,7 @@ mod tests {
         let idle = admission.idle_sessions(later_on, Duration::from_secs(1));
         assert_eq!(idle, vec![peer(1)], "the idle sweep cannot end it");
         assert!(
-            admission.note_success_of_round(peer(1), later_epoch),
+            admission.note_success_of_round(peer(1), later_epoch, DialReason::Demand),
             "the later round is refused"
         );
         assert_eq!(admission.ledger().units, 1, "counted twice");
@@ -928,7 +929,9 @@ mod tests {
     #[test]
     fn a_session_of_a_round_that_worked_ends_the_row_of_waits() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert_a_session_that_worked_ends_the_row(SignalAdmission::note_success_of_round);
+        assert_a_session_that_worked_ends_the_row(|admission, peer, round| {
+            admission.note_success_of_round(peer, round, DialReason::Demand)
+        });
     }
 
     #[test]
@@ -1053,12 +1056,12 @@ mod tests {
         admission.set_local(local);
         let (far, near) = (peer(2), peer(3));
         assert_eq!(
-            admission.plan_dial(far, true),
+            admission.plan_dial(far, true, DialReason::Demand),
             DialPlan::Multihop,
             "the far peer is pinned"
         );
         assert_eq!(
-            admission.plan_dial(near, true),
+            admission.plan_dial(near, true, DialReason::Demand),
             DialPlan::Multihop,
             "the near peer is pinned"
         );
@@ -1124,7 +1127,7 @@ mod tests {
                 admission.note_success(peer(1));
                 let units = admission.direct_units();
                 assert_eq!(
-                    admission.plan_dial(pinned, true),
+                    admission.plan_dial(pinned, true, DialReason::Demand),
                     DialPlan::Multihop,
                     "the peer is pinned"
                 );
@@ -1175,7 +1178,7 @@ mod tests {
         admission.note_success(peer(1));
         let pinned = peer(2);
         assert_eq!(
-            admission.plan_dial(pinned, true),
+            admission.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "the peer is pinned"
         );

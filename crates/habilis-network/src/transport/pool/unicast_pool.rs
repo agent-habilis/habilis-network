@@ -281,11 +281,11 @@ impl UnicastPool {
     /// with no route, the dial is direct and evicts when its connection registers, as it always did.
     /// The decision and the reservation of a free unit are one step under the lock of the table, so
     /// that parallel dials at one unit below the ceiling do not all dial direct.
-    fn plan_dial(&self, eid: EndpointId, route: Option<iroh::TransportAddr>) {
+    fn plan_dial(&self, eid: EndpointId, route: Option<iroh::TransportAddr>, asker: Asker) {
         let Some(admission) = self.inner.admission.get() else {
             return;
         };
-        let plan = admission.plan_dial(eid, route.is_some());
+        let plan = admission.plan_dial(eid, route.is_some(), asker.reason());
         let mut routes = self.inner.routes.lock();
         match (plan, route) {
             (DialPlan::Multihop, Some(route)) => {
@@ -382,7 +382,7 @@ impl UnicastPool {
         let registration = self.register_dial(eid);
         if matches!(registration, Registration::Dialer(_)) {
             match route() {
-                Some(route) => self.plan_dial(eid, Some(route)),
+                Some(route) => self.plan_dial(eid, Some(route), Asker::Courtesy),
                 None if self.reserve_unprompted_dial(eid) => {}
                 None => return None,
             }
@@ -1215,7 +1215,7 @@ impl UnicastPool {
     ) -> Registration {
         let registration = self.register_dial(eid);
         if matches!(registration, Registration::Dialer(_)) {
-            self.plan_dial(eid, route());
+            self.plan_dial(eid, route(), Asker::Send);
         }
         registration
     }
@@ -1421,8 +1421,6 @@ impl UnicastPool {
             .is_none_or(|admission| admission.reserve_proactive(eid))
     }
 
-    /// The dial that [`Self::plan_dial`] planned ends without a new connection: the unit that it
-    /// reserved and the pin that it set go back.
     /// The address of the next dial of `eid`. A pinned dial takes its route and no other address. Any
     /// other dial takes the address that the peer gave, and the route to the peer, if the plan had
     /// one, as one more address.
@@ -1473,6 +1471,8 @@ impl UnicastPool {
             .is_some_and(|admission| admission.is_demoted_quic(eid))
     }
 
+    /// The dial that [`Self::plan_dial`] planned ends without a new connection: the unit that it
+    /// reserved and the pin that it set go back.
     pub(in crate::transport::pool) fn release_plan(&self, eid: EndpointId) {
         if let Some(admission) = self.inner.admission.get() {
             admission.release_dial(eid);
@@ -1484,7 +1484,7 @@ impl UnicastPool {
     /// re-dials cold). The connection is closed explicitly — `Connection` is a
     /// cheap clone handle, and in-flight spawned writers hold clones, so just
     /// dropping the map entry would leave the QUIC connection open until every
-    /// clone drops.
+    /// clone drops. A dial in flight keeps its entry until it ends.
     pub(crate) async fn forget(&self, eid: EndpointId) {
         if let Some(pooled) = self.inner.conns.lock().await.remove(&eid) {
             pooled.connection.close(0u32.into(), b"peer left");
@@ -1492,7 +1492,6 @@ impl UnicastPool {
         self.inner.dial_failures.lock().await.forget(&eid);
         self.inner.vain_replacements.lock().await.forget(&eid);
         self.inner.routes.lock().remove(&eid);
-        self.release_plan(eid);
         // A rejoin may come back at another address; its `PeerInfo` notes it.
         if let Ok(mut addrs) = self.inner.addrs.lock() {
             addrs.remove(&eid);
