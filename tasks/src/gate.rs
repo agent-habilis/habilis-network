@@ -264,11 +264,29 @@ pub(crate) const STEPS: &[Step] = &[
         args: &[],
     },
     // Not covered by the workspace row: `blob` is off by default, so its ticket
-    // round-trips and the loopback offload→fetch test never run there.
+    // round-trips and the loopback offload→fetch test never run there. These rows run only the
+    // tests that exist with `blob`, because the workspace row runs all other tests.
     Step {
         kind: Kind::Test,
         scope: Scope::Crate("habilis-network"),
-        args: &["--features", "blob"],
+        args: &[
+            "--features",
+            "blob",
+            "--lib",
+            "--",
+            "blob::",
+            "lookup::relay::tests::blob_tickets::",
+        ],
+    },
+    Step {
+        kind: Kind::Test,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "blob", "--test", "blob_constructors"],
+    },
+    Step {
+        kind: Kind::Test,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "blob", "--doc", "--", "blob::"],
     },
     // Not covered by the workspace row either: the loopback suite is behind
     // `required-features = ["native"]`. It stands up two real endpoints and
@@ -339,10 +357,13 @@ pub(crate) fn select(kind: Kind, packages: &[String]) -> Vec<&'static Step> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::process::Command;
+
     use xshell::Shell;
 
-    use super::{Kind, STEPS, Scope};
-    use crate::util::metadata;
+    use super::{Kind, STEPS, Scope, Step};
+    use crate::util::{metadata, repo_root};
 
     /// Workspace members that never build for wasm32, each with its reason. Every other member
     /// needs a wasm32 clippy row of its own: that row is what puts `-D
@@ -393,6 +414,161 @@ mod tests {
             "no wasm32 clippy row, and not native-only: {missing:?}. Add a `Kind::WasmClippy` \
              step to `STEPS` and a line to `ci.yml`, or list the crate in `NATIVE_ONLY` with a reason"
         );
+    }
+
+    /// The blob test rows run `blob::`, `lookup::relay::tests::blob_tickets::` and the test file
+    /// `blob_constructors`. A test behind `blob` in another place would run in no row, and so
+    /// would a second gate in a listed file.
+    #[test]
+    fn each_gate_of_blob_is_one_that_the_blob_rows_cover() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let grep = Command::new("git")
+            .current_dir(repo_root())
+            .args(["grep", "--untracked", "-c", r#"feature = "blob""#, "--"])
+            .args(["crates/habilis-network/src", "crates/habilis-network/tests"])
+            .output()
+            .expect("git runs");
+        let counts = String::from_utf8_lossy(&grep.stdout);
+        let outside: Vec<&str> = counts
+            .lines()
+            .filter_map(|line| line.strip_prefix("crates/habilis-network/"))
+            .filter(|line| !line.starts_with("src/blob/"))
+            .collect();
+        let test_files = include_str!("../../crates/habilis-network/Cargo.toml")
+            .lines()
+            .filter(|line| line.starts_with("required-features") && line.contains(r#""blob""#))
+            .count();
+
+        assert_eq!(
+            outside,
+            [
+                "src/lib.rs:1",
+                "src/lookup/relay.rs:1",
+                "src/ops.rs:1",
+                "src/transport/mod.rs:1",
+                "src/transport/payload_path.rs:1",
+            ],
+            "if the new gate holds a test, add it to a blob test row in `STEPS` and in `ci.yml`"
+        );
+        assert_eq!(
+            test_files, 1,
+            "a second test file that needs `blob` runs in no row until a row names it"
+        );
+    }
+
+    fn blob_test_rows() -> impl Iterator<Item = &'static Step> {
+        STEPS.iter().filter(|step| {
+            matches!(step.kind, Kind::Test) && step.args.starts_with(&["--features", "blob"])
+        })
+    }
+
+    /// Whether `path`, as in `lookup::relay::tests`, names a module of the engine library.
+    fn names_a_module(path: &str) -> bool {
+        let mut folder = repo_root().join("crates/habilis-network/src");
+        let mut source = fs::read_to_string(folder.join("lib.rs")).expect("the library root");
+        let segments = path.split("::").filter(|segment| !segment.is_empty());
+        for segment in segments {
+            let declared = format!("mod {segment}");
+            // A child of this body has no indent, so a module deeper down does not match.
+            let Some(at) = source.lines().position(|line| {
+                let item = line.trim_start_matches("pub(crate) ");
+                let rest = item.trim_start_matches("pub ").strip_prefix(&declared);
+                rest.is_some_and(|rest| rest == ";" || rest == " {")
+            }) else {
+                return false;
+            };
+            let rest: Vec<&str> = source.lines().skip(at).collect();
+            folder.push(segment);
+            source = if rest[0].ends_with(';') {
+                fs::read_to_string(folder.with_extension("rs"))
+                    .or_else(|_| fs::read_to_string(folder.join("mod.rs")))
+                    .expect("a declared module has a file")
+            } else {
+                inline_body(&rest[1..])
+            };
+        }
+        true
+    }
+
+    /// The lines up to the closing brace of an inline module, without the 1 level of indent that
+    /// `rustfmt` gives them.
+    fn inline_body(lines: &[&str]) -> String {
+        let body = lines.iter().take_while(|line| **line != "}");
+        let dedented: Vec<&str> = body
+            .map(|line| line.strip_prefix("    ").unwrap_or(line))
+            .collect();
+        dedented.join("\n")
+    }
+
+    #[test]
+    fn a_filter_that_skips_a_module_names_no_module() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            names_a_module("lookup::relay::tests::blob_tickets::"),
+            "the module is a child of `lookup::relay::tests`"
+        );
+        assert!(
+            !names_a_module("lookup::relay::blob_tickets::"),
+            "cargo runs 0 tests for this filter"
+        );
+    }
+
+    /// Cargo runs 0 tests and exits 0 when a filter matches no name, as after a rename.
+    #[test]
+    fn each_filter_of_a_blob_row_names_a_module() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let filters: Vec<&str> = blob_test_rows()
+            .flat_map(|step| step.args.iter().skip_while(|arg| **arg != "--").skip(1))
+            .copied()
+            .collect();
+
+        assert!(!filters.is_empty(), "no blob row has a filter");
+        let lost: Vec<&str> = filters
+            .into_iter()
+            .filter(|filter| !names_a_module(filter))
+            .collect();
+        assert!(lost.is_empty(), "these filters match no test: {lost:?}");
+    }
+
+    #[test]
+    fn the_blob_job_of_ci_runs_the_blob_rows() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let in_ci: Vec<&str> = workflow
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("cargo test") && line.contains("--features blob "))
+            .collect();
+        let in_gate: Vec<String> = blob_test_rows()
+            .map(|step| format!("cargo {}", step.command(&[]).join(" ")))
+            .collect();
+
+        assert_eq!(
+            in_ci, in_gate,
+            "`ci.yml` and `STEPS` must run the same blob tests"
+        );
+    }
+
+    #[test]
+    fn a_scoped_workspace_row_has_the_features_of_the_workspace_run() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let scoped = [String::from("habilis-network-util")];
+        for step in STEPS {
+            let unifies = |packages: &[String]| {
+                let argv = step.command(packages);
+                argv.iter().any(|arg| arg == "-Zfeature-unification")
+            };
+            let replaced = matches!(step.scope, Scope::Workspace);
+
+            assert!(!unifies(&[]), "the whole workspace needs no flag");
+            assert_eq!(
+                unifies(&scoped),
+                replaced,
+                "only a row that -p replaces gets the flag, so a row for 1 crate keeps its own \
+                 features: {:?}",
+                step.command(&scoped)
+            );
+        }
     }
 
     #[test]
