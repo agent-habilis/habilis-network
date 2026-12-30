@@ -1915,11 +1915,12 @@ impl EventLoopState {
     /// Clear reconnect state for an endpoint whose peer sent a confirmed goodbye (`Signed` or
     /// `Replaced`). Runs immediately on `Left` even while the gossip link is still draining
     /// (`LEFT_PROPAGATION`), so `NeighborDown` 500ms later cannot regraft or relay-race back to
-    /// the dead endpoint, and `heal::rebridge_known` will not re-dial it.
+    /// the dead endpoint, and `heal::rebridge_known` and `lan::ask_unlinked_again` will not re-dial it.
     pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
         self.known_endpoints.remove(&endpoint);
         self.direct.remove(&endpoint);
         self.regraft_at.remove(&endpoint);
+        self.lan_grafts.forget(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);
     }

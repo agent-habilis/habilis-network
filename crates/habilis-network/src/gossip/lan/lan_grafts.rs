@@ -25,18 +25,19 @@ pub(super) const RETRY_FIRST: Duration = Duration::from_mins(1);
 /// How long such a member waits between the later requests.
 pub(super) const RETRY_STEADY: Duration = Duration::from_mins(5);
 
-/// A member that was asked: the record it had, when it was asked last, and how often again.
+/// A member that was asked or that is a neighbor: the record it had, when it was asked or linked last, and how often
+/// it was asked again since.
 #[derive(Debug, Clone)]
-pub(super) struct Asked {
+pub(super) struct Record {
     address: EndpointAddr,
     pub(super) at: Instant,
     again: u32,
 }
 
-/// What this node knows of a member it asked for the record it announces now.
+/// What this node knows of a member that it asked, or was linked to, at the record that it announces now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Known {
-    /// The time since it was asked last.
+    /// The time since it was asked or linked last.
     pub(super) since: Duration,
     /// How many times it was asked again after the first request.
     pub(super) again: u32,
@@ -59,7 +60,7 @@ impl Known {
 pub(super) enum AskStep {
     /// The member is a neighbor now: a link lost later starts the wait from the first one.
     Reset,
-    /// Nothing to ask: the member is linked, or its wait is not over.
+    /// Nothing to ask: the wait of the member is not over.
     Wait,
     /// Ask the member to be a neighbor. `again` is the count that the record then holds.
     Ask {
@@ -69,16 +70,15 @@ pub(super) enum AskStep {
 }
 
 /// The step for a sighting. `known` is the record of the member for the announced address, if it was
-/// asked for that address. A linked member is never asked, and the wait of a member that is not linked
+/// asked or linked at that address. A linked member is never asked, and the wait of a member that is not linked
 /// never shrinks.
 pub(super) fn ask_step(known: Option<Known>, linked: bool) -> AskStep {
     match known {
-        Some(_) if linked => AskStep::Reset,
+        _ if linked => AskStep::Reset,
         Some(known) if known.since < known.wait() => AskStep::Wait,
         Some(known) => AskStep::Ask {
             again: known.again.saturating_add(1),
         },
-        None if linked => AskStep::Wait,
         None => AskStep::Ask { again: 0 },
     }
 }
@@ -103,13 +103,14 @@ pub(super) fn window_has_room<Member: Eq>(
     all < MAX_LAN_GRAFTS_PER_MINUTE && own < MAX_ASKS_PER_MEMBER
 }
 
-/// What this node already asked of the members it heard on the LAN.
+/// The members that this node heard on the LAN, and what it asked of them.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct LanGrafts {
-    /// The record each member had when we asked it. The same record is asked again only after
-    /// its wait, and only while the member is not a neighbor; a changed one is asked at once: the
-    /// first request can fail on an address that was not complete yet.
-    pub(super) asked: HashMap<EndpointId, Asked>,
+    /// The record each member had when we asked it, or when the LAN or a tick found it linked. The
+    /// same record is asked again only after its wait, and only while the member is not a neighbor;
+    /// a changed one is asked at once: the first request can fail on an address that was not
+    /// complete yet.
+    pub(super) records: HashMap<EndpointId, Record>,
     recent: VecDeque<(Instant, EndpointId)>,
 }
 
@@ -118,22 +119,19 @@ impl LanGrafts {
     /// one. A `true` counts against the cap.
     pub(crate) fn plan(&mut self, address: &EndpointAddr, linked: bool, now: Instant) -> bool {
         let known = self
-            .asked
-            .get_mut(&address.id)
-            .filter(|asked| asked.address == *address);
+            .records
+            .get(&address.id)
+            .filter(|record| record.address == *address);
         let step = ask_step(
-            known.as_deref().map(|asked| Known {
-                since: now.saturating_duration_since(asked.at),
-                again: asked.again,
+            known.map(|record| Known {
+                since: now.saturating_duration_since(record.at),
+                again: record.again,
             }),
             linked,
         );
         let again = match step {
             AskStep::Reset => {
-                if let Some(asked) = known {
-                    asked.at = now;
-                    asked.again = 0;
-                }
+                self.keep(address, now, 0);
                 return false;
             }
             AskStep::Wait => return false,
@@ -155,28 +153,32 @@ impl LanGrafts {
             return false;
         }
         self.recent.push_back((now, address.id));
-        self.asked.insert(
+        self.keep(address, now, again);
+        true
+    }
+
+    fn keep(&mut self, address: &EndpointAddr, now: Instant, again: u32) {
+        self.records.insert(
             address.id,
-            Asked {
+            Record {
                 address: address.clone(),
                 at: now,
                 again,
             },
         );
-        true
     }
 
-    /// The records of the members that were asked, for the tick that asks again.
-    pub(crate) fn asked_records(&self) -> Vec<EndpointAddr> {
-        self.asked
+    /// The members that were asked or linked, for the tick that asks the ones with no link again.
+    pub(crate) fn records(&self) -> Vec<EndpointAddr> {
+        self.records
             .values()
-            .map(|asked| asked.address.clone())
+            .map(|record| record.address.clone())
             .collect()
     }
 
-    /// The LAN says the member is gone: a later announcement is news again.
+    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again.
     pub(crate) fn forget(&mut self, id: &EndpointId) {
-        self.asked.remove(id);
+        self.records.remove(id);
     }
 }
 

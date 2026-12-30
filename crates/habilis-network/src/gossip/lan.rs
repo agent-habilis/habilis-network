@@ -31,10 +31,11 @@ pub(crate) async fn on_lan_event(
     }
 }
 
-/// Ask again the members of the LAN that were asked and are still not neighbors, once their wait
-/// is over. The LAN does not repeat a record that did not change, so no event comes for them.
+/// Ask the members that the LAN showed and that have no link, once their wait is over: a request can
+/// fail, and a link can be lost. The LAN does not repeat a record that did not change, so no event
+/// comes for them.
 pub(crate) async fn ask_unlinked_again(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-    for address in state.lan_grafts.asked_records() {
+    for address in state.lan_grafts.records() {
         let linked = state.linked_endpoints.contains(&address.id);
         if state.lan_grafts.plan(&address, linked, Instant::now()) {
             ask(address, state, context).await;
@@ -68,6 +69,7 @@ mod tests {
 
     use super::LanGrafts;
     use super::lan_grafts::{GRAFT_WINDOW, MAX_LAN_GRAFTS_PER_MINUTE, RETRY_FIRST, RETRY_STEADY};
+    use crate::testing;
     use crate::util::clock::Instant;
 
     fn member(seed: u8) -> EndpointAddr {
@@ -204,6 +206,91 @@ mod tests {
         );
     }
 
+    /// The members that the tick asks at `now`, when `linked` says whether each one is a neighbor.
+    fn asked_at_a_tick(grafts: &mut LanGrafts, linked: bool, now: Instant) -> Vec<EndpointAddr> {
+        let records = grafts.records();
+        records
+            .into_iter()
+            .filter(|address| grafts.plan(address, linked, now))
+            .collect()
+    }
+
+    /// **A member that the LAN showed and that has no link is asked again**, whether or not it had a
+    /// link when the LAN showed it first.
+    #[test]
+    fn a_member_first_seen_with_a_link_is_asked_after_the_link_is_lost() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for linked_at_first in [false, true] {
+            let mut grafts = LanGrafts::default();
+            let now = Instant::now();
+            let address = member(1);
+            assert_eq!(
+                grafts.plan(&address, linked_at_first, now),
+                !linked_at_first,
+                "a member is asked at its first sighting when it has no link"
+            );
+            let later = now + Duration::from_mins(10);
+
+            let asked = asked_at_a_tick(&mut grafts, false, later);
+
+            assert_eq!(
+                asked,
+                [address],
+                "linked at the first sighting {linked_at_first}: the member is forgotten"
+            );
+        }
+    }
+
+    /// Control: the tick asks no member that has a link.
+    #[test]
+    fn control_a_tick_asks_no_member_that_is_linked() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for linked_at_first in [false, true] {
+            let mut grafts = LanGrafts::default();
+            let now = Instant::now();
+            grafts.plan(&member(1), linked_at_first, now);
+
+            let asked = asked_at_a_tick(&mut grafts, true, now + Duration::from_mins(10));
+
+            assert_eq!(asked, [], "a linked member was asked");
+        }
+    }
+
+    /// **The record of a member that left goes with it.**
+    #[test]
+    fn a_member_that_left_is_not_asked_again() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let now = Instant::now();
+        let address = member(1);
+        assert!(
+            state.lan_grafts.plan(&address, false, now),
+            "the member is asked at its first sighting"
+        );
+
+        state.clear_departed_reconnect_state(address.id);
+
+        let asked = asked_at_a_tick(&mut state.lan_grafts, false, now + Duration::from_mins(10));
+        assert_eq!(asked, [], "a member that left is asked again");
+    }
+
+    /// A linked member whose record changed is asked at its new address after the link is lost.
+    #[test]
+    fn a_member_that_moved_while_it_was_linked_is_asked_at_its_new_address() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let now = Instant::now();
+        let address = member(1);
+        let new_port: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+        let moved = address.clone().with_ip_addr(new_port);
+        grafts.plan(&address, true, now);
+        grafts.plan(&moved, true, now);
+
+        let asked = asked_at_a_tick(&mut grafts, false, now + RETRY_FIRST);
+
+        assert_eq!(asked, [moved], "the member is asked at the address it left");
+    }
+
     #[test]
     fn a_member_that_is_a_neighbor_is_not_asked_again() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -276,12 +363,12 @@ mod tests {
                 "the wait is not over, so nothing is asked"
             );
 
-            let asked = state
+            let record = state
                 .lan_grafts
-                .asked
+                .records
                 .get_mut(&address.id)
                 .expect("the record stays after an error");
-            asked.at = asked
+            record.at = record
                 .at
                 .checked_sub(RETRY_FIRST)
                 .expect("an instant that is earlier");
