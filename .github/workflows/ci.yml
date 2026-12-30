@@ -607,12 +607,16 @@ jobs:
       - name: Test (tasks, bench, mesh)
         run: cargo test -p tasks --features bench,mesh
 
-      # The `test-shard` job already runs the relay-policy proofs
-      # (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
-      # habilis-network-stream's dev-dependency on habilis-network
-      # (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
-      # unifies features across the workspace. This step compiles them without
-      # that help, so they cannot rot if habilis-network-stream drops the feature.
+      # The `test-shard` job runs the tests with `iroh-test-utils` on: the dev-dependencies
+      # of habilis-network-stream and habilis-network-stream-cli turn it on, and cargo
+      # unifies features across the workspace. The next 2 steps compile without that help,
+      # so no test rots if both crates drop the feature. The first one type-checks each test
+      # program, because most test files have a `cfg` of the feature. The second one links
+      # the relay-policy proofs, which the file name picks: `relay_lookup_only_*` and
+      # `mesh_transport_lists`.
+      - name: Check (tests compile with the feature alone)
+        run: cargo check -p habilis-network --features iroh-test-utils --tests
+
       - name: Check (relay-policy tests compile)
         run: >-
           cargo test -p habilis-network --features iroh-test-utils

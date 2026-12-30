@@ -297,12 +297,18 @@ pub(crate) const STEPS: &[Step] = &[
         scope: Scope::Crate("tasks"),
         args: &["--features", "bench,mesh"],
     },
-    // The workspace row already runs the relay-policy proofs
-    // (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
-    // habilis-network-stream's dev-dependency on habilis-network
-    // (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
-    // unifies features across the workspace. This row compiles them without
-    // that help, so they cannot rot if habilis-network-stream drops the feature.
+    // The workspace row runs the tests with `iroh-test-utils` on: the dev-dependencies of
+    // habilis-network-stream and habilis-network-stream-cli turn it on, and cargo unifies
+    // features across the workspace. The next 2 rows compile without that help, so no test
+    // rots if both crates drop the feature. The check row type-checks each test program,
+    // because most test files have a `cfg` of the feature. The test row links the
+    // relay-policy proofs, which the file name picks: `relay_lookup_only_*` and
+    // `mesh_transport_lists`.
+    Step {
+        kind: Kind::Check,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "iroh-test-utils", "--tests"],
+    },
     Step {
         kind: Kind::Test,
         scope: Scope::Crate("habilis-network"),
@@ -703,6 +709,46 @@ mod tests {
             named.len(),
             proofs.len(),
             "the row names a file that is no proof"
+        );
+
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let (_, step) = workflow
+            .split_once("- name: Check (relay-policy tests compile)")
+            .expect("`ci.yml` has the step");
+        let step = step.split("\n\n").next().unwrap_or(step);
+        let words: Vec<&str> = step.split_whitespace().collect();
+        let in_ci: BTreeSet<&str> = words
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--test").then_some(pair[1]))
+            .collect();
+        let in_gate: BTreeSet<&str> = named.into_iter().collect();
+
+        assert_eq!(
+            in_ci, in_gate,
+            "`ci.yml` and the row must name the same proofs"
+        );
+    }
+
+    #[test]
+    fn ci_and_the_gate_check_each_test_with_the_feature_alone() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let row = STEPS
+            .iter()
+            .find(|step| step.kind == Kind::Check && step.args.ends_with(&["--tests"]))
+            .expect("a check row for the tests");
+        let command = format!("cargo {}", row.command(Packages::Workspace).join(" "));
+
+        assert_eq!(
+            command,
+            "cargo check -p habilis-network --features iroh-test-utils --tests"
+        );
+        assert!(!row.skipped_in_ci(), "no other row does its work");
+        assert!(
+            workflow
+                .lines()
+                .any(|line| line.trim().strip_prefix("run: ") == Some(command.as_str())),
+            "`ci.yml` does not run {command}"
         );
     }
 
