@@ -151,7 +151,8 @@ impl JoinOptions {
     /// A topic mesh that uses no lookup but the relay.
     ///
     /// ```
-    /// use habilis_network::membership::{JoinOptions, Lookup};
+    /// use habilis_network::membership::JoinOptions;
+    /// use habilis_network::protocol::Lookup;
     ///
     /// let options = JoinOptions::default().topic_lookups([Lookup::Relay]);
     /// assert_eq!(options.topic_lookups, [Lookup::Relay]);
