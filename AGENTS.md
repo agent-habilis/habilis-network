@@ -10,13 +10,13 @@ After each edit, run the smallest check that can fail. Run the full gate 1 time,
 
 1. 1 unit test, for a change that the test covers: `cargo test -p habilis-network --lib <name>`. After a 1-line edit in `habilis-network` it takes about 5 s.
 2. 1 test file, for a change of behavior between members: `cargo test -p habilis-network --test creator_state_write_loopback`. It is the smallest mesh test: 1 test. After a 1-line edit in `habilis-network` it takes about 4 s. For a file that needs `iroh-test-utils`, add `--features iroh-test-utils`.
-3. Lint of the crates that your uncommitted edit selects: `cargo task lint --changed --base HEAD`. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
+3. Lint of the crates that your uncommitted edit selects: `cargo task lint --changed --base HEAD`. After a 1-line edit it takes about 2 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`. The first scoped run after a full one takes longer, about 10 s and 66 s, because it checks some crates again.
 4. Tests of those crates: `cargo task test --changed --base HEAD`. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
 5. The full gate, before the push: `cargo task ci`.
 
 A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
 
-A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
+A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. Steps 3 and 4 can build the dependencies with other features than the full gate, so only step 5 is the proof. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 

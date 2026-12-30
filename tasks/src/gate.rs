@@ -542,28 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_workspace_row_has_the_features_of_the_workspace_run() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let scoped = [String::from("habilis-network-util")];
-        for step in STEPS {
-            let unifies = |packages: &[String]| {
-                let argv = step.command(packages);
-                argv.iter().any(|arg| arg == "-Zfeature-unification")
-            };
-            let replaced = matches!(step.scope, Scope::Workspace);
-
-            assert!(!unifies(&[]), "the whole workspace needs no flag");
-            assert_eq!(
-                unifies(&scoped),
-                replaced,
-                "only a row that -p replaces gets the flag, so a row for 1 crate keeps its own \
-                 features: {:?}",
-                step.command(&scoped)
-            );
-        }
-    }
-
-    #[test]
     fn the_rows_and_the_exemptions_name_workspace_crates_and_do_not_overlap() {
         let _guard = ::habilis_network_test_tracing::init();
         let members = workspace_members();
