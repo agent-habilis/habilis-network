@@ -19,7 +19,7 @@ use habilis_network::membership::{
     MessagingTest, Request, Routing,
 };
 use habilis_network::net::{Bind, test_relay};
-use habilis_network::protocol::{Channel, Lookup, MessageBody, Nickname, Transport};
+use habilis_network::protocol::{Channel, LockedMesh, Lookup, MessageBody, Nickname, Transport};
 use habilis_network::runtime::SendError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time;
@@ -61,6 +61,10 @@ impl Member {
 
     async fn join(nick: &str, creator: &Self, role: MemberRole) -> Self {
         let mesh = creator.membership.node.mesh_id().to_string();
+        Self::join_id(nick, mesh, role).await
+    }
+
+    async fn join_id(nick: &str, mesh: String, role: MemberRole) -> Self {
         let options: membership::JoinOptions = membership::JoinOptions::default()
             .bind(Bind::Loopback)
             .nick(Some(nick.to_owned()))
@@ -192,6 +196,25 @@ impl Member {
             .membership
             .request(|reply| Request::Routing(Routing::ForwardedCells { reply }));
         request.await.expect("the loop answers")
+    }
+
+    /// Whether this member bound the rendezvous, by the line that the beacon logs.
+    fn took_rendezvous(&self) -> bool {
+        let node = format!("node={}", self.membership.node.endpoint_id().fmt_short());
+        let logs: String = habilis_network_test_tracing::captured_logs();
+        let mut lines = logs.lines();
+        lines.any(|line| line.contains("beacon assumed: ") && line.contains(&node))
+    }
+
+    /// Whether this member ever had a gossip link to `other`, a link that lasted a moment too.
+    fn ever_linked(&self, other: &Self) -> bool {
+        let local = format!("local={}", self.membership.node.endpoint_id().fmt_short());
+        let remote = format!("endpoint_id={}", other.membership.node.endpoint_id());
+        let logs: String = habilis_network_test_tracing::captured_logs();
+        let mut ups = logs
+            .lines()
+            .filter(|line| line.contains("gossip neighbor up"));
+        ups.any(|line| line.contains(&local) && line.contains(&remote))
     }
 
     async fn force(&self, channel: Channel, merge: serde_json::Value) -> Result<(), String> {
@@ -391,7 +414,7 @@ async fn reads_how_it_reaches_each_member(watch: &Member) {
 #[test]
 #[ignore = "run by cargo task matrix"]
 fn an_observer_reads_the_mesh_and_changes_nothing() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = init_capturing();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let list = vec![Transport::Udp, Transport::Multihop];
@@ -455,7 +478,7 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
 #[test]
 #[ignore = "run by cargo task matrix"]
 fn the_observer_is_the_multihop_hop_between_two_members() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = init_capturing();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let list = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
@@ -500,14 +523,17 @@ async fn cut_ip_between(first: &Member, second: &Member) {
     }
 }
 
-/// A joiner whose only neighbor is the observer gets the whole state and meta of the creator, and its
-/// broadcasts. The frames of the creator come to the joiner from the observer, so a receiver that
+/// A joiner that reaches only the observer gets the whole state and meta of another member, and its
+/// broadcasts. The frames of that author come to the joiner through the observer, so a receiver that
 /// judged the sender and not the author would drop them. The list is UDP alone, so the relay carries
-/// no payload, and alice takes IP away from everyone but the observer before the joiner comes.
+/// no payload. Two things hold the premise from before the joiner starts: the creator has left and the
+/// observer holds the rendezvous, which would otherwise be a way from the author to the joiner; and IP
+/// between the two is cut in both directions, because one end with a direct path is enough for a link
+/// that the other end dials.
 #[test]
 #[ignore = "run by cargo task matrix"]
 fn a_joiner_that_reaches_only_the_observer_gets_state_meta_and_broadcasts() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = init_capturing();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let alice = Member::create("alice", &relay, vec![Transport::Udp]).await;
@@ -516,49 +542,106 @@ fn a_joiner_that_reaches_only_the_observer_gets_state_meta_and_broadcasts() {
             alice.neighbors().await.contains("watch")
         })
         .await;
+        let mesh_id = alice.membership.node.mesh_id().to_string();
         alice
-            .write(serde_json::json!({"note": "state-of-alice"}))
+            .membership
+            .node
+            .leave()
+            .await
+            .expect("the creator leaves");
+        until("the observer never took the rendezvous", async || {
+            watch.took_rendezvous()
+        })
+        .await;
+        let author = Member::join_id("bob", mesh_id.clone(), MemberRole::Member).await;
+        until("the author never linked the observer", async || {
+            author.neighbors().await.contains("watch")
+        })
+        .await;
+        author
+            .write(serde_json::json!({"note": "state-of-bob"}))
             .await
             .expect("a member writes");
-        alice
-            .force(Channel::Meta, serde_json::json!({"note": "meta-of-alice"}))
+        author
+            .force(Channel::Meta, serde_json::json!({"note": "meta-of-bob"}))
             .await
             .expect("a member writes");
+        let locked: LockedMesh = mesh_id.parse().expect("a mesh id");
+        let mesh = locked.unlock(None).expect("no password");
+        let author_ports = author.ports();
+        habilis_network_iroh_webrtc_transport::cut_ip_to(
+            &author_ports,
+            [watch.membership.node.endpoint_id(), mesh.rendezvous_id()],
+        );
+        // The other direction: the author takes IP away from every port but those of the observer,
+        // and so from the joiner, whatever ports it gets.
         let observer_ports = watch.ports();
         let others: Vec<u16> = (1..=u16::MAX)
             .filter(|port| !observer_ports.contains(port))
             .collect();
-        alice.block_ip_to(others).await;
+        author.block_ip_to(others).await;
 
-        let mut late = Member::join("late", &alice, MemberRole::Member).await;
+        let mut late = Member::join_id("late", mesh_id, MemberRole::Member).await;
         until(
-            "the joiner never got the state and meta of alice",
+            "the joiner never got the state and meta of bob",
             async || {
-                late.state().await.contains("state-of-alice")
-                    && late.meta().await.contains("meta-of-alice")
+                late.state().await.contains("state-of-bob")
+                    && late.meta().await.contains("meta-of-bob")
             },
         )
         .await;
-        let neighbors = late.neighbors().await;
+        author.say(None).await.expect("a member broadcasts");
+        until_saw(&mut late, "hello").await;
         assert_eq!(
-            neighbors,
+            late.neighbors().await,
             BTreeSet::from(["watch".to_owned()]),
             "the joiner has another neighbor, so the test shows nothing"
         );
-        alice.say(None).await.expect("a member broadcasts");
-        until_saw(&mut late, "hello").await;
+        assert!(
+            !late.ever_linked(&author) && !author.ever_linked(&late),
+            "the joiner and the author had a link, so the test shows nothing"
+        );
+        assert!(
+            !author.took_rendezvous() && !late.took_rendezvous(),
+            "another member bound the rendezvous, so the test shows nothing"
+        );
+        assert!(
+            late.ever_linked(&watch),
+            "the log has no link to the observer, so the check of the links sees nothing"
+        );
 
-        for member in [late, watch, alice] {
+        for member in [late, author, watch] {
             let _ = member.membership.node.leave().await;
         }
+        habilis_network_iroh_webrtc_transport::restore_ip_to(&author_ports);
+        allow_handover_warn();
     });
 }
 
-/// The creator leaves, the observer is the one member that is left, and a joiner still finds the mesh.
+/// The tracing guard of each test here. It keeps the log, which two tests read to see who bound the
+/// rendezvous and who had a link.
+fn init_capturing() -> habilis_network_test_tracing::Guard {
+    habilis_network_test_tracing::init_capturing("habilis_network=info")
+}
+
+/// A handover of the rendezvous: the claim can reach the relay while it still holds the closing
+/// endpoint of the holder before, and the relay says so.
+fn allow_handover_warn() {
+    let same_id = (
+        "iroh::socket::transports::relay::actor",
+        "Another endpoint connected with the same endpoint id",
+    );
+    if habilis_network_test_tracing::saw_warn(same_id.0, same_id.1) {
+        habilis_network_test_tracing::expect_warn(same_id.0, same_id.1);
+    }
+}
+
+/// The creator leaves, the observer is the one member that is left and takes the rendezvous, and a
+/// joiner finds the mesh through it.
 #[test]
 #[ignore = "run by cargo task matrix"]
 fn a_joiner_finds_the_mesh_that_only_the_observer_holds() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = init_capturing();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let alice = Member::create("alice", &relay, vec![Transport::Udp]).await;
@@ -574,32 +657,27 @@ fn a_joiner_finds_the_mesh_that_only_the_observer_holds() {
             .leave()
             .await
             .expect("the creator leaves");
-        until("the observer never saw the creator leave", async || {
-            watch.roster().await.is_empty()
+        // The joiner comes after the claim of the observer, so that it cannot claim a free
+        // rendezvous itself and meet the observer as its holder.
+        until("the observer never took the rendezvous", async || {
+            watch.took_rendezvous()
         })
         .await;
 
-        let options: membership::JoinOptions = membership::JoinOptions::default()
-            .bind(Bind::Loopback)
-            .nick(Some("late".to_owned()))
-            .mesh(Some(mesh));
-        let late = Member::open(&options).await;
+        let late = Member::join_id("late", mesh, MemberRole::Member).await;
         until("the joiner never met the observer", async || {
             late.roster().await == rows(&[("watch", Some("observer"))])
         })
         .await;
 
+        assert!(
+            !late.took_rendezvous(),
+            "the joiner bound the rendezvous itself, so the test shows nothing"
+        );
+
         for member in [late, watch] {
             let _ = member.membership.node.leave().await;
         }
-        // A handover: the claim of the rendezvous can reach the relay while it still holds the
-        // closing endpoint of the holder before, and the relay says so.
-        let same_id = (
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
-        if habilis_network_test_tracing::saw_warn(same_id.0, same_id.1) {
-            habilis_network_test_tracing::expect_warn(same_id.0, same_id.1);
-        }
+        allow_handover_warn();
     });
 }

@@ -46,7 +46,10 @@ pub use rung::{
     split_segments,
 };
 #[cfg(feature = "test-hooks")]
-pub use rung::{block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
+pub use rung::{
+    block_ip_paths, block_ip_to, block_rung, block_rung_to, cut_ip_to, is_blocked, is_blocked_to,
+    restore_ip_to,
+};
 #[cfg(not(feature = "test-hooks"))]
 pub use rung::{is_blocked, is_blocked_to};
 
@@ -60,7 +63,9 @@ mod tests {
         split_segments,
     };
     #[cfg(feature = "test-hooks")]
-    use super::{block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
+    use super::{
+        block_ip_to, block_rung, block_rung_to, cut_ip_to, is_blocked, is_blocked_to, restore_ip_to,
+    };
     use iroh::endpoint::transports::Addr;
 
     use std::net;
@@ -193,6 +198,24 @@ mod tests {
             None,
             "an ip path names no remote"
         );
+    }
+
+    /// A cut port is taken from every endpoint but the exempt ones, until it is restored.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_cut_takes_a_port_from_every_endpoint_but_the_exempt_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // Ports that no other test of the process cuts or blocks.
+        let (cut, other) = (4101, 4102);
+        let at = |port| Some(net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let (keeper, later) = (node(35), node(36));
+        cut_ip_to(&[cut], [keeper]);
+        assert!(is_blocked(later, Rung::Ip, at(cut)), "the cut port");
+        assert!(!is_blocked(keeper, Rung::Ip, at(cut)), "the exempt one");
+        assert!(!is_blocked(later, Rung::Ip, at(other)), "another port");
+        assert!(!is_blocked(later, Rung::Relay, at(cut)), "another rung");
+        restore_ip_to(&[cut]);
+        assert!(!is_blocked(later, Rung::Ip, at(cut)), "the cut ended");
     }
 
     /// The relay rung can be taken from one remote: the block reads the endpoint id

@@ -110,7 +110,9 @@ mod web_rtc_preferred;
 #[cfg(feature = "test-hooks")]
 pub use habilis_network_iroh_transport_util::{Rung, expected_rung};
 #[cfg(feature = "test-hooks")]
-pub use web_rtc_preferred::{block_ip_paths, block_ip_to, block_rung, block_rung_to};
+pub use web_rtc_preferred::{
+    block_ip_paths, block_ip_to, block_rung, block_rung_to, cut_ip_to, restore_ip_to,
+};
 mod signal_envelope;
 mod signal_error;
 #[cfg(all(test, not(target_arch = "wasm32")))]

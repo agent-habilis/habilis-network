@@ -405,7 +405,8 @@ pub fn is_blocked_to(
 mod hooks;
 #[cfg(feature = "test-hooks")]
 pub use hooks::{
-    block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to,
+    block_ip_paths, block_ip_to, block_rung, block_rung_to, cut_ip_to, is_blocked, is_blocked_to,
+    restore_ip_to,
 };
 
 /// Undo a transmit's GSO batching: one QUIC datagram per element.

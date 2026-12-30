@@ -16,6 +16,10 @@ type PortBlocks = sync::Mutex<Option<HashMap<iroh::EndpointId, HashSet<u16>>>>;
 
 static IP_BLOCKED_TO: PortBlocks = sync::Mutex::new(None);
 
+/// The ports that [`cut_ip_to`] took away, each with the endpoints that keep it.
+static IP_CUT: sync::Mutex<Option<HashMap<u16, HashSet<iroh::EndpointId>>>> =
+    sync::Mutex::new(None);
+
 static RUNGS_BLOCKED: sync::Mutex<Option<HashSet<(iroh::EndpointId, Rung)>>> =
     sync::Mutex::new(None);
 
@@ -97,6 +101,12 @@ pub fn is_blocked_to(
                 let guard = IP_BLOCKED_TO.lock().expect("ip blocks");
                 let ports = guard.as_ref().and_then(|blocks| blocks.get(&local));
                 ports.is_some_and(|set| set.contains(&remote.port()))
+            })
+            || remote.is_some_and(|remote| {
+                let guard = IP_CUT.lock().expect("ip cuts");
+                let exempt: Option<&HashSet<iroh::EndpointId>> =
+                    guard.as_ref().and_then(|cuts| cuts.get(&remote.port()));
+                exempt.is_some_and(|set| !set.contains(&local))
             }))
 }
 
@@ -153,6 +163,59 @@ pub fn block_ip_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item
         blocks.remove(&local);
     } else {
         blocks.insert(local, ports);
+    }
+}
+
+/// Tests only: from now on no endpoint of the process selects an IP path whose remote port
+/// is one of `remote_ports`, but the endpoints of `exempt`. [`block_ip_to`] names the endpoint
+/// that loses the paths, so it cannot name one that does not exist yet. This cut covers it: a
+/// node that starts later loses the paths too. [`restore_ip_to`] ends it.
+///
+/// # Panics
+///
+/// Panics if another thread panicked while it held the block table.
+///
+/// # Examples
+///
+/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use habilis_network_iroh_transport_util::{cut_ip_to, restore_ip_to};
+///
+/// # fn demo(keeper: iroh::EndpointId) {
+/// cut_ip_to(&[7000], [keeper]);
+/// restore_ip_to(&[7000]);
+/// # }
+/// ```
+pub fn cut_ip_to(remote_ports: &[u16], exempt: impl IntoIterator<Item = iroh::EndpointId>) {
+    let keepers: HashSet<iroh::EndpointId> = exempt.into_iter().collect();
+    let mut cuts = IP_CUT.lock().expect("ip cuts");
+    let cuts = cuts.get_or_insert_with(HashMap::new);
+    for port in remote_ports {
+        cuts.insert(*port, keepers.clone());
+    }
+}
+
+/// Tests only: end the [`cut_ip_to`] of `remote_ports`.
+///
+/// # Panics
+///
+/// Panics if another thread panicked while it held the block table.
+///
+/// # Examples
+///
+/// See [`cut_ip_to`].
+///
+/// ```no_run
+/// use habilis_network_iroh_transport_util::restore_ip_to;
+///
+/// restore_ip_to(&[7000]);
+/// ```
+pub fn restore_ip_to(remote_ports: &[u16]) {
+    let mut cuts = IP_CUT.lock().expect("ip cuts");
+    let cuts = cuts.get_or_insert_with(HashMap::new);
+    for port in remote_ports {
+        cuts.remove(port);
     }
 }
 
