@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use iroh_base::EndpointId;
 
 /// The live sessions at one moment. It names each session and not only its peer, so a session that a peer opened after
-/// that moment is not one of them.
+/// that moment is not one of them. An attach gives the value that names only the session it attached.
 ///
 /// # Examples
 ///

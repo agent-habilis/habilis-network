@@ -99,15 +99,18 @@ pub(crate) fn spawn_offer_round(
         let guard = guard;
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
-        if let Err(error) = Box::pin(dial_signal::offer_session(
+        let offered = Box::pin(dial_signal::offer_session(
             &endpoint, &book, address, &handle, ice,
         ))
-        .await
-        {
-            note_failure(&admission, &guard, peer, &error, SIGNAL_EXCHANGE_DEADLINE).await;
-            tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
-            return;
-        }
+        .await;
+        let session = match offered {
+            Ok(session) => session,
+            Err(error) => {
+                note_failure(&admission, &guard, peer, &error, SIGNAL_EXCHANGE_DEADLINE).await;
+                tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
+                return;
+            }
+        };
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, age_ms = started.elapsed().as_millis(), "offer round ended: signalled");
         // A connection opened before the attach rides the session only after a connect.
         if offer == Offer::UdpRace {
@@ -116,7 +119,7 @@ pub(crate) fn spawn_offer_round(
             // if UDP already won, detaching immediately must not evict an existing direct peer.
             if pool.udp_won(peer).await {
                 admission.forget_refusal(peer);
-                if handle.detach(&peer) {
+                if session.end() {
                     tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
                 }
                 return;
@@ -124,6 +127,7 @@ pub(crate) fn spawn_offer_round(
             if !registers(&admission, peer, place, epoch) {
                 return;
             }
+            session.keep();
             let _ = proven.send(probe::DirectOutcome {
                 peer,
                 direct: true,
@@ -137,6 +141,7 @@ pub(crate) fn spawn_offer_round(
         if !registers(&admission, peer, place, epoch) {
             return;
         }
+        session.keep();
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
         } else {

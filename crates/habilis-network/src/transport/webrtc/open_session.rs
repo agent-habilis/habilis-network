@@ -103,7 +103,7 @@ pub(super) async fn open_session_within(
                 let _ = time::timeout(deadlines.exchange, guard.given_up()).await;
                 continue;
             }
-            dialed?;
+            dialed?.keep();
             let endpoint = endpoint.clone();
             task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, remote).await });
             return Ok(());

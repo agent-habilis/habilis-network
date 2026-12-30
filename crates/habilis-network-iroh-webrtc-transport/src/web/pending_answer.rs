@@ -108,7 +108,11 @@ impl PendingAnswer {
             hub.inject_inbound(remote, early);
         }
         wait_channel_open(&data_channel, &pc).await?;
+        let session = guard.session();
         guard.commit();
-        Ok(BrowserSession { remote })
+        Ok(BrowserSession {
+            remote,
+            attached: session,
+        })
     }
 }

@@ -73,7 +73,8 @@ impl WebRtcTransport {
 
     /// Adopts a negotiated session for `remote` and starts its driver.
     ///
-    /// # Errors
+    /// Gives the value that names this session and no other, for [`detach_held`](Self::detach_held).
+    ///
     /// # Errors
     /// [`AttachError::AlreadyAttached`] when a live session for `remote` already
     /// exists, or [`AttachError::Retired`] when the session ends before it is recorded.
@@ -81,7 +82,7 @@ impl WebRtcTransport {
         &self,
         remote: EndpointId,
         session: NegotiatedSession,
-    ) -> Result<(), AttachError> {
+    ) -> Result<HeldSessions, AttachError> {
         let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
         // the drop counter is shared with the session handles
         let dropped_tx = Arc::new(AtomicU64::new(0));
@@ -109,9 +110,10 @@ impl WebRtcTransport {
         let guard = reservation
             .fulfil(SessionHandle::new(out_tx, dropped_tx, task))
             .ok_or(AttachError::Retired(remote))?;
+        let attached = guard.session();
         guard.commit();
         tracing::debug!(%remote, "webrtc session attached");
-        Ok(())
+        Ok(attached)
     }
 
     /// Tears down the session for `remote`, if any. Returns whether one

@@ -2,6 +2,7 @@
 
 use super::consts::MESH_WEBRTC_SIGNAL_ALPN;
 use super::ice_profile::IceProfile;
+use super::owned_session::OwnedSession;
 use super::signal_deadlines::SignalDeadlines;
 use super::web_rtc_signal_acceptor;
 
@@ -27,14 +28,15 @@ pub(crate) async fn dial_signal(
     use n0_future::task;
 
     let remote = peer.id;
-    Box::pin(offer_session(endpoint, book, peer, handle, ice)).await?;
+    let session = Box::pin(offer_session(endpoint, book, peer, handle, ice)).await?;
+    session.keep();
     let endpoint = endpoint.clone();
     task::spawn(async move { super::nudge_acceptor::nudge_session(&endpoint, remote).await });
     Ok(())
 }
 
 /// Offer a session to `peer` and attach it. The caller decides whether to offer, holds the slot of the pair, and nudges
-/// the peer after the attach.
+/// the peer after the attach. The session ends when the caller drops it without [`OwnedSession::keep`].
 ///
 /// # Errors
 /// The signalling dial fails, the peer refuses, or the negotiation does not complete before the deadline.
@@ -44,8 +46,8 @@ pub(crate) async fn offer_session(
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     ice: IceProfile,
-) -> Result<(), EndpointError> {
-    Box::pin(dial_signal_with(
+) -> Result<OwnedSession, EndpointError> {
+    Box::pin(offer_session_within(
         endpoint,
         book,
         peer,
@@ -60,14 +62,14 @@ pub(crate) async fn offer_session(
 ///
 /// # Errors
 /// As [`offer_session`].
-pub(crate) async fn dial_signal_with(
+pub(crate) async fn offer_session_within(
     endpoint: &Endpoint,
     book: &MemoryLookup,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
     ice: IceProfile,
-) -> Result<(), EndpointError> {
+) -> Result<OwnedSession, EndpointError> {
     // Bounded as a whole, because every step below can hang and only some of
     // them have a budget of their own. Nothing here was bounded before: the old
     // `JSEP_DEADLINE` wrapped only `complete()`, which runs *after* the answer
@@ -100,7 +102,7 @@ pub(crate) async fn dial_signal_round(
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
     ice: IceProfile,
-) -> Result<(), EndpointError> {
+) -> Result<OwnedSession, EndpointError> {
     let remote = peer.id;
     let local = endpoint.id();
 
@@ -161,7 +163,7 @@ pub(crate) async fn dial_signal_round(
         EndpointError::internal(anyhow::Error::new(error).context("parse signal answer"))
     })?;
 
-    Box::pin(offer.answer(answer).complete(remote, handle))
+    let session = Box::pin(offer.answer(answer).complete(remote, handle))
         .await
         .map_err(EndpointError::internal)?;
     web_rtc_signal_acceptor::register_session_addr(book, remote);
@@ -169,5 +171,19 @@ pub(crate) async fn dial_signal_round(
     // own connections from here.
     connection.close(0u32.into(), b"jsep done");
     tracing::debug!(target: LOG_TARGET, %remote, "webrtc session attached (offerer)");
-    Ok(())
+    Ok(session)
+}
+
+/// Tests only: [`offer_session_within`] by a node that keeps no ledger.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) async fn dial_signal_with(
+    endpoint: &Endpoint,
+    book: &MemoryLookup,
+    peer: EndpointAddr,
+    handle: &WebRtcHandle,
+    deadlines: SignalDeadlines,
+    ice: IceProfile,
+) -> Result<(), EndpointError> {
+    let round = offer_session_within(endpoint, book, peer, handle, deadlines, ice);
+    Box::pin(round).await.map(OwnedSession::keep)
 }

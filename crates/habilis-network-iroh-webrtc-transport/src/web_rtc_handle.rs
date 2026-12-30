@@ -83,7 +83,8 @@ impl WebRtcHandle {
 
     /// Attach a negotiated session for `remote`.
     ///
-    /// # Errors
+    /// Gives the value that names this session and no other, for [`detach_held`](Self::detach_held).
+    ///
     /// # Errors
     /// [`AttachError::AlreadyAttached`] when the registry already holds a live session
     /// for `remote`, or [`AttachError::Retired`] when it ends before it is recorded.
@@ -91,7 +92,7 @@ impl WebRtcHandle {
         &self,
         remote: iroh_base::EndpointId,
         session: NegotiatedSession,
-    ) -> Result<(), AttachError> {
+    ) -> Result<HeldSessions, AttachError> {
         self.inner.attach(remote, session)
     }
 

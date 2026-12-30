@@ -42,6 +42,7 @@ pub(crate) mod nudge_acceptor;
 pub(crate) mod nudge_gate;
 pub(crate) mod offer;
 pub(crate) mod open_session;
+pub(crate) mod owned_session;
 pub(crate) mod rendezvous;
 pub(crate) mod retry;
 pub(crate) mod session_policy;
@@ -3586,6 +3587,85 @@ mod tests {
         );
         router.shutdown().await.expect("shutdown");
         endpoint.close().await;
+    }
+
+    /// **A round that is given up after its attach leaves no session behind.** The offer of the peer can take the slot
+    /// while our session attaches. The task of our round then ends at its next await, and here that is the wait for the
+    /// verdict on UDP, before the session has its unit in the ledger.
+    #[test]
+    fn a_round_given_up_between_its_attach_and_its_unit_leaves_no_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async { Box::pin(given_up_after_its_attach()).await },
+        );
+    }
+
+    async fn given_up_after_its_attach() {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let router = serve(&server, &server_hub, &SignalAdmission::new(MAX_CONNECTIONS));
+        let (endpoint, handle) = endpoint_with_lookup().await;
+        let peer = server.id();
+        // The verdict on UDP waits for a dial that nobody answers, so the round stays between its attach and its unit.
+        let (prober, _prober_hub) = endpoint_with_lookup().await;
+        let nobody: SocketAddr = "192.0.2.1:9".parse().expect("a literal address");
+        let unreachable = EndpointAddr::new(peer).with_ip_addr(nobody);
+        lookup::add_peer_addr(&lookup::address_book(&prober), unreachable);
+
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey: identity.author_key(),
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.webrtc_ice = IceProfile { host_only: true };
+        state.unicast_pool = transport::UnicastPool::new(prober.clone(), false);
+        let admission = state.webrtc_admission.clone();
+        let guard = admission.try_admit_offer(peer, &handle).expect("room");
+        let round = super::offer::Admitted {
+            guard,
+            offer: super::offer::Offer::UdpRace,
+            place: super::offer::Place::Member(DialReason::Demand),
+        };
+        super::offer::spawn_offer_round(&mut state, &context, server.addr(), handle.clone(), round);
+        assert!(until(|| handle.has_session(&peer)).await, "no session");
+        assert_eq!(admission.ledger().units, 0, "the round has its unit");
+
+        assert!(admission.preempt_offer(peer), "the round holds its slot");
+
+        assert!(
+            until(|| !handle.has_session(&peer)).await,
+            "a session with no unit stays"
+        );
+        assert_eq!(admission.ledger().units, 0, "a unit with no session");
+        let next = admission.try_admit_open(peer, &handle);
+        assert!(next.is_ok(), "the next round of the peer waits: {next:?}");
+
+        router.shutdown().await.expect("shutdown");
+        endpoint.close().await;
+        prober.close().await;
     }
 
     /// **A graft that this node asks for opens the session of a lane peer.** In a mesh where every

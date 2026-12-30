@@ -368,6 +368,11 @@ impl<T> SessionGuard<T> {
         self.remote
     }
 
+    /// This session and no other, for a later [`Registry::remove_held`].
+    pub(crate) fn session(&self) -> HeldSessions {
+        HeldSessions::new(HashMap::from([(self.remote, self.generation)]))
+    }
+
     /// The generation this session was attached under.
     ///
     /// Test-only: production hooks capture the generation from the
@@ -485,7 +490,10 @@ mod tests {
 
         let slot = registry.reserve(peer(1)).expect("reserve");
         let before = registry.held();
-        slot.fulfil(probe().0).expect("slot is ours").commit();
+        let guard = slot.fulfil(probe().0).expect("slot is ours");
+        let own = guard.session();
+        guard.commit();
+        assert_eq!(own, registry.held(), "the guard names its own session");
         assert!(
             !registry.remove_held(&peer(1), &before),
             "the session came up after"
