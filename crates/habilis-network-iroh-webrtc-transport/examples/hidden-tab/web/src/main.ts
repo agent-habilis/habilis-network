@@ -86,16 +86,16 @@ Object.assign(window, { handOver })
 
 // With `wake` in the query: 20 s after the page is back, so that a stuck connection shows first, send
 // 1 datagram. 60 s after it is back, close the connection if it is still open.
-let joined: Link | undefined
+let link: Link | undefined
 const wake = () => {
   setTimeout(() => {
-    note('wake-send', `${joined?.sendDatagram()} closed=${joined?.closeReason() ?? 'no'}`)
+    note('wake-send', `${link?.sendDatagram()} closed=${link?.closeReason() ?? 'no'}`)
   }, 20_000)
   setTimeout(() => {
-    const reason = joined?.closeReason()
+    const reason = link?.closeReason()
     if (reason !== undefined) return note('wake-close', `not called, closed=${reason}`)
-    joined?.close()
-    note('wake-close', `called, closed=${joined?.closeReason() ?? 'no'}`)
+    link?.close()
+    note('wake-close', `called, closed=${link?.closeReason() ?? 'no'}`)
   }, 60_000)
 }
 
@@ -110,14 +110,16 @@ document.addEventListener('visibilitychange', () => {
 })
 
 await wasm.default()
-const link = await wasm.join(
+link = await wasm.join(
   query.get('id')!,
   query.get('relay')!,
   Number(query.get('idle')),
   Number(query.get('keepAlive')),
   onConnection,
 )
-joined = link
+// The page keeps the link for its whole life. Once no code can reach it, WebKit can collect it, its
+// finalizer drops both endpoints without closing them, and the connection then never reports a close.
+Object.assign(window, { link })
 note('joined')
 watchStates(link.peerConnection())
 
