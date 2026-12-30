@@ -2504,11 +2504,8 @@ fn a_late_report_of_an_ask_from_before_the_release_does_not_count() {
             RungRead::Unknown,
             "the released rung has a reading again"
         );
-        assert_eq!(
-            rungs.offered_rungs(),
-            Vec::<u16>::new(),
-            "the released rung is offered"
-        );
+        let none: [u16; 0] = [];
+        assert_eq!(rungs.offered_rungs(), none, "the released rung is offered");
     });
 }
 
@@ -2556,9 +2553,10 @@ fn a_rung_that_answers_as_foreign_is_not_offered() {
 
         answer_ask(&mut rungs, rung, asked, ProbeAnswer::Foreign);
 
+        let none: [u16; 0] = [];
         assert_eq!(
             rungs.offered_rungs(),
-            Vec::<u16>::new(),
+            none,
             "a rung that answered as foreign is offered"
         );
     });
