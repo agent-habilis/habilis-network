@@ -9,8 +9,6 @@ use crate::daemon::setup::LiveCount;
 #[cfg(feature = "host")]
 use crate::daemon::shutdown::{Owner, OwnerPidError};
 use crate::member_role::MemberRole;
-#[cfg(feature = "multihop")]
-use habilis_network_iroh_multihop_transport::Topology;
 
 use crate::transport::{ChunkAsk, UdpTransport, UnicastFrame};
 use std::path::PathBuf;
@@ -213,9 +211,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) max_connections: usize,
     /// What this node does in the mesh.
     pub(crate) role: MemberRole,
-    /// The link-state table of an observer on a mesh with multihop. `None` for a member.
-    #[cfg(feature = "multihop")]
-    pub(crate) observed_links: Option<Topology>,
     /// The consumer's per-user runtime base — the root the control socket, the
     /// default state file, and the default log dir live under. Carried from
     /// [`SetupParams`](crate::daemon::setup::SetupParams) rather than derived here; see

@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 /// What a member does in a mesh. The role is fixed for the run of a node.
 ///
-/// An observer reads the mesh and writes nothing to it. It sends no link vector, so no route goes
-/// through it, and it never serves the rendezvous. Its application sends no broadcast and changes no
-/// `state` or `meta`: each of those calls fails with [`SendError::Observer`](crate::runtime::SendError::Observer).
+/// An observer is a full member for the transport: it forwards broadcasts and multihop cells, serves
+/// the rendezvous and answers pulls as any member does. Its application writes nothing: a broadcast
+/// and a change of `state` or `meta` fail with [`SendError::Observer`](crate::runtime::SendError::Observer).
 /// A frame directed to one member still goes out. It says that it is an observer in its `PeerInfo`,
 /// and the other members drop a `state` or `meta` slice that it writes.
 ///

@@ -85,7 +85,7 @@ impl EventLoopState {
             connected_peers: JsUint::saturating_usize(ledger.connections),
             connected_cap: JsUint::saturating_usize(ledger.total_cap),
             peers,
-            graph: self.graph(ledger.local),
+            graph: self.graph(),
         }
     }
 
@@ -154,19 +154,25 @@ impl EventLoopState {
         }
     }
 
-    /// The multihop link-state graph of this node, or of the table that an observer keeps.
-    /// Without multihop there is none.
-    fn graph(&self, local: Option<EndpointId>) -> Option<TopologyGraph> {
+    /// The multihop link-state graph of this node. Without multihop there is none.
+    fn graph(&self) -> Option<TopologyGraph> {
         #[cfg(feature = "multihop")]
         {
-            let Some(handle) = self.multihop() else {
-                return self.observed_graph(local?);
-            };
+            let handle = self.multihop()?;
             let view: TopologyView = handle.topology_view();
             let counters = handle.counters();
+            let edges: Vec<TopologyLink> = view
+                .edges
+                .iter()
+                .map(|edge| TopologyLink {
+                    from: edge.from.clone(),
+                    to: edge.to.clone(),
+                    metric: edge.metric,
+                })
+                .collect();
             Some(TopologyGraph {
-                edges: graph_edges(&view),
                 self_id: view.self_id,
+                edges,
                 turned_back: JsUint::saturating(counters.turned_back),
                 no_next_hop: JsUint::saturating(counters.no_next_hop),
                 hop_limit: JsUint::saturating(counters.hop_limit),
@@ -175,36 +181,10 @@ impl EventLoopState {
         }
         #[cfg(not(feature = "multihop"))]
         {
-            let _ = (self, local);
+            let _ = self;
             None
         }
     }
-
-    /// The graph of an observer: it forwards nothing, so it has no counter and no stuck hop.
-    #[cfg(feature = "multihop")]
-    fn observed_graph(&self, local: EndpointId) -> Option<TopologyGraph> {
-        let view: TopologyView = self.observed_links.as_ref()?.view(AppId::new(local));
-        Some(TopologyGraph {
-            edges: graph_edges(&view),
-            self_id: view.self_id,
-            turned_back: JsUint::saturating(0),
-            no_next_hop: JsUint::saturating(0),
-            hop_limit: JsUint::saturating(0),
-            stuck: Vec::new(),
-        })
-    }
-}
-
-#[cfg(feature = "multihop")]
-fn graph_edges(view: &TopologyView) -> Vec<TopologyLink> {
-    view.edges
-        .iter()
-        .map(|edge| TopologyLink {
-            from: edge.from.clone(),
-            to: edge.to.clone(),
-            metric: edge.metric,
-        })
-        .collect()
 }
 
 #[cfg(test)]

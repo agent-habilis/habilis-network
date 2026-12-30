@@ -69,8 +69,8 @@ pub struct SetupParams {
     /// the derived one; a directory session passes its own (see
     /// [`DIRECTORY_ADVERTISER_COHOST`](crate::daemon::config::DIRECTORY_ADVERTISER_COHOST)).
     pub cohost: Option<CoHostPolicy>,
-    /// What this node does in the mesh. An observer never serves the rendezvous, whatever
-    /// [`SetupParams::cohost`] says, and it cannot create a mesh.
+    /// What this node does in the mesh. It changes what the application may write, and nothing of
+    /// the transport.
     pub role: MemberRole,
     /// The shared live-peer counter a directory advertiser re-broadcasts from.
     /// Supplied up front rather than patched onto the returned config, so the

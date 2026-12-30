@@ -98,8 +98,11 @@ async fn end_unbound_endpoints(
         }
         state.unicast_pool.forget(endpoint_id).await;
         #[cfg(feature = "multihop")]
-        {
-            origins_removed |= state.drop_link_origin(endpoint_id);
+        if let Some(handle) = state.multihop.as_ref() {
+            let _ = handle.remove_origin(habilis_network_iroh_multihop_transport::AppId::new(
+                endpoint_id,
+            ));
+            origins_removed = true;
         }
         if confirmed {
             if let Some(handle) = state.webrtc.as_ref() {

@@ -311,21 +311,6 @@ impl Topology {
         true
     }
 
-    /// [`expire_older_than`](Self::expire_older_than) at the current time, for a holder of a bare
-    /// table. Returns how many vectors were dropped.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use habilis_network_iroh_multihop_transport::Topology;
-    ///
-    /// let mut topology = Topology::default();
-    /// assert_eq!(topology.expire_stale(), 0);
-    /// ```
-    pub fn expire_stale(&mut self) -> usize {
-        self.expire_older_than(Instant::now(), wall_clock_ms())
-    }
-
     /// Drop every vector whose newest version arrived more than the max age
     /// before `now`: the peer crashed, or left without a word, and its edges must
     /// not stay in the graph. Also forgets the memory of a removal when the wall clock has left its `seq` more than
