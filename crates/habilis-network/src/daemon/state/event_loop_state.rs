@@ -1578,8 +1578,8 @@ impl EventLoopState {
             .is_some_and(|want| now.saturating_duration_since(want.since) < LANE_WANTED)
     }
 
-    /// Whether a send (or link-loss recovery) asked for `peer`'s lane session within the last
-    /// `LANE_WANTED`. Only a demanded session may evict at the ceiling.
+    /// Whether a send asked for `peer`'s lane session within the last `LANE_WANTED`. A lost link asks with
+    /// [`DialReason::Unprompted`], because the peer can end the link itself.
     pub(crate) fn lane_session_demanded(&self, peer: EndpointId, now: Instant) -> bool {
         self.lane_wanted.get(&peer).is_some_and(|want| {
             want.reason == DialReason::Demand
@@ -1618,7 +1618,7 @@ impl EventLoopState {
             }
             LinkLossPlan::RelayRace => {
                 let address = self.member_address_of(peer)?;
-                self.want_lane_session(peer, now);
+                self.want_lane_session_for(peer, DialReason::Unprompted, now);
                 Some(address)
             }
             LinkLossPlan::Leave => None,

@@ -2113,7 +2113,11 @@ mod tests {
         );
         assert!(
             proven.lane_session_wanted(bob, now),
-            "the offer is not held back"
+            "the session is wanted"
+        );
+        assert!(
+            !proven.lane_session_demanded(bob, now),
+            "a lost link counted as a send, so its session could evict a peer"
         );
         assert_eq!(
             proven.on_link_loss(endpoint_id(2), now, Spread::new(0.0)),
