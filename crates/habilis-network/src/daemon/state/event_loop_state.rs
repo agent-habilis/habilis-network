@@ -1472,7 +1472,7 @@ impl EventLoopState {
             .webrtc
             .as_ref()
             .is_some_and(|handle| handle.has_session(&eid));
-        if webrtc_active || self.webrtc_admission.negotiating(eid) {
+        if webrtc_active || self.webrtc_admission.holds_round(eid) {
             return false;
         }
         let untried_webrtc = self.webrtc.is_some()

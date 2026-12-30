@@ -663,14 +663,6 @@ impl SignalAdmission {
         }
     }
 
-    /// Whether a round with `peer` holds a slot right now, in either role.
-    pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
-        self.lock()
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
-    }
-
     /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
     pub(crate) fn on_refusal_cooldown(&self, peer: &EndpointId) -> bool {
         self.lock().refused.on_cooldown(peer, Instant::now())
@@ -852,7 +844,7 @@ impl SignalAdmission {
         given_up || !self.is_live_round(peer, round)
     }
 
-    /// Whether a signalling round with `peer` runs.
+    /// Whether a round with `peer` holds a slot right now, in either role.
     pub(crate) fn holds_round(&self, peer: EndpointId) -> bool {
         self.lock()
             .slots

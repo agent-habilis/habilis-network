@@ -692,7 +692,7 @@ pub(super) async fn start_later_rung_probe_if_due(
     let mut wanted = mem::take(&mut state.later_rungs.join_wanted);
     wanted.retain(|holder| {
         state.probe_in_flight(*holder)
-            || state.webrtc_admission.negotiating(*holder)
+            || state.webrtc_admission.holds_round(*holder)
             || !state.webrtc_admission.has_failed_round(holder)
     });
     state.later_rungs.join_wanted = wanted;
