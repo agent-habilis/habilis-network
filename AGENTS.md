@@ -22,7 +22,7 @@ A step that says `running 0 tests` checked nothing: a test file behind a feature
 
 These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
 
-In a new worktree on macOS, clone the target folder of a warm one before the first build: `cp -c -R ../<warm worktree>/target target`. `cp` must find no `target` here, and no build may run in the source. The clone shares no file that a build changes, and the crates of the workspace build again.
+In a new worktree on macOS, clone the target folder of a warm one before the first build: `cp -c -R ../<warm worktree>/target target`, then `git ls-files -z | xargs -0 touch`. `cp` must find no `target` here, and no build may run in the source. The `touch` is necessary: cargo compares file times, so a file that is older than the cloned build does not build again, also when its text differs. The clone shares no file that a build changes, and the crates of the workspace build again.
 
 If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
 
