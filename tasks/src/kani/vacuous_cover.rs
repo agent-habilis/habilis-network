@@ -132,39 +132,29 @@ impl VacuousCover {
                         harness: name.to_owned(),
                         summary: None,
                     };
-                    if let Some(displaced) = running.insert(thread, started) {
-                        found.push(Self {
-                            harness: displaced.harness,
-                            description: format!(
-                                "thread {thread} started another harness before it printed the result"
-                            ),
-                            status: "RESTARTED".to_owned(),
-                        });
-                    }
+                    let displaced = running.insert(thread, started);
+                    found.extend(displaced.map(|harness| harness.displaced_from(thread)));
                     harnesses += 1;
                 }
                 TerseLine::Covers(satisfied, total) => {
-                    if let Some(harness) = running.get_mut(thread) {
-                        harness.summary = Some((satisfied, total));
-                    }
+                    let harness = running.entry(thread);
+                    harness.and_modify(|harness| harness.summary = Some((satisfied, total)));
                 }
                 TerseLine::End(verdict) => match running.remove(thread) {
-                    Some(harness) => {
-                        found.extend(Self::of_verdict(&harness.harness, verdict));
-                        found.extend(harness.finding(scope));
-                    }
+                    Some(harness) => found.extend(harness.findings(verdict, scope)),
                     None => found.push(format_change(
                         format!("thread {thread} printed a result and started no harness"),
                         "MISCOUNTED",
                     )),
                 },
-                TerseLine::Vacuous(reason) => found.push(Self {
-                    harness: running
-                        .get(thread)
-                        .map_or_default(|harness| harness.harness.clone()),
-                    description: reason.to_owned(),
-                    status: "VACUOUS".to_owned(),
-                }),
+                TerseLine::Vacuous(reason) => {
+                    let harness = running.get(thread);
+                    found.push(Self {
+                        harness: harness.map_or_default(|harness| harness.harness.clone()),
+                        description: reason.to_owned(),
+                        status: "VACUOUS".to_owned(),
+                    });
+                }
                 TerseLine::Detail => {}
                 TerseLine::Unknown => found.push(format_change(
                     format!(
@@ -286,8 +276,25 @@ struct Running {
 }
 
 impl Running {
-    /// The finding at the end of the harness: it must have a cover, and all of them satisfied.
-    fn finding(self, scope: &str) -> Option<VacuousCover> {
+    /// The finding when `thread` starts another harness before this one printed its result.
+    fn displaced_from(self, thread: &str) -> VacuousCover {
+        VacuousCover {
+            harness: self.harness,
+            description: format!(
+                "thread {thread} started another harness before it printed the result"
+            ),
+            status: "RESTARTED".to_owned(),
+        }
+    }
+
+    /// The findings at the end of the harness: its verdict must be a success, and its covers satisfied.
+    fn findings(self, verdict: &str, scope: &str) -> impl Iterator<Item = VacuousCover> {
+        let failed = VacuousCover::of_verdict(&self.harness, verdict);
+        failed.into_iter().chain(self.cover_finding(scope))
+    }
+
+    /// The finding of the covers: the harness must have one, and all of them satisfied.
+    fn cover_finding(self, scope: &str) -> Option<VacuousCover> {
         let Self { harness, summary } = self;
         match summary {
             None => Some(VacuousCover {
@@ -363,11 +370,9 @@ impl<'line> TerseLine<'line> {
 
 /// The harness count that a call printed in its `Complete - ..., N total.` line, if it printed one.
 pub(crate) fn harness_total(output: &str) -> Option<usize> {
-    output
-        .lines()
-        .rev()
-        .find_map(|line| RunCounts::of(line.trim()))
-        .map(|counts| counts.total)
+    let mut lines = output.lines().rev();
+    let counts = lines.find_map(|line| RunCounts::of(line.trim()))?;
+    Some(counts.total)
 }
 
 /// Whether only the terse format prints `line`.
@@ -378,11 +383,8 @@ fn is_terse(line: &str) -> bool {
 /// A line of a run with `--jobs`, `Thread N: <rest>`, as the thread number and the rest.
 fn thread_line(line: &str) -> Option<(&str, &str)> {
     let (thread, rest) = line.strip_prefix("Thread ")?.split_once(':')?;
-    thread
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
-        .then(|| (thread, rest.trim()))
-        .filter(|_| !thread.is_empty())
+    let is_number = !thread.is_empty() && thread.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then(|| (thread, rest.trim()))
 }
 
 /// The summary `** X of Y cover properties satisfied`, as `(X, Y)`. Kani adds ` (N unreachable)` to it.
@@ -396,10 +398,14 @@ fn cover_summary(line: &str) -> Option<(usize, usize)> {
 
 /// Whether `line` is the summary `** X of Y failed` of the checks that are no cover.
 fn is_check_summary(line: &str) -> bool {
-    line.strip_prefix("** ")
-        .and_then(|rest| rest.split_once(" of "))
-        .and_then(|(_, rest)| rest.split_once(' '))
-        .is_some_and(|(_, rest)| rest.starts_with("failed"))
+    let counts = line
+        .strip_prefix("** ")
+        .and_then(|rest| rest.split_once(" of "));
+    let Some((_, rest)) = counts else {
+        return false;
+    };
+    rest.split_once(' ')
+        .is_some_and(|(_, verdict)| verdict.starts_with("failed"))
 }
 
 /// The counts of the line `Complete - ..., N failures, M total.`.
@@ -415,10 +421,9 @@ impl RunCounts {
     fn of(line: &str) -> Option<Self> {
         let (head, total) = line.strip_prefix("Complete - ")?.rsplit_once(", ")?;
         let (_, failures) = head.rsplit_once(", ")?;
-        Some(Self {
-            failures: failures.strip_suffix(" failures")?.parse().ok()?,
-            total: total.strip_suffix(" total.")?.parse().ok()?,
-        })
+        let failures = failures.strip_suffix(" failures")?.parse().ok()?;
+        let total = total.strip_suffix(" total.")?.parse().ok()?;
+        Some(Self { failures, total })
     }
 }
 
