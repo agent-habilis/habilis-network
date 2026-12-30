@@ -441,14 +441,15 @@ mod tests {
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
     use iroh_gossip::{Gossip, TopicId};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::time;
 
     use super::{
         DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
     };
+    use crate::daemon::event_loop;
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, RendezvousFlag};
     use crate::gossip::event::SilentSink;
     use crate::gossip::heal;
     use crate::protocol::identity::Identity;
@@ -462,7 +463,7 @@ mod tests {
         ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport,
         UnicastPool, probe,
     };
-    use crate::util::clock::Instant;
+    use crate::util::clock::{Instant, SystemTime};
     use crate::util::tuning::{
         ALIVE_INTERVAL, DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL,
         DOOR_LINK_DEADLINE, LANE_OFFERS_IN_FLIGHT,
@@ -924,6 +925,100 @@ mod tests {
             state.reclaim_until.is_some(),
             "the claim waits for a heal tick"
         );
+    }
+
+    #[test]
+    fn a_hold_makes_the_readings_before_it_count_for_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let us = endpoint_id(9);
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(
+            !state
+                .rendezvous_flags
+                .contains(&RendezvousFlag::ProbeReadFree),
+            "a free reading of before the hold counts after it"
+        );
+
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+        assert!(
+            !note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the same holder holds nothing again"
+        );
+        assert!(
+            state
+                .rendezvous_flags
+                .contains(&RendezvousFlag::ProbeReadFree),
+            "an answer that starts no hold took a reading away"
+        );
+    }
+
+    #[test]
+    fn a_hold_ends_the_turn_to_claim_that_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state
+            .takeover
+            .wait_for_turn(Instant::now(), SystemTime::now(), Duration::from_secs(2));
+
+        assert!(
+            note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+
+        assert_eq!(
+            state.takeover.due_at(),
+            None,
+            "a turn of before the hold can still claim"
+        );
+    }
+
+    /// The answer of a probe that is out at the start of a hold reaches nobody.
+    #[test]
+    fn the_answer_of_a_probe_of_before_a_hold_is_not_read() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let read_free = |state: &mut EventLoopState| {
+                let (verdict, rx) = oneshot::channel();
+                let mut probe = Some(beacon::RivalProbe {
+                    rx,
+                    task: tokio::spawn(async {}),
+                    endpoints: Vec::new(),
+                    cancel: None,
+                    purpose: beacon::ProbePurpose::BeforeClaim,
+                    void: false,
+                    closed: None,
+                });
+                let ended = event_loop::ends_claim_under_way(state, probe.as_mut());
+                let _ = verdict.send(beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection));
+                async move {
+                    let limit = Duration::from_millis(200);
+                    let answer = time::timeout(limit, beacon::probe_outcome_closed(&mut probe));
+                    (ended, answer.await.is_ok())
+                }
+            };
+            let mut state = testing::fresh_state();
+            assert_eq!(
+                read_free(&mut state).await,
+                (false, true),
+                "with no hold the answer is read"
+            );
+
+            assert!(
+                note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+                "the answer holds the claim"
+            );
+
+            assert_eq!(
+                read_free(&mut state).await,
+                (true, false),
+                "an answer of before the hold decides a claim after it"
+            );
+        });
     }
 
     #[test]

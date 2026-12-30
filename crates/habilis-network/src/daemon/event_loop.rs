@@ -2152,21 +2152,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         }
     }
 
-    /// A member that we did not know as a holder says that it holds the rendezvous: a probe that
-    /// started before it came must not decide a claim after it leaves.
+    /// See [`ends_claim_under_way`].
     fn end_claim_for_the_new_holder(&mut self) {
-        let Some(ended) = self.state.takeover.take_holder_came() else {
-            return;
-        };
-        let probe = self
-            .rival_probe
-            .as_mut()
-            .filter(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim);
-        let voided = probe.is_some();
-        if let Some(probe) = probe {
-            probe.void();
-        }
-        if voided || ended == Ended::Turn {
+        if ends_claim_under_way(&mut self.state, self.rival_probe.as_mut()) {
             tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "a member holds the rendezvous; staying peer");
             note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
         }
@@ -3054,6 +3042,23 @@ async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
         Some(rx) => rx.recv().await,
         None => future::pending().await,
     }
+}
+
+/// A node that we did not know as a holder holds the rendezvous: a probe that started before we knew it must not decide
+/// a claim after it leaves. Returns whether a claim was under way.
+pub(super) fn ends_claim_under_way(
+    state: &mut EventLoopState,
+    probe: Option<&mut beacon::RivalProbe>,
+) -> bool {
+    let Some(ended) = state.takeover.take_holder_came() else {
+        return false;
+    };
+    let probe = probe.filter(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim);
+    let voided = probe.is_some();
+    if let Some(probe) = probe {
+        probe.void();
+    }
+    voided || ended == Ended::Turn
 }
 
 #[cfg(test)]
