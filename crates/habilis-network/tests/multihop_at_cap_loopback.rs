@@ -461,6 +461,10 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
         Some(PathLabel::Multihop),
         "dave is on the multihop path: {snapshot:?}"
     );
+    assert!(
+        dave_link.rtt_ms.is_some(),
+        "a multihop path counts what comes back, so it has a round trip: {snapshot:?}"
+    );
     assert!(dave_link.pinned, "dave is pinned: {snapshot:?}");
     assert!(
         !dave_link.neighbor,

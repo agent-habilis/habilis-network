@@ -12,7 +12,7 @@ mod until_known;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use habilis_network::embed::TopologySnapshot;
+use habilis_network::embed::{PathLabel, TopologySnapshot};
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectTest, MemberRole, Membership, Messaging,
@@ -468,6 +468,34 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
         members_reach_each_other_without_it([&mut alice, &mut bob, &mut carol]).await;
 
         for member in [alice, bob, carol] {
+            let _ = member.membership.node.leave().await;
+        }
+    });
+}
+
+/// A `WebRTC` path counts what comes back on it, so its link has a round trip too.
+#[test]
+#[ignore = "run by cargo task matrix"]
+fn an_observer_reads_the_round_trip_of_a_webrtc_link() {
+    let guard = init_capturing();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+        let list = vec![Transport::WebRtc, Transport::Relay];
+        let alice = Member::create("alice", &relay, list).await;
+        let watch = Member::join("watch", &alice, MemberRole::Observer).await;
+        until(
+            "the observer never read a round trip on a WebRTC link",
+            async || {
+                let snapshot: TopologySnapshot = watch.snapshot().await;
+                snapshot
+                    .peers
+                    .iter()
+                    .any(|peer| peer.path == Some(PathLabel::Webrtc) && peer.rtt_ms.is_some())
+            },
+        )
+        .await;
+
+        for member in [watch, alice] {
             let _ = member.membership.node.leave().await;
         }
     });
