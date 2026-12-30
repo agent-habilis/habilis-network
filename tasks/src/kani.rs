@@ -259,7 +259,7 @@ fn package_flags(call: &[String]) -> String {
 /// The arguments of `cargo` for one call. `--cbmc-args` takes every word after it, so it goes after `extra`, and
 /// a caller that sets it replaces the default.
 fn kani_arguments(packages: &[String], extra: &[String]) -> Vec<String> {
-    let object_bits = if extra.iter().any(|flag| flag == "--cbmc-args") {
+    let object_bits = if extra.iter().any(|flag| sets_cbmc_arguments(flag)) {
         &[]
     } else {
         OBJECT_BITS
@@ -275,6 +275,12 @@ fn kani_arguments(packages: &[String], extra: &[String]) -> Vec<String> {
         owned(object_bits),
     ]
     .concat()
+}
+
+/// Whether `flag` is `--cbmc-args`, alone or with a value after `=`.
+fn sets_cbmc_arguments(flag: &str) -> bool {
+    flag.strip_prefix("--cbmc-args")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
 }
 
 /// The flags that verify the harnesses on every core, without the ones that `extra` sets itself. Kani
@@ -611,6 +617,16 @@ mod tests {
         assert!(
             arguments.ends_with(&flags(&["--cbmc-args", "--object-bits", "12"])),
             "{arguments:?}"
+        );
+    }
+
+    #[test]
+    fn a_caller_that_joins_the_flag_of_cbmc_to_its_value_replaces_the_default() {
+        let own = flags(&["--cbmc-args=--trace"]);
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &own);
+        assert!(
+            arguments.ends_with(&own),
+            "CBMC would get 12 bits that the caller did not ask for: {arguments:?}"
         );
     }
 
