@@ -265,6 +265,9 @@ impl SignalAdmission {
     /// answers is never given up. When the answer is refused for another reason, the offer of this node goes on: it is
     /// the only round that the pair has.
     ///
+    /// The lock of the sessions is not this one. A session of our offer that attaches after the check below goes to the
+    /// round that was given up, and the hub then refuses the session of the answer: that round fails.
+    ///
     /// It is one step under one lock, so no other offer of this node takes the slot between the two rounds. Each round
     /// has an epoch, and a guard releases the slot only if its round still holds it: the guard of the offer that was
     /// given up drops later, and does not release the slot of the answer.
@@ -363,11 +366,10 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        if claim.is_paced() {
-            inner.pace.note(peer, now);
-        }
         if takes_over {
+            let step = inner.slot(peer).pace_step;
             inner.give_up_offer(peer);
+            inner.pace.put_back(&peer, step);
         }
         let side = if claim.gives_way() {
             Side::Offering
@@ -375,6 +377,10 @@ impl SignalAdmission {
             Side::Answering
         };
         let epoch = inner.slot(peer).begin(side);
+        if claim.is_paced() {
+            let step = inner.pace.note(peer, now);
+            inner.slot(peer).pace_step = step;
+        }
         Ok(AdmissionGuard {
             admission: self.clone(),
             peer,

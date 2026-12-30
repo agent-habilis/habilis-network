@@ -5,7 +5,7 @@ use std::mem;
 
 use n0_future::task::AbortHandle;
 
-use super::{Round, RoundEpoch, RoundState, Side};
+use super::{PaceStep, Round, RoundEpoch, RoundState, Side};
 
 /// Everything held under one peer. `Abort` is the handle that cancels the task of a round, and `Conn` is the weak
 /// handle of a connection; each is a parameter so that a proof can build a slot without the handles of the network.
@@ -19,6 +19,8 @@ pub(crate) struct Slot<Abort = AbortHandle, Conn = WeakConnectionHandle> {
     pub(crate) epoch: RoundEpoch,
     /// The epoch of the last round that was admitted to this slot.
     pub(crate) admitted: RoundEpoch,
+    /// What the last round that was admitted changed in the pace of the offers.
+    pub(crate) pace_step: PaceStep,
 }
 
 /// What an offer of the peer did to the slot.
@@ -43,6 +45,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
             conns: Vec::new(),
             epoch,
             admitted: RoundEpoch::FIRST,
+            pace_step: PaceStep::NoStep,
         }
     }
 
@@ -51,6 +54,7 @@ impl<Abort, Conn> Slot<Abort, Conn> {
         self.state = RoundState::admitted(side);
         self.epoch = self.epoch.next();
         self.admitted = self.epoch;
+        self.pace_step = PaceStep::NoStep;
         self.epoch
     }
 

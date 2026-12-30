@@ -65,7 +65,7 @@ mod inner;
 mod ledger_view;
 mod offer_pace;
 mod refusal;
-use offer_pace::OfferPace;
+use offer_pace::{OfferPace, PaceStep};
 mod refusal_backoff;
 mod round;
 mod round_epoch;
@@ -836,6 +836,26 @@ mod tests {
             admission.try_admit_open(peer(1), &hub).err(),
             Some(Refusal::InFlight),
             "a second offer runs beside the answer"
+        );
+    }
+
+    /// **An `open_session` that crosses leaves the row of waits as it was**: it made no step, so it takes none back. A
+    /// peer that crosses with such calls again and again does not keep the offers of the mesh at the start of the row.
+    #[test]
+    fn an_open_that_gives_way_leaves_the_wait_of_the_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        drop(admission.try_admit_offer(peer(1), &hub).expect("an offer"));
+        let _open = admission.try_admit_open(peer(1), &hub).expect("an open");
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        drop(answer.expect("the answer takes the slot of the open"));
+        assert_eq!(
+            admission.try_admit_offer(peer(1), &hub).err(),
+            Some(Refusal::Cooling),
+            "the wait of the offer before the open is gone"
         );
     }
 

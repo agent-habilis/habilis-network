@@ -154,7 +154,6 @@ impl Inner {
         false
     }
 
-    /// Remember the last round that was admitted to the slot of `peer` as given up.
     /// Give the offer of this node to `peer` up and cancel its task. Whether an offer held the slot.
     pub(crate) fn give_up_offer(&mut self, peer: EndpointId) -> bool {
         let preempted = self
@@ -171,6 +170,7 @@ impl Inner {
         true
     }
 
+    /// Remember the last round that was admitted to the slot of `peer` as given up.
     pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
         if let Some(slot) = self.slots.get(&peer) {
             self.given_up.insert((peer, slot.admitted));

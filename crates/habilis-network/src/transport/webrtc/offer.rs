@@ -14,8 +14,10 @@ use crate::daemon::state;
 use crate::lookup::EndpointError;
 use crate::transport::probe;
 
-use n0_future::task;
+use super::consts::SIGNAL_EXCHANGE_DEADLINE;
 use n0_future::time::Instant;
+use n0_future::{task, time};
+use std::time::Duration;
 /// What an offer is for, which decides what happens once its session attaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Offer {
@@ -94,7 +96,7 @@ pub(crate) fn spawn_offer_round(
     let epoch = guard.epoch();
     let node = endpoint.id();
     let task = task::spawn(async move {
-        let _guard = guard;
+        let guard = guard;
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
         if let Err(error) = Box::pin(dial_signal::offer_session(
@@ -102,13 +104,7 @@ pub(crate) fn spawn_offer_round(
         ))
         .await
         {
-            if matches!(error, EndpointError::CapRefused { .. })
-                && admission.is_live_round(peer, epoch)
-            {
-                admission.note_refused(peer);
-            }
-            admission.note_round_failed_of(peer, epoch);
-            admission.wake_when_due(peer);
+            note_failure(&admission, &guard, peer, &error, SIGNAL_EXCHANGE_DEADLINE).await;
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }
@@ -169,6 +165,35 @@ pub(crate) fn spawn_offer_round(
         .track(peer, epoch, task.abort_handle());
 }
 
+/// Record what the error of an offer says about `peer`.
+///
+/// A crossed offer did not fail: the offer of the peer won and is on its way. The round keeps the slot for it, and the
+/// slot goes to the answer when it arrives. If it does not arrive in `winner_deadline`, the pair has no session and the
+/// round failed.
+async fn note_failure(
+    admission: &SignalAdmission,
+    round: &AdmissionGuard,
+    peer: EndpointId,
+    error: &EndpointError,
+    winner_deadline: Duration,
+) {
+    let epoch = round.epoch();
+    if matches!(error, EndpointError::Crossed { .. }) {
+        tracing::debug!(target: LOG_TARGET, %peer, "our offer crossed the one of the peer, which wins");
+        if time::timeout(winner_deadline, round.given_up())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    if matches!(error, EndpointError::CapRefused { .. }) && admission.is_live_round(peer, epoch) {
+        admission.note_refused(peer);
+    }
+    admission.note_round_failed_of(peer, epoch);
+    admission.wake_when_due(peer);
+}
+
 /// Put the session of a round in the ledger, in its `place`. Returns whether it stays: the admission
 /// table detaches one that does not, and a session of a door evicts nobody.
 fn registers(
@@ -185,9 +210,81 @@ fn registers(
 
 #[cfg(test)]
 mod tests {
-    use super::{Place, SignalAdmission, registers};
+    use super::{Place, SignalAdmission, note_failure, registers};
+    use crate::lookup::EndpointError;
     use crate::testing::{self, FakeHub};
     use crate::transport::Sessions;
+    use std::time::Duration;
+    use tokio::time;
+
+    fn crossed(peer: iroh::EndpointId) -> EndpointError {
+        EndpointError::Crossed {
+            remote: peer,
+            source: anyhow::anyhow!("closed by the peer").into(),
+        }
+    }
+
+    /// **An offer that crossed the winning one of the peer is no failure of the pair.** The answer to the winner takes
+    /// the slot, and after the loss of its session the node offers at once.
+    #[test]
+    fn a_crossed_offer_records_no_failure_and_earns_no_wait() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let admission = SignalAdmission::new(2);
+            let hub = FakeHub::default();
+            let peer = testing::endpoint_id(1);
+            let ours = admission.try_admit_offer(peer, &hub).expect("our offer");
+            let error = crossed(peer);
+            let (answer, ()) = tokio::join!(
+                async {
+                    time::sleep(Duration::from_secs(1)).await;
+                    assert!(
+                        !admission.has_failed_round(&peer),
+                        "the crossed offer counts as a failure while the winner is on its way"
+                    );
+                    let answer = admission.try_admit_answer(peer, &hub, true);
+                    answer.expect("the answer takes the slot of our offer")
+                },
+                note_failure(&admission, &ours, peer, &error, Duration::from_secs(5))
+            );
+            drop(ours);
+            hub.attach(peer);
+            let place = Place::Member(super::DialReason::Demand);
+            let kept = registers(&admission, peer, place, answer.epoch());
+            assert!(kept, "the session of the answer does not register");
+            drop(answer);
+            assert!(!admission.has_failed_round(&peer), "a failed round stays");
+
+            assert!(hub.detach(&peer), "the session is lost");
+            let next = admission.try_admit_offer(peer, &hub);
+            assert!(next.is_ok(), "the next offer waits: {next:?}");
+        });
+    }
+
+    /// The winning offer never arrives, so the pair has no session: the round fails, and only at the end of the wait.
+    #[test]
+    fn a_crossed_offer_fails_once_when_the_winner_does_not_arrive() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let admission = SignalAdmission::new(2);
+            let hub = FakeHub::default();
+            let peer = testing::endpoint_id(1);
+            let ours = admission.try_admit_offer(peer, &hub).expect("our offer");
+            let error = crossed(peer);
+            let wait = Duration::from_secs(5);
+            let early = async {
+                time::sleep(Duration::from_secs(4)).await;
+                admission.has_failed_round(&peer)
+            };
+            let (failed_early, ()) =
+                tokio::join!(early, note_failure(&admission, &ours, peer, &error, wait));
+
+            assert!(!failed_early, "the round failed before the end of the wait");
+            assert!(admission.has_failed_round(&peer), "the round did not fail");
+            drop(ours);
+            assert_eq!(admission.in_flight(), 0, "the slot stays held");
+        });
+    }
 
     #[test]
     fn a_stale_door_round_keeps_the_session_of_a_later_one() {
