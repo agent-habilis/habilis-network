@@ -61,6 +61,23 @@ pub fn mutated(input: &mut Unstructured<'_>, valid: &[u8]) -> Result<Vec<u8>> {
     Ok(edited)
 }
 
+/// `valid` with 1 to 4 bytes of another value, each at its place. The form of a binary frame
+/// stays, so a parser often takes it, with another meaning.
+///
+/// # Errors
+/// The error of the input.
+///
+/// # Panics
+/// If `valid` is empty.
+pub fn overwritten(input: &mut Unstructured<'_>, valid: &[u8]) -> Result<Vec<u8>> {
+    let mut edited = valid.to_vec();
+    for _ in 0..input.int_in_range(1..=4_u8)? {
+        let at = input.int_in_range(0..=edited.len() - 1)?;
+        edited[at] = input.arbitrary()?;
+    }
+    Ok(edited)
+}
+
 /// Text of the characters of `charset`, with a count of characters in `length`.
 ///
 /// # Errors

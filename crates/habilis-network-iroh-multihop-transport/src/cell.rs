@@ -93,7 +93,16 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
     recv.read_exact(&mut buffer)
         .await
         .context("read cell body")?;
-    postcard::from_bytes(&buffer).context("deserialize cell")
+    decode_cell(&buffer)
+}
+
+/// The cell of a frame body. The writer adds no byte after a cell, so bytes after it are refused.
+fn decode_cell(body: &[u8]) -> Result<Cell> {
+    let (cell, rest) = postcard::take_from_bytes(body).context("deserialize cell")?;
+    if !rest.is_empty() {
+        bail!("{} bytes after the cell", rest.len());
+    }
+    Ok(cell)
 }
 
 #[cfg(kani)]
@@ -101,22 +110,36 @@ mod proofs;
 
 #[cfg(test)]
 mod parser_properties {
-    use habilis_network_property::{Paths, Property, bytes, mutated};
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
     use iroh::SecretKey;
 
-    use super::{Cell, MAX_CELL_BYTES, frame_len, frame_prefix};
+    use super::{Cell, MAX_CELL_BYTES, decode_cell, frame_len, frame_prefix};
     use crate::app_id::AppId;
 
-    /// A body that decodes is a cell that its own bytes give back.
+    /// A body that decodes is the bytes that the writer gives for its cell.
     fn assert_stable(body: &[u8]) -> bool {
-        let decoded: postcard::Result<Cell> = postcard::from_bytes(body);
-        let Ok(cell) = decoded else {
+        let Ok(cell) = decode_cell(body) else {
             return false;
         };
         let written = postcard::to_allocvec(&cell).expect("a cell serializes");
-        let again: Cell = postcard::from_bytes(&written).expect("what was written reads");
-        assert_eq!(again, cell, "a cell after a second trip");
+        assert_eq!(written, body, "the bytes of the cell");
         true
+    }
+
+    #[test]
+    fn bytes_after_a_cell_are_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let id = AppId::new(SecretKey::from_bytes(&[1; 32]).public());
+        let cell = Cell {
+            dst: id,
+            src: id,
+            hops_left: 1,
+            packet: vec![7],
+        };
+        let mut body = postcard::to_allocvec(&cell).expect("a cell serializes");
+        assert!(decode_cell(&body).is_ok(), "the cell reads");
+        body.push(0);
+        assert!(decode_cell(&body).is_err(), "a byte after the cell");
     }
 
     #[test]
@@ -154,6 +177,7 @@ mod parser_properties {
             let valid = postcard::to_allocvec(&cell).expect("a cell serializes");
             assert!(assert_stable(&valid), "a written cell reads");
             paths.record(assert_stable(&mutated(input, &valid)?));
+            paths.record(assert_stable(&overwritten(input, &valid)?));
             paths.record(assert_stable(&bytes(input, 0..=120)?));
 
             Ok(())
