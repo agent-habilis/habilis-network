@@ -125,7 +125,7 @@ mod parser_properties {
 
     use super::{Cell, MAX_CELL_BYTES, decode_cell, frame_len, frame_prefix, is_end_of_stream};
     use crate::app_id::AppId;
-    use iroh::endpoint::ReadExactError;
+    use iroh::endpoint::{ConnectionError, ReadError, ReadExactError};
 
     /// A body that decodes is 1 cell and nothing else. The writer gives bytes that read back as
     /// that cell. They can be shorter than the body: postcard takes a length in a longer form.
@@ -190,6 +190,15 @@ mod parser_properties {
         assert!(
             !is_end_of_stream(&ReadExactError::FinishedEarly(1)),
             "inside a length"
+        );
+        let lost = ReadError::ConnectionLost(ConnectionError::TimedOut);
+        assert!(
+            is_end_of_stream(&ReadExactError::ReadError(lost)),
+            "the connection closed"
+        );
+        assert!(
+            !is_end_of_stream(&ReadExactError::ReadError(ReadError::ClosedStream)),
+            "another read error"
         );
     }
 

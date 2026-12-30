@@ -534,7 +534,23 @@ mod tests {
         );
         let mut paths = Paths::default();
         Property::new(1024).check(|input| {
-            for edited in [mutated(input, &valid)?, overwritten(input, &valid)?] {
+            // RFC 5389: the bytes after the declared body are not part of the message.
+            let mut padded = valid.clone();
+            padded.extend(bytes(input, 1..=40)?);
+            assert_eq!(
+                parse_binding_response(&padded, &TXID),
+                parse_binding_response(&valid, &TXID),
+                "the address of the reply: {padded:?}"
+            );
+            // The header stays, so that the edit gets to the attributes.
+            let mut body_edited = valid[..HEADER_LEN].to_vec();
+            body_edited.extend(overwritten(input, &valid[HEADER_LEN..])?);
+            let edits = [
+                mutated(input, &valid)?,
+                overwritten(input, &valid)?,
+                body_edited,
+            ];
+            for edited in edits {
                 let accepted = parse_binding_response(&edited, &TXID).is_ok();
                 if accepted {
                     // RFC 5389: the success type, the length of the body, the cookie, then the id.
