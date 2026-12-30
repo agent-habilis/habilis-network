@@ -38,6 +38,7 @@ One control (2026-12-30, macOS, 1 run of each):
 
 - `cargo clippy --workspace --all-targets` took 72.9 s with no target folder
   and 35.9 s after `warm`. It built 437 units and 19 units.
-- `warm` took 11.7 s, with the build of the task runner.
+- `warm` took 11.7 s, with the build of the task runner. With it, the first
+  result of the new checkout came after 47.6 s.
 - With a plain copy, a test that was planted in the new checkout did not run,
   and the result was green. After `warm`, the test ran and was red.

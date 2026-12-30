@@ -11,8 +11,8 @@ use xshell::{Shell, cmd};
 
 use crate::util::{output, repo_root};
 
-/// Past this size, the crates of this repository leave a target folder. The dependencies stay,
-/// because they are the slow part of a build.
+/// Past this size, the `incremental` folders leave a target folder, and if that is not enough, the
+/// crates of this repository. The dependencies stay, because they are the slow part of a build.
 const MAX_KIB: u64 = 35 << 20;
 
 /// A cleanup that leaves the folder past [`MAX_KIB`] would else run at each start, for nothing.
@@ -221,8 +221,12 @@ fn clean_if_large(sh: &Shell, target: &Path) -> Outcome<()> {
         "Cleaning",
         &format!("{name}: {}, past the limit of {}", gib(before), gib(limit)),
     );
-    remove_local_crates(sh, target)?;
-    let after = kib(sh, target)?;
+    remove_incremental(target, 2)?;
+    let mut after = kib(sh, target)?;
+    if after > limit {
+        remove_local_crates(sh, target)?;
+        after = kib(sh, target)?;
+    }
     fs::write(&record, after.to_string())?;
     let rest = if after > MAX_KIB && after <= WARN_KIB {
         "; `cargo task clean` removes the dependencies too"
@@ -245,6 +249,23 @@ fn warn_if_too_large(target: &Path, kib: u64) {
             &format!("{name}: {size}; `cargo task clean` removes the dependencies too"),
         );
     }
+}
+
+/// The first step of a cleanup: each `incremental` folder of a profile, also below a triple. Its
+/// loss makes no unit stale, and the next edit of a crate compiles that crate from the start.
+fn remove_incremental(folder: &Path, depth: u8) -> Outcome<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if entry.file_name() == "incremental" {
+            fs::remove_dir_all(entry.path())?;
+        } else if depth > 0 {
+            remove_incremental(&entry.path(), depth - 1)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_local_crates(sh: &Shell, target: &Path) -> Outcome<()> {

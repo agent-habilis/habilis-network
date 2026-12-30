@@ -73,9 +73,15 @@ printf "%s\n%s\n", $at =~ /stranger$/ ? "/other/.git" : "/here/.git", $at;
 /// Each folder has `FAKE_KIB` `KiB`, and it fails when that is not a number.
 const FAKE_DU: &str = r#"#!/usr/bin/awk -f
 BEGIN {
-    print ARGV[2] >> (ENVIRON["FAKE_DIR"] "/du.log")
+    # An awk reads the -skH of `du` as an option of its own, so the folder is the last argument.
+    folder = ARGV[ARGC - 1]
+    print folder >> (ENVIRON["FAKE_DIR"] "/du.log")
     if (ENVIRON["FAKE_KIB"] + 0 < 0) exit 1
-    printf "%s\t%s\n", ENVIRON["FAKE_KIB"], ARGV[2]
+    size = ENVIRON["FAKE_KIB"]
+    # As a folder that has this size without its incremental builds.
+    gone = system("/bin/test -d '" folder "/debug/incremental'")
+    if (ENVIRON["FAKE_LEAN_KIB"] != "" && gone != 0) size = ENVIRON["FAKE_LEAN_KIB"]
+    printf "%s\t%s\n", size, folder
     exit
 }
 "#;
@@ -210,6 +216,48 @@ fn the_wasm_builds_lose_the_crates_too() {
     let log = fake.cleaned();
     let wasm = "--profile dev --target wasm32-unknown-unknown -p path+app";
     assert!(log.contains(wasm), "{log}");
+}
+
+/// The `incremental` folders of 2 profiles and of 1 profile of a triple.
+const INCREMENTAL: [&str; 3] = [
+    "target/debug/incremental",
+    "target/release/incremental",
+    "target/wasm32-unknown-unknown/debug/incremental",
+];
+
+fn with_incremental(name: &str) -> Fake {
+    let fake = Fake::new(name);
+    for folder in INCREMENTAL {
+        fs::create_dir_all(fake.dir.join(folder).join("app-1a"))
+            .expect("the new folder is writable");
+    }
+    fake
+}
+
+#[test]
+fn a_folder_that_is_small_enough_without_incremental_keeps_its_builds() {
+    let fake = with_incremental("lean");
+    let mut command = fake.command("test", PAST);
+    let output = command.env("FAKE_LEAN_KIB", "31457280").output();
+    let printed = String::from_utf8_lossy(&output.expect("the runner starts").stdout).into_owned();
+    assert_eq!(fake.cleaned(), "", "{printed}");
+    for folder in INCREMENTAL {
+        assert!(!fake.dir.join(folder).exists(), "{folder}: {printed}");
+    }
+    assert!(
+        printed.contains("40.0 GiB before, 30.0 GiB after"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_folder_that_stays_past_the_limit_without_incremental_loses_the_crates_too() {
+    let fake = with_incremental("not-lean");
+    fake.run("test", PAST);
+    assert!(fake.cleaned().contains("-p path+app"), "the second step");
+    for folder in INCREMENTAL {
+        assert!(!fake.dir.join(folder).exists(), "{folder}");
+    }
 }
 
 #[test]
