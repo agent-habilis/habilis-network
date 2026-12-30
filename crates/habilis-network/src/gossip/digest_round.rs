@@ -267,10 +267,8 @@ impl DigestRound {
         page: &DigestPage,
     ) -> Vec<AuthorKey> {
         let listed: Vec<AuthorKey> = state.docs.wanted(channel, page);
-        listed
-            .into_iter()
-            .filter(|key| state.keeps_slice(key) && !state.observers.holds(key))
-            .collect()
+        let pulled = |key: &AuthorKey| state.keeps_slice(key) && !state.observers.holds(key);
+        listed.into_iter().filter(pulled).collect()
     }
 }
 
