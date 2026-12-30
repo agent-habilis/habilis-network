@@ -363,29 +363,23 @@ mod tests {
         }
     }
 
-    /// Advance the paused clock in steps of 1 s until the close reaches us. The bound of 5 s is
-    /// real time, and the steps are paused time. The accept task arms its idle timer only after
-    /// its path check, which a loaded machine delays past a fixed advance, so a fixed advance
-    /// can end before the timer exists.
-    async fn closed_after_advancing(connection: &Connection) -> bool {
+    /// Move the paused clock in steps of 1 ms until the close reaches us, by `budget` at most, for
+    /// at most 5 s of real time. The close needs both: the transport can hold the close frame for a
+    /// timer of its pacer, which a stopped clock never fires, and the frame travels over a real
+    /// socket. When the budget is used, the loop still yields, so the tasks run and the socket is
+    /// read. An accept task arms its idle timer only after its path check, which a loaded machine
+    /// delays past a fixed advance, so a caller that can be early gives `Duration::MAX`.
+    async fn closed_after_advancing(connection: &Connection, budget: Duration) -> bool {
         let started = Instant::now();
+        let step = Duration::from_millis(1);
+        let mut advanced = Duration::ZERO;
         while connection.close_reason().is_none() {
             if started.elapsed() > Duration::from_secs(5) {
                 return false;
             }
-            advance_secs(1).await;
-        }
-        true
-    }
-
-    /// Wait in real time for the close to reach us. The server closes inside the
-    /// paused clock, but the close frame travels over real I/O, so a check right
-    /// after `advance_secs` races it.
-    async fn closed_soon(connection: &Connection) -> bool {
-        let started = Instant::now();
-        while connection.close_reason().is_none() {
-            if started.elapsed() > Duration::from_secs(5) {
-                return false;
+            if advanced < budget {
+                tokio_time::advance(step).await;
+                advanced += step;
             }
             task::yield_now().await;
         }
@@ -462,7 +456,10 @@ mod tests {
                 "inside the idle timeout"
             );
 
-            assert!(closed_after_advancing(&connection).await, "never closed");
+            assert!(
+                closed_after_advancing(&connection, Duration::MAX).await,
+                "never closed"
+            );
             assert!(
                 closed_by_the_acceptor(&connection),
                 "{:?}",
@@ -521,7 +518,10 @@ mod tests {
 
             advance_secs(12).await;
             start.notify_one();
-            assert!(closed_after_advancing(&connection).await, "never closed");
+            assert!(
+                closed_after_advancing(&connection, Duration::MAX).await,
+                "never closed"
+            );
 
             tokio_time::resume();
             router.shutdown().await.expect("shutdown");
@@ -547,7 +547,10 @@ mod tests {
             );
 
             advance_secs(21).await;
-            assert!(closed_soon(&connection).await, "never closed");
+            assert!(
+                closed_after_advancing(&connection, Duration::from_millis(500)).await,
+                "never closed"
+            );
             assert!(
                 closed_by_the_acceptor(&connection),
                 "{:?}",
