@@ -40,6 +40,7 @@ BEGIN {
         printf "{\"manifest_path\":\"/x/Cargo.toml\",\"dependencies\":[],\"name\":\"tasks\",\"id\":\"path+tasks\",\"source\":null}]}"
         exit
     }
+    print all >> (dir "/calls.log")
     if (ARGV[1] == "tree") {
         print all >> (dir "/tree.log")
         print "app v0.1.0|"
@@ -965,4 +966,35 @@ fn a_named_fmt_reads_no_features_and_a_named_lint_does() {
     };
     assert_eq!(asked("fmt"), 0, "fmt needs the names only");
     assert!(asked("lint") > 0, "lint passes the features of the crate");
+}
+
+/// The workspace check that `cargo task ci` leaves to its first clippy row.
+const ALL_TARGETS_CHECK: &str = "check --workspace --all-targets";
+
+#[test]
+fn check_runs_the_all_targets_row_and_ci_leaves_it_to_clippy() {
+    let fake = Fake::new("ci-check");
+    let ran = |task: &str| {
+        let log = fake.dir.join("calls.log");
+        drop(fs::remove_file(&log));
+        fake.command(task, "0")
+            .output()
+            .expect("cargo builds the runner before this test");
+        fs::read_to_string(&log).expect("the runner starts cargo")
+    };
+    let check = ran("check");
+    assert!(
+        check.lines().any(|call| call == ALL_TARGETS_CHECK),
+        "check does not run it: {check}"
+    );
+    let ci = ran("ci");
+    assert!(
+        ci.lines()
+            .any(|call| call == "check --workspace --all-features"),
+        "ci never reached its checks: {ci}"
+    );
+    assert!(
+        !ci.lines().any(|call| call == ALL_TARGETS_CHECK),
+        "ci runs it: {ci}"
+    );
 }

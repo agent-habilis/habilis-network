@@ -9,6 +9,14 @@ pub(crate) struct Step {
 }
 
 impl Step {
+    /// Whether `cargo task ci` leaves this row out: its first clippy row type-checks the same
+    /// targets with the same features.
+    pub(crate) fn skipped_in_ci(&self) -> bool {
+        self.kind == Kind::Check
+            && matches!(self.scope, Scope::Workspace)
+            && self.args == ["--all-targets"]
+    }
+
     /// The full argument list, ready to hand to cargo.
     pub(crate) fn command(&self, selection: Packages<'_>) -> Vec<String> {
         let mut argv = vec![self.kind.subcommand().to_owned()];

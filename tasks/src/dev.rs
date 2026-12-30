@@ -7,7 +7,7 @@
 use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
-use crate::gate::{self, Kind, ParallelTest};
+use crate::gate::{self, Kind, ParallelTest, Step};
 use crate::scope::Scope;
 use crate::util::output;
 
@@ -67,7 +67,9 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
     fmt(sh, scope, true)?;
     lint(sh, scope)?;
     doc(sh, scope)?;
-    check(sh, scope)?;
+    let checks = gate::select(Kind::Check, scope.packages());
+    let checks = checks.into_iter().filter(|step| !step.skipped_in_ci());
+    run_steps(sh, Kind::Check, scope, checks.collect())?;
     wasm::run(sh, scope)?;
     test(sh, scope)?;
     output::status("Finished", "the gate is green");
@@ -76,8 +78,11 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
 
 /// Run every table row of `kind` that survives the scope filter.
 pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
+    run_steps(sh, kind, scope, gate::select(kind, scope.packages()))
+}
+
+fn run_steps(sh: &Shell, kind: Kind, scope: &Scope, steps: Vec<&Step>) -> TaskOutcome {
     let packages = scope.packages();
-    let steps = gate::select(kind, packages);
     if steps.is_empty() {
         // Never silent: a scoped run that had nothing to do and said nothing is
         // indistinguishable from one that passed.

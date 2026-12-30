@@ -63,6 +63,11 @@ pub(crate) const STEPS: &[Step] = &[
         scope: Scope::Workspace,
         args: &["--all-targets", "--all-features"],
     },
+    Step {
+        kind: Kind::Check,
+        scope: Scope::Workspace,
+        args: &["--all-targets"],
+    },
     // The `mdns` and `dht` features exist so a consumer can drop iroh's
     // discovery closure, and `async-io` so `habilis-network-util` can shed tokio.
     // Nothing else proves those combinations still compile.
@@ -538,14 +543,8 @@ mod tests {
         );
     }
 
-    /// The workspace checks of `ci.yml` that the gate does not run, each with its reason.
-    const CI_ONLY_CHECKS: &[(&str, &str)] = &[(
-        "cargo check --workspace --all-targets",
-        "the first clippy row of the gate type-checks the same targets with the same features",
-    )];
-
     #[test]
-    fn each_workspace_check_of_ci_is_a_gate_row_or_is_ci_only() {
+    fn each_workspace_check_of_ci_is_a_gate_row() {
         let _guard = ::habilis_network_test_tracing::init();
         let workflow = include_str!("../../.github/workflows/ci.yml");
         let in_ci: BTreeSet<String> = workflow
@@ -559,21 +558,28 @@ mod tests {
             .filter(|step| step.kind == Kind::Check && matches!(step.scope, Scope::Workspace))
             .map(|step| format!("cargo {}", step.command(Packages::Workspace).join(" ")))
             .collect();
-        let ci_only: BTreeSet<String> = CI_ONLY_CHECKS
-            .iter()
-            .map(|(command, _)| (*command).to_owned())
-            .collect();
 
-        let twice: Vec<&String> = in_gate.intersection(&ci_only).collect();
-        assert!(
-            twice.is_empty(),
-            "a CI-only check is also a gate row: {twice:?}"
-        );
-        let listed: BTreeSet<String> = in_gate.union(&ci_only).cloned().collect();
         assert_eq!(
-            in_ci, listed,
-            "each workspace check of `ci.yml` is a gate row or is listed in `CI_ONLY_CHECKS`"
+            in_ci, in_gate,
+            "`ci.yml` and `STEPS` must run the same checks"
         );
+    }
+
+    #[test]
+    fn a_row_skipped_in_ci_has_a_clippy_row_with_the_same_targets() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let skipped: Vec<&Step> = STEPS.iter().filter(|step| step.skipped_in_ci()).collect();
+
+        assert_eq!(skipped.len(), 1, "1 check row is left to clippy");
+        for row in skipped {
+            assert!(
+                STEPS.iter().any(|step| step.kind == Kind::Lint
+                    && matches!(step.scope, Scope::Workspace)
+                    && step.args == row.args),
+                "no clippy row does the work of {:?}",
+                row.args
+            );
+        }
     }
 
     #[test]
