@@ -249,12 +249,13 @@ mod tests {
     #[cfg(all(feature = "host", feature = "multihop"))]
     #[test]
     fn a_request_that_returned_an_error_is_asked_again_after_the_wait() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use crate::testing::LogCapture;
+
+        LogCapture::run(tracing::Level::WARN, |logs| async move {
             use crate::lookup::LanEvent;
-            use crate::testing::{LaneNode, LogCapture};
+            use crate::testing::LaneNode;
 
             const FAILED: &str = "the request to a member to be a neighbor failed";
-            let (logs, _guard) = LogCapture::start(tracing::Level::WARN);
             let node = LaneNode::start().await;
             node.stop_gossip().await;
             let context = node.context();

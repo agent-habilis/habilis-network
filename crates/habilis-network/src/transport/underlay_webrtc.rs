@@ -406,8 +406,7 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_a_signal_from_an_endpoint_that_is_not_a_neighbor() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (logs, _log_guard) = testing::LogCapture::start(tracing::Level::DEBUG);
+        testing::LogCapture::run(tracing::Level::DEBUG, |logs| async move {
             let server = loopback_endpoint().await;
             let allowed = Allowed::default();
             let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(

@@ -710,37 +710,36 @@ mod tests {
 
     #[test]
     fn failed_write_removes_temp_file() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let path = unique_path("failed");
-        // A non-empty directory at the target makes the final rename fail
-        // after the temp file is fully written.
-        fs::create_dir_all(path.join("occupied")).expect("the test directory can be created");
-        let state_file = StateFile::new(
-            path.clone(),
-            &MeshId::from("abcd"),
-            &Nickname::from("treat-empire"),
-            &name("cool-team"),
-            &author(),
-        );
-        let (logs, guard) = testing::LogCapture::start(tracing::Level::INFO);
-        state_file.write(1, true);
-        state_file.write(1, true);
-        drop(guard);
-        let temp = super::tmp_sibling(&path);
-        let leftover = temp.exists();
-        let _ = fs::remove_file(&temp);
-        fs::remove_dir_all(&path).expect("the test directory can be removed");
-        assert!(
-            !leftover,
-            "a failed write must not leave {}",
-            temp.display()
-        );
-        let logged = logs.text();
-        assert_eq!(
-            logged.matches("state file write failed").count(),
-            1,
-            "two failed writes must warn once, got: {logged}"
-        );
+        testing::LogCapture::run(tracing::Level::INFO, |logs| async move {
+            let path = unique_path("failed");
+            // A non-empty directory at the target makes the final rename fail
+            // after the temp file is fully written.
+            fs::create_dir_all(path.join("occupied")).expect("the test directory can be created");
+            let state_file = StateFile::new(
+                path.clone(),
+                &MeshId::from("abcd"),
+                &Nickname::from("treat-empire"),
+                &name("cool-team"),
+                &author(),
+            );
+            state_file.write(1, true);
+            state_file.write(1, true);
+            let temp = super::tmp_sibling(&path);
+            let leftover = temp.exists();
+            let _ = fs::remove_file(&temp);
+            fs::remove_dir_all(&path).expect("the test directory can be removed");
+            assert!(
+                !leftover,
+                "a failed write must not leave {}",
+                temp.display()
+            );
+            let logged = logs.text();
+            assert_eq!(
+                logged.matches("state file write failed").count(),
+                1,
+                "two failed writes must warn once, got: {logged}"
+            );
+        });
     }
 
     #[test]

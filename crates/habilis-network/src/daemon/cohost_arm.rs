@@ -1544,8 +1544,7 @@ mod tests {
     /// stay, no link drops, and the log says that the record was published again.
     #[test]
     fn a_holder_with_no_relay_rung_publishes_again_and_keeps_its_beacon() {
-        let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        testing::LogCapture::run(tracing::Level::INFO, |capture| async move {
             let params = public_params();
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;

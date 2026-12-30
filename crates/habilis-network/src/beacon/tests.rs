@@ -1292,8 +1292,7 @@ fn the_budget_of_a_probe_follows_what_it_reads_and_stays_under_a_heal_tick() {
 #[cfg(all(feature = "host", feature = "dht"))]
 #[test]
 fn a_holder_that_reads_only_its_own_addresses_binds_no_prober() {
-    let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
-    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+    testing::LogCapture::run(tracing::Level::INFO, |capture| async move {
         let mut params = public_params();
         params.lookups = LookupOpts::new(RelayChoice::Disabled).dht(true);
         let own: BTreeSet<iroh::TransportAddr> = BTreeSet::from([iroh::TransportAddr::Ip(

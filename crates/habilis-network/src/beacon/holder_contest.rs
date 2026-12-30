@@ -573,90 +573,91 @@ mod tests {
     /// holds one word with no quote and no space, and a field that does not apply is `-`.
     #[test]
     fn the_line_of_the_holder_probe_is_pinned_as_written() {
-        let (capture, _guard) = LogCapture::start(tracing::Level::DEBUG);
-        let node = SecretKey::from_bytes(&[1u8; 32]).public();
-        let rival = SecretKey::from_bytes(&[2u8; 32]).public();
-        let node_short = node.fmt_short().to_string();
-        let rival_short = rival.fmt_short().to_string();
-        let cases = [
-            (
-                WhoAnswer::Rival(rival),
-                ContestAction::ClaimAgain,
-                format!(
-                    "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=claim_again"
+        LogCapture::run(tracing::Level::DEBUG, |capture| async move {
+            let node = SecretKey::from_bytes(&[1u8; 32]).public();
+            let rival = SecretKey::from_bytes(&[2u8; 32]).public();
+            let node_short = node.fmt_short().to_string();
+            let rival_short = rival.fmt_short().to_string();
+            let cases = [
+                (
+                    WhoAnswer::Rival(rival),
+                    ContestAction::ClaimAgain,
+                    format!(
+                        "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=claim_again"
+                    ),
                 ),
-            ),
-            (
-                WhoAnswer::Rival(rival),
-                ContestAction::YieldTo(rival),
-                format!(
-                    "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=yield"
+                (
+                    WhoAnswer::Rival(rival),
+                    ContestAction::YieldTo(rival),
+                    format!(
+                        "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=yield"
+                    ),
                 ),
-            ),
-            (
-                WhoAnswer::Reached(Cause::NoFrame),
-                ContestAction::Stay,
-                format!(
-                    "holder probe node={node_short} kind=reached cause=no_frame rival=- action=stay"
+                (
+                    WhoAnswer::Reached(Cause::NoFrame),
+                    ContestAction::Stay,
+                    format!(
+                        "holder probe node={node_short} kind=reached cause=no_frame rival=- action=stay"
+                    ),
                 ),
-            ),
-            (
-                WhoAnswer::Unknown(Cause::NoConnection),
-                ContestAction::ClaimAgain,
-                format!(
-                    "holder probe node={node_short} kind=unknown cause=no_connection rival=- action=claim_again"
+                (
+                    WhoAnswer::Unknown(Cause::NoConnection),
+                    ContestAction::ClaimAgain,
+                    format!(
+                        "holder probe node={node_short} kind=unknown cause=no_connection rival=- action=claim_again"
+                    ),
                 ),
-            ),
-            (
-                WhoAnswer::Ours,
-                ContestAction::Stay,
-                format!("holder probe: ours node={node_short}"),
-            ),
-        ];
-        for (answer, action, line) in cases {
-            let mark = capture.text().len();
-            log_holder_probe(node, answer, action);
-            let logs = capture.text()[mark..].to_owned();
+                (
+                    WhoAnswer::Ours,
+                    ContestAction::Stay,
+                    format!("holder probe: ours node={node_short}"),
+                ),
+            ];
+            for (answer, action, line) in cases {
+                let mark = capture.text().len();
+                log_holder_probe(node, answer, action);
+                let logs = capture.text()[mark..].to_owned();
+                assert!(
+                    logs.lines().any(|captured| captured.ends_with(&line)),
+                    "the line of {answer:?} ends with `{line}` in:\n{logs}"
+                );
+            }
+            let claim_mark = capture.text().len();
+            log_claim_on_free(node);
+            let line = format!("rendezvous read free twice: claiming node={node_short}");
+            let logs = capture.text()[claim_mark..].to_owned();
             assert!(
                 logs.lines().any(|captured| captured.ends_with(&line)),
-                "the line of {answer:?} ends with `{line}` in:\n{logs}"
+                "the claim line ends with `{line}` in:\n{logs}"
             );
-        }
-        let claim_mark = capture.text().len();
-        log_claim_on_free(node);
-        let line = format!("rendezvous read free twice: claiming node={node_short}");
-        let logs = capture.text()[claim_mark..].to_owned();
-        assert!(
-            logs.lines().any(|captured| captured.ends_with(&line)),
-            "the claim line ends with `{line}` in:\n{logs}"
-        );
-        let misses = [(Miss::SlotTaken, "slot_taken"), (Miss::NoBind, "no_bind")];
-        for (miss, word) in misses {
-            let mark = capture.text().len();
-            log_claim_missed(node, miss);
-            let miss_line =
-                format!("rendezvous claim ended with no beacon node={node_short} cause={word}");
-            let miss_logs = capture.text()[mark..].to_owned();
-            assert!(
-                miss_logs
-                    .lines()
-                    .any(|captured| captured.ends_with(&miss_line)),
-                "the missed claim line ends with `{miss_line}` in:\n{miss_logs}"
-            );
-            assert_eq!(miss.to_string(), word, "the display of {miss:?}");
-        }
-        assert_eq!(
-            Miss::of(Held::Claimed),
-            None,
-            "a claim that stood up has no miss"
-        );
-        for held in [Held::Rival, Held::Idle, Held::NoRung] {
+            let misses = [(Miss::SlotTaken, "slot_taken"), (Miss::NoBind, "no_bind")];
+            for (miss, word) in misses {
+                let mark = capture.text().len();
+                log_claim_missed(node, miss);
+                let miss_line =
+                    format!("rendezvous claim ended with no beacon node={node_short} cause={word}");
+                let miss_logs = capture.text()[mark..].to_owned();
+                assert!(
+                    miss_logs
+                        .lines()
+                        .any(|captured| captured.ends_with(&miss_line)),
+                    "the missed claim line ends with `{miss_line}` in:\n{miss_logs}"
+                );
+                assert_eq!(miss.to_string(), word, "the display of {miss:?}");
+            }
             assert_eq!(
-                Miss::of(held),
-                Some(Miss::NoBind),
-                "{held:?} bound no endpoint"
+                Miss::of(Held::Claimed),
+                None,
+                "a claim that stood up has no miss"
             );
-        }
+            for held in [Held::Rival, Held::Idle, Held::NoRung] {
+                assert_eq!(
+                    Miss::of(held),
+                    Some(Miss::NoBind),
+                    "{held:?} bound no endpoint"
+                );
+            }
+        });
     }
 
     /// **A mesh with a creator ends with 1 holder, the lowest id, and never with none.** The first

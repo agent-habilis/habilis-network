@@ -13,7 +13,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use iroh_gossip::proto::TopicId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::sync::{mpsc, oneshot};
-use tokio::{runtime, time};
+use tokio::time;
 
 use super::claim::{claim, claim_again};
 use super::knock::{DOOR_ALPN, DoorAnswer, HolderRoom, Knock, Lane};
@@ -809,14 +809,7 @@ fn a_door_does_not_wait_long_for_the_close_of_the_joiner() {
 #[cfg(feature = "multihop")]
 #[test]
 fn a_door_makes_no_portal_check() {
-    let _guard = habilis_network_test_tracing::init();
-    // 1 thread, so that the capture of this thread sees the tasks of the endpoint.
-    let runtime = runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime");
-    let (capture, _capturing) = testing::LogCapture::start(tracing::Level::TRACE);
-    runtime.block_on(async {
+    testing::LogCapture::run(tracing::Level::TRACE, |capture| async move {
         let (urls, _servers) = relays(1).await;
         let endpoint = endpoint_on(&urls[0], EndpointRole::Door).await;
         time::timeout(OPENS, endpoint.online())
