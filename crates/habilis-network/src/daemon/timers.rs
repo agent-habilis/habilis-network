@@ -320,6 +320,7 @@ pub(crate) fn tick_collection_census(state: &EventLoopState) {
         col_seal_keys = sizes.seal_keys,
         col_pending_seal_keys = sizes.pending_seal_keys,
         col_orphaned_endpoints = sizes.orphaned_endpoints,
+        col_observers = sizes.observers,
         "collection census"
     );
 }

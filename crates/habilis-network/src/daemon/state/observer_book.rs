@@ -27,7 +27,9 @@ pub(crate) struct ObserverBook {
 
 impl ObserverBook {
     /// Marks `key`. Returns whether the mark is new. A full book first drops the oldest key that
-    /// `is_known` does not hold, else the oldest key.
+    /// `is_known` does not hold, else the oldest key. So when every one of the `OBSERVER_BOOK_CAP`
+    /// marks is of a known key, the oldest known one goes: its slices are taken again, until a
+    /// `PeerInfo` of that key marks it again.
     pub(crate) fn mark(&mut self, key: AuthorKey, is_known: impl Fn(&AuthorKey) -> bool) -> bool {
         if self.holds(&key) {
             return false;
@@ -38,6 +40,11 @@ impl ObserverBook {
         }
         self.marked.push_back((key, Report::Due));
         true
+    }
+
+    /// How many keys are marked.
+    pub(crate) fn len(&self) -> usize {
+        self.marked.len()
     }
 
     /// Whether `key` is marked.
@@ -90,6 +97,28 @@ mod tests {
 
         book.forget(&key(1));
         assert!(!book.holds(&key(1)), "a forgotten key");
+    }
+
+    /// Ten times the cap of keys, known or not, leaves the book at its cap with the newest keys.
+    #[test]
+    fn the_book_stays_at_its_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for known in [false, true] {
+            let mut book = ObserverBook::default();
+            for number in 0..OBSERVER_BOOK_CAP * 10 {
+                book.mark(key(number), |_| known);
+            }
+
+            assert_eq!(book.len(), OBSERVER_BOOK_CAP, "known keys: {known}");
+            assert!(
+                book.holds(&key(OBSERVER_BOOK_CAP * 10 - 1)),
+                "the newest key is marked, known keys: {known}"
+            );
+            assert!(
+                !book.holds(&key(0)),
+                "the oldest key went, known keys: {known}"
+            );
+        }
     }
 
     #[test]
