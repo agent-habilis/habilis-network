@@ -105,7 +105,7 @@ mod tests {
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, WebRtcHandle};
     use iroh::address_lookup::memory::MemoryLookup;
-    use iroh::endpoint::{BeforeConnectOutcome, Connection, EndpointHooks};
+    use iroh::endpoint::{Accepting, BeforeConnectOutcome, Connection, EndpointHooks};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
 
@@ -2615,67 +2615,187 @@ mod tests {
         assert!(attached, "{full_peer:?}: neither end offers a session");
     }
 
-    /// **A new member and a peer with room both offer, and the pair ends with one session.** The peer
-    /// has the lower id and the record of the failed probe, so it offers. The new member has no link
-    /// to a member, so it offers too. The order of the 2 offers is a race.
+    /// The ALPN of [`Frames`].
+    #[cfg(feature = "iroh-test-utils")]
+    const FRAME_ALPN: &[u8] = b"habilis-mesh/test-frame/0";
+
+    /// Reports the sender of each frame that arrives.
+    #[cfg(feature = "iroh-test-utils")]
+    #[derive(Debug, Clone)]
+    struct Frames(mpsc::Sender<EndpointId>);
+
+    #[cfg(feature = "iroh-test-utils")]
+    impl ProtocolHandler for Frames {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let mut stream = connection.accept_uni().await?;
+            let frame = stream
+                .read_to_end(16)
+                .await
+                .map_err(AcceptError::from_err)?;
+            assert_eq!(frame, b"frame", "another frame");
+            let _ = self.0.send(connection.remote_id()).await;
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// A node whose only paths are the relay and a session, so a UDP punch to it always fails.
+    #[cfg(feature = "iroh-test-utils")]
+    async fn node_on_relay(key: SecretKey, relay: iroh::RelayUrl) -> (Endpoint, WebRtcHandle) {
+        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+        let transport = handle.transport();
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::custom([relay]));
+        let builder = builder
+            .add_custom_transport(transport)
+            .path_selector(handle.path_selector());
+        let endpoint: Endpoint = builder
+            .clear_ip_transports()
+            .bind()
+            .await
+            .expect("bind endpoint with relay");
+        (endpoint, handle)
+    }
+
+    /// Send 1 frame to `peer` over the session, as soon as `hub` holds it. The returned connection
+    /// stays open.
+    #[cfg(feature = "iroh-test-utils")]
+    async fn frame_at_the_attach(
+        endpoint: &Endpoint,
+        hub: &WebRtcHandle,
+        peer: EndpointId,
+    ) -> Connection {
+        while !hub.has_session(&peer) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        let session = habilis_network_iroh_webrtc_transport::custom_addr(peer);
+        let address = EndpointAddr::from_parts(peer, [iroh::TransportAddr::Custom(session)]);
+        let connection: Connection = endpoint
+            .connect(address, FRAME_ALPN)
+            .await
+            .expect("a dial over the session");
+        assert!(
+            super::super::payload_path::wait_direct(&connection, Duration::from_secs(12)).await,
+            "the frame would ride the relay"
+        );
+        let mut stream = connection.open_uni().await.expect("a stream");
+        stream.write_all(b"frame").await.expect("a frame");
+        stream.finish().expect("the end of the frame");
+        connection
+    }
+
+    /// **A new member and a peer with room both offer, and the pair ends with one session.** The relay
+    /// is for lookup only, and no UDP path works. The peer has the lower id and the record of the
+    /// failed probe, so it offers. The new member has no link to a member, so it offers too. The order
+    /// of the 2 offers is a race. Each end sends 1 frame as soon as it holds a session, and both
+    /// frames arrive.
+    #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn a_new_member_and_a_peer_with_room_that_both_offer_end_with_one_session() {
-        use crate::daemon::state::DirectState;
-
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             4,
-            async {
-                let ((member, member_hub), (peer, peer_hub)) = member_and_lower_peer().await;
-                let member_admission = SignalAdmission::new(8);
-                let peer_admission = SignalAdmission::new(8);
-                let member_router = serve(&member, &member_hub, &member_admission);
-                let peer_router = serve(&peer, &peer_hub, &peer_admission);
-                let mut member_state =
-                    udp_node(&member, &member_hub, &member_admission, &peer).await;
-                let mut peer_state = udp_node(&peer, &peer_hub, &peer_admission, &member).await;
-                member_state
-                    .direct
-                    .insert(peer.id(), DirectState::RelayOnly);
-                peer_state
-                    .direct
-                    .insert(member.id(), DirectState::RelayOnly);
-
-                Box::pin(async {
-                    tokio::join!(
-                        offer_pass(&mut member_state, &member, None),
-                        offer_pass(&mut peer_state, &peer, None)
-                    )
-                })
-                .await;
-                let (member_id, peer_id) = (member.id(), peer.id());
-                let is_attached =
-                    || member_hub.has_session(&peer_id) && peer_hub.has_session(&member_id);
-                let is_idle = || member_admission.in_flight() + peer_admission.in_flight() == 0;
-                let settled = async {
-                    while !(is_attached() && is_idle()) {
-                        time::sleep(Duration::from_millis(25)).await;
-                    }
-                };
-                time::timeout(Duration::from_secs(30), settled)
-                    .await
-                    .expect("both rounds end with a session");
-                // A late end of the slower round must not take the session away.
-                time::sleep(Duration::from_secs(1)).await;
-                for (end, hub, other) in [
-                    ("member", &member_hub, peer.id()),
-                    ("peer", &peer_hub, member.id()),
-                ] {
-                    assert!(hub.has_session(&other), "the {end} lost the session");
-                    assert_eq!(hub.session_count(), 1, "the sessions of the {end}");
-                }
-
-                member_router.shutdown().await.expect("shutdown");
-                peer_router.shutdown().await.expect("shutdown");
-                member.close().await;
-                peer.close().await;
-            },
+            async { Box::pin(both_ends_offer()).await },
         );
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    async fn both_ends_offer() {
+        use crate::daemon::state::DirectState;
+
+        let (relay, _relay_server) = test_relay::spawn_plain().await.expect("local relay");
+        let (mut low, mut high) = (SecretKey::generate(), SecretKey::generate());
+        if low.public() > high.public() {
+            mem::swap(&mut low, &mut high);
+        }
+        let (peer, peer_hub) = node_on_relay(low, relay.clone()).await;
+        let (member, member_hub) = node_on_relay(high, relay.clone()).await;
+        let (peer_id, member_id) = (peer.id(), member.id());
+        let (member_admission, peer_admission) = (SignalAdmission::new(8), SignalAdmission::new(8));
+        let (frames, mut arrived) = mpsc::channel(4);
+        let router = |endpoint: &Endpoint, hub: &WebRtcHandle, admission: &SignalAdmission| {
+            let router = Router::builder(endpoint.clone()).accept(NUDGE_ALPN, NudgeAcceptor);
+            let router = router.accept(FRAME_ALPN, Frames(frames.clone()));
+            let signal = acceptor_of(endpoint, hub, admission);
+            router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal).spawn()
+        };
+        let member_router: Router = router(&member, &member_hub, &member_admission);
+        let peer_router: Router = router(&peer, &peer_hub, &peer_admission);
+        // Each end announces a UDP address that nobody answers, so the pair does not need the lane.
+        let announced = |id: EndpointId| {
+            let address = EndpointAddr::new(id).with_relay_url(relay.clone());
+            address.with_ip_addr("192.0.2.1:9".parse().expect("a literal address"))
+        };
+        let mut member_state = udp_node(&member, &member_hub, &member_admission, &peer).await;
+        let mut peer_state = udp_node(&peer, &peer_hub, &peer_admission, &member).await;
+        for (state, other) in [(&mut member_state, peer_id), (&mut peer_state, member_id)] {
+            let bob = testing::nick("bob");
+            state.peer_endpoints.insert(bob, announced(other));
+            state.direct.insert(other, DirectState::RelayOnly);
+        }
+
+        Box::pin(async {
+            tokio::join!(
+                offer_pass(&mut member_state, &member, None),
+                offer_pass(&mut peer_state, &peer, None)
+            )
+        })
+        .await;
+        // Both offers run, and neither end has handled the offer of the other: they cross. Only such a
+        // run says something about a crossing, and the order is a race, so the run prints it.
+        let crossed =
+            member_admission.is_offering_to(peer_id) && peer_admission.is_offering_to(member_id);
+        eprintln!("the offers crossed: {crossed}");
+        let frames_sent = async {
+            tokio::join!(
+                frame_at_the_attach(&member, &member_hub, peer_id),
+                frame_at_the_attach(&peer, &peer_hub, member_id)
+            )
+        };
+        let (from_member, from_peer) = time::timeout(Duration::from_secs(40), frames_sent)
+            .await
+            .expect("each end holds a session and sends its frame");
+        let idle = async {
+            while member_admission.in_flight() + peer_admission.in_flight() > 0 {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        time::timeout(Duration::from_secs(30), idle)
+            .await
+            .expect("both rounds end");
+        for (admission, other) in [(&member_admission, peer_id), (&peer_admission, member_id)] {
+            assert!(
+                !admission.has_failed_round(&other),
+                "a good join left a failed round"
+            );
+        }
+        // A late end of the slower round must not take the session away.
+        time::sleep(Duration::from_secs(1)).await;
+
+        let mut senders = HashSet::new();
+        for _ in 0..2 {
+            let frame = time::timeout(Duration::from_secs(10), arrived.recv()).await;
+            senders.extend(frame.expect("a frame was lost"));
+        }
+        assert_eq!(senders, HashSet::from([member_id, peer_id]), "the senders");
+        for (end, hub, other, connection) in [
+            ("member", &member_hub, peer_id, &from_member),
+            ("peer", &peer_hub, member_id, &from_peer),
+        ] {
+            assert!(hub.has_session(&other), "the {end} lost the session");
+            assert_eq!(hub.session_count(), 1, "the sessions of the {end}");
+            assert!(
+                super::super::payload_path::selected_is_direct(connection),
+                "the connection of the {end} left the session"
+            );
+            connection.close(0u32.into(), b"done");
+        }
+
+        member_router.shutdown().await.expect("shutdown");
+        peer_router.shutdown().await.expect("shutdown");
+        member.close().await;
+        peer.close().await;
     }
 
     /// **A higher id with a link to a member waits for the offer.** The pair is the one of the test
@@ -5066,6 +5186,92 @@ mod tests {
                     lower_router.shutdown().await.expect("shutdown");
                     higher_router.shutdown().await.expect("shutdown");
                 }
+            },
+        );
+    }
+
+    /// An acceptor that says when an offer arrives.
+    #[derive(Debug, Clone)]
+    struct CountsArrivals {
+        // Arc: the router and the test read one count.
+        arrived: Arc<AtomicUsize>,
+        acceptor: WebRtcSignalAcceptor,
+    }
+
+    impl ProtocolHandler for CountsArrivals {
+        async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
+            self.arrived.fetch_add(1, Ordering::Relaxed);
+            self.acceptor.on_accepting(accepting).await
+        }
+
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            self.acceptor.accept(connection).await
+        }
+    }
+
+    /// Two real offers cross, and the lower id handles the offer of the higher id after its own
+    /// offer made the session of both. The late offer ends no session. It takes 7 s or more of real
+    /// time.
+    #[test]
+    fn a_crossed_offer_that_the_lower_id_handles_late_ends_no_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (first, second) = (endpoint().await, endpoint().await);
+                let ((lower, lower_hub), (higher, higher_hub)) = if first.0.id() < second.0.id() {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let lower_table = SignalAdmission::new(MAX_CONNECTIONS);
+                let higher_table = SignalAdmission::new(MAX_CONNECTIONS);
+                let lower_book = lookup::address_book(&lower);
+                let higher_book = lookup::address_book(&higher);
+                let ice = IceProfile { host_only: true };
+                // Arc: the router and the test read one count.
+                let arrived = Arc::new(AtomicUsize::new(0));
+                let slow = CountsArrivals {
+                    arrived: Arc::clone(&arrived),
+                    acceptor: acceptor_of(&lower, &lower_hub, &lower_table)
+                        .handling_delay(Duration::from_secs(3)),
+                };
+                let lower_router: Router = Router::builder(lower.clone())
+                    .accept(NUDGE_ALPN, NudgeAcceptor)
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, slow)
+                    .spawn();
+                let higher_router = serve(&higher, &higher_hub, &higher_table);
+                let lower_opens = async {
+                    let has_arrived = until(|| arrived.load(Ordering::Relaxed) > 0).await;
+                    assert!(has_arrived, "the offer of the higher id did not arrive");
+                    let peer = higher.addr();
+                    open_session(&lower, &lower_book, peer, &lower_hub, &lower_table, ice).await
+                };
+                let peer = lower.addr();
+                let (one, two) = tokio::join!(
+                    Box::pin(lower_opens),
+                    Box::pin(open_session(
+                        &higher,
+                        &higher_book,
+                        peer,
+                        &higher_hub,
+                        &higher_table,
+                        ice
+                    )),
+                );
+                one.expect("the open of the lower id");
+                two.expect("the open of the higher id");
+                assert!(lower_hub.has_session(&higher.id()), "no session was made");
+
+                time::sleep(Duration::from_secs(4)).await;
+                let at_lower = lower_hub.has_session(&higher.id());
+                let at_higher = higher_hub.has_session(&lower.id());
+                assert!(
+                    at_lower && at_higher,
+                    "the late offer ended the session: lower {at_lower}, higher {at_higher}"
+                );
+                lower_router.shutdown().await.expect("shutdown");
+                higher_router.shutdown().await.expect("shutdown");
             },
         );
     }

@@ -140,7 +140,8 @@ fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled(
 /// Two ends of a pair read the same path, and neither wants the session. At most one of them offers, the
 /// lower id, unless the higher id has no link to a member or the proof of a direct path is lost. Then the
 /// two can both offer. That is the normal case for a new member, and the acceptor settles the crossing
-/// for the lower id.
+/// for the lower id. The test `a_new_member_and_a_peer_with_room_that_both_offer_end_with_one_session`
+/// holds that crossing.
 #[kani::proof]
 fn two_ends_that_read_the_same_path_do_not_both_offer_unless_the_higher_id_must() {
     let lower = PairFacts {
