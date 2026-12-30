@@ -306,7 +306,19 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         kind: Kind::Test,
         scope: Scope::Crate("habilis-network"),
-        args: &["--features", "iroh-test-utils", "--all-targets", "--no-run"],
+        args: &[
+            "--features",
+            "iroh-test-utils",
+            "--test",
+            "mesh_transport_lists",
+            "--test",
+            "relay_lookup_only_loopback",
+            "--test",
+            "relay_lookup_only_public_link",
+            "--test",
+            "relay_lookup_only_refusal",
+            "--no-run",
+        ],
     },
     // The two gate cells of the send ladder matrix (`tests/send_ladder_matrix.rs`):
     // the default list with IP blocked, and the pair that goes through a third
@@ -658,6 +670,40 @@ mod tests {
                 "no libtest argument and no `--no-run` in a workspace test row: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_feature_row_names_each_relay_policy_proof() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let tests = repo_root().join("crates/habilis-network/tests");
+        let proofs: Vec<String> = fs::read_dir(tests)
+            .expect("the tests folder")
+            .map(|entry| entry.expect("an entry").file_name())
+            .filter_map(|name| name.to_str()?.strip_suffix(".rs").map(str::to_owned))
+            .filter(|name| name.starts_with("relay_lookup_only_") || name == "mesh_transport_lists")
+            .collect();
+        let named: Vec<&str> = STEPS
+            .iter()
+            .filter(|step| step.args.contains(&"--no-run"))
+            .flat_map(|step| step.args.windows(2))
+            .filter_map(|pair| (pair[0] == "--test").then_some(pair[1]))
+            .collect();
+
+        assert!(
+            !proofs.is_empty(),
+            "a scan that finds nothing proves nothing"
+        );
+        for proof in &proofs {
+            assert!(
+                named.contains(&proof.as_str()),
+                "{proof} is a relay-policy proof, and no --no-run row compiles it alone"
+            );
+        }
+        assert_eq!(
+            named.len(),
+            proofs.len(),
+            "the row names a file that is no proof"
+        );
     }
 
     #[test]

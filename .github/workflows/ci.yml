@@ -614,7 +614,13 @@ jobs:
       # unifies features across the workspace. This step compiles them without
       # that help, so they cannot rot if habilis-network-stream drops the feature.
       - name: Check (relay-policy tests compile)
-        run: cargo test -p habilis-network --features iroh-test-utils --all-targets --no-run
+        run: >-
+          cargo test -p habilis-network --features iroh-test-utils
+          --test mesh_transport_lists
+          --test relay_lookup_only_loopback
+          --test relay_lookup_only_public_link
+          --test relay_lookup_only_refusal
+          --no-run
 
   # The TypeScript half of the workspace — `packages/*` and `examples/chat/*`.
   # Nothing ran it before: the only other Bun steps live in `light-cycles (web)`
