@@ -137,6 +137,10 @@ impl DigestRound {
     /// difference whose settle delay has ended is compared again: if it agrees, it is cancelled; if it still
     /// differs, and no holder is read on its channel, it is read. Returns the page requests that are due.
     ///
+    /// The difference that has been due the longest is read first. A holder whose root always differs is noted again
+    /// after its reading, with a later due time, so it goes behind the holders that wait: with N holders on a channel, a
+    /// holder that is due waits for at most N readings, the reading in progress included.
+    ///
     /// The check for a reading on the channel comes before the compare: a compare sorts and hashes every key of the
     /// store, and a difference that waits for a busy channel would pay it on every tick of the round.
     pub(crate) fn advance(
@@ -152,13 +156,14 @@ impl DigestRound {
             in_roster(&reading.holder) && !answered_late
         });
         self.differences.retain(|(holder, _), _| in_roster(holder));
-        let due: Vec<(AuthorKey, Channel)> = self
+        let mut due: Vec<(Instant, AuthorKey, Channel)> = self
             .differences
             .iter()
             .filter(|(_, difference)| difference.due <= now)
-            .map(|(&key, _)| key)
+            .map(|(&(holder, channel), difference)| (difference.due, holder, channel))
             .collect();
-        for (holder, channel) in due {
+        due.sort_unstable_by_key(|&(since, holder, _)| (since, holder));
+        for (_, holder, channel) in due {
             let Some(difference) = self.differences.get(&(holder, channel)).copied() else {
                 continue;
             };
@@ -464,6 +469,151 @@ mod tests {
                 },
             ),
             now + DIGEST_SETTLE,
+        );
+    }
+
+    /// Whether the holder of 1 page is read in 40 steps beside a holder of 3 pages, in each of 64
+    /// rounds: the order of the differences is random for each round. With `repeats`, the root of the
+    /// long holder arrives again at each step and is due at once.
+    fn short_holder_is_read(repeats: bool) -> bool {
+        let (long, short) = (holder(1), holder(2));
+        let differs = |round: &mut DigestRound, key: AuthorKey, seed: u8, total: usize, due| {
+            round.note_root(
+                key,
+                testing::endpoint_id(seed),
+                Channel::State,
+                &root(&[seed], total),
+                RootVerdict::Differs,
+                due,
+            );
+        };
+        (0..64).all(|_| {
+            let mut round = DigestRound::default();
+            let mut now = Instant::now();
+            differs(&mut round, long, 81, 3, now);
+            differs(&mut round, short, 82, 1, now);
+            let mut was_read = false;
+            for _ in 0..40 {
+                for request in round.advance(now, |_| true, |_, _| false) {
+                    was_read |= request.holder == short;
+                    round.page_read(Channel::State, now);
+                }
+                if repeats {
+                    differs(&mut round, long, 81, 3, now);
+                }
+                now += DIGEST_SERVE_WINDOW / 4;
+            }
+            was_read
+        })
+    }
+
+    /// **A holder that always differs does not keep the reading of a channel.**
+    #[test]
+    fn a_holder_that_always_differs_does_not_keep_the_reading() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            short_holder_is_read(true),
+            "a holder waits for ever behind one that always differs"
+        );
+    }
+
+    /// Control: a holder that differs once gives the channel to the next one.
+    #[test]
+    fn control_a_holder_that_differs_once_gives_the_reading_to_the_next() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            short_holder_is_read(false),
+            "the second holder was not read after the first one ended"
+        );
+    }
+
+    /// The holders that are read in `steps` steps, in order. Each root of `roots` arrives again at each step, and is
+    /// due after the settle delay.
+    fn read_order(
+        round: &mut DigestRound,
+        roots: &[(u8, usize)],
+        start: Instant,
+        steps: u32,
+    ) -> Vec<AuthorKey> {
+        let mut order = Vec::new();
+        for step in 0..steps {
+            let now = start + DIGEST_SERVE_WINDOW / 4 * step;
+            for request in round.advance(now, |_| true, |_, _| false) {
+                if request.index == 0 {
+                    order.push(request.holder);
+                }
+                round.page_read(Channel::State, now);
+            }
+            for &(seed, total) in roots {
+                note(round, holder(seed), 80 + seed, Channel::State, now, total);
+            }
+        }
+        order
+    }
+
+    /// **A holder that is due waits for at most one reading for each holder of the channel.** Three holders that always
+    /// differ and are due at the same moment take turns: each run of three readings holds each of them.
+    #[test]
+    fn holders_that_always_differ_are_read_in_turns() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let roots = [(1, 1), (2, 1), (3, 1)];
+        let mut round = DigestRound::default();
+        for (seed, total) in roots {
+            note(
+                &mut round,
+                holder(seed),
+                80 + seed,
+                Channel::State,
+                start,
+                total,
+            );
+        }
+
+        let order = read_order(&mut round, &roots, start + DIGEST_SETTLE, 60);
+
+        assert!(order.len() >= 9, "too few readings: {}", order.len());
+        for turn in order.windows(3) {
+            for (seed, _) in roots {
+                assert!(
+                    turn.contains(&holder(seed)),
+                    "holder {seed} is in no reading of {turn:?}"
+                );
+            }
+        }
+    }
+
+    /// The bound holds when the root of the holder that is read arrives again during its reading: the difference is then
+    /// due before the ones of the others, so it is read a second time, and no third time before them.
+    #[test]
+    fn a_holder_noted_again_during_its_reading_is_read_at_most_once_more_before_the_others() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut round = DigestRound::default();
+        note(&mut round, holder(1), 81, Channel::State, start, 3);
+        let first = start + DIGEST_SETTLE;
+        assert_eq!(
+            round.advance(first, |_| true, |_, _| false).len(),
+            1,
+            "the reading of holder 1 starts"
+        );
+        note(&mut round, holder(1), 81, Channel::State, first, 3);
+        let second = first + Duration::from_millis(1);
+        note(&mut round, holder(2), 82, Channel::State, second, 1);
+        note(&mut round, holder(3), 83, Channel::State, second, 1);
+        round.page_read(Channel::State, first);
+
+        let order = read_order(
+            &mut round,
+            &[(1, 3), (2, 1), (3, 1)],
+            second + DIGEST_SETTLE,
+            20,
+        );
+
+        assert_eq!(
+            order.get(..3),
+            Some([holder(1), holder(2), holder(3)].as_slice()),
+            "each due holder waits for the reading in progress and one of each other holder"
         );
     }
 
