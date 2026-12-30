@@ -93,10 +93,9 @@ impl MeshSender {
         let bytes = message.into_bytes();
         #[cfg(test)]
         let recorded = bytes.to_vec();
-        self.current()
-            .broadcast(bytes.clone())
-            .await
-            .map_err(|error| SendError::internal(error.into()))?;
+        let gossip: GossipSender = self.current();
+        let sent: Result<(), ApiError> = gossip.broadcast(bytes.clone()).await;
+        sent.map_err(|error| SendError::internal(error.into()))?;
         self.tally.note(&bytes);
         // The tap holds only the frames that were sent, or a test counts bytes that never left.
         #[cfg(test)]

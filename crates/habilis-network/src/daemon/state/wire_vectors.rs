@@ -142,7 +142,7 @@ fn roster_json(roster: &RosterSnapshot) -> Value {
             transport,
             role,
         } = peer;
-        let mut row = json!({
+        let mut row: Value = json!({
             "key": key.to_string(),
             "nickname": nickname.as_str(),
             "member": member.as_ref().map(ToString::to_string),

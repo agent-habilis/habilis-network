@@ -161,12 +161,8 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
             row["key"] = json!(key.to_string());
         }
         if !paths.is_empty() {
-            row["paths"] = json!(
-                paths
-                    .iter()
-                    .map(|path| label_text(*path))
-                    .collect::<Vec<_>>()
-            );
+            let texts: Vec<&str> = paths.iter().map(|label| label_text(*label)).collect();
+            row["paths"] = json!(texts);
         }
         if let Some(rtt_ms) = rtt_ms {
             row["rtt_ms"] = json!(rtt_ms);

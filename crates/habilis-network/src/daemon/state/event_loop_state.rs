@@ -3123,9 +3123,10 @@ impl EventLoopState {
             return false;
         }
         let (peers, quiet, names) = (&self.peers, &self.quiet, &self.names);
-        let new = self.observers.mark(key, |held| {
+        let is_member = |held: &AuthorKey| {
             peers.contains(held) || quiet.contains(held) || names.contains_key(held)
-        });
+        };
+        let new: bool = self.observers.mark(key, is_member);
         if new {
             self.docs.release(&key);
         }

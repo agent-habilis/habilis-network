@@ -111,17 +111,21 @@ impl EventLoopState {
         let rtt_ms: Option<JsUint> = facts.rtt.map(|rtt| {
             JsUint::saturating(u64::try_from(rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX))
         });
+        let key = self.proven_endpoints.trusted_signer(peer);
+        let nickname: Option<String> = self.nickname_of_endpoint(peer);
+        let pinned: bool = ledger.pinned.contains(&peer);
+        let extra: bool = ledger.extras.contains(&peer);
         PeerLink {
-            key: self.proven_endpoints.trusted_signer(peer),
+            key,
             paths: facts.kinds,
             rtt_ms,
             endpoint: peer.to_string(),
-            nickname: self.nickname_of_endpoint(peer),
+            nickname,
             path: PathLabel::from(kind),
             via,
             neighbor,
-            pinned: ledger.pinned.contains(&peer),
-            extra: ledger.extras.contains(&peer),
+            pinned,
+            extra,
         }
     }
 

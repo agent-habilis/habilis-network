@@ -98,7 +98,6 @@ use super::shutdown::{
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
 use super::takeover::{self, Due, Ended, Refusal};
 use super::{shutdown, timers};
-use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
 use ctx_parts::CtxParts;
 pub use event_loop_error::EventLoopError;
@@ -222,13 +221,12 @@ async fn run_checked<Driver: NodeDriver>(
     // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
     #[cfg(feature = "host")]
     drop(entry.claim.hold);
-    state.role = runtime.role;
     let fetch_rx = wire_fetches(&mut state, mesh.mint_mesh.take());
     let (direct_rx, path_rx, send_started_rx) = wire_transports(
         &mut state,
         &endpoints.endpoint,
         transports,
-        runtime.live_count.take(),
+        &mut runtime,
         &rendezvous.rendezvous_params,
     );
     let relay_refused_rx = wire_relay_refused(&state);
@@ -819,13 +817,13 @@ fn wire_relay_refused(state: &EventLoopState) -> mpsc::UnboundedReceiver<probe::
     refused
 }
 
-/// Wires the transports into the state, and returns the receivers of the three channels that
+/// Wires the transports, and what the runtime says of this node, into the state, and returns the receivers of the three channels that
 /// report back to the loop: the direct-path probes, the path watchers and the failed flushes.
 fn wire_transports(
     state: &mut EventLoopState,
     endpoint: &Endpoint,
     transports: TransportSet,
-    live_count: Option<LiveCount>,
+    runtime: &mut RuntimeConfig,
     rendezvous_params: &beacon::RendezvousParams,
 ) -> (
     mpsc::UnboundedReceiver<probe::DirectOutcome>,
@@ -847,7 +845,8 @@ fn wire_transports(
         .set_admission(state.webrtc_admission.clone());
     state.unicast_pool.set_tally(state.idle.wire_out.clone());
     // Before the first write, so the initial advertisement carries a real count.
-    state.live_count = live_count;
+    state.live_count = runtime.live_count.take();
+    state.role = runtime.role;
     state.relay_transport = transports.relay_transport;
     if webrtc::session_policy::node_graft_needs_session(
         transports.relay_transport.relay_allowed(),

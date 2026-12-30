@@ -3,7 +3,7 @@
 use super::path_kind::PathKind;
 use crate::topology::{OpenPath, PathLabel};
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, Path};
 
 pub(crate) fn path_list(connection: &Connection) -> Vec<String> {
     connection
@@ -23,12 +23,12 @@ pub(crate) fn selected_kind(connection: &Connection) -> PathKind {
     connection
         .paths()
         .iter()
-        .find(iroh::endpoint::Path::is_selected)
+        .find(Path::is_selected)
         .map_or(PathKind::None, |path| kind_of(&path))
 }
 
 /// The kind of one path.
-fn kind_of(path: &iroh::endpoint::Path<'_>) -> PathKind {
+fn kind_of(path: &Path<'_>) -> PathKind {
     if path.is_ip() {
         PathKind::Ip
     } else if path.is_relay() {

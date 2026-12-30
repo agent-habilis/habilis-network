@@ -1913,6 +1913,15 @@ async fn restore_lost_proof(
     }
 }
 
+/// Marks the author of a `PeerInfo` that names itself an observer. The signature of the body binds
+/// the role to its author alone.
+async fn note_role(message: &Verified, body: &serde_json::Value, state: &mut EventLoopState) {
+    if peer_info_is_observer(body) && state.note_observer(message.key()) {
+        chunk_fetch::keep_held(state).await;
+        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "peer is an observer");
+    }
+}
+
 async fn handle_peer_info(
     message: &Verified,
     state: &mut EventLoopState,
@@ -1934,11 +1943,7 @@ async fn handle_peer_info(
     if peer_id == context.endpoint.id() {
         return;
     }
-    // The signature of the body binds the role to its author alone.
-    if peer_info_is_observer(&parsed) && state.note_observer(message.key()) {
-        chunk_fetch::keep_held(state).await;
-        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "peer is an observer");
-    }
+    note_role(message, &parsed, state).await;
     // This `PeerInfo` is signed by `message.author` and carries that author's
     // own endpoint — the one binding from a nickname to a node id. Record it
     // for the roster's `direct`/`gossip` tag; last-writer-wins, so a restart's

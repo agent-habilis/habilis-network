@@ -58,9 +58,8 @@ impl Member {
         let options: membership::JoinOptions = membership::JoinOptions::default()
             .bind(Bind::Loopback)
             .nick(Some(nick.to_owned()))
-            .mesh(Some(mesh))
-            .role(role);
-        Self::open(&options).await
+            .mesh(Some(mesh));
+        Self::open(&options.role(role)).await
     }
 
     /// The nickname and the role of each row of the roster.
@@ -71,14 +70,7 @@ impl Member {
         let json: String = request.await.unwrap_or_default();
         let roster: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
         let rows = roster["peers"].as_array().cloned().unwrap_or_default();
-        rows.iter()
-            .map(|row| {
-                (
-                    row["nickname"].as_str().unwrap_or_default().to_owned(),
-                    row["role"].as_str().map(str::to_owned),
-                )
-            })
-            .collect()
+        rows.iter().map(row_names).collect()
     }
 
     async fn state(&self) -> String {
@@ -137,6 +129,18 @@ impl Member {
     }
 }
 
+/// The nickname and the role of one roster row.
+fn row_names(row: &serde_json::Value) -> (String, Option<String>) {
+    let nickname: &str = row["nickname"].as_str().unwrap_or_default();
+    let role: Option<&str> = row["role"].as_str();
+    (nickname.to_owned(), role.map(str::to_owned))
+}
+
+/// Whether `member` has gossip links to two others.
+async fn has_two_neighbors(member: &Member) -> bool {
+    member.neighbors().await.len() == 2
+}
+
 /// Waits until `done` holds, and fails with `what` after the deadline.
 async fn until(what: &str, done: impl AsyncFn() -> bool) {
     let started = Instant::now();
@@ -146,10 +150,119 @@ async fn until(what: &str, done: impl AsyncFn() -> bool) {
     }
 }
 
+fn owned_row(row: &(&str, Option<&str>)) -> (String, Option<String>) {
+    let (nickname, role) = *row;
+    (nickname.to_owned(), role.map(str::to_owned))
+}
+
 fn rows(of: &[(&str, Option<&str>)]) -> BTreeSet<(String, Option<String>)> {
-    of.iter()
-        .map(|(nick, role)| ((*nick).to_owned(), role.map(str::to_owned)))
-        .collect()
+    of.iter().map(owned_row).collect()
+}
+
+/// It writes nothing, and a directed send still works: it opens a connection to each.
+async fn refuses_writes_and_sends_directed(watch: &Member) {
+    assert!(
+        matches!(
+            watch.write(serde_json::json!({"note": "from-watch"})).await,
+            Err(SendError::Observer)
+        ),
+        "a state merge of an observer is refused"
+    );
+    let refused = watch.say(None).await.expect_err("a broadcast is refused");
+    assert!(refused.contains("observer"), "another refusal: {refused}");
+    for nick in ["alice", "bob", "carol"] {
+        until(
+            "a directed send of the observer never arrived",
+            async || watch.say(Some(nick)).await.is_ok(),
+        )
+        .await;
+    }
+}
+
+/// What a node that ignores its role would send does not reach the state of the members.
+async fn forced_writes_are_dropped(watch: &Member, members: [&Member; 3]) {
+    watch
+        .force(Channel::State, serde_json::json!({"note": "forced-state"}))
+        .await
+        .expect("the forced write goes out");
+    watch
+        .force(Channel::Meta, serde_json::json!({"note": "forced-meta"}))
+        .await
+        .expect("the forced write goes out");
+    time::sleep(SETTLE).await;
+    members[1]
+        .write(serde_json::json!({"note": "from-bob"}))
+        .await
+        .expect("a member writes");
+    for member in members {
+        until("the write of bob never arrived", async || {
+            member.state().await.contains("from-bob")
+        })
+        .await;
+        let state = member.state().await;
+        assert!(
+            state.contains("from-alice") && !state.contains("forced-"),
+            "the observer changed the state: {state}"
+        );
+    }
+}
+
+/// Every member keeps its links to the other two, and no route goes through the observer.
+async fn no_link_is_lost_and_no_route_passes(watch: &Member, members: [&Member; 3]) {
+    let observer: String = watch.endpoint().await;
+    let [alice, bob, carol] = members;
+    for (member, others) in [
+        (alice, ["bob", "carol"]),
+        (bob, ["alice", "carol"]),
+        (carol, ["alice", "bob"]),
+    ] {
+        let snapshot: TopologySnapshot = member.snapshot().await;
+        for nick in others {
+            assert!(
+                snapshot
+                    .peers
+                    .iter()
+                    .any(|peer| peer.nickname.as_deref() == Some(nick)),
+                "the link to {nick} was lost: {snapshot:?}"
+            );
+        }
+        assert!(
+            snapshot
+                .peers
+                .iter()
+                .all(|peer| peer.via.as_deref() != Some(observer.as_str())),
+            "a route goes through the observer: {snapshot:?}"
+        );
+        let graph = snapshot.graph.as_ref().expect("a member has a graph");
+        assert!(
+            !graph.edges.is_empty(),
+            "the member has no link vector at all: {graph:?}"
+        );
+        assert!(
+            graph.edges.iter().all(|edge| edge.from != observer),
+            "the observer advertised a link: {graph:?}"
+        );
+    }
+}
+
+/// The observer reads the key, the paths and the round trip of each member.
+async fn reads_how_it_reaches_each_member(watch: &Member) {
+    until(
+        "the observer never read a key, a path and a round trip",
+        async || {
+            let snapshot: TopologySnapshot = watch.snapshot().await;
+            snapshot.graph.is_none()
+                && snapshot
+                    .peers
+                    .iter()
+                    .filter(|peer| {
+                        peer.key.is_some() && !peer.paths.is_empty() && peer.rtt_ms.is_some()
+                    })
+                    .count()
+                    >= 3
+        },
+    )
+    .await;
 }
 
 #[test]
@@ -162,9 +275,9 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
         let bob = Member::join("bob", &alice, MemberRole::Member).await;
         let carol = Member::join("carol", &alice, MemberRole::Member).await;
         until("the three members never linked", async || {
-            alice.neighbors().await.len() == 2
-                && bob.neighbors().await.len() == 2
-                && carol.neighbors().await.len() == 2
+            has_two_neighbors(&alice).await
+                && has_two_neighbors(&bob).await
+                && has_two_neighbors(&carol).await
         })
         .await;
         alice
@@ -193,101 +306,10 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
         )
         .await;
 
-        // It writes nothing, and a directed send still works: it opens a connection to each.
-        assert!(
-            matches!(
-                watch.write(serde_json::json!({"note": "from-watch"})).await,
-                Err(SendError::Observer)
-            ),
-            "a state merge of an observer is refused"
-        );
-        let refused = watch.say(None).await.expect_err("a broadcast is refused");
-        assert!(refused.contains("observer"), "another refusal: {refused}");
-        for nick in ["alice", "bob", "carol"] {
-            until(
-                "a directed send of the observer never arrived",
-                async || watch.say(Some(nick)).await.is_ok(),
-            )
-            .await;
-        }
-
-        // What a node that ignores its role would send.
-        watch
-            .force(Channel::State, serde_json::json!({"note": "forced-state"}))
-            .await
-            .expect("the forced write goes out");
-        watch
-            .force(Channel::Meta, serde_json::json!({"note": "forced-meta"}))
-            .await
-            .expect("the forced write goes out");
-        time::sleep(SETTLE).await;
-        bob.write(serde_json::json!({"note": "from-bob"}))
-            .await
-            .expect("a member writes");
-        for member in [&alice, &bob, &carol] {
-            until("the write of bob never arrived", async || {
-                member.state().await.contains("from-bob")
-            })
-            .await;
-            let state = member.state().await;
-            assert!(
-                state.contains("from-alice") && !state.contains("forced-"),
-                "the observer changed the state: {state}"
-            );
-        }
-
-        // Every member keeps its links to the other two, and no route goes through the observer.
-        let observer: String = watch.endpoint().await;
-        for (member, others) in [
-            (&alice, ["bob", "carol"]),
-            (&bob, ["alice", "carol"]),
-            (&carol, ["alice", "bob"]),
-        ] {
-            let snapshot: TopologySnapshot = member.snapshot().await;
-            for nick in others {
-                assert!(
-                    snapshot
-                        .peers
-                        .iter()
-                        .any(|peer| peer.nickname.as_deref() == Some(nick)),
-                    "the link to {nick} was lost: {snapshot:?}"
-                );
-            }
-            assert!(
-                snapshot
-                    .peers
-                    .iter()
-                    .all(|peer| peer.via.as_deref() != Some(observer.as_str())),
-                "a route goes through the observer: {snapshot:?}"
-            );
-            let graph = snapshot.graph.as_ref().expect("a member has a graph");
-            assert!(
-                !graph.edges.is_empty(),
-                "the member has no link vector at all: {graph:?}"
-            );
-            assert!(
-                graph.edges.iter().all(|edge| edge.from != observer),
-                "the observer advertised a link: {graph:?}"
-            );
-        }
-
-        // The observer reads how it reaches each member.
-        until(
-            "the observer never read a key, a path and a round trip",
-            async || {
-                let snapshot: TopologySnapshot = watch.snapshot().await;
-                snapshot.graph.is_none()
-                    && snapshot
-                        .peers
-                        .iter()
-                        .filter(|peer| {
-                            peer.key.is_some() && !peer.paths.is_empty() && peer.rtt_ms.is_some()
-                        })
-                        .count()
-                        >= 3
-            },
-        )
-        .await;
+        refuses_writes_and_sends_directed(&watch).await;
+        forced_writes_are_dropped(&watch, [&alice, &bob, &carol]).await;
+        no_link_is_lost_and_no_route_passes(&watch, [&alice, &bob, &carol]).await;
+        reads_how_it_reaches_each_member(&watch).await;
 
         for member in [watch, alice, bob, carol] {
             let _ = member.membership.node.leave().await;

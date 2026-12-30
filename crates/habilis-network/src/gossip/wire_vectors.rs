@@ -4,7 +4,7 @@
 //! reader finds each value of the body by its key and passes over the keys that it does not know, so it reads the body
 //! of an observer as it reads any other.
 
-use std::str::FromStr as _;
+use std::net::SocketAddr;
 
 use iroh::{EndpointAddr, SecretKey};
 use serde_json::Value;
@@ -19,8 +19,8 @@ const OBSERVER: &str = include_str!("../../wire-vectors/peer-info-body-observer.
 /// The address of every row: the public key of a fixed secret, and one IP address.
 fn address() -> EndpointAddr {
     let id = SecretKey::from_bytes(&[1; 32]).public();
-    EndpointAddr::new(id)
-        .with_ip_addr(std::net::SocketAddr::from_str("192.0.2.1:4433").expect("a socket address"))
+    let ip = SocketAddr::from(([192, 0, 2, 1], 4433));
+    EndpointAddr::new(id).with_ip_addr(ip)
 }
 
 fn seal() -> x25519_dalek::PublicKey {

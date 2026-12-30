@@ -74,8 +74,16 @@ mod tests {
             path(PathLabel::Ip, true, Some(2)),
             path(PathLabel::Ip, true, Some(3)),
         ]);
-        assert_eq!(facts.kinds, [PathLabel::Ip, PathLabel::Relay]);
-        assert_eq!(facts.rtt, Some(Duration::from_millis(2)));
+        assert_eq!(
+            facts.kinds,
+            [PathLabel::Ip, PathLabel::Relay],
+            "both kinds, best first"
+        );
+        assert_eq!(
+            facts.rtt,
+            Some(Duration::from_millis(2)),
+            "the lowest reading of the path in use"
+        );
     }
 
     /// A path with no reading, and a path that nothing is sent on, give no round trip.
@@ -86,8 +94,16 @@ mod tests {
             path(PathLabel::Ip, false, Some(2)),
             path(PathLabel::Webrtc, true, None),
         ]);
-        assert_eq!(facts.kinds, [PathLabel::Ip, PathLabel::Webrtc]);
-        assert_eq!(facts.rtt, None);
-        assert_eq!(PathFacts::of(&[]), PathFacts::default());
+        assert_eq!(
+            facts.kinds,
+            [PathLabel::Ip, PathLabel::Webrtc],
+            "an unused path is still open"
+        );
+        assert_eq!(facts.rtt, None, "neither path gives a reading of its use");
+        assert_eq!(
+            PathFacts::of(&[]),
+            PathFacts::default(),
+            "no connection says nothing"
+        );
     }
 }
