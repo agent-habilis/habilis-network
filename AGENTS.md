@@ -50,6 +50,14 @@ A member of the mesh other than yourself. One author key is one peer. A member k
 
 State: `peers`. Code: `lifecycle/membership.rs`.
 
+### observer
+
+Layer: membership. Keyed by author key.
+
+A member that reads the mesh and writes nothing. It sends no broadcast and changes no `state` or `meta`: each send refuses with `SendError::Observer`, by the `FrameEffect` of the wire frame. Directed frames, presence, `PeerInfo`, ping and pong stay. It builds no multihop handle, so it sends no link vector and no route goes through it, and it never serves the rendezvous, so it cannot create a mesh. Its `PeerInfo` carries `observer: true`. A member marks only the key that signed it, keeps the mark until the key says goodbye or leaves the roster, and drops every slice of a marked key, the ones that came before the mark too. The role is fixed for a run, and a run has its own session key. The mark is a statement of the observer about itself, not a permission: a member that wants to write leaves it out.
+
+Code: `MemberRole`, `ObserverBook`, `EventLoopState::note_observer`.
+
 ### directed send
 
 Layer: membership. Keyed by author key.

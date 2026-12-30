@@ -16,9 +16,11 @@
 //! or says nothing, and checks that it does not claim and that it meshes when the relay is back.
 //! `crates/habilis-network/tests/topology_snapshot_loopback.rs` forms a mesh of three members and
 //! reads the topology snapshot of one of them.
+//! `crates/habilis-network/tests/observer_loopback.rs` puts an observer beside three members and
+//! checks that it reads the mesh and changes nothing.
 //! `crates/habilis-network/tests/relay_lookup_only_public_link.rs` links a peer of the webrtc lane
 //! only, through the beacon lane. Its other test is not `#[ignore]` and runs in the rows too.
-//! Every other test of the ten files is `#[ignore]`, because each stands up several real members
+//! Every other test of the eleven files is `#[ignore]`, because each stands up several real members
 //! and must not run next to another test, so a full run takes a while. The gate runs two
 //! cells by name (a row of [`crate::gate::STEPS`]). This task runs them all, and the nightly
 //! workflow runs this task.
@@ -35,7 +37,7 @@ use crate::TaskOutcome;
 use crate::util::output;
 
 /// The test binaries of the run, in order.
-const TESTS: [&str; 9] = [
+const TESTS: [&str; 10] = [
     "send_ladder_matrix",
     "d11_gate_loopback",
     "first_broadcast_after_join_loopback",
@@ -44,6 +46,7 @@ const TESTS: [&str; 9] = [
     "periodic_return_loopback",
     "joiner_out_of_reach_public",
     "topology_snapshot_loopback",
+    "observer_loopback",
     "relay_lookup_only_public_link",
 ];
 
