@@ -37,6 +37,7 @@ interface Fake {
   readonly sent: { to: string | null; text: string }[]
   readonly sentToKey: { key: string; text: string }[]
   closes: number
+  goodbyes: number
   /** The patches that reached the backend. */
   readonly merged: string[]
   /** What the next `stateMerge` resolves with. */
@@ -55,6 +56,7 @@ async function fake(
     sentToKey,
     merged,
     closes: 0,
+    goodbyes: 0,
     nextState: options.state ?? '{}',
   } as Fake & { mesh: Mesh; sink: BackendSink }
 
@@ -81,6 +83,9 @@ async function fake(
         close: () => {
           handle.closes += 1
           return Promise.resolve()
+        },
+        goodbye: () => {
+          handle.goodbyes += 1
         },
       },
       rosterJson: roster(...(options.peers ?? [])),
@@ -341,6 +346,44 @@ describe('lifecycle', () => {
     await handle.mesh.leave()
     await handle.mesh.leave()
 
+    expect(handle.closes).toBe(1)
+  })
+
+  test('goodbye leaves at once, in the same stack, and the mesh is gone after it', async () => {
+    const handle = await fake()
+    const { mesh } = handle
+    mesh.goodbye()
+
+    expect(handle.goodbyes).toBe(1)
+    await expect(mesh.send('late')).rejects.toThrow(/has been left/)
+    await expect(mesh.sendToKey('0'.repeat(64), 'late')).rejects.toThrow(/has been left/)
+    await expect(mesh.state.merge({ a: { b: 1 } })).rejects.toThrow(/has been left/)
+  })
+
+  test('goodbye repeats, and comes after leave, with no second call to the backend', async () => {
+    const twice = await fake()
+    twice.mesh.goodbye()
+    twice.mesh.goodbye()
+    await twice.mesh.leave()
+
+    expect(twice.goodbyes).toBe(1)
+    expect(twice.closes).toBe(0)
+
+    const after = await fake()
+    await after.mesh.leave()
+    after.mesh.goodbye()
+
+    expect(after.closes).toBe(1)
+    expect(after.goodbyes).toBe(0)
+  })
+
+  test('goodbye while leave waits on the backend still reaches the backend once', async () => {
+    const handle = await fake()
+    const leaving = handle.mesh.leave()
+    handle.mesh.goodbye()
+    await leaving
+
+    expect(handle.goodbyes).toBe(1)
     expect(handle.closes).toBe(1)
   })
 

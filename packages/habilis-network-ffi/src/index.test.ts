@@ -156,6 +156,26 @@ describe('ffiOpener', () => {
     expect(terminatedCount()).toBe(1)
   })
 
+  test('goodbye handles a close that fails, and terminates the worker', async () => {
+    const { host, posted, terminatedCount } = fakeHost((command, emit) => {
+      if (command.t === 'open') {
+        emit({ t: 'ok', id: command.id, value: OPEN_REPLY })
+      } else {
+        emit({ t: 'err', id: command.id, message: 'a leave runs already' })
+      }
+    })
+    const { sink } = recordingSink()
+    const opened = await ffiOpener(joinWire({ topic: 'tea' }), {
+      spawn: async () => host,
+      lib: '/fake',
+    })(sink)
+    opened.backend.goodbye()
+    // A rejection with no handler fails the test in the turns that follow.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(posted[1]).toMatchObject({ t: 'close' })
+    expect(terminatedCount()).toBe(1)
+  })
+
   test('an unsolicited closed rejects everything still pending', async () => {
     let emitOutside: (message: FromWorker) => void = () => {}
     const { host, emit } = fakeHost((command, emit2) => {

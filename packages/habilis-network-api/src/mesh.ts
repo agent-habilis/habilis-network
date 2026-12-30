@@ -159,6 +159,13 @@ export async function openMesh(open: Opener): Promise<Mesh> {
       await backend.close()
       close('left the mesh')
     },
+    goodbye: () => {
+      if (closedReason !== null) {
+        return
+      }
+      backend.goodbye()
+      close('left the mesh')
+    },
     [Symbol.asyncDispose]: async () => {
       await mesh.leave()
     },

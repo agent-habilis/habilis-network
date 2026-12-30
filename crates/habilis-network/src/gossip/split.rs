@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::{Stream, StreamExt as _};
 use iroh::EndpointId;
-use iroh_gossip::api::{ApiError, Event, GossipTopic, JoinOptions};
-use iroh_gossip::net::Gossip;
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::{
+    Error as ApiError, Event, Gossip, GossipReceiver, GossipSender, JoinOptions, TopicId,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
@@ -38,25 +38,26 @@ pub(crate) async fn subscribe_mesh(
     topic_id: TopicId,
     rendezvous: EndpointId,
     bootstrap: impl IntoIterator<Item = EndpointId>,
-) -> Result<GossipTopic, ApiError> {
+) -> Result<(GossipSender, GossipReceiver), ApiError> {
     let topic = gossip
         .subscribe_with_opts(
             topic_id,
-            JoinOptions {
-                bootstrap: bootstrap.into_iter().collect(),
-                subscription_capacity: MESH_TOPIC_EVENTS_CAP,
-            },
+            JoinOptions::with_bootstrap(bootstrap)
+                .with_subscription_capacity(MESH_TOPIC_EVENTS_CAP),
         )
         .await?;
-    topic.uncounted_peers(vec![rendezvous]).await?;
-    Ok(topic)
+    let (sender, receiver) = topic.split();
+    sender.uncounted_peers(vec![rendezvous]).await?;
+    Ok((sender, receiver))
 }
 
 /// Where an item of the topic goes.
 pub(crate) fn route(item: &TopicItem) -> Route {
     match item {
         Ok(Event::Received(_)) => Route::Data,
-        _ => Route::Control,
+        Ok(Event::NeighborUp(_) | Event::NeighborDown(_) | Event::Lagged | _) | Err(_) => {
+            Route::Control
+        }
     }
 }
 
@@ -82,7 +83,15 @@ where
     task::spawn(async move {
         let mut stream = stream;
         let mut dropped = 0u64;
-        while let Some(item) = stream.next().await {
+        loop {
+            // A quiet topic has no next item to show that the reader is gone.
+            let item = tokio::select! {
+                item = stream.next() => item,
+                () = control_tx.closed() => break,
+            };
+            let Some(item) = item else {
+                break;
+            };
             let delivered: bool = match route(&item) {
                 Route::Control => control_tx.send(item).is_ok(),
                 Route::Data => match data_tx.try_send(item) {
@@ -126,8 +135,7 @@ mod tests {
     use bytes::Bytes;
     use futures_util::StreamExt as _;
     use futures_util::stream::{self, BoxStream};
-    use iroh_gossip::api::{Event, Message};
-    use iroh_gossip::proto::DeliveryScope;
+    use iroh_gossip::{DeliveryScope, Event};
 
     use super::{MeshReceiver, TopicItem, spawn_split};
     use crate::testing;
@@ -150,11 +158,11 @@ mod tests {
     }
 
     fn message(content: Bytes) -> Event {
-        Event::Received(Message {
+        Event::Received(testing::gossip_message(
             content,
-            scope: DeliveryScope::Neighbors,
-            delivered_from: testing::endpoint_id(9),
-        })
+            DeliveryScope::Neighbors,
+            testing::endpoint_id(9),
+        ))
     }
 
     fn numbered(index: usize) -> Bytes {
@@ -184,6 +192,20 @@ mod tests {
         time::timeout(Duration::from_secs(2), mesh.next())
             .await
             .expect("an event within 2 s")
+    }
+
+    /// A new subscription replaces the old one, and the old one must end at once.
+    #[test]
+    fn a_dropped_reader_ends_the_subscription_on_a_quiet_topic() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, events) = topic();
+
+            drop(spawn_split(events));
+
+            time::timeout(Duration::from_secs(2), tx.closed())
+                .await
+                .expect("the splitter drops the topic within 2 s");
+        });
     }
 
     /// `Lagged` is forwarded, so that the loop logs it.

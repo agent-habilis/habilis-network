@@ -61,6 +61,16 @@ jobs:
       - name: Stream suite
         run: cargo task e2e --suite stream --only cft
 
+      # The log holds the console of the tab and the log of the CLI. It is kept
+      # whatever the outcome, so a red run shows its cause.
+      - name: Keep the log of the stream run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-e2e-log
+          path: target/stream-e2e.log
+          if-no-files-found: warn
+
   # The engine in a tab against a native peer over a local relay: broadcasts,
   # directed messages and state, both ways. A wasm32 check cannot see a call
   # that panics in a browser; a cell fails when its page panicked. `--quick` is
@@ -95,3 +105,13 @@ jobs:
 
       - name: Mesh suite (quick)
         run: cargo task e2e --suite mesh --quick --only cft
+        timeout-minutes: 33
+
+      # A failed cell writes the console of the tab and the log of the native peer.
+      - name: Keep the logs of the failed cells
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesh-cell-logs
+          path: target/**/mesh-cell-*.log
+          if-no-files-found: warn

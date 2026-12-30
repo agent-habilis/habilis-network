@@ -41,15 +41,31 @@ pub(super) fn to_name(path: &str) -> Result<Name<'_>> {
     ))?)
 }
 
+/// Refuse a socket path that does not fit in `sun_path`, before any folder or file is made.
+/// The limit is the capacity of `sun_path` minus 1 byte for the closing NUL.
+fn check_socket_path(path: &str) -> Result<()> {
+    let limit = util::SOCKET_PATH_CAPACITY - 1;
+    anyhow::ensure!(
+        path.len() <= limit,
+        "IPC socket path is {len} bytes, over the limit of {limit} bytes \
+         (sun_path holds {capacity} bytes, 1 is kept for the NUL): {path}. \
+         Use a shorter runtime base.",
+        len = path.len(),
+        capacity = util::SOCKET_PATH_CAPACITY,
+    );
+    Ok(())
+}
+
 /// Bind the local IPC socket synchronously, returning the listening
 /// socket. Done *before* the daemon marks itself ready so that "ready"
 /// can never precede an accepting socket: a `ready` gate that observes
 /// the readiness flag is then guaranteed a subsequent `connect` succeeds.
 ///
 /// # Errors
-/// An invalid socket name, or the OS refusing the bind.
+/// A socket path over the `sun_path` limit, an invalid socket name, or the OS refusing the bind.
 pub(crate) fn bind(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> Result<Listener> {
     let path = socket_path(base, mesh, nickname);
+    check_socket_path(&path)?;
 
     // The runtime base must exist and be private (0700) before the socket is
     // created inside it: this control socket has no in-band auth, so the base's
@@ -192,4 +208,131 @@ where
         write_half.write_all(json_reply::framed(&response).as_bytes()),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bind, socket_path};
+    use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
+    use crate::util::SOCKET_PATH_CAPACITY;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{env, fs, path, process};
+
+    /// Bytes of `sun_path` on this target, the NUL included. Pinned to the literal per OS so the
+    /// test does not trust the constant it guards.
+    fn sun_path_capacity() -> usize {
+        let capacity = SOCKET_PATH_CAPACITY;
+        assert_eq!(
+            capacity,
+            if cfg!(target_os = "macos") { 104 } else { 108 },
+            "the capacity of sun_path on this OS"
+        );
+        capacity
+    }
+
+    /// A private folder that goes away when the test ends, also when an assert fails.
+    struct Root(path::PathBuf);
+
+    impl Root {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("{name}-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).expect("a temp dir");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("a private dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn a_mesh_id() -> MeshId {
+        let name = MeshName::try_new("chat").expect("a name");
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");
+        let mesh = Mesh::try_new(Seed::new([4u8; 32]), name, config).expect("a mesh");
+        MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh")
+    }
+
+    /// A base below `root` that makes the socket path exactly `len` bytes long.
+    fn base_for_socket_len(
+        root: &Root,
+        mesh: &MeshId,
+        nick: &Nickname,
+        len: usize,
+    ) -> path::PathBuf {
+        let probe = socket_path(&root.0.join("x"), mesh, nick).len();
+        let pad = (len + 1).checked_sub(probe).expect("a root short enough");
+        let base = root.0.join("x".repeat(pad));
+        fs::create_dir(&base).expect("the padded base");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("a private base");
+        assert_eq!(
+            socket_path(&base, mesh, nick).len(),
+            len,
+            "the padded socket path length"
+        );
+        base
+    }
+
+    #[tokio::test]
+    async fn a_socket_path_over_the_sun_path_limit_is_refused_with_its_length_and_limit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = Root::new("ipcl-o");
+        let mesh = a_mesh_id();
+        let nick = Nickname::try_new("ab").expect("a nickname");
+        let capacity = sun_path_capacity();
+        let limit = capacity - 1;
+        // `capacity` bytes leave no room for the NUL: macOS binds it, a stricter target does not.
+        // `capacity + 1` bytes make the OS refuse the bind with no word about the limit.
+        for len in [capacity, capacity + 1] {
+            let base = base_for_socket_len(&root, &mesh, &nick, len);
+
+            let error = bind(&base, &mesh, &nick).expect_err("a path over the limit is refused");
+
+            let text = error.to_string();
+            assert!(
+                text.contains(&format!("{len} bytes"))
+                    && text.contains(&format!("limit of {limit}")),
+                "the error names the path length and the limit (NUL not counted): {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_path_at_the_sun_path_limit_binds() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = Root::new("ipcl-a");
+        let mesh = a_mesh_id();
+        let nick = Nickname::try_new("ab").expect("a nickname");
+        let base = base_for_socket_len(&root, &mesh, &nick, sun_path_capacity() - 1);
+
+        bind(&base, &mesh, &nick).expect("a path with room for the NUL binds");
+    }
+
+    /// A forced exit (`shutdown::limit_exit`) removes no file: the next start finds the socket file of the dead run
+    /// at its path, and must bind over it.
+    #[tokio::test]
+    async fn a_start_after_a_forced_exit_binds_over_the_socket_file_that_it_left() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let root = Root::new("ipcl-f");
+        let mesh = a_mesh_id();
+        let nick = Nickname::try_new("ab").expect("a nickname");
+        let base = base_for_socket_len(&root, &mesh, &nick, sun_path_capacity() - 1);
+        let first = bind(&base, &mesh, &nick).expect("the first start binds");
+        drop(first);
+        let left = socket_path(&base, &mesh, &nick);
+        assert!(
+            path::Path::new(&left).exists(),
+            "the end with no clean up leaves the socket file at {left}"
+        );
+
+        let second = bind(&base, &mesh, &nick);
+
+        assert!(
+            second.is_ok(),
+            "the start after the forced exit must bind: {second:?}"
+        );
+    }
 }

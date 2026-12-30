@@ -167,10 +167,19 @@ static DEFAULT_RELAY_LIST_URLS: LazyLock<Vec<RelayUrl>> = LazyLock::new(|| {
 pub fn relay_list(choice: &RelayChoice) -> impl Iterator<Item = RelayUrl> {
     let rungs = match choice {
         RelayChoice::Pinned => DEFAULT_RELAY_LIST_URLS.clone(),
-        RelayChoice::Custom(list) => list.clone(),
+        RelayChoice::Custom(list) => dialled(list),
         RelayChoice::Disabled | _ => Vec::new(),
     };
     rungs.into_iter()
+}
+
+/// Each relay of `named`, as iroh dials it: a path gets a final slash.
+fn dialled<'a, Named>(named: impl IntoIterator<Item = &'a Named>) -> Vec<RelayUrl>
+where
+    Named: Clone + Into<RelayUrl> + 'a,
+{
+    let urls = named.into_iter().cloned();
+    urls.map(Into::into).collect()
 }
 
 /// The relay config of one rung, with the QUIC address discovery that the relay answers. An
@@ -662,8 +671,29 @@ async fn follow_rung(
                     settling_until = None;
                 }
                 let settling = settling_until.is_some_and(|until| Instant::now() < until);
-                let alive = (connected && probes_answer(endpoint)) || settling;
-                follower.read(alive, Instant::now());
+                // iroh can report no preferred relay for a healthy one without QUIC address
+                // discovery, so a probe of our own decides that read, and needs no second one.
+                if settling || (connected && probes_answer(endpoint)) {
+                    follower.read(true, Instant::now());
+                } else if !connected {
+                    follower.read(false, Instant::now());
+                } else {
+                    let probed = follower.rung().clone();
+                    let answered = walk_until_ended(endpoint, stop, |probe_stopped| async move {
+                        relay_rung_reachable(&probed, times.probe, Some(probe_stopped))
+                            .await
+                            .then_some(probed)
+                    })
+                    .await;
+                    if is_ended(endpoint, stop) {
+                        return;
+                    }
+                    if answered.is_some() {
+                        follower.read(true, Instant::now());
+                    } else {
+                        follower.probe_failed(Instant::now());
+                    }
+                }
             }
             Wake::Round(answered, ended_at) => {
                 if let Some(lower) = follower.round_ended(&answered, ended_at, Instant::now()) {
@@ -1464,7 +1494,7 @@ mod tests {
     use crate::util::tuning;
     use crate::{daemon, testing};
     use iroh::endpoint::{Builder, presets};
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     use std::time::Duration as std_Duration;
     use std::{cell, future};
     use tokio::time;
@@ -1597,7 +1627,7 @@ mod tests {
             .parse()
             .expect("a literal https URL parses");
         let mut custom = Vec::new();
-        LookupOpts::new(RelayChoice::Custom(vec![url])).encode_into(&mut custom);
+        LookupOpts::new(testing::custom_relays(&[url])).encode_into(&mut custom);
         assert!(
             custom.len() > pinned.len(),
             "a custom list puts its URLs on the wire"
@@ -1632,7 +1662,7 @@ mod tests {
             .parse()
             .expect("a literal https URL parses");
         let custom = vec![url];
-        let list: Vec<_> = relay_list(&RelayChoice::Custom(custom.clone())).collect();
+        let list: Vec<_> = relay_list(&testing::custom_relays(&custom)).collect();
         assert_eq!(list, custom, "a pinned list resolves to the given rungs");
     }
 
@@ -1649,7 +1679,7 @@ mod tests {
     fn a_peer_binds_with_no_relay_and_chooses_from_the_whole_list() {
         let _guard = ::habilis_network_test_tracing::init();
         let list = rungs(&["first", "second", "third"]);
-        let (mode, homing) = super::peer_relay_mode(&RelayChoice::Custom(list.clone()));
+        let (mode, homing) = super::peer_relay_mode(&testing::custom_relays(&list));
         let held: Vec<RelayUrl> = mode.relay_map().urls();
         assert!(held.is_empty(), "the relay map is empty: {held:?}");
         let homing = homing.expect("a list of 3 rungs has a choice to make");
@@ -1791,14 +1821,6 @@ mod tests {
     #[ignore = "60 s: waits for the endpoint to judge the rung dead and walk the list"]
     fn a_peer_endpoint_leaves_a_rung_that_refuses_the_relay_connection() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (real, _real_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (front, half_open) = spawn_switchable_relay(&real).await;
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -1859,14 +1881,6 @@ mod tests {
     #[test]
     fn a_kept_relay_that_refuses_the_probe_is_kept_by_the_member_that_it_connected() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let (behind, _server) = test_relay::spawn_plain().await.expect("a relay");
             let (near, full, refused) = spawn_filling_relay(&behind).await;
             let member = build_peer_endpoint(&lookups_on(vec![near.clone()]))
@@ -2194,10 +2208,6 @@ mod tests {
     fn a_return_of_the_beacon_leaves_it_reachable_for_a_relay_only_joiner() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             const ALPN: &[u8] = b"habilis-network/test-return";
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -2322,10 +2332,6 @@ mod tests {
     /// periodic report, every 20 to 26 s, has no preferred relay for one period. A liveness read
     /// that takes that as a dead rung evicts a healthy rung and walks the list.
     ///
-    /// A measurement after a failure probes rung 0 with an endpoint of its own, and that endpoint
-    /// is a new client key of the relay. The endpoint under test and the probe of the first
-    /// measurement are the only other clients of rung 0, so a count of 2 says that the member
-    /// judged its rung alive all the time.
     #[test]
     #[ignore = "60 s: waits for 2 periods of the net report of iroh"]
     fn a_peer_on_a_healthy_rung_without_qad_is_not_evicted() {
@@ -2343,14 +2349,16 @@ mod tests {
             );
             assert_eq!(home_of(&endpoint).await, vec![first], "the home relay");
 
+            let walks_before = walks_ended();
             time::sleep(std_Duration::from_secs(60)).await;
-            let clients = relay_clients(&first_server);
+            let walks = walks_ended() - walks_before;
+            drop(first_server);
             endpoint.close().await;
             drop(follower.await);
 
             assert_eq!(
-                clients, 2,
-                "the endpoint judged its healthy rung dead and measured the list again: a probe endpoint joined rung 0"
+                walks, 0,
+                "the endpoint judged its healthy rung dead and measured the list again"
             );
         });
     }
@@ -2488,10 +2496,6 @@ mod tests {
     #[ignore = "60 s: waits for a net report of iroh to find the dead relay"]
     fn a_beacon_leaves_a_rung_that_dies_silently() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
             let (first, first_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
@@ -2550,14 +2554,6 @@ mod tests {
     #[ignore = "25 s: waits for a return round and a walk of 8 s each"]
     fn a_slow_return_round_does_not_hold_back_the_liveness_read() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (silent, _held) = spawn_silent_rung().await;
             let (real, _real_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (front, half_open) = spawn_switchable_relay(&real).await;
@@ -2623,10 +2619,6 @@ mod tests {
     #[test]
     fn a_walk_that_finds_no_rung_keeps_the_follower_alive() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
             let first = refused_rung();
             let (second, walk_probes) = spawn_closing_rung().await;
             let builder: Builder = iroh::Endpoint::builder(presets::Minimal)
@@ -2663,14 +2655,6 @@ mod tests {
     #[ignore = "20 s: waits for a walk with no rung, then for the next one"]
     fn a_peer_moves_to_a_rung_that_comes_back_after_a_full_outage() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -2729,14 +2713,6 @@ mod tests {
     #[ignore = "20 s: waits for a walk with no rung, then for the next one"]
     fn a_walk_that_finds_no_rung_does_not_demote_the_beacon() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (real_one, _real_one_server) =
                 test_relay::spawn_plain().await.expect("a local relay");
             let (real_two, _real_two_server) =
@@ -3064,10 +3040,6 @@ mod tests {
     #[test]
     fn a_peer_endpoint_homes_on_the_fastest_relay_that_is_not_full() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let (far, _far_server) = test_relay::spawn_plain().await.expect("a local relay");
             let far = spawn_slow_relay(&far, std_Duration::from_millis(400)).await;
             let (behind, _full_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3190,10 +3162,6 @@ mod tests {
         #[test]
         fn a_blob_ticket_names_a_relay_that_accepts_when_the_kept_one_is_full() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-                ::habilis_network_test_tracing::expect_warn(
-                    "iroh::socket::transports::relay::actor",
-                    "Failed to connect to relay server",
-                );
                 let (behind, _near_server) = test_relay::spawn_plain().await.expect("a relay");
                 let (near, full, _refused) = spawn_filling_relay(&behind).await;
                 let (far, _far_server) = test_relay::spawn_plain().await.expect("a relay");
@@ -3251,10 +3219,6 @@ mod tests {
         #[test]
         fn a_blob_ticket_names_a_live_relay_when_the_first_relay_is_down() {
             ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-                ::habilis_network_test_tracing::expect_warn(
-                    "iroh::net_report::reportgen",
-                    "probe failed",
-                );
                 let (live, _live_server) = test_relay::spawn_plain().await.expect("a local relay");
 
                 let (early, _later, _took) = ticket_relays(&[refused_rung(), live.clone()]).await;
@@ -3269,14 +3233,6 @@ mod tests {
     #[test]
     fn an_endpoint_that_keeps_its_home_leaves_it_only_when_it_fails() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let behind = spawn_slow_relay(&behind, std_Duration::from_millis(600)).await;
             let (home, dead) = spawn_switchable_relay(&behind).await;
@@ -3336,10 +3292,6 @@ mod tests {
     #[test]
     fn a_peer_endpoint_takes_a_relay_that_comes_back_at_the_next_measurement() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let (slow, _slow_server) = test_relay::spawn_plain().await.expect("a local relay");
             let slow = spawn_slow_relay(&slow, std_Duration::from_millis(400)).await;
             let (behind, _back_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3374,14 +3326,6 @@ mod tests {
     #[test]
     fn a_peer_endpoint_goes_to_the_fastest_live_relay_when_its_home_dies() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Lost connection to relay server",
-            );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (home, dead) = spawn_switchable_relay(&behind).await;
             let (far, _far_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3450,10 +3394,6 @@ mod tests {
     #[test]
     fn a_peer_endpoint_stays_on_its_live_home_when_the_home_is_full() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::socket::transports::relay::actor",
-                "Failed to connect to relay server",
-            );
             let (behind, _home_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (home, full, refused) = spawn_filling_relay(&behind).await;
             let (other, _other_server) = test_relay::spawn_plain().await.expect("a local relay");
@@ -3528,7 +3468,7 @@ mod tests {
 
     fn lookups_on(list: Vec<RelayUrl>) -> LookupOpts {
         let mut lookups = LookupOpts::loopback();
-        lookups.relay_lookup = RelayChoice::Custom(list);
+        lookups.relay_lookup = RelayChoice::Custom(list.into_iter().map(Into::into).collect());
         lookups
     }
 
@@ -3586,11 +3526,6 @@ mod tests {
     #[ignore = "40 s: waits for the probe budget of the dead rung, then one net report period"]
     fn a_peer_endpoint_homes_on_one_live_rung_when_rung_0_is_down() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // Rung 0 refuses connections on purpose, so the probe of its latency fails.
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
             let (one, one_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (two, two_server) = test_relay::spawn_plain().await.expect("a local relay");
             let endpoint =
@@ -3623,11 +3558,6 @@ mod tests {
     #[ignore = "60 s: waits for the relay monitor to judge the rung dead and walk the list"]
     fn a_peer_endpoint_moves_to_the_next_rung_when_its_rung_dies() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // Killing the home rung is the point of the test, so its probes and sockets fail.
-            ::habilis_network_test_tracing::expect_warn(
-                "iroh::net_report::reportgen",
-                "probe failed",
-            );
             let (first, first_server) = test_relay::spawn_plain().await.expect("a local relay");
             let (second, _second_server) = test_relay::spawn_plain().await.expect("a local relay");
             let endpoint = build_peer_endpoint(&lookups_on(vec![first.clone(), second.clone()]))

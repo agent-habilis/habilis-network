@@ -180,7 +180,7 @@ pub(crate) fn offer_to_rendezvous(
     offer: Offer,
 ) {
     let rendezvous = context.rendezvous_id;
-    let guard = match state.webrtc_admission.try_admit(rendezvous, &handle) {
+    let guard = match state.webrtc_admission.try_admit_paced(rendezvous, &handle) {
         Ok(guard) => guard,
         Err(reason) => {
             tracing::debug!(target: LOG_TARGET, %rendezvous, ?reason, "not negotiating with the rendezvous");

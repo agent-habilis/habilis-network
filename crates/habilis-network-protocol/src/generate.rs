@@ -8,7 +8,7 @@ use habilis_network_property::{collection, unicode_char};
 use crate::identifier::{MAX_CHARS, MIN_CHARS, is_forbidden, is_forbidden_mesh_name};
 use crate::meshes::{LookupOpts, RelayChoice};
 use crate::{MeshConfig, MeshName, MessageBody, Nickname, Seed};
-use iroh_base::RelayUrl;
+use url::Url;
 
 /// What stands in for a character that a type refuses.
 const PLAIN: char = 'a';
@@ -90,13 +90,13 @@ pub fn seed(input: &mut Unstructured<'_>) -> Result<Seed> {
 /// The error of the input.
 ///
 /// # Panics
-/// If `RelayUrl` refuses a written URL.
+/// If `Url` refuses a written URL.
 pub fn mesh_config(input: &mut Unstructured<'_>) -> Result<MeshConfig> {
     let mut config = match input.int_in_range(0..=2_u8)? {
         0 => MeshConfig::public_preset(),
         1 => MeshConfig::loopback(),
         _ => {
-            let relays: Vec<RelayUrl> = collection(input, 1..=3, |input| {
+            let relays: Vec<Url> = collection(input, 1..=3, |input| {
                 let host = input.int_in_range(0..=9_u8)?;
                 let url = format!("https://relay{host}.example.com./");
                 Ok(url.parse().expect("a relay URL"))

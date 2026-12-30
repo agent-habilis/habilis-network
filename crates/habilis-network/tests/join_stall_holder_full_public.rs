@@ -87,10 +87,6 @@ fn base(nick: &str) -> membership::JoinOptions {
 fn a_joiner_that_waits_at_a_full_holder_reads_holder_full() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        habilis_network_test_tracing::expect_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
         habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
 
         let (first, _first_server, full) = filling_relay::spawn_relay_that_fills().await;

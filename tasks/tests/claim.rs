@@ -39,13 +39,18 @@ BEGIN {
     }
     if (all ~ / --no-run( |$)/) {
         printf "{\"reason\":\"compiler-artifact\",\"profile\":{\"test\":true},"
-        printf "\"executable\":\"/usr/bin/true\",\"manifest_path\":\"%s/Cargo.toml\"}\n", dir
+        printf "\"executable\":\"%s/binary\",\"manifest_path\":\"%s/Cargo.toml\"}\n", dir, dir
     }
     if (ENVIRON["FAKE_STAY"] != "") {
         system("/usr/bin/touch " dir "/started; exec /bin/sleep 60")
     }
     exit
 }
+"#;
+
+/// The test binary of the fake build. It reports 1 test, because a row that ran none is void.
+const FAKE_BINARY: &str = r#"#!/usr/bin/awk -f
+BEGIN { print "test result: ok. 1 passed; 0 failed" }
 "#;
 
 /// Each folder has `FAKE_KIB` `KiB`, and it fails when that is not a number.
@@ -77,7 +82,12 @@ impl Fake {
             .expect("a red test that had the turn makes the others red");
         let dir = env::temp_dir().join(format!("tasks-claim-{}-{name}", process::id()));
         fs::create_dir(&dir).expect("an old folder could hold another stand-in");
-        for (program_name, script) in [("cargo", FAKE_CARGO), ("du", FAKE_DU)] {
+        let programs = [
+            ("cargo", FAKE_CARGO),
+            ("du", FAKE_DU),
+            ("binary", FAKE_BINARY),
+        ];
+        for (program_name, script) in programs {
             let program = dir.join(program_name);
             fs::write(&program, script).expect("the new folder is writable");
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755))

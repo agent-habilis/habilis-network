@@ -4,7 +4,7 @@ use habilis_network::membership;
 use habilis_network::membership::{
     Inbound, Inspect, JoinOptions, MAX_MSG, MembershipApp, Messaging, Request, json_sink,
 };
-use habilis_network::runtime::Node;
+use habilis_network::runtime::{GoodbyeHandle, Node};
 use std::fmt;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
@@ -13,6 +13,8 @@ use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 pub struct MeshPeer {
     /// `Some` until [`MeshPeer::close`]; `Drop` aborts the loop either way.
     node: RefCell<Option<Node<MembershipApp>>>,
+    /// Reaches the loop after `close` took the node, for a page that unloads in the grace.
+    goodbye: GoodbyeHandle,
     sender: mpsc::Sender<Request>,
     inbound: Mutex<mpsc::Receiver<Inbound>>,
     events: Mutex<mpsc::UnboundedReceiver<String>>,
@@ -53,6 +55,7 @@ impl MeshPeer {
         let nick = node.nickname().to_string();
         let name = node.name().to_string();
         let sender = node.sender();
+        let goodbye = node.goodbye_handle();
         Ok(MeshPeer {
             id,
             nick,
@@ -61,6 +64,7 @@ impl MeshPeer {
             inbound: Mutex::new(membership.inbound),
             events: Mutex::new(events),
             node: RefCell::new(Some(node)),
+            goodbye,
         })
     }
 
@@ -223,6 +227,23 @@ impl MeshPeer {
         membership::depart(node)
             .await
             .map_err(|error| to_js_error(&format!("{error:#}")))
+    }
+
+    /// Leave at once, in the stack of a `pagehide` handler. The loop signs a new `Left`, sends
+    /// it first, and ends with no wait: a timer does not fire after `pagehide`, so nothing here
+    /// waits on one. The peer is gone after it. A call after `close`, and a second call, find no
+    /// node and do nothing. A call while `close` waits for its grace still reaches the loop.
+    pub fn goodbye(&self) {
+        let outcome = self.goodbye.now();
+        tracing::debug!(?outcome, "goodbye");
+        if let Some(node) = self.node.borrow_mut().take() {
+            // The loop ends on its own after the request; this only collects it.
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(error) = node.leave().await {
+                    tracing::debug!(%error, "the node did not end after a goodbye");
+                }
+            });
+        }
     }
 
     async fn request(&self, request: Request) -> Result<(), JsValue> {

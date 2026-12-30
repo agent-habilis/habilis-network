@@ -14,7 +14,7 @@ use super::{
 use super::{RivalProbe, walk_ladder};
 
 use crate::{lookup, transport};
-use iroh_gossip::api::Event;
+use iroh_gossip::Event;
 use n0_future::task;
 #[cfg(test)]
 use n0_future::time;
