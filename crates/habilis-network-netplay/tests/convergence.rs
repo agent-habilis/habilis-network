@@ -10,8 +10,9 @@
 //! remote input delivered on time, once with delivery deferred by an
 //! arbitrary per-frame lag — and asserts the final states match exactly.
 
+use arbitrary::Unstructured;
 use habilis_network_netplay::{Config, Frame, PlayerHandle, Request, SyncTestSession};
-use proptest::prelude::{prop, prop_assert_eq, proptest};
+use habilis_network_property::{Property, collection};
 use serde::{Deserialize, Serialize};
 
 // The rollback core is `pub(crate)`, so drive it through the one public
@@ -48,30 +49,44 @@ impl Config for Game {
     type Address = String;
 }
 
-proptest! {
-    /// A `SyncTestSession` is by construction a rollback every frame, so this
-    /// pins the weaker but still essential property: repeated re-simulation
-    /// over one input script always lands on one state.
-    #[test]
-    fn re_simulation_is_stable_over_any_input_script(
-        script in prop::collection::vec((0i32..8, 0i32..8), 1..40),
-        check_distance in 1usize..8,
-    ) {
+/// A script of 1 to 39 frames, each with the input of 2 players.
+fn script(input: &mut Unstructured<'_>) -> arbitrary::Result<Vec<(i32, i32)>> {
+    collection(input, 1..=39, |input| {
+        Ok((input.int_in_range(0..=7)?, input.int_in_range(0..=7)?))
+    })
+}
+
+/// A `SyncTestSession` is by construction a rollback every frame, so this
+/// pins the weaker but still essential property: repeated re-simulation
+/// over one input script always lands on one state.
+#[test]
+fn prop_re_simulation_is_stable_over_any_input_script() {
+    let _guard = ::habilis_network_test_tracing::init();
+    Property::new(512).check(|input| {
+        let script = script(input)?;
+        let check_distance = input.int_in_range(1..=7)?;
         let first = sim(&script, check_distance);
         let second = sim(&script, check_distance);
-        prop_assert_eq!(first, second, "the same script must produce the same state");
-    }
+        assert_eq!(first, second, "the same script must produce the same state");
+        Ok(())
+    });
+}
 
-    /// Deeper rollback windows re-simulate more, but must not change the
-    /// answer — only how much work was done to reach it.
-    #[test]
-    fn the_rollback_depth_does_not_change_the_outcome(
-        script in prop::collection::vec((0i32..8, 0i32..8), 1..40),
-    ) {
+/// Deeper rollback windows re-simulate more, but must not change the
+/// answer — only how much work was done to reach it.
+#[test]
+fn prop_the_rollback_depth_does_not_change_the_outcome() {
+    let _guard = ::habilis_network_test_tracing::init();
+    Property::new(512).check(|input| {
+        let script = script(input)?;
         let shallow = sim(&script, 1);
         let deep = sim(&script, 7);
-        prop_assert_eq!(shallow, deep, "rollback depth must not be observable in the result");
-    }
+        assert_eq!(
+            shallow, deep,
+            "rollback depth must not be observable in the result"
+        );
+        Ok(())
+    });
 }
 
 #[test]

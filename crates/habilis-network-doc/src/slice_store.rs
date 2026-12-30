@@ -1710,15 +1710,17 @@ mod tests {
     };
     use crate::ChunkPointer;
     use habilis_network_chunks::Root;
+    use habilis_network_property::{Paths, Property, bytes, mutated};
     use habilis_network_protocol::digest::{DigestEntry, DigestPage};
     use habilis_network_protocol::messages::{MessageError, Verified};
     use habilis_network_protocol::{
         AuthorKey, Channel, ContentHash, Identity, Lookup, Mesh, MeshConfig, MeshId, MeshName,
-        Message, MessageBody, Nickname, RelayList, Seed, SymmetricKey,
+        Message, MessageBody, MessageId, Nickname, RelayList, Seed, SymmetricKey,
     };
     use habilis_network_util::consts::MAX_MESSAGE_SIZE;
     use habilis_network_util::js_number::MAX_SAFE_INTEGER;
     use habilis_network_util::tuning;
+    use habilis_network_util::unix_secs::UnixSecs;
     use serde_json::{Map, Value, json};
     use std::time::{Duration, Instant};
 
@@ -1737,6 +1739,114 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&index.to_be_bytes());
         AuthorKey::from(bytes)
+    }
+
+    /// A frame of another member holds any body. The store takes a slice and shows the value of
+    /// that body, or it refuses the frame and shows nothing. The property covers 1 frame on an
+    /// empty store: no rule between 2 frames of a store is in it.
+    #[test]
+    fn prop_a_mutated_slice_body_shows_its_own_value_or_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let valid = json!({"version": 1, "value": {"a": [1, "b", null]}}).to_string();
+        let mut paths = Paths::default();
+        let (mut reserved, mut too_large, mut value_too_large) = (0, 0, 0);
+        Property::new(256).check(|input| {
+            let edited = mutated(input, valid.as_bytes())?;
+            let raw = bytes(input, 0..=80)?;
+            // The constructor takes the id and the time of a message from the system. Both come
+            // from the input here, so that `PROPERTY_REPLAY` gives the same frame.
+            let sequence: u32 = input.arbitrary()?;
+            let frame = |body: &str| {
+                let mut message = Message::new_channel_event(
+                    &MeshId::from("test"),
+                    &Nickname::from("peer"),
+                    MessageBody::from(body),
+                    Channel::Meta,
+                );
+                let id = format!("00000000-0000-4000-8000-{sequence:012x}");
+                message.id = MessageId::from(id.as_str());
+                message.timestamp = UnixSecs::from(i64::from(sequence));
+                Verified::fixture_unchecked(message, key(1))
+            };
+            // Another version and another value, in the form of a slice body.
+            let version = input.int_in_range(0..=3_u8)?;
+            let letters = "v".repeat(input.int_in_range(0..=200_usize)?);
+            let other_value = input
+                .choose(&[
+                    json!({"a": letters}),
+                    json!({"$chunks": letters, "a": 1}),
+                    json!(letters),
+                    Value::Null,
+                ])?
+                .clone();
+            let other = json!({"version": version, "value": other_value}).to_string();
+            let limits = SliceLimits {
+                slice_bytes: input.int_in_range(200..=800)?,
+                max_value_bytes: input.int_in_range(16..=256)?,
+                ..SliceLimits::default()
+            };
+            // A body of `other` is rarely refused for its key or for its value, so each of the 2
+            // refusals has an input of its own.
+            let short = "v".repeat(input.int_in_range(0..=20_usize)?);
+            let kept_key = json!({"version": 1, "value": {"$chunks": short, "a": 1}}).to_string();
+            let long = "v".repeat(input.int_in_range(100..=150_usize)?);
+            let large = json!({"version": 1, "value": {"a": long}}).to_string();
+            let wide = SliceLimits {
+                slice_bytes: 800,
+                max_value_bytes: 64,
+                ..SliceLimits::default()
+            };
+            for applied in [
+                apply(&mut small_store(limits), &frame(&other)),
+                apply(&mut small_store(wide), &frame(&kept_key)),
+                apply(&mut small_store(wide), &frame(&large)),
+            ] {
+                match applied {
+                    SliceIngest::Refused(SliceError::Reserved) => reserved += 1,
+                    SliceIngest::Refused(SliceError::TooLarge { .. }) => too_large += 1,
+                    SliceIngest::Refused(SliceError::ValueTooLarge { .. }) => value_too_large += 1,
+                    SliceIngest::Applied
+                    | SliceIngest::Duplicate
+                    | SliceIngest::Stale
+                    | SliceIngest::Conflict
+                    | SliceIngest::Refused(_) => {}
+                }
+            }
+            for body in [valid.clone().into_bytes(), edited, raw, other.into_bytes()] {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                if MessageBody::try_new(&text).is_err() {
+                    continue;
+                }
+                let mut store = store();
+                let applied = apply(&mut store, &frame(&text)) == SliceIngest::Applied;
+                let shown: Vec<Value> = store.view().into_iter().map(|(_, entry)| entry).collect();
+                let expected: Vec<Value> = if applied {
+                    let sent: Value = serde_json::from_str(&text).expect("an applied body is JSON");
+                    let value = sent["value"].clone();
+                    if value.is_null() {
+                        Vec::new()
+                    } else {
+                        vec![value]
+                    }
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(shown, expected, "{text}");
+                if body != valid.as_bytes() {
+                    paths.record(applied);
+                }
+            }
+            Ok(())
+        });
+        paths.assert_both("SliceBody");
+        for (refusal, count) in [
+            ("Reserved", reserved),
+            ("TooLarge", too_large),
+            ("ValueTooLarge", value_too_large),
+        ] {
+            eprintln!("count SliceBody {refusal}: {count}");
+            assert!(count >= 16, "{refusal} refused {count} bodies");
+        }
     }
 
     /// A frame of `key` with `version` and `value`, carrying the slice body.

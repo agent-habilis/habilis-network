@@ -916,7 +916,10 @@ async fn start_rendezvous(
             rendezvous_params,
             endpoint,
             &state.address_book,
-            &mut rendezvous,
+            beacon::Seat {
+                current: &mut rendezvous,
+                closing: &mut state.beacon_closing,
+            },
             probes_before_claim(cohost),
             &mut rival_probe,
             &mut state.rungs,
@@ -2026,7 +2029,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &context,
             &arm,
             &mut self.rendezvous,
-            &mut self.prober_closes,
             outcome,
         );
     }
@@ -2181,7 +2183,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         }
         beacon::log_claim_on_free(self.parts.endpoint.id());
         if self.rendezvous_params.answers_jsep() {
-            if self.pending_bind.is_some() || !beacon::releasable(&mut self.rendezvous) {
+            let mut seat = beacon::Seat {
+                current: &mut self.rendezvous,
+                closing: &mut self.state.beacon_closing,
+            };
+            if self.pending_bind.is_some() || !beacon::releasable(&mut seat) {
                 beacon::log_claim_missed(self.parts.endpoint.id(), beacon::Miss::SlotTaken);
                 return;
             }
@@ -2195,7 +2201,10 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &self.rendezvous_params,
                 self.parts.endpoint,
                 &self.state.address_book,
-                &mut self.rendezvous,
+                beacon::Seat {
+                    current: &mut self.rendezvous,
+                    closing: &mut self.state.beacon_closing,
+                },
                 &mut self.state.rungs,
             )
             .await;
@@ -2260,7 +2269,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     }
 
     async fn beacon_closed(&mut self) {
-        // The beacon that was shed (a yield to a rival, or a rehome) is closed: the id is free of
+        // Each endpoint with the id that was let go of is closed: a beacon that was shed (a yield
+        // to a rival, or a rehome), a dead beacon, or a bind that came too late. The id is free of
         // our own corpse, so the re-probe starts now. The reclaim tick below stays as the net.
         self.state.beacon_closing = None;
         self.state.idle.reclaim += 1;

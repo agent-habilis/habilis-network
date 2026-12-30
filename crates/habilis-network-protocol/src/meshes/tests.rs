@@ -692,92 +692,182 @@ fn mesh_id_round_trips_max_byte_name() {
 }
 
 mod prop {
-    use super::LockedMesh;
-    use proptest::array::{uniform16, uniform32};
-    use proptest::strategy::Strategy;
-    use proptest::{
-        bool as arb_bool, prop_assert, prop_assert_eq, prop_assert_ne, prop_assume, proptest,
-    };
+    use arbitrary::Error;
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
 
-    use super::{Mesh, MeshConfig, MeshName, SEED_LEN};
+    use super::{LockedMesh, Mesh, MeshConfig, MeshName};
+    use crate::base58check;
     use crate::crypto::Seed;
+    use crate::generate::{mesh_config, mesh_name, seed};
 
-    use crate::proptest_support;
-    use proptest::option;
-    fn arb_seed() -> impl Strategy<Value = [u8; SEED_LEN]> {
-        uniform32(0u8..)
-    }
-
-    fn arb_name() -> impl Strategy<Value = MeshName> {
-        "[a-z][a-z0-9_-]{0,31}".prop_map(|raw| {
-            MeshName::try_new(&raw).expect("the raw fixture name is a valid mesh name")
-        })
-    }
-
-    fn arb_config() -> impl Strategy<Value = MeshConfig> {
-        (arb_bool::ANY, option::of(uniform16(0u8..))).prop_map(build_config)
-    }
-
-    fn build_config((public, verifier): (bool, Option<[u8; 16]>)) -> MeshConfig {
-        let mut config = if public {
-            MeshConfig::public_preset()
-        } else {
-            MeshConfig::loopback()
+    /// Built as the id on the wire, since `Mesh::try_new` refuses a secret config.
+    fn assert_round_trip(seed: Seed, name: &MeshName, config: &MeshConfig) {
+        let locked = LockedMesh {
+            name: name.clone(),
+            seed,
+            config: config.clone(),
         };
-        config.password = verifier;
-        config
+        let decoded: LockedMesh = locked.to_string().parse().expect("decode failed");
+        assert_eq!(decoded.seed(), &seed, "the seed of the decoded id");
+        assert_eq!(decoded.name(), name, "the name of the decoded id");
+        assert_eq!(decoded.config(), config, "the config of the decoded id");
     }
 
-    proptest! {
-        #![proptest_config(proptest_support::config())]
-        #[test]
-        fn prop_round_trip(
-            seed in arb_seed(),
-            name in arb_name(),
-            config in arb_config(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            // Built as the id on the wire, since `Mesh::try_new` refuses a secret config.
-            let wire = Seed::new(seed);
-            let locked = LockedMesh { name: name.clone(), seed: wire, config: config.clone() };
-            let decoded: LockedMesh = locked.to_string().parse().expect("decode failed");
-            prop_assert_eq!(decoded.seed(), &wire);
-            prop_assert_eq!(decoded.name(), &name);
-            prop_assert_eq!(decoded.config(), &config);
-                }
+    fn open_id(seed: Seed, name: MeshName) -> String {
+        Mesh::try_new(seed, name, MeshConfig::loopback())
+            .expect("the fixture seed, name and loopback config form a valid mesh")
+            .to_string()
+    }
 
-        #[test]
-        fn prop_bare_base58(seed in arb_seed(), name in arb_name()) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let id = Mesh::try_new(Seed::new(seed), name, MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            prop_assert!(!id.contains("://"));
-            prop_assert!(id.is_ascii());
-            prop_assert!(!id.is_empty());
-                }
+    /// An id that parses is the one spelling of its mesh.
+    fn assert_one_spelling(text: &str) -> bool {
+        let decoded: Result<LockedMesh, _> = text.parse();
+        let Ok(locked) = decoded else {
+            return false;
+        };
+        assert_eq!(locked.to_string(), text, "one spelling");
+        true
+    }
 
-        #[test]
-        fn prop_deterministic(
-            seed in arb_seed(),
-            name in arb_name(),
-            config in arb_config(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let locked = LockedMesh { name, seed: Seed::new(seed), config };
-            prop_assert_eq!(locked.to_string(), locked.to_string());
-                }
+    #[test]
+    fn prop_a_mesh_id_has_one_spelling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let locked = LockedMesh {
+                name: mesh_name(input)?,
+                seed: seed(input)?,
+                config: mesh_config(input)?,
+            };
+            assert!(
+                assert_one_spelling(&locked.to_string()),
+                "a written id parses"
+            );
+            let valid = base58check::decode(&locked.to_string(), "mesh identifier")
+                .expect("an id that this code wrote");
+            // The checksum is made again, so the edit reaches the fields.
+            let edited = mutated(input, &valid)?;
+            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            let other = overwritten(input, &valid)?;
+            paths.record(assert_one_spelling(&base58check::encode(&other)));
+            // An edit rarely hits the byte of the version, so it gets its own input.
+            let mut retagged = valid.clone();
+            if let Some(version) = retagged.first_mut() {
+                *version = input.arbitrary()?;
+            }
+            paths.record(assert_one_spelling(&base58check::encode(&retagged)));
+            let raw = bytes(input, 0..=120)?;
+            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
 
-        #[test]
-        fn prop_distinct_seeds_distinct_ids(
-            seed_a in arb_seed(),
-            seed_b in arb_seed(),
-            name in arb_name(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            prop_assume!(seed_a != seed_b);
-            let one = Mesh::try_new(Seed::new(seed_a), name.clone(), MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            let two = Mesh::try_new(Seed::new(seed_b), name, MeshConfig::loopback()).expect("the fixture seed, name and loopback config form a valid mesh").to_string();
-            prop_assert_ne!(one, two);
-                }
+            Ok(())
+        });
+        paths.assert_both("LockedMesh::from_str");
+    }
+
+    /// A config that the decoder takes is written as the same bytes.
+    fn assert_canonical(raw: &[u8]) -> bool {
+        let Ok(config) = MeshConfig::try_from(raw) else {
+            return false;
+        };
+        // The secrets of the config close the bytes, the password verifier first.
+        let mut tail = Vec::new();
+        tail.extend(config.password.iter().flatten());
+        tail.extend(config.issuer_pubkey.iter().flatten());
+        assert!(raw.ends_with(&tail), "the secrets of {raw:?}");
+        true
+    }
+
+    #[test]
+    fn prop_a_config_is_canonical() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let valid = mesh_config(input)?.to_bytes();
+            assert!(assert_canonical(&valid), "a written config decodes");
+            // 2 byte strings that decode are 2 configs.
+            let edited = overwritten(input, &valid)?;
+            let decoded = MeshConfig::try_from(edited.as_slice()).ok();
+            if edited != valid {
+                let original = MeshConfig::try_from(valid.as_slice()).ok();
+                assert_ne!(decoded, original, "{valid:?} and {edited:?}");
+            }
+            paths.record(assert_canonical(&edited));
+            paths.record(assert_canonical(&mutated(input, &valid)?));
+            paths.record(assert_canonical(&bytes(input, 0..=80)?));
+
+            Ok(())
+        });
+        paths.assert_both("MeshConfig::try_from");
+    }
+
+    /// The id is a whole token: unlike the ticket decoders, the parser trims nothing.
+    #[test]
+    fn a_mesh_id_with_space_around_it_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let name = MeshName::try_new("a").expect("one letter is a mesh name");
+        let id = open_id(Seed::new([0; 32]), name);
+        assert!(assert_one_spelling(&id), "the id parses");
+        assert!(!assert_one_spelling(&format!(" {id}")), "a space before");
+        assert!(!assert_one_spelling(&format!("{id}\n")), "a line end after");
+    }
+
+    #[test]
+    fn a_password_of_zeros_on_a_loopback_mesh_round_trips() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut config = MeshConfig::loopback();
+        config.password = Some([0; 16]);
+        let name = MeshName::try_new("a").expect("one letter is a mesh name");
+        assert_round_trip(Seed::new([0; 32]), &name, &config);
+    }
+
+    #[test]
+    fn prop_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            assert_round_trip(seed(input)?, &mesh_name(input)?, &mesh_config(input)?);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_bare_base58() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let id = open_id(seed(input)?, mesh_name(input)?);
+            assert!(!id.contains("://"), "{id}");
+            assert!(id.is_ascii(), "{id}");
+            assert!(!id.is_empty(), "an id has text");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_deterministic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let locked = LockedMesh {
+                seed: seed(input)?,
+                name: mesh_name(input)?,
+                config: mesh_config(input)?,
+            };
+            assert_eq!(locked.to_string(), locked.to_string(), "1 mesh, 2 ids");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_distinct_seeds_distinct_ids() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(256).check(|input| {
+            let (one, two) = (seed(input)?, seed(input)?);
+            if one == two {
+                return Err(Error::IncorrectFormat);
+            }
+            let name = mesh_name(input)?;
+            assert_ne!(open_id(one, name.clone()), open_id(two, name), "2 seeds");
+            Ok(())
+        });
     }
 }
 

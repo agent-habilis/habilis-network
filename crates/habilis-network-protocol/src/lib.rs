@@ -31,6 +31,9 @@ pub mod invite;
 /// Integers that a JS number holds exactly: the bound, and the `serde` helpers that keep a JSON integer under it. It lives in the util crate, which the
 /// transport crates reach without the protocol.
 pub use habilis_network_util::js_number;
+/// Generated values for property tests.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod generate;
 pub mod meshes;
 pub mod messages;
 /// Nicknames: display labels for members. A nickname is not an identity.
@@ -88,20 +91,3 @@ pub use crate::resolver::{JoinTarget, JoinTargetError};
 // leaves them `pub` but unreachable under a plain `cargo test`.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use messages::{BuildMsgParams, build_msg_bytes};
-
-// Shared config for this crate's `proptest!` blocks: regression seeds land in
-// `tests/proptest-regressions` rather than at the crate root. Every block opts
-// in with `#![proptest_config(crate::proptest_support::config())]`.
-#[cfg(test)]
-pub(crate) mod proptest_support {
-    use proptest::test_runner::{Config, FileFailurePersistence};
-
-    pub(crate) fn config() -> Config {
-        Config {
-            failure_persistence: Some(Box::new(FileFailurePersistence::SourceParallel(
-                "tests/proptest-regressions",
-            ))),
-            ..Config::default()
-        }
-    }
-}

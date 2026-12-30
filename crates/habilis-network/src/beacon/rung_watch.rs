@@ -109,6 +109,9 @@ pub(crate) struct RungWatch {
     pub(crate) next_generation: u64,
     /// The asks below this generation were made before the last clear of the readings.
     pub(crate) generation_floor: u64,
+    /// The same floor for 1 rung: its asks below this generation were made before this member
+    /// released it.
+    released_floor: BTreeMap<u16, u64>,
     /// How many consecutive checks of our own rung did not answer as ours, and the reading that
     /// was counted last, so that one reading is one check however often a tick reads it.
     pub(crate) own_misses: u32,
@@ -151,6 +154,7 @@ impl RungWatch {
             in_flight: BTreeMap::new(),
             next_generation: 1,
             generation_floor: 0,
+            released_floor: BTreeMap::new(),
             own_misses: 0,
             own_counted: None,
             foreign: BTreeSet::new(),
@@ -183,6 +187,9 @@ impl RungWatch {
         // The cached reading goes too: it stays readable for a heal tick, and a walk that reached
         // the port while it is still busy would take it for the answer of the rung.
         self.readings.remove(&port);
+        // An ask that is out read the rung before the release, so its late report says nothing now.
+        self.in_flight.remove(&port);
+        self.released_floor.insert(port, self.next_generation);
         self.retired.insert(port);
     }
 
@@ -258,7 +265,13 @@ impl RungWatch {
             .in_flight
             .get(&report.port)
             .map(|probe| probe.generation);
-        let step = report_step(asked, self.generation_floor, stored, report.generation);
+        let floor = self
+            .released_floor
+            .get(&report.port)
+            .map_or(self.generation_floor, |&released| {
+                released.max(self.generation_floor)
+            });
+        let step = report_step(asked, floor, stored, report.generation);
         match step {
             ReportStep::Ignored => return,
             ReportStep::AskEnded | ReportStep::Recorded => {
@@ -286,9 +299,13 @@ impl RungWatch {
         };
         if report.answer == ProbeAnswer::Refused {
             self.refused.insert(report.port);
-            self.ours.remove(&report.port);
         } else {
             self.refused.remove(&report.port);
+        }
+        // A walk marks a foreign rung only when it reaches it, and it offers a rung from `ours`
+        // before that.
+        if matches!(report.answer, ProbeAnswer::Refused | ProbeAnswer::Foreign) {
+            self.ours.remove(&report.port);
         }
         self.readings.insert(
             report.port,

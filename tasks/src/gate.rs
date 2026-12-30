@@ -22,6 +22,9 @@ mod parallel_test;
 mod scope;
 mod step;
 
+/// The Bun checks of `ci.yml` that the local gate runs too.
+pub(crate) const SCRIPTS: &[&str] = &["scripts/release-graph/release-graph.ts"];
+
 /// `.github/workflows/ci.yml`, transcribed. Keep the two in step: if they
 /// disagree, this file is the one that is wrong, because CI is what gates the
 /// branch.
@@ -128,7 +131,7 @@ pub(crate) const STEPS: &[Step] = &[
     // it. `--no-default-features` is the portable half: no `host`, so no IPC
     // listener, no state file, no process helpers.
     //
-    // Not `--all-targets`: the unit tests pull proptest and insta, which are
+    // Not `--all-targets`: the unit tests pull test-only crates such as insta, which are
     // host-only dev-deps. The one wasm test target is named on the next row.
     Step {
         kind: Kind::WasmCheck,
@@ -243,6 +246,11 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         kind: Kind::WasmClippy,
         scope: Scope::Crate("habilis-network-test-tracing"),
+        args: &[],
+    },
+    Step {
+        kind: Kind::WasmClippy,
+        scope: Scope::Crate("habilis-network-property"),
         args: &[],
     },
     Step {

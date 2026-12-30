@@ -103,20 +103,6 @@ fn one() {}
   expect(text).not.toContain("use habilis_network_test_tracing::at_end");
 });
 
-test("a proptest case with parameters gets the guard and keeps its parameters", () => {
-  const { text, flagged } = rewrite(`use habilis_network_test_tracing::test;
-
-proptest! {
-    #[test]
-    fn prop_one(seed in arb_seed(), name in arb_name()) {
-        assert!(seed.len() > 0 && name.len() > 0);
-    }
-}
-`);
-  expect(flagged).toEqual([]);
-  expect(text).toContain("fn prop_one(seed in arb_seed(), name in arb_name()) {\n        let _guard = ::habilis_network_test_tracing::init();\n        assert!(");
-});
-
 test("every plain import of the attribute is removed, not only the first", () => {
   const { text } = rewrite(`mod a {
     use habilis_network_test_tracing::test;

@@ -8,7 +8,7 @@ use crate::util::tuning;
 use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
 use super::{
     BEACON_WHO_ALPN, BeaconWho, Doors, Held, Rendezvous, RendezvousLane, RendezvousParams,
-    RungWatch, Walk, rendezvous_bind,
+    RungWatch, Walk, keep_close, rendezvous_bind,
 };
 #[cfg(test)]
 use super::{RivalProbe, walk_ladder};
@@ -40,7 +40,10 @@ pub(crate) async fn ensure_holder(
             params,
             peer,
             peer_book,
-            current,
+            super::Seat {
+                current: &mut *current,
+                closing: &mut None,
+            },
             probe_first,
             probe,
             &mut rungs,
@@ -117,11 +120,7 @@ pub(crate) async fn claim_again(
     let claimed = held == Held::Claimed;
     match old {
         Some(old) if claimed => {
-            // The slot holds one close. A close that is still pending ends first: it is bounded, and
-            // the next claim again comes 3 asks later.
-            if let Some(pending) = closing.replace(old.shed_then()) {
-                drop(pending.await);
-            }
+            keep_close(closing, old.shed_then());
         }
         Some(old) => *current = Some(old),
         None => {}

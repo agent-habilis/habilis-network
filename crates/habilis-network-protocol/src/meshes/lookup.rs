@@ -344,6 +344,13 @@ fn decode_relay_list(
         let url: Url = text
             .parse()
             .map_err(ConfigError::with_step("invalid relay URL"))?;
+        // One token has one text: the writer writes the parsed URL, so another spelling of it is a
+        // second text of the token.
+        if url.to_string() != text {
+            return Err(ConfigError::Invalid(format!(
+                "relay URL not in its canonical form: {text}"
+            )));
+        }
         list.push(url);
     }
     Ok(list)
