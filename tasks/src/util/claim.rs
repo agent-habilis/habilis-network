@@ -235,9 +235,10 @@ fn remove_local_crates(sh: &Shell, target: &Path) -> Outcome<()> {
     Ok(())
 }
 
-/// What `du` says: it counts a hard link 1 time, and a target folder is full of them.
+/// What `du` says: it counts a hard link 1 time, and a target folder is full of them. `-H`
+/// measures the folder behind a link, as a linked `CARGO_TARGET_DIR` is.
 fn kib(sh: &Shell, folder: &Path) -> Outcome<u64> {
-    let printed = cmd!(sh, "du -sk {folder}").quiet().read()?;
+    let printed = cmd!(sh, "du -skH {folder}").quiet().read()?;
     let first = printed.split_whitespace().next().unwrap_or_default();
     Ok(first.parse()?)
 }
@@ -245,4 +246,33 @@ fn kib(sh: &Shell, folder: &Path) -> Outcome<u64> {
 fn gib(kib: u64) -> String {
     let tenths = ((kib % (1 << 20)) * 10) >> 20;
     format!("{}.{tenths} GiB", kib >> 20)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::{env, fs, process};
+
+    use xshell::Shell;
+
+    use super::kib;
+
+    /// A `CARGO_TARGET_DIR` can be a link, and `du` gives a link itself a size of 0.
+    #[test]
+    fn a_link_to_a_folder_has_the_size_of_the_folder() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let dir = env::temp_dir().join(format!("tasks-kib-{}", process::id()));
+        fs::create_dir_all(dir.join("real")).expect("the temporary folder is writable");
+        fs::write(dir.join("real/file"), vec![1_u8; 1 << 20]).expect("the new folder is writable");
+        symlink(dir.join("real"), dir.join("link")).expect("the new folder is writable");
+        let shell = Shell::new().expect("a shell needs only the current folder");
+
+        let measured = kib(&shell, &dir.join("link")).expect("du reads the folder");
+        fs::remove_dir_all(&dir).expect("this test made the folder");
+
+        assert!(
+            measured >= 1024,
+            "a folder with 1 MiB measured {measured} KiB"
+        );
+    }
 }

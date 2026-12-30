@@ -458,14 +458,14 @@ mod tests {
     fn names_a_module(path: &str) -> bool {
         let mut folder = repo_root().join("crates/habilis-network/src");
         let mut source = fs::read_to_string(folder.join("lib.rs")).expect("the library root");
-        for segment in path.split("::").filter(|segment| !segment.is_empty()) {
+        let segments = path.split("::").filter(|segment| !segment.is_empty());
+        for segment in segments {
             let declared = format!("mod {segment}");
+            // A child of this body has no indent, so a module deeper down does not match.
             let Some(at) = source.lines().position(|line| {
-                line.trim_start()
-                    .trim_start_matches("pub(crate) ")
-                    .trim_start_matches("pub ")
-                    .strip_prefix(&declared)
-                    .is_some_and(|rest| rest == ";" || rest == " {")
+                let item = line.trim_start_matches("pub(crate) ");
+                let rest = item.trim_start_matches("pub ").strip_prefix(&declared);
+                rest.is_some_and(|rest| rest == ";" || rest == " {")
             }) else {
                 return false;
             };
@@ -476,10 +476,33 @@ mod tests {
                     .or_else(|_| fs::read_to_string(folder.join("mod.rs")))
                     .expect("a declared module has a file")
             } else {
-                rest.join("\n")
+                inline_body(&rest[1..])
             };
         }
         true
+    }
+
+    /// The lines up to the closing brace of an inline module, without the 1 level of indent that
+    /// `rustfmt` gives them.
+    fn inline_body(lines: &[&str]) -> String {
+        let body = lines.iter().take_while(|line| **line != "}");
+        let dedented: Vec<&str> = body
+            .map(|line| line.strip_prefix("    ").unwrap_or(line))
+            .collect();
+        dedented.join("\n")
+    }
+
+    #[test]
+    fn a_filter_that_skips_a_module_names_no_module() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            names_a_module("lookup::relay::tests::blob_tickets::"),
+            "the module is a child of `lookup::relay::tests`"
+        );
+        assert!(
+            !names_a_module("lookup::relay::blob_tickets::"),
+            "cargo runs 0 tests for this filter"
+        );
     }
 
     /// Cargo runs 0 tests and exits 0 when a filter matches no name, as after a rename.
