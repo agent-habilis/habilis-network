@@ -1,0 +1,17 @@
+# A workspace of its own, for the reasons written in `../chat-webrtc/Cargo.toml`: the `native`
+# feature must not leak into the root workspace, and `page` is wasm32 only.
+[workspace]
+members = ["peer"]
+exclude = ["page"]
+resolver = "3"
+
+[workspace.lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+allow_attributes = "deny"
+pedantic = { level = "warn", priority = -1 }
+wildcard_enum_match_arm = "warn"
+disallowed_methods = "allow"

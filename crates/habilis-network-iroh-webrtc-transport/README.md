@@ -18,6 +18,13 @@ refused; a peer that cannot pair directly falls back to the iroh relay.
 Start with [`examples/chat-webrtc`](examples/chat-webrtc): a chat room a
 browser tab and a terminal both join. See `src/lib.rs` for the API.
 
+## A hidden tab
+
+A browser can stop a page that is out of view, and its connection is then lost. A `WKWebView` test
+page stopped about 244 s after it was hidden, and Chrome ran on for the 5 min of the test. The
+transport adds no keep-alive: connect again when the page runs again. The measurements are in
+[`examples/hidden-tab`](examples/hidden-tab/README.md).
+
 ## Building for wasm on macOS
 
 `ring`'s C core does not compile for wasm32 with Apple clang. Use
