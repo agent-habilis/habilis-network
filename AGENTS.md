@@ -10,8 +10,8 @@ After each edit, run the smallest check that can fail. Run the full gate 1 time,
 
 1. 1 unit test, for a change that the test covers: `cargo test -p habilis-network --lib <name>`. After a 1-line edit in `habilis-network` it takes about 5 s.
 2. 1 test file, for a change of behavior between members: `cargo test -p habilis-network --test creator_state_write_loopback`. It is the smallest mesh test: 1 test. After a 1-line edit in `habilis-network` it takes about 4 s. For a file that needs `iroh-test-utils`, add `--features iroh-test-utils`.
-3. Lint of the crates that your uncommitted edit selects: `cargo task lint --changed --base HEAD`. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
-4. Tests of those crates: `cargo task test --changed --base HEAD`. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
+3. Lint after your uncommitted edit: `cargo task lint --changed --base HEAD`. Cargo gets `--workspace` and compiles only what the edit made stale. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
+4. Tests of the crates that your edit selects: `cargo task test --changed --base HEAD`. It runs the test programs of those crates only, and the doc tests of the whole workspace. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
 5. The full gate, before the push: `cargo task ci`.
 
 A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
@@ -20,7 +20,11 @@ A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 
+A `cargo task` run with `-p` is the fast loop: the members that the crate depends on can have fewer features, so `--changed` or the full run decides.
+
 These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
+
+A new checkout, as a new worktree, has no target folder. In a checkout that has a build, run `cargo task warm <checkout>`. Never copy `target` by hand: cargo trusts the age of a file, so a copied build of our crates can count as fresh, and a test then runs the code of the other checkout.
 
 If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
 

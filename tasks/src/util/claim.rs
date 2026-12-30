@@ -11,9 +11,14 @@ use xshell::{Shell, cmd};
 
 use crate::util::{output, repo_root};
 
-/// Past this size, the crates of this repository leave a target folder. The dependencies stay,
-/// because they are the slow part of a build.
+/// Past this size, the `incremental` folders leave a target folder, and if that is not enough, the
+/// crates of this repository. The dependencies stay, because they are the slow part of a build.
 const MAX_KIB: u64 = 35 << 20;
+
+/// The loss of the `incremental` folders is enough only if it leaves this much room below
+/// [`MAX_KIB`]. With less, they grow past the limit again soon, and each cleanup takes the fast
+/// edits away for a small gain.
+const LEAN_KIB: u64 = 25 << 20;
 
 /// A cleanup that leaves the folder past [`MAX_KIB`] would else run at each start, for nothing.
 /// The next one waits until the folder grew by this much.
@@ -127,8 +132,7 @@ fn warn_of(sh: &Shell, target: &Path) -> Outcome<()> {
 
 /// What cargo says. It reads its configs, so no variable and no default here can name another
 /// target folder than the one that it builds in.
-fn metadata(sh: &Shell, flags: &[&str]) -> Outcome<serde_json::Value> {
-    let manifest = repo_root().join("Cargo.toml");
+fn metadata(sh: &Shell, manifest: &Path, flags: &[&str]) -> Outcome<serde_json::Value> {
     let printed = cmd!(
         sh,
         "cargo metadata --locked --manifest-path {manifest} --format-version 1 {flags...}"
@@ -139,21 +143,57 @@ fn metadata(sh: &Shell, flags: &[&str]) -> Outcome<serde_json::Value> {
 }
 
 fn target_folder(sh: &Shell) -> Outcome<PathBuf> {
-    let metadata = metadata(sh, &["--no-deps"])?;
+    let metadata = metadata(sh, &repo_root().join("Cargo.toml"), &["--no-deps"])?;
     let target = metadata["target_directory"].as_str();
     Ok(target.ok_or("cargo names no target folder")?.into())
 }
 
+/// The target folder of a workspace whose builds are all in it. With a `build-dir` elsewhere,
+/// `cargo clean` removes them there, whatever `CARGO_TARGET_DIR` says.
+pub(crate) fn target_folder_with_the_builds(sh: &Shell, manifest: &Path) -> Outcome<PathBuf> {
+    let metadata = metadata(sh, manifest, &["--no-deps"])?;
+    let target = metadata["target_directory"].as_str();
+    let target = target.ok_or("cargo names no target folder")?;
+    if let Some(build) = metadata["build_directory"].as_str()
+        && build != target
+    {
+        return Err(
+            format!("{build} is a `build-dir` apart from the target folder {target}").into(),
+        );
+    }
+    Ok(target.into())
+}
+
+/// The lock of the target folder, held alone: no task builds in it or runs its programs.
+pub(crate) fn lock_alone(sh: &Shell) -> Outcome<File> {
+    let target = target_folder(sh)?;
+    fs::create_dir_all(&target)?;
+    let lock = File::create(target.join("tasks.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            output::status("Waiting", "for another task that uses the target folder");
+            lock.lock()?;
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    Ok(lock)
+}
+
 /// The package ids of the crates that are built from this repository: the members of the workspace, and those that it
-/// reaches by path. A name that a dependency has too is ambiguous to `-p`, an id is not. This
-/// program runs from a target folder, so its own crate stays.
-fn local_crates(sh: &Shell) -> Outcome<BTreeSet<String>> {
-    let metadata = metadata(sh, &[])?;
+/// reaches by path, but not the one named `keep`. A name that a dependency has too is ambiguous to
+/// `-p`, an id is not.
+pub(crate) fn local_crates(
+    sh: &Shell,
+    manifest: &Path,
+    keep: Option<&str>,
+) -> Outcome<BTreeSet<String>> {
+    let metadata = metadata(sh, manifest, &[])?;
     let packages = metadata["packages"].as_array().ok_or("no package list")?;
     Ok(packages
         .iter()
         .filter(|package| package["source"].is_null())
-        .filter(|package| package["name"] != env!("CARGO_PKG_NAME"))
+        .filter(|package| keep.is_none_or(|keep| package["name"] != keep))
         .filter_map(|package| package["id"].as_str())
         .map(str::to_owned)
         .collect())
@@ -186,8 +226,12 @@ fn clean_if_large(sh: &Shell, target: &Path) -> Outcome<()> {
         "Cleaning",
         &format!("{name}: {}, past the limit of {}", gib(before), gib(limit)),
     );
-    remove_local_crates(sh, target)?;
-    let after = kib(sh, target)?;
+    remove_incremental(target, 2)?;
+    let mut after = kib(sh, target)?;
+    if after > LEAN_KIB {
+        remove_local_crates(sh, target)?;
+        after = kib(sh, target)?;
+    }
     fs::write(&record, after.to_string())?;
     let rest = if after > MAX_KIB && after <= WARN_KIB {
         "; `cargo task clean` removes the dependencies too"
@@ -212,21 +256,47 @@ fn warn_if_too_large(target: &Path, kib: u64) {
     }
 }
 
+/// The first step of a cleanup: each `incremental` folder of a profile, also below a triple. Its
+/// loss makes no unit stale, and the next edit of a crate compiles that crate from the start.
+fn remove_incremental(folder: &Path, depth: u8) -> Outcome<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let of_a_profile = folder.ends_with("debug") || folder.ends_with("release");
+        if of_a_profile && entry.file_name() == "incremental" {
+            fs::remove_dir_all(entry.path())?;
+        } else if depth > 0 {
+            remove_incremental(&entry.path(), depth - 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_local_crates(sh: &Shell, target: &Path) -> Outcome<()> {
     let manifest = repo_root().join("Cargo.toml");
-    let crates = local_crates(sh)?;
+    // This program runs from the target folder, so its own crate stays.
+    let crates = local_crates(sh, &manifest, Some(env!("CARGO_PKG_NAME")))?;
+    let triple = target.join(WASM_TRIPLE).exists().then_some(WASM_TRIPLE);
+    remove_crates(sh, &manifest, triple, &crates)
+}
+
+/// Removes the builds of `crates` for the host and, if given, for `triple`.
+pub(crate) fn remove_crates(
+    sh: &Shell,
+    manifest: &Path,
+    triple: Option<&str>,
+    crates: &BTreeSet<String>,
+) -> Outcome<()> {
     let packages: Vec<&str> = crates.iter().flat_map(|name| ["-p", name]).collect();
-    let mut triples = vec![None];
-    if target.join(WASM_TRIPLE).exists() {
-        triples.push(Some(WASM_TRIPLE));
-    }
-    for triple in triples {
-        let triple: Vec<&str> = triple.iter().flat_map(|name| ["--target", name]).collect();
+    for target in [None].into_iter().chain(triple.map(Some)) {
+        let target_flags: Vec<&str> = target.iter().flat_map(|name| ["--target", name]).collect();
         for profile in ["dev", "release"] {
-            let (triple, packages) = (&triple, &packages);
+            let (target_flags, packages) = (&target_flags, &packages);
             cmd!(
                 sh,
-                "cargo clean --quiet --manifest-path {manifest} --profile {profile} {triple...} {packages...}"
+                "cargo clean --quiet --manifest-path {manifest} --profile {profile} {target_flags...} {packages...}"
             )
             .quiet()
             .run()?;

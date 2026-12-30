@@ -357,12 +357,14 @@ pub(crate) fn select(kind: Kind, packages: &[String]) -> Vec<&'static Step> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::process::Command;
 
     use xshell::Shell;
 
-    use super::{Kind, STEPS, Scope, Step};
+    use super::{Kind, ParallelTest, STEPS, Scope, Step};
+    use crate::scope::Packages;
     use crate::util::{metadata, repo_root};
 
     /// Workspace members that never build for wasm32, each with its reason. Every other member
@@ -540,7 +542,7 @@ mod tests {
             .filter(|line| line.starts_with("cargo test") && line.contains("--features blob "))
             .collect();
         let in_gate: Vec<String> = blob_test_rows()
-            .map(|step| format!("cargo {}", step.command(&[]).join(" ")))
+            .map(|step| format!("cargo {}", step.command(Packages::Workspace).join(" ")))
             .collect();
 
         assert_eq!(
@@ -550,23 +552,118 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_workspace_row_has_the_features_of_the_workspace_run() {
+    fn each_workspace_check_of_ci_is_a_gate_row() {
         let _guard = ::habilis_network_test_tracing::init();
-        let scoped = [String::from("habilis-network-util")];
-        for step in STEPS {
-            let unifies = |packages: &[String]| {
-                let argv = step.command(packages);
-                argv.iter().any(|arg| arg == "-Zfeature-unification")
-            };
-            let replaced = matches!(step.scope, Scope::Workspace);
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let in_ci: BTreeSet<String> = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("run: "))
+            .filter(|command| command.starts_with("cargo check --workspace"))
+            .map(str::to_owned)
+            .collect();
+        let in_gate: BTreeSet<String> = STEPS
+            .iter()
+            .filter(|step| step.kind == Kind::Check && matches!(step.scope, Scope::Workspace))
+            .map(|step| format!("cargo {}", step.command(Packages::Workspace).join(" ")))
+            .collect();
 
-            assert!(!unifies(&[]), "the whole workspace needs no flag");
+        assert_eq!(
+            in_ci, in_gate,
+            "`ci.yml` and `STEPS` must run the same checks"
+        );
+    }
+
+    #[test]
+    fn a_row_skipped_in_ci_has_a_clippy_row_with_the_same_targets() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let skipped: Vec<&Step> = STEPS.iter().filter(|step| step.skipped_in_ci()).collect();
+
+        assert_eq!(skipped.len(), 1, "1 check row is left to clippy");
+        for row in skipped {
+            assert!(
+                STEPS.iter().any(|step| step.kind == Kind::Lint
+                    && matches!(step.scope, Scope::Workspace)
+                    && step.args == row.args),
+                "no clippy row does the work of {:?}",
+                row.args
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_names_of_a_person_narrow_the_build_of_a_workspace_row() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = [String::from("habilis-network-util")];
+        for step in STEPS {
+            let whole = step.command(Packages::Workspace);
+            let changed = step.command(Packages::Changed(&names));
+            let by_hand = step.command(Packages::Named {
+                crates: &names,
+                features: &[],
+            });
+            match step.scope {
+                Scope::Workspace => {
+                    assert_eq!(changed, whole, "--changed builds what the full run builds");
+                    assert!(
+                        !by_hand.iter().any(|arg| arg == "--workspace"),
+                        "-p builds no dependent: {by_hand:?}"
+                    );
+                    assert_eq!(
+                        step.runs_only(Packages::Changed(&names)),
+                        Some(&names[..]),
+                        "--changed runs the tests of its crates only"
+                    );
+                }
+                Scope::Crate(_) => {
+                    assert_eq!(changed, whole, "a row for 1 crate keeps its command");
+                    assert_eq!(by_hand, whole, "a row for 1 crate keeps its command");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_named_run_adds_the_features_to_each_workspace_row_with_no_set_of_its_own() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let crates = [String::from("a")];
+        let features = [String::from("a/x"), String::from("a/y")];
+        for step in STEPS {
+            let argv = step.command(Packages::Named {
+                crates: &crates,
+                features: &features,
+            });
+            let added = argv
+                .windows(2)
+                .any(|pair| pair == ["--features", "a/x,a/y"]);
+            let own_set = step
+                .args
+                .iter()
+                .any(|&arg| matches!(arg, "--all-features" | "--no-default-features"));
             assert_eq!(
-                unifies(&scoped),
-                replaced,
-                "only a row that -p replaces gets the flag, so a row for 1 crate keeps its own \
-                 features: {:?}",
-                step.command(&scoped)
+                added,
+                matches!(step.scope, Scope::Workspace) && !own_set,
+                "{argv:?}"
+            );
+        }
+    }
+
+    /// A row that stays 1 cargo call starts every test program that it builds, so a
+    /// `--changed` run would test the whole workspace.
+    #[test]
+    fn each_workspace_test_row_starts_its_programs_one_by_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = [String::from("habilis-network-util")];
+        let rows: Vec<Vec<String>> = STEPS
+            .iter()
+            .filter(|step| step.kind == Kind::Test && matches!(step.scope, Scope::Workspace))
+            .map(|step| step.command(Packages::Changed(&names)))
+            .collect();
+
+        assert!(!rows.is_empty(), "the workspace has a test row");
+        for argv in rows {
+            assert!(
+                ParallelTest::applies_to(&argv),
+                "no libtest argument and no `--no-run` in a workspace test row: {argv:?}"
             );
         }
     }
