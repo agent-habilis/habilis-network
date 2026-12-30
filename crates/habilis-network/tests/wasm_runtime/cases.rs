@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use habilis_network::protocol::{MeshId, Message, Nickname};
+use habilis_network::protocol::{Mesh, MeshConfig, MeshId, Message, Nickname};
 use habilis_network::util::{clock, unix_secs};
 use n0_future::{task, time, time as n0future_time};
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -75,9 +75,10 @@ async fn tasks_spawn() {
 /// only one of the two is set.
 #[wasm_bindgen_test]
 fn a_message_can_be_authored() {
-    let mesh =
-        MeshId::try_new("2GQJSpKX5vEMq2owsG3v2ogLga3CESfHDQMoEKwLFuGHAgViR3vDstEekpHE3KNqALrk")
-            .expect("a well-formed mesh id");
+    // The id comes from a mesh, not from a literal: `MeshId::try_new` parses the id as a locked
+    // mesh, and a literal that was valid once stopped being valid when that format changed.
+    let locked = Mesh::for_topic("wasm-guard", MeshConfig::loopback()).expect("a loopback mesh");
+    let mesh = MeshId::try_new(&locked.to_string()).expect("a well-formed mesh id");
     let nick = Nickname::try_new("wasm-guard").expect("a well-formed nickname");
     let message = Message::new_joined(&mesh, &nick);
     assert!(

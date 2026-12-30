@@ -63,11 +63,16 @@ pub(crate) async fn nudge(endpoint: &Endpoint, peer: EndpointId) {
 /// dial finds the address only through the address lookup, and iroh does not ask
 /// the lookup again for a remote it already knows.
 pub(crate) async fn nudge_session(endpoint: &Endpoint, peer: EndpointId) {
+    nudge_addr(endpoint, session_address(peer)).await;
+}
+
+/// The address that a dial names to open the path of the `WebRTC` session with `peer`.
+pub(crate) fn session_address(peer: EndpointId) -> EndpointAddr {
     let session = probe::NudgeAddrs {
         session: true,
         route: None,
     };
-    nudge_with(endpoint, peer, &session).await;
+    EndpointAddr::from_parts(peer, probe::nudge_known(peer, &session))
 }
 
 /// [`nudge`] with the addresses that `addrs` names, in one dial: the session's

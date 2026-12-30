@@ -22,12 +22,14 @@
 //! neighbor of alice holds the far member any more at the first two reads: the view of a node
 //! changes during a run. A void try prints the views and leaves all its members, and the next try
 //! builds a new mesh. The asserts run in full on the first try that held, and the eviction assert
-//! reads the log of that try only. Three void tries of either kind, in any mix, fail the test.
+//! reads the log of that try only, from the time alice settled. Three void tries of either kind, in
+//! any mix, fail the test.
 //!
 //! What the run shows:
 //! - both frames arrive, and the neighbors of alice forward cells for them (the sum over all of
 //!   them is above 0);
-//! - no member evicts a connection at its ceiling;
+//! - once alice settled, no dial for a member that is no neighbor of hers evicts a connection at
+//!   her ceiling;
 //! - the snapshot of alice shows dave on the multihop path, pinned, with a first hop that is a
 //!   current neighbor of alice and also a neighbor of dave, and 9 connections of the 16 that twice
 //!   the cap allows;
@@ -77,6 +79,11 @@ const LABEL_DEADLINE: Duration = Duration::from_secs(60);
 const NEIGHBOR_CAUSE: &str = "cause=\"a gossip neighbor\"";
 /// The line that an eviction at the ceiling logs, on the transport target.
 const EVICTION_LINE: &str = "evicting a direct connection at the ceiling";
+/// The line that the test logs when alice has settled: its timestamp is in the failure report.
+const SETTLED_LINE: &str = "alice settled";
+/// How much of the log before and after an eviction the failure report prints, in seconds.
+const REPORT_BEFORE: f64 = 2.0;
+const REPORT_AFTER: f64 = 0.5;
 
 struct Member {
     membership: Membership,
@@ -490,11 +497,24 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
 /// the next try forms a new mesh.
 const SETTLE_DEADLINE: Duration = Duration::from_mins(1);
 
+/// The members that alice holds a unit of her ceiling for: every listed peer that is neither pinned
+/// on a route nor held over as extra. A unit goes to a connection, a gossip neighbor or not, and the
+/// gossip view may hold fewer than the cap.
+fn unit_nicks(snapshot: &TopologySnapshot) -> Vec<&str> {
+    let held = snapshot
+        .peers
+        .iter()
+        .filter(|link| !link.pinned && !link.extra);
+    let mut nicks: Vec<&str> = held.filter_map(|link| link.nickname.as_deref()).collect();
+    nicks.sort_unstable();
+    nicks
+}
+
 /// Alice holds a full ceiling: `CAP` gossip neighbors for `CAP` units. The gossip view is random, so
 /// the test waits until the same neighbors stay for three reads, and the member of `nicks` that is
 /// not one of them is the far one. A view that stays short of the cap for [`SETTLE_DEADLINE`], with
 /// no unit over the ceiling and no more units than the cap, is the text of a void try; any other
-/// view that does not settle fails the test. The far member comes with the settled neighbors of
+/// view that does not settle fails the test. The far member comes with the settled unit holders of
 /// alice, who are insiders of the eviction assert at the end.
 async fn far_member(
     alice: &Member,
@@ -506,7 +526,7 @@ async fn far_member(
     let mut stable = 0_u32;
     loop {
         let snapshot = alice.snapshot().await;
-        let names: Vec<&str> = neighbor_nicks(&snapshot);
+        let names: Vec<&str> = unit_nicks(&snapshot);
         let neighbors: Vec<String> = names.iter().map(|nick| (*nick).to_owned()).collect();
         let settled = snapshot.direct_units == JsUint::saturating_usize(CAP)
             && snapshot.over_ceiling == JsUint::from(0)
@@ -515,7 +535,7 @@ async fn far_member(
         stable = if settled { stable + 1 } else { 0 };
         if stable >= 3 {
             let far = nicks.iter().find(|nick| !names.contains(nick));
-            let far = far.expect("nine joiners and eight neighbors leave one far");
+            let far = far.expect("nine joiners and eight unit holders leave one far");
             return Ok(((*far).to_owned(), neighbors));
         }
         if started.elapsed() >= SETTLE_DEADLINE {
@@ -530,12 +550,12 @@ async fn far_member(
                 && snapshot.direct_units <= JsUint::saturating_usize(CAP);
             assert!(
                 stuck_short,
-                "alice never settled with {CAP} neighbors ({neighbors:?}), units {} over {}. \
+                "alice never settled with {CAP} unit holders ({neighbors:?}), units {} over {}. \
                  all members: {all_views}",
                 snapshot.direct_units, snapshot.over_ceiling
             );
             return Err(format!(
-                "premise void at the formation: alice never settled with {CAP} neighbors \
+                "premise void at the formation: alice never settled with {CAP} unit holders \
                  ({neighbors:?}). all members: {all_views}"
             ));
         }
@@ -648,24 +668,36 @@ async fn outsiders_of(
     outsiders
 }
 
-/// No dial for a member that is no neighbor of alice took a unit at her ceiling. A new gossip
-/// neighbor takes the unit of a cached peer: that is the design, and the ceiling takes it for
-/// whatever registers first, the gossip link or a `WebRTC` session or a connection to the same peer,
-/// so such an eviction can carry the cause of a session (`outsiders` is the short ids of the members
-/// that are no neighbor of alice). An eviction that a connection or a session of an outsider caused
-/// is a dial that took a unit at the cap. Only alice is bound by the rule: a joiner that sends to a
-/// peer with no route dials direct and evicts, as a send always did.
-async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]) {
-    let evictions = logs.lines().filter(|line| line.contains(EVICTION_LINE));
+/// Once alice settled, no dial for a member that is no neighbor of hers took a unit at her ceiling.
+/// `mark` is the length of `captured` when she settled, and only the log after it is judged: while
+/// the mesh forms, alice evicts as designed, and a connection that registers before the gossip link
+/// of its peer carries the cause of a connection, for a member that may leave her view before she
+/// settles and so count as an outsider.
+///
+/// After the mark, a new gossip neighbor takes the unit of a cached peer: that is the design, and the
+/// ceiling takes it for whatever registers first, the gossip link or a `WebRTC` session or a
+/// connection to the same peer, so such an eviction can carry the cause of a session (`outsiders` is
+/// the short ids of the members that are no neighbor of alice). An eviction that a connection or a
+/// session of an outsider caused is a dial that took a unit at the cap. Only alice (`alice_id`, her
+/// short id) is bound by the rule: a joiner that sends to a peer with no route dials direct and
+/// evicts, as a send always did.
+fn assert_no_dial_evicted(
+    alice_id: &str,
+    captured: &str,
+    mark: usize,
+    settled_neighbors: &[String],
+    outsiders: &[String],
+) {
+    let judged = &captured[mark..];
     // Each eviction line names the victim and the newcomers that took the units.
-    let eviction_lines = logs.lines().filter(|line| line.contains(EVICTION_LINE));
+    let eviction_lines = judged.lines().filter(|line| line.contains(EVICTION_LINE));
     for line in eviction_lines {
         assert!(
             line.contains("victim=") && line.contains("newcomers="),
             "an eviction line names the victim and the newcomers: {line}"
         );
     }
-    let alice_local = format!("local={}", alice.short_id().await);
+    let alice_local = format!("local={alice_id}");
     let by_outsider = |line: &str| {
         let after_key = line.split("newcomers=").nth(1).unwrap_or_default();
         let newcomers = after_key.split_whitespace().next().unwrap_or_default();
@@ -673,16 +705,85 @@ async fn assert_no_dial_evicted(alice: &Member, logs: &str, outsiders: &[String]
             .split(',')
             .any(|newcomer| outsiders.iter().any(|outsider| outsider == newcomer))
     };
+    let evictions = judged.lines().filter(|line| line.contains(EVICTION_LINE));
     let by_dial: Vec<&str> = evictions
         .filter(|line| {
             line.contains(&alice_local) && !line.contains(NEIGHBOR_CAUSE) && by_outsider(line)
         })
         .collect();
+    let settled_at = judged.lines().find(|line| line.contains(SETTLED_LINE));
     assert!(
         by_dial.is_empty(),
-        "a dial evicted a direct connection at its ceiling: {}",
-        by_dial.join("\n")
+        "a dial evicted a direct connection at its ceiling: {}\n\
+         settled neighbors: {settled_neighbors:?}; outsiders: {outsiders:?}; {}\n\
+         the transport log around it:\n{}",
+        by_dial.join("\n"),
+        settled_at.unwrap_or("the time alice settled is not in the log"),
+        transport_lines_around(captured, &by_dial)
     );
+}
+
+/// The transport lines of `captured` from `REPORT_BEFORE` before an eviction to `REPORT_AFTER`
+/// after it.
+fn transport_lines_around(captured: &str, evictions: &[&str]) -> String {
+    let times: Vec<f64> = evictions
+        .iter()
+        .filter_map(|line| seconds_of_day(line))
+        .collect();
+    let near = |line: &&str| {
+        let Some(at) = seconds_of_day(line) else {
+            return false;
+        };
+        times.iter().any(|eviction| {
+            // The difference of two times of day, also over midnight.
+            let after = (at - eviction + 43_200.0).rem_euclid(86_400.0) - 43_200.0;
+            (-REPORT_BEFORE..=REPORT_AFTER).contains(&after)
+        })
+    };
+    let transport = captured
+        .lines()
+        .filter(|line| line.contains("habilis_network::transport"));
+    let lines: Vec<&str> = transport.filter(near).collect();
+    lines.join("\n")
+}
+
+/// The time of day in the timestamp that opens a captured log line, in seconds.
+fn seconds_of_day(line: &str) -> Option<f64> {
+    let stamp = line.split_whitespace().next()?;
+    let clock = stamp.split_once('T')?.1.strip_suffix('Z')?;
+    let mut seconds = 0.0;
+    for part in clock.split(':') {
+        let value: f64 = part.parse().ok()?;
+        seconds = seconds * 60.0 + value;
+    }
+    Some(seconds)
+}
+
+/// An eviction line of alice (`local=a1`) for the newcomer `e5`.
+fn eviction_line(cause: &str) -> String {
+    format!(
+        "2026-01-01T00:00:00.000000Z  INFO habilis_network::transport: {EVICTION_LINE} \
+         victim=b2 newcomers=e5 local=a1 cause=\"{cause}\""
+    )
+}
+
+#[test]
+#[should_panic(expected = "a dial evicted a direct connection at its ceiling")]
+fn an_eviction_for_an_outsider_by_a_connection_is_red() {
+    let log = eviction_line("a connection");
+    assert_no_dial_evicted("a1", &log, 0, &[], &["e5".to_owned()]);
+}
+
+#[test]
+fn an_eviction_for_an_outsider_by_a_gossip_neighbor_is_green() {
+    let log = eviction_line("a gossip neighbor");
+    assert_no_dial_evicted("a1", &log, 0, &[], &["e5".to_owned()]);
+}
+
+#[test]
+fn an_eviction_for_an_insider_by_a_connection_is_green() {
+    let log = eviction_line("a connection");
+    assert_no_dial_evicted("a1", &log, 0, &[], &["f6".to_owned()]);
 }
 
 /// The snapshot of alice once it shows the far member pinned on the multihop path through a neighbor,
@@ -710,11 +811,17 @@ async fn snapshot_with_the_pin(alice: &Member, far_nick: &str) -> TopologySnapsh
     snapshot
 }
 
+/// Logs that alice settled and returns the length of the captured log before that line. The eviction
+/// assert judges the log from there: the formation before it is free to evict, and the log of an
+/// earlier void try belongs to a mesh that was thrown away.
+fn mark_settled() -> usize {
+    let mark = habilis_network_test_tracing::captured_logs().len();
+    tracing::info!("{SETTLED_LINE}");
+    mark
+}
+
 /// One try of the setup and, when the premise held at both reads, all the asserts.
 async fn run_try(relay: &RelayUrl) -> Result<(), String> {
-    // The eviction assert judges the mesh of this try: the log before the mark belongs to a
-    // mesh that an earlier void try threw away.
-    let mark = habilis_network_test_tracing::captured_logs().len();
     let list = vec![Transport::Udp, Transport::WebRtc, Transport::Multihop];
     let mut alice = Member::create("alice", relay, list, CAP).await;
     let mut joined: Vec<(&str, Member)> = Vec::new();
@@ -736,6 +843,7 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
                 return Err(views);
             }
         };
+    let mark = mark_settled();
     let far_nick: &str = &far_nick;
     let position = joined
         .iter()
@@ -840,7 +948,13 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
     let mut members: Vec<(&str, &Member)> = vec![(far_nick, &dave)];
     members.extend(joined.iter().map(|(nick, member)| (*nick, member)));
     let outsiders = outsiders_of(&members, &settled_neighbors, &alice_names).await;
-    assert_no_dial_evicted(&alice, &captured[mark..], &outsiders).await;
+    assert_no_dial_evicted(
+        &alice.short_id().await,
+        &captured,
+        mark,
+        &settled_neighbors,
+        &outsiders,
+    );
 
     end_try(alice, dave, joined).await;
     Ok(())
@@ -865,7 +979,7 @@ fn report_slow_closes() {
 #[test]
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
     let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network::transport=info,habilis_network::lifecycle=info",
+        "habilis_network::transport=info,habilis_network::lifecycle=info,multihop_at_cap_loopback=info",
     );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         // The ten members of a try leave together, and on a loaded host the close of an endpoint

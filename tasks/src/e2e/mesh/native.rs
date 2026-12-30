@@ -75,6 +75,42 @@ impl Native {
         .await?
     }
 
+    /// Send one directed `msg` to the member that holds `key`. A nickname that two live members
+    /// use is refused by [`Native::send`]; a key names one member.
+    pub(in crate::e2e) async fn send_to_key(&self, key: &str, text: &str) -> Result<(), String> {
+        let to = membership::parse_key(key).map_err(|error| error.to_string())?;
+        let body = membership::msg_body(text).map_err(|error| error.to_string())?;
+        self.request(|reply| {
+            membership::Request::Messaging(membership::Messaging::SendToKey { to, body, reply })
+        })
+        .await?
+    }
+
+    /// The keys of the roster members that use `nickname`, in roster order.
+    pub(in crate::e2e) async fn keys_of(&self, nickname: &str) -> Vec<String> {
+        let roster: serde_json::Value =
+            serde_json::from_str(&self.roster_json().await).unwrap_or_default();
+        roster
+            .get("peers")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|peer| {
+                peer.get("nickname").and_then(serde_json::Value::as_str) == Some(nickname)
+            })
+            .filter_map(|peer| peer.get("key").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(in crate::e2e) fn saw_left_key(&mut self, key: &str) -> bool {
+        self.pump();
+        self.seen_events.iter().any(|event| {
+            event.get("kind").and_then(serde_json::Value::as_str) == Some("left")
+                && event.get("key").and_then(serde_json::Value::as_str) == Some(key)
+        })
+    }
+
     pub(super) async fn state_merge(&self, merge: serde_json::Value) -> Result<(), String> {
         self.request(|reply| {
             membership::Request::Messaging(membership::Messaging::StateMerge { merge, reply })

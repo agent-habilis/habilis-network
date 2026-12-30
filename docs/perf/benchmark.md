@@ -41,12 +41,29 @@ does not set the throughput.
 cargo task benchmark                         # the matrix, 8 MiB × 5 rounds
 cargo task benchmark --only native --rounds 20 --json target/bench.json
 cargo task benchmark --only safari           # the two STP cells
+cargo task benchmark --only ladder --skip relay   # `--only` and `--skip` repeat
 cargo task benchmark --direction up          # or `both`
 ```
 
 With `--direction both`, a sample counts the bytes of both directions, so its
 rate is the total of the two. The JSON's top-level `bytes` is the requested
 size, and each sample's `bytes` is twice that.
+
+The JSON describes its own run. `meta` holds the git head and whether the tree
+was dirty, the OS, the architecture, the CPU count, the start time, the
+`--only` and `--skip` filters and the cells that ran. Each measured row has a
+`spread` with the mean, the sample standard deviation and the coefficient of
+variation (CV) of its rounds. A row whose CV is over 10% has `noisy: true`, and
+the run prints a `noisy` line for it: its median says little, so run it again
+on an idle machine, with more `--rounds`.
+
+A cell next to a noisy neighbour reads low. `--shuffle` runs the cells in a
+random order, prints the seed and keeps it in `meta.shuffle_seed`; `--shuffle
+--seed N` runs the order of an earlier run. `--max-load N` makes each cell wait,
+up to 5 minutes, for the 1-minute load average to fall to N. A cell that still
+sees more load runs and is flagged `busy` in the JSON, and each row keeps the
+load that it saw in `load1_before`. A cell that fails does not stop the run: the
+other cells run, and the run fails at the end.
 
 ## Results
 

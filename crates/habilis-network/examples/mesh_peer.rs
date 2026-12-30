@@ -100,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
                 let fields = urls.split(',');
                 let parsed: Result<Vec<iroh::RelayUrl>, _> =
                     fields.map(|url| url.trim().parse()).collect();
-                RelayChoice::Custom(parsed?)
+                RelayChoice::Custom(parsed?.into_iter().map(Into::into).collect())
             }
             None => RelayChoice::Pinned,
         };

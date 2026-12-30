@@ -107,10 +107,11 @@ async fn spawn(
     // each member's sink is shared with the node that writes to it, and the test reads it
     sink: Arc<Joined>,
 ) -> Node<Probe> {
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let mesh = derive_topic_mesh_config(
         topic,
         MeshConfig::new(
-            LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+            lookups,
             None,
             None,
             TransportPolicy::default().relay_transport(relay_transport),

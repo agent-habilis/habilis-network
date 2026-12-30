@@ -4,7 +4,7 @@ use crate::util::clock;
 use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr};
-use iroh_gossip::net::GOSSIP_ALPN;
+use iroh_gossip::ALPN as GOSSIP_ALPN;
 
 use iroh::endpoint;
 use n0_future::time;

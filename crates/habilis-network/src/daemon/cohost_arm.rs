@@ -1072,7 +1072,7 @@ mod tests {
     use crate::transport::{MeshSender, PayloadPath, probe};
     use crate::util::{clock, tuning};
     use crate::{beacon, lookup, protocol, testing};
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use n0_future::task;
     use std::{future, net};
     use tokio::sync::{mpsc, oneshot};
@@ -1278,7 +1278,7 @@ mod tests {
             params: &beacon::RendezvousParams,
             endpoint: iroh::Endpoint,
         ) -> Self {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let (gossip_sender, _receiver) = gossip
@@ -1504,7 +1504,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1591,7 +1591,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1692,7 +1692,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;
@@ -1736,7 +1736,7 @@ mod tests {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             for lower_claims_first in [true, false] {
                 let mut params = public_params();
-                params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+                params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
                 params.bootstrap_relay = Some(relay.clone());
                 let first = Member::new(&params).await;
                 let second = Member::new(&params).await;
@@ -1909,7 +1909,7 @@ mod tests {
     #[test]
     fn a_heal_tick_claim_opens_the_reclaim_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -1921,10 +1921,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 doors: beacon::DoorPlan::none(),
@@ -2009,7 +2006,7 @@ mod tests {
     async fn heal_tick_beside_a_foreign_holder(
         configure: impl FnOnce(&mut state::EventLoopState),
     ) -> (state::EventLoopState, bool) {
-        use iroh_gossip::net::Gossip;
+        use iroh_gossip::Gossip;
 
         use super::{CohostArm, maybe_cohost};
         use crate::daemon::handler_ctx::HandlerCtx;
@@ -2021,10 +2018,7 @@ mod tests {
         use crate::transport::MeshSender;
         use crate::util::clock::Instant;
 
-        let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr())
-            .expect("a free loopback port")
-            .port();
+        let port = testing::free_udp_port();
         let secret = iroh::SecretKey::generate();
         let params = beacon::RendezvousParams {
             doors: beacon::DoorPlan::none(),
@@ -2195,7 +2189,7 @@ mod tests {
     #[test]
     fn a_ladder_that_is_taken_whole_is_said_once_per_repeat_interval() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2212,10 +2206,7 @@ mod tests {
                 "no rendezvous port is free: other processes hold every port of this room",
             );
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let params_of = |seed: u8| {
                 let secret = iroh::SecretKey::generate();
                 beacon::RendezvousParams {
@@ -2339,12 +2330,7 @@ mod tests {
 
     impl HolderOnTheSecondRung {
         async fn new() -> Self {
-            let free_port = || {
-                let socket = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                    .expect("a free loopback port");
-                socket.local_addr().expect("a free loopback port").port()
-            };
-            let (first_port, second_port) = (free_port(), free_port());
+            let (first_port, second_port) = (testing::free_udp_port(), testing::free_udp_port());
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 doors: beacon::DoorPlan::none(),
@@ -2389,7 +2375,8 @@ mod tests {
                     &mut other_probe,
                 )
                 .await,
-                "the other mesh claims the first rung"
+                "the other mesh claims the first rung: {}",
+                testing::port_states(&other.bind_ports)
             );
 
             let endpoint = loopback_endpoint().await;
@@ -2406,7 +2393,8 @@ mod tests {
                     &mut probe
                 )
                 .await,
-                "the member walks past the foreign rung and binds the second"
+                "the member walks past the foreign rung and binds the second: {}",
+                testing::port_states(&params.bind_ports)
             );
             if let Some(held) = other_beacon.take() {
                 held.shed_and_wait().await;
@@ -2444,7 +2432,7 @@ mod tests {
 
         /// One heal tick of this holder.
         async fn heal_tick(&mut self) {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2858,7 +2846,7 @@ mod tests {
     #[test]
     fn a_claim_ends_the_offer_that_ran_against_the_missing_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use super::{CohostArm, maybe_cohost};
             use crate::daemon::handler_ctx::HandlerCtx;
@@ -2870,10 +2858,7 @@ mod tests {
             use crate::transport::MeshSender;
             use crate::util::clock::Instant;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 doors: beacon::DoorPlan::none(),
@@ -2969,7 +2954,7 @@ mod tests {
     #[test]
     fn a_held_verdict_ends_the_round_that_ran_against_the_missing_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            use iroh_gossip::net::Gossip;
+            use iroh_gossip::Gossip;
 
             use crate::daemon::handler_ctx::HandlerCtx;
             use crate::gossip::event::SilentSink;
@@ -2979,10 +2964,7 @@ mod tests {
             use crate::testing::{fresh_state, nick};
             use crate::transport::MeshSender;
 
-            let port: u16 = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-                .and_then(|socket| socket.local_addr())
-                .expect("a free loopback port")
-                .port();
+            let port = testing::free_udp_port();
             let secret = iroh::SecretKey::generate();
             let params = beacon::RendezvousParams {
                 doors: beacon::DoorPlan::none(),
@@ -3158,7 +3140,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;

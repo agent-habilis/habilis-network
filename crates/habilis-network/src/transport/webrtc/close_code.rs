@@ -15,7 +15,8 @@ pub(crate) const SIGNAL_FAILED: u32 = 2;
 /// The negotiation ran out of time, or the Router is shutting down.
 pub(crate) const SIGNAL_ABORTED: u32 = 3;
 /// A gossip connection whose path may not carry payload.
-pub(crate) const GOSSIP_RELAY_REFUSED: u32 = 4;
+// TODO(pure): 4 is `CLOSE_RETIRED` of upstream gossip.
+pub(crate) const GOSSIP_RELAY_REFUSED: u32 = 12;
 /// A unicast connection whose path may not carry payload.
 pub(crate) const UNICAST_RELAY_REFUSED: u32 = 5;
 /// A unicast connection nothing sent on for the idle timeout: closed by the

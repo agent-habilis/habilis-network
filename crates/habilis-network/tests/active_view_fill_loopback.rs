@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use habilis_network::iroh::RelayUrl;
-use habilis_network::membership::{self, Inspect, Membership, Request};
+use habilis_network::membership::{self, Inspect, Membership, Messaging, Request};
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
 use habilis_network::util::tuning::{
@@ -243,7 +243,7 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
     let guard = habilis_network_test_tracing::init_capturing("habilis_network::lifecycle=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         leave_on_a_loaded_host();
-        let (members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
+        let (mut members, keep) = mesh(VIEW_CAP + 1, VIEW_CAP).await;
 
         let result = until_every_view_holds(&members, VIEW_CAP, FILL_DEADLINE).await;
         assert!(
@@ -252,11 +252,49 @@ fn a_mesh_of_g_plus_one_links_every_member_to_every_other_the_beacon_holder_too(
              (roster, linked) per member: {:?}",
             result.expect_err("the message prints only when is_ok failed")
         );
+        assert_each_message_reaches_all(&mut members).await;
 
         leave_together(members).await;
         report_slow_closes();
         keep.abort();
     });
+}
+
+/// Each member broadcasts once, and every other member gets it.
+async fn assert_each_message_reaches_all(members: &mut [Member]) {
+    let texts: Vec<String> = (0..members.len())
+        .map(|index| format!("from {index}"))
+        .collect();
+    let pairs = members.iter().zip(&texts);
+    for (member, text) in pairs {
+        let body = membership::msg_body(text).expect("fits one frame");
+        let sent = member
+            .membership
+            .request(|reply| {
+                Request::Messaging(Messaging::Send {
+                    to: None,
+                    body,
+                    reply,
+                })
+            })
+            .await;
+        assert!(
+            matches!(sent, Ok(Ok(()))),
+            "the broadcast \"{text}\" was not sent"
+        );
+    }
+    for (index, member) in members.iter_mut().enumerate() {
+        let mut missing: BTreeSet<&str> = texts.iter().map(String::as_str).collect();
+        missing.remove(texts[index].as_str());
+        let started = Instant::now();
+        while !missing.is_empty() && started.elapsed() < Duration::from_secs(30) {
+            while let Ok(message) = member.membership.inbound.try_recv() {
+                missing.remove(message.text.as_str());
+            }
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(missing.is_empty(), "member {index} never got {missing:?}");
+    }
 }
 
 /// Fifteen members with G = 8. A graft is a join, and a full view cannot refuse a
