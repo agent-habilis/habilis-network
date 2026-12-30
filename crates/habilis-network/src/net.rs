@@ -21,8 +21,9 @@ pub use crate::lookup::set_underlay_leg_off;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub use crate::lookup::test_relay;
 pub use crate::lookup::{
-    EndpointError, EndpointRole, HomePolicy, TransportHandles, TransportOpts, add_peer_addr,
-    address_book, build_endpoint, build_peer_endpoint, probe_connect, probe_relay_list, relay_list,
+    AddressBook, EndpointError, EndpointRole, HomePolicy, TransportHandles, TransportOpts,
+    add_peer_addr, address_book, build_endpoint, build_peer_endpoint, probe_connect,
+    probe_relay_list, relay_list,
 };
 #[cfg(feature = "host")]
 pub use crate::lookup::{NetworkCapability, capability_probe};
@@ -50,7 +51,7 @@ pub mod direct {
     };
     pub use crate::transport::webrtc::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, dial_signal, pair_needs_lane,
+        WebRtcSignalAcceptor, open_session, pair_needs_lane,
     };
     pub use crate::util::tuning::MAX_CONNECTIONS;
     pub use habilis_network_iroh_webrtc_transport::WebRtcHandle;

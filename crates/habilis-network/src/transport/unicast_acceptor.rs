@@ -363,33 +363,42 @@ mod tests {
         }
     }
 
-    /// Advance the paused clock in steps of 1 s until the close reaches us. The bound of 5 s is
-    /// real time, and the steps are paused time. The accept task arms its idle timer only after
-    /// its path check, which a loaded machine delays past a fixed advance, so a fixed advance
-    /// can end before the timer exists.
-    async fn closed_after_advancing(connection: &Connection) -> bool {
+    /// Move the paused clock in steps of 1 ms until the close reaches us, by `budget` at most, for
+    /// at most 5 s of real time. The close needs both: the transport can hold the close frame for a
+    /// timer of its pacer, which a stopped clock never fires, and the frame travels over a real
+    /// socket. When the budget is used, the loop still yields, so the tasks run and the socket is
+    /// read. An accept task arms its idle timer only after its path check, which a loaded machine
+    /// delays past a fixed advance, so a caller that can be early gives `Duration::MAX`.
+    async fn closed_after_advancing(connection: &Connection, budget: Duration) -> bool {
         let started = Instant::now();
+        let step = Duration::from_millis(1);
+        let mut advanced = Duration::ZERO;
         while connection.close_reason().is_none() {
             if started.elapsed() > Duration::from_secs(5) {
                 return false;
             }
-            advance_secs(1).await;
-        }
-        true
-    }
-
-    /// Wait in real time for the close to reach us. The server closes inside the
-    /// paused clock, but the close frame travels over real I/O, so a check right
-    /// after `advance_secs` races it.
-    async fn closed_soon(connection: &Connection) -> bool {
-        let started = Instant::now();
-        while connection.close_reason().is_none() {
-            if started.elapsed() > Duration::from_secs(5) {
-                return false;
+            if advanced < budget {
+                tokio_time::advance(step).await;
+                advanced += step;
             }
             task::yield_now().await;
         }
         true
+    }
+
+    /// Whether a frame that is sent now reaches the loop. The clock runs while the frame travels,
+    /// because a send can wait for a timer of the transport, for its pacing or for a lost packet. It
+    /// stands still before and after.
+    async fn a_frame_arrives(
+        connection: &Connection,
+        frames: &mut mpsc::Receiver<UnicastFrame>,
+    ) -> bool {
+        tokio_time::resume();
+        let sender = connection.clone();
+        let _sending = task::spawn(async move { send_by_hand(&sender, b"frame").await });
+        let arrived = time::timeout(Duration::from_secs(3), frames.recv()).await;
+        tokio_time::pause();
+        matches!(arrived, Ok(Some(_)))
     }
 
     /// Send one frame on the wire of this module, by hand: the length and the frame, then `HELD`,
@@ -447,7 +456,10 @@ mod tests {
                 "inside the idle timeout"
             );
 
-            assert!(closed_after_advancing(&connection).await, "never closed");
+            assert!(
+                closed_after_advancing(&connection, Duration::MAX).await,
+                "never closed"
+            );
             assert!(
                 closed_by_the_acceptor(&connection),
                 "{:?}",
@@ -506,7 +518,10 @@ mod tests {
 
             advance_secs(12).await;
             start.notify_one();
-            assert!(closed_after_advancing(&connection).await, "never closed");
+            assert!(
+                closed_after_advancing(&connection, Duration::MAX).await,
+                "never closed"
+            );
 
             tokio_time::resume();
             router.shutdown().await.expect("shutdown");
@@ -517,27 +532,25 @@ mod tests {
     #[test]
     fn a_stream_restarts_the_accept_side_idle_timeout() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (connection, router, client, mut frames) = connected(Duration::from_secs(8)).await;
+            let (connection, router, client, mut frames) = connected(Duration::from_secs(20)).await;
             tokio_time::pause();
-
-            advance_secs(5).await;
-            let _sending = {
-                let connection = connection.clone();
-                task::spawn(async move { send_by_hand(&connection, b"frame").await })
-            };
-            // Real I/O carries the frame to the acceptor: yield until it lands.
-            while frames.try_recv().is_err() {
-                task::yield_now().await;
-            }
-
-            advance_secs(5).await;
+            advance_secs(10).await;
             assert!(
-                connection.close_reason().is_none(),
-                "five seconds after a stream is inside the timeout"
+                a_frame_arrives(&connection, &mut frames).await,
+                "ten seconds are inside the timeout"
             );
 
-            advance_secs(7).await;
-            assert!(closed_soon(&connection).await, "never closed");
+            advance_secs(12).await;
+            assert!(
+                a_frame_arrives(&connection, &mut frames).await,
+                "twelve seconds after a stream are inside the timeout"
+            );
+
+            advance_secs(21).await;
+            assert!(
+                closed_after_advancing(&connection, Duration::from_millis(500)).await,
+                "never closed"
+            );
             assert!(
                 closed_by_the_acceptor(&connection),
                 "{:?}",

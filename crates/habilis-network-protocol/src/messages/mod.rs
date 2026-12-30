@@ -14,6 +14,8 @@ mod message;
 pub use message::Message;
 mod message_kind;
 pub use message_kind::MessageKind;
+mod name_held;
+pub use name_held::NameHeld;
 mod channel;
 #[cfg(test)]
 use super::meshes::MeshId;

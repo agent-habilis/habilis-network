@@ -440,7 +440,7 @@ pub enum Inspect {
 pub struct PairReading {
     /// The path kind that the policy decides on, or `None` when nothing is known.
     pub kind: Option<String>,
-    /// The last report of the path watcher, or `None` when there is none.
+    /// The last report of the path watcher while its connection is open, else `None`.
     pub watched: Option<String>,
     /// Whether the pair is proven direct.
     pub proven: bool,
@@ -745,6 +745,53 @@ pub enum Blocking {
         /// Gets `Ok` when the request is done, or `UnknownPeer` when no member has that nickname.
         reply: oneshot::Sender<Result<(), UnknownPeer>>,
     },
+    /// Tests only: take a path away from the multihop underlay of this node. The underlay is an
+    /// endpoint of its own, so the other blocks do not reach it. The reply comes before the nudges
+    /// complete, so a test polls for the new route.
+    #[cfg(feature = "multihop")]
+    CutUnderlay {
+        /// The path to take away.
+        cut: UnderlayCut,
+        /// Gets `()` when the request is done. Dropped when this node runs without multihop.
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// What [`Blocking::CutUnderlay`] takes away.
+#[derive(Debug)]
+#[non_exhaustive]
+#[cfg(all(
+    feature = "iroh-test-utils",
+    not(target_arch = "wasm32"),
+    feature = "multihop"
+))]
+pub enum UnderlayCut {
+    /// IP, to the underlays bound on these ports (see `Node::underlay_ports`). It replaces the
+    /// ports of the cut before.
+    IpTo(Vec<u16>),
+    /// One rung of the path ladder, to every remote.
+    Rung(Rung),
+    /// One rung of the path ladder, to the underlay with this id only.
+    RungTo(Rung, iroh::EndpointId),
+}
+
+#[cfg(all(
+    feature = "iroh-test-utils",
+    not(target_arch = "wasm32"),
+    feature = "multihop"
+))]
+impl UnderlayCut {
+    fn apply(self, local: iroh::EndpointId) {
+        match self {
+            Self::IpTo(ports) => habilis_network_iroh_webrtc_transport::block_ip_to(local, ports),
+            Self::Rung(rung) => {
+                habilis_network_iroh_webrtc_transport::block_rung(local, rung, true);
+            }
+            Self::RungTo(rung, remote) => {
+                habilis_network_iroh_webrtc_transport::block_rung_to(local, rung, remote, true);
+            }
+        }
+    }
 }
 
 /// Test-only beacon and claim controls.
@@ -941,12 +988,12 @@ impl NodeDriver for MembershipApp {
         request: Request,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Request::Messaging(request) => self.handle_messaging(request, state, context).await,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             Request::MessagingTest(request) => {
-                self.handle_messaging_test(request, state, context).await
+                self.handle_messaging_test(request, state, context).await;
             }
             Request::Inspect(request) => Self::handle_inspect(request, state),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -993,7 +1040,6 @@ fn reply_text(error: &impl fmt::Display) -> String {
 
 impl MembershipApp {
     /// Send one `msg` frame to `to` (a broadcast for `None`) and answer `reply` with the outcome.
-    /// Returns `true`: a frame that went out is a live frame.
     async fn send_msg(
         &mut self,
         state: &mut EventLoopState,
@@ -1001,7 +1047,7 @@ impl MembershipApp {
         to: Option<AuthorKey>,
         body: MessageBody,
         reply: oneshot::Sender<Result<(), String>>,
-    ) -> bool {
+    ) {
         let built = app_frame(
             state,
             context,
@@ -1017,11 +1063,10 @@ impl MembershipApp {
             Ok(frame) => frame,
             Err(error) => {
                 let _ = reply.send(Err(reply_text(&error)));
-                return false;
+                return;
             }
         };
         answer_delivery(send_app(state, context, frame).await, reply);
-        true
     }
 
     async fn handle_messaging(
@@ -1029,20 +1074,20 @@ impl MembershipApp {
         request: Messaging,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Messaging::Send { to, body, reply } => {
                 let to = match recipient_key(state, to) {
                     Ok(to) => to,
                     Err(error) => {
                         let _ = reply.send(Err(error));
-                        return false;
+                        return;
                     }
                 };
-                self.send_msg(state, context, to, body, reply).await
+                self.send_msg(state, context, to, body, reply).await;
             }
             Messaging::SendToKey { to, body, reply } => {
-                self.send_msg(state, context, Some(to), body, reply).await
+                self.send_msg(state, context, Some(to), body, reply).await;
             }
             Messaging::StateMerge { merge, reply } => {
                 let merged = broadcast_state_merge(
@@ -1051,9 +1096,6 @@ impl MembershipApp {
                 )
                 .await;
                 let _ = reply.send(merged);
-                // A durable write is not a live frame: it proves life only within one alive
-                // timeout of the clock of the reader, so it must not hold back the `alive`.
-                false
             }
         }
     }
@@ -1064,14 +1106,14 @@ impl MembershipApp {
         request: MessagingTest,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             MessagingTest::SendCold { to, body, reply } => {
                 let to = match recipient_key(state, to) {
                     Ok(to) => to,
                     Err(error) => {
                         let _ = reply.send(Err(error));
-                        return false;
+                        return;
                     }
                 };
                 let built = app_frame(
@@ -1089,7 +1131,7 @@ impl MembershipApp {
                     Ok(frame) => frame,
                     Err(error) => {
                         let _ = reply.send(Err(reply_text(&error)));
-                        return false;
+                        return;
                     }
                 };
                 let routed: Result<_, String> = frame
@@ -1116,14 +1158,13 @@ impl MembershipApp {
                         let _ = reply.send(Err(error));
                     }
                 }
-                true
             }
             MessagingTest::OpsSend { to, body, reply } => {
                 let to = match recipient_key(state, to) {
                     Ok(to) => to,
                     Err(error) => {
                         let _ = reply.send(Err(error));
-                        return false;
+                        return;
                     }
                 };
                 let built = app_frame(
@@ -1141,49 +1182,46 @@ impl MembershipApp {
                     Ok(frame) => frame,
                     Err(error) => {
                         let _ = reply.send(Err(reply_text(&error)));
-                        return false;
+                        return;
                     }
                 };
                 let bytes = match frame.serialize() {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         let _ = reply.send(Err(error.to_string()));
-                        return false;
+                        return;
                     }
                 };
                 let delivered = ops::deliver(&frame, bytes, state, context.sender).await;
                 answer_delivery(delivered, reply);
-                true
             }
             MessagingTest::Ping { reply } => {
-                ops::start_ping_round(state, context, Some(reply)).await;
-                true
+                // A refused round drops `reply`, so its sender sees that no round runs.
+                if let Err(error) = ops::start_ping_round(state, context, Some(reply)).await {
+                    tracing::debug!(target: "habilis_network::gossip", %error, "no ping round");
+                }
             }
         }
     }
 
-    fn handle_inspect(request: Inspect, state: &mut EventLoopState) -> bool {
+    fn handle_inspect(request: Inspect, state: &mut EventLoopState) {
         match request {
             Inspect::StateJson { reply } => {
                 let state_json = state.docs.to_json(Channel::State).to_string();
                 let _ = reply.send(state_json);
-                false
             }
             Inspect::Peers { reply } => {
                 let snapshot = state.roster_snapshot();
                 let json = serde_json::to_string(&snapshot)
                     .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"));
                 let _ = reply.send(json);
-                false
             }
             Inspect::PeerCount { reply } => {
                 // The one count of the engine: see `EventLoopState::member_count`.
                 let _ = reply.send(state.member_count());
-                false
             }
             Inspect::Topology { reply } => {
                 let _ = reply.send(state.topology_snapshot());
-                false
             }
         }
     }
@@ -1193,28 +1231,25 @@ impl MembershipApp {
         request: InspectTest,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             InspectTest::EndpointId { reply } => {
                 let _ = reply.send(context.endpoint.id());
-                false
             }
             InspectTest::SendsStartedHandled { reply } => {
                 let _ = reply.send(state.sends_started_handled);
-                false
             }
             InspectTest::DialsTo { peer, reply } => {
                 let dials = known_peer(state, &peer)
                     .ok()
                     .map_or(0, |address| state.unicast_pool.dials_to(address.id));
                 let _ = reply.send(dials);
-                false
             }
             InspectTest::PairReading { peer, reply } => {
                 let answer: Result<PairReading, UnknownPeer> =
                     known_peer(state, &peer).map(|address| {
                         let kind = state.pair_path_kind(address.id);
-                        let watched = state.path_kinds.get(&address.id);
+                        let watched = state.path_watches.kind(address.id);
                         PairReading {
                             kind: kind.map(|kind| format!("{kind:?}")),
                             watched: watched.map(|last| format!("{last:?}")),
@@ -1222,7 +1257,6 @@ impl MembershipApp {
                         }
                     });
                 let _ = reply.send(answer);
-                false
             }
             InspectTest::SelectedRung { peer, reply } => {
                 let id = known_peer(state, &peer).ok().map(|address| address.id);
@@ -1248,13 +1282,11 @@ impl MembershipApp {
                     };
                     let _ = reply.send(rung);
                 });
-                false
             }
             InspectTest::DialInFlight { peer, reply } => {
                 let answer = known_peer(state, &peer)
                     .map(|address| state.unicast_pool.dial_in_flight(address.id));
                 let _ = reply.send(answer);
-                false
             }
         }
     }
@@ -1264,7 +1296,7 @@ impl MembershipApp {
         feature = "host",
         not(target_arch = "wasm32")
     ))]
-    fn handle_inspect_host(request: InspectHost, state: &mut EventLoopState) -> bool {
+    fn handle_inspect_host(request: InspectHost, state: &mut EventLoopState) {
         match request {
             InspectHost::HasRoute { peer, reply } => {
                 let has_route: bool = known_peer(state, &peer).is_ok_and(|address| {
@@ -1277,11 +1309,9 @@ impl MembershipApp {
                     })
                 });
                 let _ = reply.send(has_route);
-                false
             }
             InspectHost::RouteDiag { reply } => {
                 let _ = reply.send(route_diag(state));
-                false
             }
         }
     }
@@ -1292,7 +1322,7 @@ impl MembershipApp {
         request: Linking,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Linking::OfferSession { peer, reply } => {
                 let result = known_peer(state, &peer).cloned().map(|address| {
@@ -1302,7 +1332,6 @@ impl MembershipApp {
                     );
                 });
                 let _ = reply.send(result);
-                false
             }
             Linking::ForgetDirect { peer, reply } => {
                 let result = known_peer(state, &peer).map(|address| address.id);
@@ -1310,14 +1339,12 @@ impl MembershipApp {
                     state.direct.remove(id);
                 }
                 let _ = reply.send(result.map(|_| ()));
-                false
             }
             Linking::CloseLink { peer, reply } => {
                 let result = known_peer(state, &peer).map(|address| {
                     payload_path::close_gossip_links_to(address.id);
                 });
                 let _ = reply.send(result);
-                false
             }
             Linking::ForgetUnicast { peer, reply } => {
                 let id = known_peer(state, &peer).map(|address| address.id);
@@ -1327,13 +1354,11 @@ impl MembershipApp {
                     Err(unknown) => Err(unknown),
                 };
                 let _ = reply.send(outcome);
-                false
             }
             Linking::HoldDialOutcome { peer, reply } => {
                 let hold = known_peer(state, &peer)
                     .map(|address| state.unicast_pool.hold_next_outcome(address.id));
                 let _ = reply.send(hold);
-                false
             }
             Linking::NoteDialFailure { peer, reply } => {
                 let id = known_peer(state, &peer).map(|address| address.id);
@@ -1351,12 +1376,10 @@ impl MembershipApp {
                         let _ = reply.send(Err(unknown));
                     }
                 }
-                false
             }
             Linking::SeverGossip { reply } => {
                 state.standing.remove(&Standing::GossipOpen);
                 let _ = reply.send(());
-                false
             }
         }
     }
@@ -1366,12 +1389,11 @@ impl MembershipApp {
         not(target_arch = "wasm32"),
         feature = "multihop"
     ))]
-    fn handle_ticks(request: Ticks, state: &mut EventLoopState) -> bool {
+    fn handle_ticks(request: Ticks, state: &mut EventLoopState) {
         match request {
             Ticks::UnderlayTick { reply } => {
                 underlay_webrtc::tick_now(state);
                 let _ = reply.send(());
-                false
             }
         }
     }
@@ -1381,11 +1403,7 @@ impl MembershipApp {
         feature = "host",
         not(target_arch = "wasm32")
     ))]
-    fn handle_routing(
-        request: Routing,
-        state: &mut EventLoopState,
-        context: &HandlerCtx<'_>,
-    ) -> bool {
+    fn handle_routing(request: Routing, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
         match request {
             Routing::UnderlaySessions { reply } => {
                 let sessions = state
@@ -1393,7 +1411,6 @@ impl MembershipApp {
                     .as_ref()
                     .map_or(0, |underlay| underlay.handle.session_count());
                 let _ = reply.send(sessions);
-                false
             }
             Routing::SessionsToNonNeighbors { reply } => {
                 let sessions: usize = state.webrtc.as_ref().map_or(0, |webrtc| {
@@ -1408,14 +1425,12 @@ impl MembershipApp {
                         .count()
                 });
                 let _ = reply.send(sessions);
-                false
             }
             Routing::DirectUnits { reply } => {
                 let _ = reply.send((
                     state.webrtc_admission.direct_units(),
                     state.webrtc_admission.over_ceiling(),
                 ));
-                false
             }
             Routing::RedialCounts { reply } => {
                 let now = clock::Instant::now();
@@ -1445,7 +1460,6 @@ impl MembershipApp {
                 (counts[4], counts[5]) =
                     (state.redials.pool.closes(), state.redials.pool.redials());
                 let _ = reply.send(counts);
-                false
             }
             Routing::ForwardedCells { reply } => {
                 let forwarded = state.multihop().map_or(
@@ -1453,7 +1467,6 @@ impl MembershipApp {
                     habilis_network_iroh_multihop_transport::MultihopHandle::forwarded_cells,
                 );
                 let _ = reply.send(forwarded);
-                false
             }
             Routing::MultihopCounters { reply } => {
                 let counters = state.multihop().map_or_else(
@@ -1461,7 +1474,6 @@ impl MembershipApp {
                     habilis_network_iroh_multihop_transport::MultihopHandle::counters,
                 );
                 let _ = reply.send(counters);
-                false
             }
         }
     }
@@ -1472,7 +1484,7 @@ impl MembershipApp {
         request: Blocking,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Blocking::BlockIpTo {
                 remote_ports,
@@ -1492,7 +1504,6 @@ impl MembershipApp {
                     });
                 }
                 let _ = reply.send(());
-                false
             }
             Blocking::BlockRung {
                 rung,
@@ -1514,7 +1525,6 @@ impl MembershipApp {
                     });
                 }
                 let _ = reply.send(());
-                false
             }
             Blocking::BlockRungTo {
                 rung,
@@ -1536,7 +1546,6 @@ impl MembershipApp {
                     });
                 });
                 let _ = reply.send(result);
-                false
             }
             Blocking::DenyPeer {
                 peer,
@@ -1560,12 +1569,22 @@ impl MembershipApp {
                     underlay_webrtc::tick_now(state);
                 }
                 let _ = reply.send(member.map(|_| ()));
-                false
+            }
+            #[cfg(feature = "multihop")]
+            Blocking::CutUnderlay { cut, reply } => {
+                if let Some(multihop) = state.multihop() {
+                    cut.apply(multihop.underlay_id().get());
+                    for member in &state.member_addresses() {
+                        multihop.nudge_hop_for_test(
+                            habilis_network_iroh_multihop_transport::AppId::new(member.id),
+                        );
+                    }
+                    let _ = reply.send(());
+                }
             }
             Blocking::AddExternalAddr { address, reply } => {
                 context.endpoint.add_external_addr(address).await;
                 let _ = reply.send(());
-                false
             }
             Blocking::BlockUdp { blocked, reply } => {
                 habilis_network_iroh_webrtc_transport::block_ip_paths(blocked);
@@ -1577,37 +1596,28 @@ impl MembershipApp {
                     });
                 }
                 let _ = reply.send(());
-                false
             }
         }
     }
 
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-    fn handle_beacons(
-        request: Beacons,
-        state: &mut EventLoopState,
-        context: &HandlerCtx<'_>,
-    ) -> bool {
+    fn handle_beacons(request: Beacons, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
         match request {
             Beacons::StallBeacon { reply } => {
                 state.test_holds.insert(TestHold::Stall);
                 let _ = reply.send(());
-                false
             }
             Beacons::ShedBeacon { reply } => {
                 state.test_holds.insert(TestHold::Shed);
                 let _ = reply.send(());
-                false
             }
             Beacons::CloseDoors { reply } => {
                 state.test_holds.insert(TestHold::NoDoors);
                 let _ = reply.send(());
-                false
             }
             Beacons::DropKnocks { reply } => {
                 state.test_holds.insert(TestHold::DropKnocks);
                 let _ = reply.send(());
-                false
             }
             Beacons::HoldClaims { hold, reply } => {
                 if hold {
@@ -1616,12 +1626,10 @@ impl MembershipApp {
                     state.test_holds.remove(&TestHold::Claims);
                 }
                 let _ = reply.send(());
-                false
             }
             Beacons::BlindRungProbes { blind, reply } => {
                 beacon::set_blind_rung_probes(context.endpoint.id(), blind);
                 let _ = reply.send(());
-                false
             }
         }
     }
@@ -1636,7 +1644,7 @@ impl MembershipApp {
         request: LinkHold,
         state: &mut EventLoopState,
         context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             LinkHold::HoldLinkState { hold, reply } => {
                 if hold {
@@ -1652,7 +1660,6 @@ impl MembershipApp {
                     event_loop::linkstate_arm(state, context).await;
                 }
                 let _ = reply.send(());
-                false
             }
         }
     }
@@ -1908,7 +1915,11 @@ mod tests {
 
     #[cfg(feature = "host")]
     use super::NodeDriver;
+    #[cfg(feature = "host")]
+    use n0_future::time as n0_time;
     use std::iter;
+    #[cfg(feature = "host")]
+    use std::time::Duration;
     #[cfg(feature = "host")]
     use tokio::sync::oneshot;
     /// The longest nickname there is: 32 four-byte scalars.
@@ -2126,16 +2137,18 @@ mod tests {
         );
     }
 
-    /// The loop refreshes the keepalive clock when a session request reports a broadcast. A
-    /// durable write is stamped by the clock of the writer and does not prove life to a peer that
-    /// is quiet, so it must not hold back the `alive` that does.
+    /// A durable state write is stamped by the clock of the writer and does not prove life to a
+    /// peer that is quiet, so broadcasting it must not advance the keepalive clock.
     #[cfg(feature = "host")]
     #[test]
-    fn a_state_merge_does_not_report_a_live_broadcast() {
+    fn a_state_merge_does_not_advance_the_alive_clock() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
+            state.overlay = Overlay::Meshed;
+            let before = state.alive_clock.last();
+            n0_time::sleep(Duration::from_millis(5)).await;
             let (inbound, _queue) = mpsc::channel(1);
             let mut app = MembershipApp::new(inbound);
             let (reply, answer) = oneshot::channel();
@@ -2144,15 +2157,20 @@ mod tests {
                 reply,
             });
 
-            let live = app.handle_session(request, &mut state, &context).await;
+            app.handle_session(request, &mut state, &context).await;
 
             assert!(
                 answer.await.expect("the request is answered").is_ok(),
                 "the merge was made and broadcast"
             );
             assert!(
-                !live,
-                "a state merge is a durable write and does not refresh the keepalive clock"
+                state.pending_outbound.is_empty(),
+                "the merge went out on the mesh rather than buffering"
+            );
+            assert_eq!(
+                state.alive_clock.last(),
+                before,
+                "a state merge is a durable write and does not advance the keepalive clock"
             );
             node.endpoint.close().await;
         });

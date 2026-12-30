@@ -70,8 +70,7 @@ impl NodeDriver for Inert {
         (): Self::Session,
         _state: &mut EventLoopState,
         _ctx: &HandlerCtx<'_>,
-    ) -> bool {
-        false
+    ) {
     }
 }
 

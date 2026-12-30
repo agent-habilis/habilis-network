@@ -9,7 +9,7 @@ use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use crate::daemon::handler_ctx::HandlerCtx;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 use crate::daemon::state::TestHold;
-use crate::daemon::state::{DirectState, EventLoopState};
+use crate::daemon::state::{ClaimReadings, EventLoopState};
 use crate::transport::webrtc::offer::Origin;
 use crate::transport::{ANSWER_HOLDS, RoundEpoch, probe, webrtc};
 use crate::util::bounded_fifo_set::BoundedFifoSet;
@@ -214,9 +214,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
             state.graft_backoff.reset(peer);
         }
         let fresh = fresh && !holds_its_own;
-        if !fresh && state.direct.get(&peer) == Some(&DirectState::Pending) {
+        if !fresh && state.probe_in_flight(peer) {
+            // The mark goes, and with it the result of the probe counts no more.
             state.direct.remove(&peer);
-            state.direct_probes.remove(&peer);
         }
         if fresh {
             // Ids are free: nothing of it may stay.
@@ -242,21 +242,18 @@ fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
 
 /// Whether the book holds an address of `peer` that a session with it published.
 fn session_published_address(state: &EventLoopState, peer: EndpointId) -> bool {
-    state
-        .address_book
-        .get_endpoint_info(peer)
-        .is_some_and(|info| {
-            info.into_endpoint_addr()
-                .addrs
-                .iter()
-                .any(TransportAddr::is_custom)
-        })
+    state.address_book.info_of(peer).is_some_and(|info| {
+        info.into_endpoint_addr()
+            .addrs
+            .iter()
+            .any(TransportAddr::is_custom)
+    })
 }
 
 /// Take the address of `joiner` out of the book, if a knock put it there.
 fn forget_address(state: &mut EventLoopState, joiner: EndpointId) {
     if state.door_links.booked.remove(&joiner) {
-        state.address_book.remove_endpoint_info(joiner);
+        state.address_book.forget(joiner);
     }
 }
 
@@ -280,6 +277,9 @@ fn note_door_answer(
     }
     let held = state.door_links.hold_claim_for(holder, Instant::now());
     if held {
+        // What the rendezvous read before the hold says nothing about the time after it: the claim
+        // then needs 2 new free readings, and the ask that runs now is not awaited any more.
+        state.claim_readings = ClaimReadings::default();
         tracing::info!(
             target: "habilis_network::beacon",
             node = %node.fmt_short(),
@@ -290,19 +290,25 @@ fn note_door_answer(
     held
 }
 
-/// A door answered our knock, or gave up. Returns whether our claim is now held back.
+/// A door answered our knock, or gave up. An answer that holds our claim back drops the claim that
+/// `pending_bind` binds.
 pub(super) fn take_door_answer(
     state: &mut EventLoopState,
     node: EndpointId,
     holds_beacon: bool,
+    pending_bind: Option<&mut beacon::RendezvousBind>,
     answer: Option<beacon::DoorAnswer>,
-) -> bool {
+) {
     state.idle.ext.other += 1;
     let Some(beacon::DoorAnswer { holder, room }) = answer else {
-        return false;
+        return;
     };
     state.door_links.note_room(room, Instant::now());
-    note_door_answer(state, node, holds_beacon, holder)
+    if note_door_answer(state, node, holds_beacon, holder)
+        && let Some(pending) = pending_bind
+    {
+        pending.mark_stale();
+    }
 }
 
 /// Whether this node, as a holder, has a free connection: what its doors answer, and what bounds
@@ -346,16 +352,9 @@ pub(super) async fn answer_knock(
         .webrtc
         .as_ref()
         .is_some_and(|handle| handle.has_session(&joiner));
-    if state.direct.get(&joiner) == Some(&DirectState::Pending)
-        && !attached
-        && !state.relay_transport.relay_allowed()
-    {
+    if state.seeks_path(joiner) && !attached && !state.relay_transport.relay_allowed() {
         // A dial of it runs: the knock adds none, and leaves its deadline as it is.
-        if state.probe_in_flight(joiner) || state.webrtc_admission.holds_round(joiner) {
-            return;
-        }
-        // With neither, the mark waits for nothing: the joiner is as a new one.
-        state.direct.remove(&joiner);
+        return;
     }
     tracing::info!(
         target: "habilis_network::beacon",
@@ -366,13 +365,12 @@ pub(super) async fn answer_knock(
         at_ceiling,
         "a joiner knocked on a door: linking to it"
     );
-    let fresh = !state.direct.contains_key(&joiner)
-        && state.address_book.get_endpoint_info(joiner).is_none();
+    let adds_address = state.address_book.info_of(joiner).is_none();
+    let fresh = !state.direct.contains_key(&joiner) && adds_address;
     // Every relay of the list of the mesh: the home of the joiner can be another than the one of
     // the door that it knocked on.
     let relays = lookup::relay_list(&params.lookups.relay_lookup);
     let relayed = relays.fold(EndpointAddr::new(joiner), EndpointAddr::with_relay_url);
-    let adds_address = state.address_book.get_endpoint_info(joiner).is_none();
     lookup::add_peer_addr(&state.address_book, relayed.clone());
     // An address with relays only reads as a browser, so a joiner that asks for no lane is one of
     // unknown transports, as a holder on a later rung is.
@@ -380,8 +378,7 @@ pub(super) async fn answer_knock(
         beacon::Lane::WebRtc => relayed,
         beacon::Lane::AsItIs => cohost_arm::address_to_try(state, joiner, relayed),
     };
-    let needs_lane = webrtc::lane_needs::needs_webrtc_lane(&known)
-        || webrtc::lane_needs::local_needs_webrtc_lane(state.local_udp_transport);
+    let needs_lane = webrtc::session_policy::pair_needs_lane(&known, state.local_udp_transport);
     // The limits of the lanes bound a new round, not a link that the relay or a session carries.
     let lane = state.webrtc.as_ref();
     let no_session = lane.is_some_and(|handle| !handle.has_session(&joiner));
@@ -403,7 +400,7 @@ pub(super) async fn answer_knock(
             state.direct.remove(&joiner);
         }
         if adds_address {
-            state.address_book.remove_endpoint_info(joiner);
+            state.address_book.forget(joiner);
         }
         forget_address(state, joiner);
         return;
@@ -413,7 +410,7 @@ pub(super) async fn answer_knock(
         && let Some(oldest) = state.door_links.booked.insert_evicting(joiner)
         && !is_more_than_a_joiner(state, oldest)
     {
-        state.address_book.remove_endpoint_info(oldest);
+        state.address_book.forget(oldest);
     }
     params.doors.take(joiner);
     state.keep_from_teardown(joiner);
@@ -434,7 +431,6 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Weak};
     use std::time::Duration;
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -447,7 +443,7 @@ mod tests {
         DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
     };
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, ProbeId};
     use crate::gossip::event::SilentSink;
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
@@ -457,7 +453,8 @@ mod tests {
     use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
     use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{
-        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
+        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, RoundEpoch, SignalAdmission,
+        UdpTransport, probe,
     };
     use crate::util::clock::Instant;
     use crate::util::tuning::{
@@ -591,6 +588,41 @@ mod tests {
         );
     }
 
+    /// The rendezvous read free before the answer of a door, and an ask of it runs: the holder that
+    /// the door named is on its way, so neither says that the rendezvous is free after the hold.
+    #[test]
+    fn a_hold_makes_the_readings_before_it_count_for_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let us = endpoint_id(9);
+        state.claim_readings.read_free = true;
+        let running = state.claim_readings.ask();
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(
+            !state.claim_readings.read_free,
+            "a free reading of before the hold counts after it"
+        );
+        assert_ne!(
+            state.claim_readings.ask(),
+            running,
+            "the ask that ran when the hold began is still awaited"
+        );
+
+        state.claim_readings.read_free = true;
+        assert!(
+            !note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the same holder holds nothing again"
+        );
+        assert!(
+            state.claim_readings.read_free,
+            "an answer that starts no hold took a reading away"
+        );
+    }
+
     /// Ids are free, so what a knock puts in the address book has a bound.
     #[test]
     fn knocks_that_lead_to_no_link_do_not_grow_the_address_book() {
@@ -659,8 +691,7 @@ mod tests {
                 answer_knock(&mut state, &context, &params, true, knock).await;
             }
 
-            let in_book =
-                |joiner: &EndpointId| state.address_book.get_endpoint_info(*joiner).is_some();
+            let in_book = |joiner: &EndpointId| state.address_book.info_of(*joiner).is_some();
             let held = joiners.iter().filter(|joiner| in_book(joiner)).count();
             assert!(
                 held <= DOOR_COOLDOWN_SLOTS,
@@ -825,7 +856,7 @@ mod tests {
                 .knocked(&mut state, joiner, beacon::Lane::WebRtc, 8)
                 .await;
 
-            let in_book = |of| state.address_book.get_endpoint_info(of).is_some();
+            let in_book = |of| state.address_book.info_of(of).is_some();
             assert!(in_book(booked[0]), "the oldest one lost its address");
             assert!(!in_book(joiner), "the knock left an address");
             drop(busy);
@@ -845,7 +876,7 @@ mod tests {
                 .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
                 .await;
 
-            let in_book = |of| state.address_book.get_endpoint_info(of).is_some();
+            let in_book = |of| state.address_book.info_of(of).is_some();
             assert!(!in_book(booked[0]), "the book grew past its places");
             assert!(in_book(booked[1]), "more than the oldest went");
             assert!(in_book(joiner), "the joiner has no address");
@@ -871,7 +902,7 @@ mod tests {
 
             expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
 
-            let kept = state.address_book.get_endpoint_info(joiner);
+            let kept = state.address_book.info_of(joiner);
             assert!(kept.is_some(), "the address of its session is gone");
             assert!(
                 state.door_links.booked.contains(&joiner),
@@ -897,7 +928,7 @@ mod tests {
             assert!(!state.door_links.join_waits(joiner), "the Join still waits");
             assert!(!state.direct.contains_key(&joiner), "the dial is marked");
             assert!(
-                state.address_book.get_endpoint_info(joiner).is_none(),
+                state.address_book.info_of(joiner).is_none(),
                 "the address is in the book"
             );
             holder.endpoint.close().await;
@@ -960,7 +991,7 @@ mod tests {
                 "the dial of a member was taken back"
             );
             assert!(
-                state.address_book.get_endpoint_info(joiner).is_some(),
+                state.address_book.info_of(joiner).is_some(),
                 "the address of a member was taken back"
             );
             holder.endpoint.close().await;
@@ -1057,15 +1088,48 @@ mod tests {
         let mut state = testing::fresh_state();
         let us = endpoint_id(9);
 
-        take_door_answer(&mut state, us, false, None);
+        take_door_answer(&mut state, us, false, None, None);
         assert_eq!(state.idle.ext.other, 1, "a knock that was given up");
 
         let answer = beacon::DoorAnswer {
             holder: endpoint_id(2),
             room: beacon::HolderRoom::Free,
         };
-        take_door_answer(&mut state, us, false, Some(answer));
+        take_door_answer(&mut state, us, false, None, Some(answer));
         assert_eq!(state.idle.ext.other, 2, "an answer");
+    }
+
+    /// The holder that a door named is on its way, so the claim that binds now makes no beacon, also when the hold
+    /// ends before the bind does.
+    #[test]
+    fn the_answer_of_a_door_drops_the_claim_that_binds() {
+        run(async {
+            let holder = Holder::new().await;
+            let us = holder.endpoint.id();
+            let mut params = holder.params.clone();
+            params.lookups = LookupOpts::loopback();
+            for answers in [false, true] {
+                let mut state = testing::fresh_state();
+                let claim = beacon::spawn_public_bind(&params, us, beacon::BindKind::Claim);
+                let mut pending = Some(claim);
+                let answer = answers.then(|| beacon::DoorAnswer {
+                    holder: endpoint_id(2),
+                    room: beacon::HolderRoom::Free,
+                });
+
+                take_door_answer(&mut state, us, false, pending.as_mut(), answer);
+
+                let outcome = beacon::bind_outcome(&mut pending).await;
+                assert_eq!(
+                    outcome.stale, answers,
+                    "a door answers {answers}: the claim is dropped"
+                );
+                if let Some((endpoint, _lane)) = outcome.built {
+                    endpoint.close().await;
+                }
+            }
+            holder.endpoint.close().await;
+        });
     }
 
     #[test]
@@ -1099,20 +1163,17 @@ mod tests {
             state
                 .webrtc_admission
                 .take_back_round(joiner, round, &webrtc);
-            state.direct.insert(joiner, DirectState::Pending);
+            let mark = state.start_probe(joiner);
             let queued = probe::DirectOutcome {
                 peer: joiner,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(round),
+                news: probe::PathNews::Offered(round),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
 
             assert_eq!(
                 state.direct.get(&joiner),
-                Some(&DirectState::Pending),
+                Some(&DirectState::Pending(mark)),
                 "the pair was marked direct by a stale round"
             );
             holder.endpoint.close().await;
@@ -1131,10 +1192,7 @@ mod tests {
         state.direct.insert(peer, record);
         let queued = probe::DirectOutcome {
             peer,
-            direct: true,
-            answered: false,
-            running: None,
-            round: Some(round),
+            news: probe::PathNews::Offered(round),
         };
 
         probe::on_outcome(queued, &mut state, &holder.context(8)).await;
@@ -1151,7 +1209,10 @@ mod tests {
     #[test]
     fn a_member_whose_session_was_evicted_first_is_still_grafted() {
         run(async {
-            let read = Box::pin(read_after_the_session_went(DirectState::Pending)).await;
+            let read = Box::pin(read_after_the_session_went(DirectState::Pending(
+                ProbeId::default(),
+            )))
+            .await;
             assert_eq!(
                 read,
                 (Some(DirectState::Direct), true),
@@ -1189,23 +1250,17 @@ mod tests {
             );
             let dropped = state.webrtc_admission.is_live_round(peer, round);
             assert!(dropped, "the slot is still there");
-            state.direct.insert(peer, DirectState::Pending);
-            // Arc: the state holds a `Weak` of it, the mark of a probe in flight.
-            let mark = Arc::new(());
-            state.direct_probes.insert(peer, Arc::downgrade(&mark));
+            let mark = state.start_probe(peer);
             let queued = probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(round),
+                news: probe::PathNews::Offered(round),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
 
             assert_eq!(
                 state.direct.get(&peer),
-                Some(&DirectState::Pending),
+                Some(&DirectState::Pending(mark)),
                 "the old success gave the verdict of the probe"
             );
             holder.endpoint.close().await;
@@ -1223,16 +1278,11 @@ mod tests {
             let peer = SecretKey::generate().public();
             let ended = state.webrtc_admission.try_admit(peer, &webrtc);
             let round = ended.expect("a round").epoch();
+            state.start_probe(peer);
             state.direct.insert(peer, DirectState::Direct);
-            // Arc: the state holds a `Weak` of it, the mark of a probe in flight.
-            let mark = Arc::new(());
-            state.direct_probes.insert(peer, Arc::downgrade(&mark));
             let queued = probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(round),
+                news: probe::PathNews::Offered(round),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
@@ -1264,10 +1314,7 @@ mod tests {
             state.direct.insert(peer, DirectState::RelayOnly);
             let queued = probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(round),
+                news: probe::PathNews::Offered(round),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
@@ -1292,14 +1339,15 @@ mod tests {
             holder
                 .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
                 .await;
-            let mark = state.direct_probes.get(&joiner).and_then(Weak::upgrade);
-            assert!(mark.is_some(), "no probe started");
+            let Some(DirectState::Pending(probe)) = state.direct.get(&joiner).copied() else {
+                panic!("no probe started");
+            };
             let queued = probe::DirectOutcome {
                 peer: joiner,
-                direct: true,
-                answered: false,
-                running: mark,
-                round: None,
+                news: probe::PathNews::ProbeEnded {
+                    probe,
+                    direct: true,
+                },
             };
             expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
 
@@ -1405,7 +1453,7 @@ mod tests {
             let mut state = testing::fresh_state();
             knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
             assert!(
-                state.webrtc_admission.preempt_offer(joiner.id()),
+                state.webrtc_admission.cancel_round(joiner.id()),
                 "our round was not given up"
             );
             let _inbound = state
@@ -1541,6 +1589,40 @@ mod tests {
         });
     }
 
+    /// The same through the knock itself: the round that it starts is a round of a door.
+    #[test]
+    fn a_session_that_a_knock_asked_for_stays_only_with_a_free_unit() {
+        run(async {
+            let joiner = SignalPeer::new().await;
+            let other = SignalPeer::new().await;
+            let (endpoint, webrtc) = endpoint_with_webrtc().await;
+            let holder = Holder::on(endpoint).await;
+            let (mut state, mut verdicts) = one_unit_lane(&webrtc);
+            other.attach_to(&webrtc).await;
+            // The dial of the round reads the addresses of the joiner from the book of the endpoint.
+            state.address_book = lookup::address_book(&holder.endpoint);
+            lookup::add_peer_addr(&state.address_book, joiner.address());
+            holder
+                .knocked(&mut state, joiner.id(), beacon::Lane::WebRtc, 8)
+                .await;
+            assert!(state.webrtc_admission.holds_round(joiner.id()), "no round");
+            state.webrtc_admission.note_success(other.id());
+
+            round_ends(&state, joiner.id()).await;
+
+            assert_eq!(
+                state.webrtc_admission.ledger().session_peers,
+                vec![other.id()],
+                "the units"
+            );
+            assert!(!webrtc.has_session(&joiner.id()), "the session stays");
+            assert!(verdicts.try_recv().is_err(), "a verdict was sent");
+            other.close().await;
+            joiner.close().await;
+            holder.endpoint.close().await;
+        });
+    }
+
     #[test]
     fn a_round_of_a_knock_takes_a_free_unit() {
         run(async {
@@ -1581,7 +1663,7 @@ mod tests {
             let mut state = testing::fresh_state();
             knocked_for_a_lane(&holder, &mut state, &webrtc, joiner.id()).await;
             assert!(
-                state.webrtc_admission.preempt_offer(joiner.id()),
+                state.webrtc_admission.cancel_round(joiner.id()),
                 "our round was not given up"
             );
             let inbound = state
@@ -1609,7 +1691,7 @@ mod tests {
             assert!(!state.direct.contains_key(&joiner.id()), "the mark stays");
             assert_eq!(state.graft_backoff.len(), 0, "the graft record stays");
             assert!(
-                state.address_book.get_endpoint_info(joiner.id()).is_none(),
+                state.address_book.info_of(joiner.id()).is_none(),
                 "the address of the knock stays"
             );
             joiner.close().await;
@@ -1629,10 +1711,7 @@ mod tests {
             state.want_lane_session(peer, Instant::now());
             let queued = probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: true,
-                running: None,
-                round: None,
+                news: probe::PathNews::Answered(RoundEpoch::FIRST),
             };
 
             probe::on_outcome(queued, &mut state, &holder.context(8)).await;
@@ -1674,7 +1753,7 @@ mod tests {
                 "no knock evicted the member from the record of the knocks"
             );
             assert!(
-                state.address_book.get_endpoint_info(member).is_some(),
+                state.address_book.info_of(member).is_some(),
                 "the address of a member was evicted"
             );
             holder.endpoint.close().await;
@@ -1699,7 +1778,7 @@ mod tests {
                 "its dial was taken back"
             );
             assert!(
-                state.address_book.get_endpoint_info(joiner).is_some(),
+                state.address_book.info_of(joiner).is_some(),
                 "its address was taken back"
             );
             holder.endpoint.close().await;
@@ -1728,7 +1807,7 @@ mod tests {
             );
             assert_eq!(state.graft_backoff.len(), 0, "its graft backoff stays");
             assert!(
-                state.address_book.get_endpoint_info(joiner).is_none(),
+                state.address_book.info_of(joiner).is_none(),
                 "its address stays"
             );
             holder.endpoint.close().await;
@@ -1787,6 +1866,32 @@ mod tests {
     }
 
     /// A probe of the joiner runs already: its knock adds no dial.
+    /// A joiner that the node knew before the knock: the probe that the knock started gets no more time than the knock.
+    #[test]
+    fn the_deadline_ends_the_wait_for_the_probe_of_a_knock() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            let joiner = SecretKey::generate().public();
+            let known = EndpointAddr::new(joiner).with_relay_url(holder.relay.clone());
+            lookup::add_peer_addr(&state.address_book, known);
+            holder
+                .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
+                .await;
+            assert!(state.probe_in_flight(joiner), "no probe");
+
+            expire(&mut state, Instant::now() + DOOR_LINK_DEADLINE);
+
+            assert!(!state.probe_in_flight(joiner), "the mark stays");
+            assert!(
+                state.address_book.info_of(joiner).is_some(),
+                "the address that the node knew before is gone"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
     #[test]
     fn a_knock_of_a_joiner_that_is_being_dialled_costs_nothing() {
         run(async {
@@ -1794,9 +1899,7 @@ mod tests {
             let mut state = testing::fresh_state();
             state.relay_transport = PayloadPath::DirectOnly;
             let joiner = SecretKey::generate().public();
-            state.direct.insert(joiner, DirectState::Pending);
-            let running = Arc::new(()); // As a probe task holds it: the state sees that one runs.
-            state.direct_probes.insert(joiner, Arc::downgrade(&running));
+            state.start_probe(joiner);
 
             holder
                 .knocked(&mut state, joiner, beacon::Lane::AsItIs, 0)
@@ -1815,7 +1918,22 @@ mod tests {
         });
     }
 
-    /// A `Pending` with no probe and no round waits for nothing: the knock dials.
+    /// The node wanted `joiner` on a lane, and the round ended with no session.
+    fn a_round_that_ended(holder: &Holder, state: &mut EventLoopState, joiner: EndpointId) {
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc);
+        let address = EndpointAddr::new(joiner).with_relay_url(holder.relay.clone());
+        let ensured = probe::ensure_direct(state, &holder.context(8), joiner, &address);
+        assert!(
+            matches!(ensured, probe::Ensured::Dialing(Some(_))),
+            "no round started: {ensured:?}"
+        );
+        state.webrtc_admission.cancel_round(joiner);
+        assert!(!state.webrtc_admission.holds_round(joiner), "it goes on");
+        state.webrtc = None;
+    }
+
+    /// A round that ended leaves nothing that a later dial waits for: the knock dials.
     #[test]
     fn a_knock_of_a_joiner_with_a_stale_pending_starts_a_dial() {
         run(async {
@@ -1823,7 +1941,7 @@ mod tests {
             let mut state = testing::fresh_state();
             state.relay_transport = PayloadPath::DirectOnly;
             let joiner = SecretKey::generate().public();
-            state.direct.insert(joiner, DirectState::Pending);
+            a_round_that_ended(&holder, &mut state, joiner);
 
             holder
                 .knocked(&mut state, joiner, beacon::Lane::AsItIs, 8)
@@ -1847,7 +1965,7 @@ mod tests {
             let mut state = testing::fresh_state();
             state.relay_transport = PayloadPath::DirectOnly;
             let joiner = SecretKey::generate().public();
-            state.direct.insert(joiner, DirectState::Pending);
+            a_round_that_ended(&holder, &mut state, joiner);
 
             holder
                 .knocked(&mut state, joiner, beacon::Lane::WebRtc, 8)

@@ -247,7 +247,7 @@ mod tests {
             let (knocks, _queue) = mpsc::channel(8);
             let plan = DoorPlan::of(&mesh, knocks);
             let beacon = holder_with_plan(&plan, holder).await;
-            let joiner = client(&urls[0]).await;
+            let joiner = client(&urls[0], &urls).await;
             let open = plan.sites()[0].clone();
             // No endpoint has this identity, so a knock on it gets no answer.
             let silent = DoorSite {

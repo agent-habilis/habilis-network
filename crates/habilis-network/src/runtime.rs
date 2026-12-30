@@ -15,16 +15,16 @@ pub use crate::daemon::params::{
 };
 #[cfg(all(unix, feature = "host"))]
 pub use crate::daemon::registry::{
-    DaemonRecord, DaemonState, FreeGuard, daemon_lock_path, read_record, registry, wait_daemon_lock,
+    DaemonRecord, DaemonState, Departure, FreeGuard, daemon_lock_path, read_record, registry,
+    wait_daemon_lock,
 };
 pub use crate::daemon::setup::{
     BROWSER_HAS_NO_PATH, BROWSER_NEEDS_RELAY_LOOKUP, InjectedEndpoint, LiveCount, SetupKind,
     SetupParams, refuse_in_browser, setup_mesh,
 };
-pub use crate::daemon::{DaemonHolder, SetupError};
+pub use crate::daemon::{DaemonHolder, ForeignFile, SetupError};
 #[cfg(feature = "host")]
 pub use crate::daemon::{OwnerPidError, validate_owner_pid};
-pub use crate::lookup::MdnsHandle;
 pub use crate::transport::SendError;
 pub use habilis_network_doc::SliceError;
 
@@ -36,6 +36,8 @@ pub use habilis_network_doc::SliceError;
 /// something the loop depends on.
 #[cfg(feature = "host")]
 pub mod state_file {
+    #[cfg(unix)]
+    pub use crate::daemon::foreign_file::{check_own_file, check_state_file, check_state_path};
     pub use crate::daemon::state_file::{
         ReadySnapshot, SessionEntry, SessionIdentity, StateFile, StateFileError, read_identity,
         read_session_entry, read_snapshot,

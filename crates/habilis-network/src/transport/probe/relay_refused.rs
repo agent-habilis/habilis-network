@@ -1,11 +1,15 @@
-//! A peer closed a gossip link that we dialed, because it has no direct path to us.
+//! A peer closed a gossip link with us, whichever end dialed it, because it has no direct path to us.
 
 use iroh::EndpointId;
 use iroh::endpoint::ConnectionError;
 
+use super::lanes;
+use crate::daemon::handler_ctx::HandlerCtx;
+use crate::daemon::state::EventLoopState;
+use crate::transport;
 use crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE;
 
-/// The peer told us, by the close code of a gossip connection that we dialed, that the pair has no
+/// The peer told us, by the close code of a gossip connection, that the pair has no
 /// direct path now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RelayRefused {
@@ -29,6 +33,28 @@ pub(crate) fn is_relay_refusal(reason: &ConnectionError) -> bool {
         ConnectionError::ApplicationClosed(close)
             if close.error_code.into_inner() == u64::from(GOSSIP_RELAY_REFUSED_CODE)
     )
+}
+
+/// A peer closed a gossip link with us as relay-only: the pair needs a session before it can link, so the node offers
+/// one now.
+pub(crate) async fn on_relay_refused(
+    refused: RelayRefused,
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+) {
+    let RefusalEffect {
+        outcome,
+        stamp_cleared,
+    } = state.note_relay_refused(refused.peer);
+    tracing::debug!(
+        target: transport::LOG_TARGET,
+        local = %context.endpoint.id().fmt_short(),
+        peer = %refused.peer.fmt_short(),
+        outcome,
+        stamp_cleared,
+        "a peer closed a gossip link with us as relay-only"
+    );
+    lanes::top_up_lane_offers(state, context).await;
 }
 
 #[cfg(test)]
@@ -56,7 +82,7 @@ mod tests {
         })
     }
 
-    /// T1: a peer that reads `Direct` and closes our gossip dial as relay-only has no direct path
+    /// T1: a peer that reads `Direct` and closes a gossip link with us as relay-only has no direct path
     /// now. The next retry must probe it, and ask it for nothing.
     #[test]
     fn a_peer_that_closes_our_gossip_dial_as_relay_only_is_no_longer_direct() {
@@ -153,7 +179,7 @@ mod tests {
         let (linked, pending, unproven) = (endpoint_id(4), endpoint_id(5), endpoint_id(6));
         state.linked_endpoints.insert(linked);
         state.direct.insert(linked, DirectState::Direct);
-        state.direct.insert(pending, DirectState::Pending);
+        let probe = state.start_probe(pending);
         state.direct.insert(unproven, DirectState::RelayOnly);
 
         assert_eq!(
@@ -173,7 +199,7 @@ mod tests {
         );
         assert_eq!(
             state.direct.get(&pending),
-            Some(&DirectState::Pending),
+            Some(&DirectState::Pending(probe)),
             "a pending peer keeps its mark"
         );
         assert_eq!(

@@ -2,14 +2,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use iroh::RelayUrl;
 
-/// The monitor of one beacon. A beacon that is shed ends its monitor, but a decision of that
-/// monitor can still be on its way to the event loop, so the loop tells it from the decision of the
-/// monitor of the beacon that it holds now.
+/// One life of a thing that the event loop can have again: a beacon with its monitor, or a state that
+/// the answer of an ask goes to.
+///
+/// What such a life started can still be on its way to the loop when the life ends: a decision of the
+/// monitor, or an answer. The loop tells it from what the life of now started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Generation(u64);
 
 impl Generation {
-    /// A generation that no other monitor of this process has.
+    /// A generation that nothing else in this process has.
     pub(crate) fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))

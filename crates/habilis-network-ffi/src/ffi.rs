@@ -816,6 +816,9 @@ pub unsafe extern "C" fn habilis_network_stream_write(
 /// everything written and then the end of stream; with none, the stream is
 /// abandoned. The producer is freed even on -1. NULL is a no-op.
 ///
+/// 0 says that the consumer has each byte and the end. The call blocks until then, and with a silent consumer until the idle
+/// timeout of the connection. A [`habilis_network_streams_close`] on another thread ends the wait.
+///
 /// # Safety
 /// `handle` must be a live producer (or NULL) and must not be used after.
 #[unsafe(no_mangle)]

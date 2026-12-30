@@ -56,10 +56,8 @@ impl KindClass {
 pub(super) struct RefusedFacts {
     /// The kind of the frame.
     pub(super) class: KindClass,
-    /// Its signer is in the roster or the quiet set.
-    pub(super) key_known: bool,
-    /// Its author claims the nickname of this node.
-    pub(super) claims_our_nickname: bool,
+    /// Its signer is not in the roster and claims a nickname that a member holds, or ours.
+    pub(super) claims_held_nickname: bool,
 }
 
 /// What follows from a refused frame. The gate runs the effects: this type only names them.
@@ -82,20 +80,23 @@ pub(super) enum Refused {
 }
 
 impl Refused {
-    /// The step of a refused frame. A goodbye of a key that the roster holds ends its session, whatever
-    /// nickname the frame names. Data and address cards pass with the mark of a refusal, and a card also
-    /// keeps its address. A frame that changes the roster or the routes yields nothing. The session is
-    /// asked for its proof on an `alive` beat, whoever sends it, and on a card or a data frame when its
-    /// author claims our nickname. No other frame asks.
+    /// The step of a refused frame. A goodbye ends the session of its key, whatever nickname the frame names,
+    /// also when the roster does not hold the key: that key says nothing more, so what it sent counts no
+    /// more. Data and address cards pass with the mark of a refusal, and a card also keeps its address. A
+    /// frame that changes the roster or the routes yields nothing. The session is asked for its proof on an
+    /// `alive` beat, whoever sends it, and on any other frame but a goodbye when it claims a held nickname:
+    /// the ask is also how it learns that this node refuses it, and a node that sends data sends no `alive`.
     pub(super) fn of(facts: RefusedFacts) -> Self {
         match facts.class {
-            KindClass::Goodbye if facts.key_known => Self::EndSession,
+            KindClass::Goodbye => Self::EndSession,
             KindClass::PeerInfo | KindClass::Data => Self::Relay {
                 retain_address: facts.class == KindClass::PeerInfo,
-                ask_proof: facts.claims_our_nickname,
+                ask_proof: facts.claims_held_nickname,
             },
             KindClass::Alive => Self::Drop { ask_proof: true },
-            KindClass::Goodbye | KindClass::Membership => Self::Drop { ask_proof: false },
+            KindClass::Membership => Self::Drop {
+                ask_proof: facts.claims_held_nickname,
+            },
         }
     }
 }

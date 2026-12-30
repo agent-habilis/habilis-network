@@ -1,7 +1,9 @@
 use super::endpoint_role::EndpointRole;
 use super::home_policy::HomePolicy;
+use super::lan_service::LanService;
 use super::transport_opts::TransportOpts;
 
+use crate::protocol::meshes::RelayChoice;
 use crate::transport;
 /// Build an iroh endpoint for a mesh's lookups.
 ///
@@ -60,4 +62,9 @@ pub struct TransportHandles {
     /// Which transports this instance may carry data on. Lives here rather than
     /// as another positional argument for the same reason the handles do.
     pub options: TransportOpts,
+    /// The relays of the mesh, for an endpoint that homes on 1 of them. The default is the list of
+    /// the lookups that the endpoint is built with.
+    pub(crate) mesh_relays: Option<RelayChoice>,
+    /// The mDNS service that the endpoint speaks in, when its lookups have mDNS.
+    pub(crate) lan_service: LanService,
 }

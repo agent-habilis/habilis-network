@@ -4,6 +4,9 @@
 
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
+/// The clock that the processes of one boot share.
+#[cfg(all(unix, feature = "host"))]
+pub mod awake_clock;
 pub mod bounded_fifo_set;
 pub mod bounded_queue;
 // Gated with its only caller, the engine's IPC listener: line framing over a

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use habilis_network::iroh::{EndpointId, RelayUrl};
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
-    Routing, Rung,
+    Routing, Rung, UnderlayCut,
 };
 use habilis_network::protocol::{Lookup, MeshConfig, Transport};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -327,6 +327,14 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
+    /// Take a path away from the underlay of this member.
+    async fn cut_underlay(&self, cut: UnderlayCut) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::CutUnderlay { cut, reply }))
+            .await
+            .expect("multihop is on");
+    }
+
     async fn block_ip_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -537,41 +545,25 @@ async fn rosters_hold(members: &[&Member], peers: usize, deadline: Duration) -> 
 /// Make one cut of a cell between alice and bob. The underlay is an endpoint of
 /// its own, with its own id and ports: left alone, the direct link between the two
 /// underlays is a route, and no member would forward a cell.
-fn block_underlay_rung(
-    rung: Rung,
-    underlays: [(Option<EndpointId>, Option<EndpointId>, Vec<u16>); 2],
-) {
-    for (from, to, _) in underlays {
-        habilis_network_iroh_webrtc_transport::block_rung_to(
-            from.expect("multihop is on"),
-            rung,
-            to.expect("multihop is on"),
-            true,
-        );
-    }
-}
-
 async fn apply(cut: Cut, alice: &Member, bob: &Member, carol: &Member) {
-    let underlays: [(Option<iroh::PublicKey>, Option<iroh::PublicKey>, Vec<u16>); 2] =
-        [(alice, bob), (bob, alice)].map(|(from, to)| {
-            (
-                from.membership.node.underlay_id(),
-                to.membership.node.underlay_id(),
-                to.membership.node.underlay_ports().to_vec(),
-            )
-        });
     match cut {
         Cut::IpApp => {
             alice.block_ip_to(bob.ports()).await;
             bob.block_ip_to(alice.ports()).await;
         }
         Cut::IpUnderlays => {
-            for (from, _, ports) in underlays {
-                let from = from.expect("multihop is on");
-                habilis_network_iroh_webrtc_transport::block_ip_to(from, ports);
+            for (from, to) in [(alice, bob), (bob, alice)] {
+                let ports = to.membership.node.underlay_ports().to_vec();
+                from.cut_underlay(UnderlayCut::IpTo(ports)).await;
             }
         }
-        Cut::WebRtcUnderlays => block_underlay_rung(Rung::WebRtc, underlays),
+        Cut::WebRtcUnderlays => {
+            for (from, to) in [(alice, bob), (bob, alice)] {
+                let remote = to.membership.node.underlay_id().expect("multihop is on");
+                from.cut_underlay(UnderlayCut::RungTo(Rung::WebRtc, remote))
+                    .await;
+            }
+        }
         Cut::WebRtcAlice
         | Cut::WebRtcBob
         | Cut::WebRtcCarol

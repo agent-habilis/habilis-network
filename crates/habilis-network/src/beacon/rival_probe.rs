@@ -8,18 +8,17 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use n0_future::task::JoinHandle;
 use tokio::sync::{oneshot, watch};
 
-#[cfg(all(feature = "host", feature = "dht"))]
-use crate::lookup;
 use crate::lookup::{
-    EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
-    build_endpoint, probe_answer,
+    self, EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
+    await_close, build_endpoint, probe_answer,
 };
-use crate::protocol::meshes::LookupOpts;
+use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::util::clock::Instant;
 use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{
-    Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
+    Ask, AskOutcome, Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr,
+    rung_is_busy,
 };
 
 use n0_future::{task, time};
@@ -230,8 +229,9 @@ pub(crate) struct RivalProbe {
     /// Tells the task to stop dialing and go straight to its own close.
     /// `None` when there is no dial to stop.
     pub(crate) cancel: Option<oneshot::Sender<()>>,
-    /// Who asked, and so who reads the answer.
-    pub(crate) purpose: ProbePurpose,
+    pub(crate) ask: Ask,
+    /// When the ask started.
+    pub(crate) asked_at: Instant,
     /// Nobody reads the answer ([`Self::void`]).
     pub(crate) void: bool,
     /// Ends when the task has closed its prober, which can be after the answer. `None` when the
@@ -240,6 +240,23 @@ pub(crate) struct RivalProbe {
 }
 
 impl RivalProbe {
+    /// An ask that already has its answer, for a test of who reads it.
+    #[cfg(test)]
+    pub(crate) fn answered(ask: Ask, answer: WhoAnswer) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(answer);
+        Self {
+            rx,
+            task: task::spawn(future::pending()),
+            endpoints: Vec::new(),
+            cancel: None,
+            ask,
+            asked_at: Instant::now(),
+            void: false,
+            closed: None,
+        }
+    }
+
     /// The answer is worth nothing any more: the dial is cancelled and [`probe_outcome`] gives no
     /// verdict. The probe keeps its slot until its task ends, so that a departure still waits for
     /// the close of its endpoint.
@@ -286,6 +303,18 @@ impl Drop for RivalProbe {
     }
 }
 
+/// End the ask that runs, if there is one, so that the next one can start: its dial stops, and its
+/// endpoint closes off the loop, which `closes` tracks.
+pub(crate) fn end_ask(probe: &mut Option<RivalProbe>, closes: &mut Vec<oneshot::Receiver<()>>) {
+    prune_finished_closes(closes);
+    if let Some(running) = probe.take() {
+        closes.push(super::rendezvous::spawn_bounded_close(
+            RENDEZVOUS_CLOSE,
+            running.abort_and_close(),
+        ));
+    }
+}
+
 /// Await the outstanding rival probe's verdict, or pend forever when none
 /// is running — the [`recv_opt`] shape, so the event loop can give this its
 /// own `select!` arm.
@@ -301,11 +330,11 @@ impl Drop for RivalProbe {
 pub(crate) async fn probe_outcome(
     probe: &mut Option<RivalProbe>,
     closes: &mut Vec<oneshot::Receiver<()>>,
-) -> (ProbePurpose, WhoAnswer) {
+) -> AskOutcome {
     let Some(active) = probe.as_mut() else {
         return future::pending().await;
     };
-    let purpose = active.purpose;
+    let (ask, asked_at) = (active.ask, active.asked_at);
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
@@ -317,14 +346,12 @@ pub(crate) async fn probe_outcome(
         // The free slot is all that comes of it.
         return future::pending().await;
     }
-    (purpose, answer)
+    AskOutcome::new(ask, answer, asked_at)
 }
 
 /// [`probe_outcome`] for a test that has no loop: it waits for the close of the prober too.
 #[cfg(test)]
-pub(crate) async fn probe_outcome_closed(
-    probe: &mut Option<RivalProbe>,
-) -> (ProbePurpose, WhoAnswer) {
+pub(crate) async fn probe_outcome_closed(probe: &mut Option<RivalProbe>) -> AskOutcome {
     let mut closes = Vec::new();
     let outcome = probe_outcome(probe, &mut closes).await;
     for closed in closes {
@@ -336,15 +363,17 @@ pub(crate) async fn probe_outcome_closed(
 /// [`probe_outcome`] for a probe before a claim: whether a holder serves the id.
 #[cfg(test)]
 pub(crate) async fn probe_verdict(probe: &mut Option<RivalProbe>) -> bool {
-    holder_is_there(probe_outcome_closed(probe).await.1)
+    let (_, answer) = probe_outcome_closed(probe).await.into_parts();
+    holder_is_there(answer)
 }
 
 /// Whether the answer of the ask says that a holder serves the id. A node that holds nothing reads
 /// `Rival`, and also `Reached`: a connection that came up is proof that a holder is there, even
 /// when it sent no valid frame (a slow beacon), and a claim on the other reading stands up a
-/// second holder. Only `Unknown`, where nothing was reached, reads the id as free.
+/// second holder. Only `Unknown`, where nothing was reached, reads the id as free. `NoWay` is no
+/// reading, and not a free one.
 pub(crate) fn holder_is_there(answer: WhoAnswer) -> bool {
-    matches!(answer, WhoAnswer::Rival(_) | WhoAnswer::Reached(_))
+    matches!(answer, WhoAnswer::Rival(..) | WhoAnswer::Reached(_))
 }
 
 /// Read a probe task's outcome. A dropped sender — the task was aborted, or
@@ -394,9 +423,10 @@ fn answer_of(result: Result<WhoAnswer, oneshot::error::RecvError>) -> WhoAnswer 
 pub(crate) async fn spawn_rival_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
 ) -> Option<RivalProbe> {
     if !params.bind_ports.is_empty() {
-        return spawn_ladder_probe(params, node).await;
+        return spawn_ladder_probe(params, node, ask).await;
     }
     let target = match rendezvous_addr(params) {
         Some(address) => address,
@@ -415,21 +445,14 @@ pub(crate) async fn spawn_rival_probe(
                 task: task::spawn(async {}),
                 endpoints: Vec::new(),
                 cancel: None,
-                purpose: ProbePurpose::BeforeClaim,
+                ask,
+                asked_at: Instant::now(),
                 void: false,
                 closed: None,
             });
         }
     };
-    spawn_ask(
-        params,
-        node,
-        Dial::At(target),
-        ProbePurpose::BeforeClaim,
-        None,
-        None,
-    )
-    .await
+    spawn_ask(params, node, Dial::At(target), ask, None, None).await
 }
 
 /// Whether the holder of a public rendezvous has a way to ask who serves it: the relay rung that its
@@ -505,6 +528,10 @@ struct ProberSpec {
     lookups: LookupOpts,
     options: TransportOpts,
     role: EndpointRole,
+    mesh_relays: RelayChoice,
+    lan_service: LanService,
+    /// Whether the ask can find a holder with no relay ([`finds_with_no_relay`]).
+    finds_with_no_relay: bool,
 }
 
 impl ProberSpec {
@@ -520,22 +547,51 @@ impl ProberSpec {
             lookups: beacon_lookups(params),
             options,
             role: prober_role(purpose),
+            mesh_relays: params.lookups.relay_lookup.clone(),
+            lan_service: LanService::Mesh(params.topic_id),
+            finds_with_no_relay: finds_with_no_relay(params, purpose),
         }
+    }
+
+    /// Whether `prober` has a way to a holder: its relay is connected, or it finds a holder with no relay and has an
+    /// address that another host can reach. An endpoint that listens on this host only needs no such address.
+    fn has_a_way(&self, prober: &Endpoint) -> bool {
+        lookup::relay_is_connected(prober)
+            || (self.finds_with_no_relay
+                && (lookup::binds_loopback_only(self.options) || is_on_a_network(&prober.addr())))
     }
 
     async fn bind(&self) -> Result<Endpoint, EndpointError> {
         let handles = TransportHandles {
             options: self.options,
             role: self.role,
+            mesh_relays: Some(self.mesh_relays.clone()),
+            lan_service: self.lan_service,
             ..TransportHandles::default()
         };
         build_endpoint(&self.lookups, None, None, Vec::new(), handles).await
     }
 }
 
+/// Whether the ask of a probe can find a holder with no relay. A probe before a claim finds it through a lookup of the
+/// mesh. The ask of a holder goes to the relay rung that it names, or with no rung to the addresses of a record.
+pub(crate) fn finds_with_no_relay(params: &RendezvousParams, purpose: ProbePurpose) -> bool {
+    if purpose.is_ask_of_holder() {
+        params.bootstrap_relay.is_none()
+    } else {
+        bare_id_resolvable(&params.lookups)
+    }
+}
+
+/// Whether another host can reach one of the IP addresses of `address`.
+pub(crate) fn is_on_a_network(address: &EndpointAddr) -> bool {
+    let mut sockets = address.ip_addrs();
+    sockets.any(|socket| !socket.ip().is_loopback())
+}
+
 /// The budget of the ask of a probe: the read of a record in the DHT has [`DHT_HOLDER_PROBE`], and
-/// the ask of an address has [`HEAL_PROBE`]. Clamped so at most one probe is outstanding per heal
-/// tick even when tests shorten the cadence below the probe cap.
+/// the ask of an address has [`HEAL_PROBE`]. Clamped to the heal cadence, which tests shorten below
+/// the probe cap.
 pub(crate) fn probe_budget(dial: &Dial) -> Duration {
     let cap = match dial {
         Dial::At(_) => HEAL_PROBE,
@@ -580,13 +636,13 @@ async fn ask_dial(
     let Some(endpoint) = prober.as_ref() else {
         return WhoAnswer::Unknown(Cause::ProberNotBound);
     };
-    ask_who(
-        endpoint,
-        target,
-        node,
-        budget.saturating_sub(started.elapsed()),
-    )
-    .await
+    let left = budget.saturating_sub(started.elapsed());
+    let answer = ask_who(endpoint, target, node, left).await;
+    // Only silence asks for a way. The word of a far side can be back before this side knows that its relay is connected.
+    if answer.is_silence() && !spec.has_a_way(endpoint) {
+        return WhoAnswer::NoWay;
+    }
+    answer
 }
 
 /// Start the probe of a holder: it asks who serves the id on the rung that its own beacon is homed
@@ -598,10 +654,11 @@ async fn ask_dial(
 pub(crate) async fn spawn_holder_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     own: BTreeSet<TransportAddr>,
     services: AddressLookupServices,
 ) -> Option<RivalProbe> {
-    spawn_holder_probe_with(params, node, own, services, None).await
+    spawn_holder_probe_with(params, node, ask, own, services, None).await
 }
 
 /// Start the probe of a holder with an optional [`ProberSlot`] owned by [`HolderProber`]. When
@@ -611,6 +668,7 @@ pub(crate) async fn spawn_holder_probe(
 pub(crate) async fn spawn_holder_probe_with(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     own: BTreeSet<TransportAddr>,
     services: AddressLookupServices,
     slot: Option<ProberSlot>,
@@ -633,15 +691,18 @@ pub(crate) async fn spawn_holder_probe_with(
         Some(ProberSlot::Bind(tx)) => (None, Some(tx)),
         None => (None, None),
     };
-    spawn_ask(
-        params,
-        node,
-        dial,
-        ProbePurpose::OfHolder,
-        reused,
-        prober_tx,
-    )
-    .await
+    spawn_ask(params, node, dial, ask, reused, prober_tx).await
+}
+
+/// Start a probe that dials `target`.
+#[cfg(all(test, feature = "iroh-test-utils"))]
+pub(crate) async fn spawn_probe_at(
+    params: &RendezvousParams,
+    node: EndpointId,
+    ask: Ask,
+    target: EndpointAddr,
+) -> Option<RivalProbe> {
+    spawn_ask(params, node, Dial::At(target), ask, None, None).await
 }
 
 /// Start the ask of a holder on `rung`, a later rung of the relay ladder than its own. The prober is
@@ -649,6 +710,7 @@ pub(crate) async fn spawn_holder_probe_with(
 pub(crate) async fn spawn_later_rung_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    ask: Ask,
     rung: RelayUrl,
 ) -> Option<RivalProbe> {
     let target = EndpointAddr::new(params.id).with_relay_url(rung.clone());
@@ -656,15 +718,7 @@ pub(crate) async fn spawn_later_rung_probe(
         bootstrap_relay: Some(rung),
         ..params.clone()
     };
-    spawn_ask(
-        &there,
-        node,
-        Dial::At(target),
-        ProbePurpose::OfLaterRung,
-        None,
-        None,
-    )
-    .await
+    spawn_ask(&there, node, Dial::At(target), ask, None, None).await
 }
 
 /// The role of the prober of a probe. A probe of a holder dials an address that it names, so its prober
@@ -693,11 +747,12 @@ async fn spawn_ask(
     params: &RendezvousParams,
     node: EndpointId,
     dial: Dial,
-    purpose: ProbePurpose,
+    ask: Ask,
     reused: Option<Endpoint>,
     prober_tx: Option<oneshot::Sender<(Option<RelayUrl>, Endpoint)>>,
 ) -> Option<RivalProbe> {
     use tracing::Instrument as _;
+    let purpose = ask.purpose;
     let spec = ProberSpec::of(params, purpose);
     let rung = params.bootstrap_relay.clone();
     let is_reused = reused.is_some();
@@ -781,7 +836,8 @@ async fn spawn_ask(
         task,
         endpoints,
         cancel: Some(cancel),
-        purpose,
+        ask,
+        asked_at: Instant::now(),
         void: false,
         closed: Some(closed),
     })
@@ -805,7 +861,11 @@ pub(super) async fn close_and_tell(close: impl Future<Output = ()>, closing: one
 /// dial ends on it, and the verdict says "free" while the beacon of this mesh is live on another
 /// rung. A rung that nobody holds has no listener to ask, so a ladder with no busy rung is free at
 /// once.
-async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Option<RivalProbe> {
+async fn spawn_ladder_probe(
+    params: &RendezvousParams,
+    node: EndpointId,
+    ask: Ask,
+) -> Option<RivalProbe> {
     use tracing::Instrument as _;
     let rungs: Vec<u16> = params
         .bind_ports
@@ -821,7 +881,8 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             task: task::spawn(async {}),
             endpoints: Vec::new(),
             cancel: None,
-            purpose: ProbePurpose::BeforeClaim,
+            ask,
+            asked_at: Instant::now(),
             void: false,
             closed: None,
         });
@@ -834,7 +895,10 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             None,
             None,
             Vec::new(),
-            TransportHandles::default(),
+            TransportHandles {
+                lan_service: LanService::Mesh(params.topic_id),
+                ..TransportHandles::default()
+            },
         )
         .await
         {
@@ -891,7 +955,8 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         task,
         endpoints,
         cancel: Some(cancel),
-        purpose: ProbePurpose::BeforeClaim,
+        ask,
+        asked_at: Instant::now(),
         void: false,
         closed: None,
     })

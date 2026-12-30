@@ -65,7 +65,7 @@ mod send;
 #[cfg(test)]
 pub(crate) use admission::Sessions;
 pub use admission::SignalAdmission;
-pub(crate) use admission::{ANSWER_HOLDS, AdmissionGuard, BeaconBegun, LedgerView, RoundEpoch};
+pub(crate) use admission::{ANSWER_HOLDS, BeaconBegun, LedgerView, RoundEpoch};
 pub(crate) use chunk_acceptor::{CHUNKS_ALPN, ChunkAcceptor, ChunkAsk};
 pub(crate) use direct_only_gossip::DirectOnlyGossip;
 pub use mesh_sender::MeshSender;
@@ -75,7 +75,7 @@ pub(crate) use outbox::Resend;
 pub(crate) use payload_path::{PROBE_DEADLINE, refuse_relayed};
 pub(crate) use payload_path::{PathGate, PayloadPath, RELAY_REFUSED, payload_allowed_on};
 pub use pool::LONGEST_SEND_CALL;
-pub(crate) use pool::UnicastPool;
+pub(crate) use pool::{DIAL_TIMEOUT, UnicastPool};
 #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
 pub(crate) use send::resolve;
 pub use send::{

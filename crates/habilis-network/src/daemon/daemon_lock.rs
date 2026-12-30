@@ -1,8 +1,10 @@
 use std::fs::File;
-use std::mem;
 use std::path::PathBuf;
+use std::{io, mem};
 
-use super::registry::DaemonRecord;
+use super::registry::{DaemonRecord, Departure};
+use crate::util::awake_clock;
+use crate::util::js_number::JsUint;
 
 /// The lock of the one live daemon of a nickname on a mesh in a runtime base, held for as long as the daemon runs.
 ///
@@ -54,6 +56,37 @@ impl DaemonLock {
         drop(old.unlock());
     }
 
+    /// Says in the lock file that this run begins `departure`. A second call of the same kind writes nothing.
+    pub(crate) fn say_departs(&mut self, departure: Departure) -> io::Result<()> {
+        let now = JsUint::saturating(awake_clock::millis());
+        self.say(Some((departure, now)))
+    }
+
+    /// Says in the lock file that this run, which said that it departs, serves again.
+    pub(crate) fn say_serves(&mut self) -> io::Result<()> {
+        self.say(None)
+    }
+
+    /// Cuts the file to the record, which stays as it is, and writes the line of `departing` after it. A lock file that
+    /// the run makes again holds what the claim says from now on.
+    fn say(&mut self, departing: Option<(Departure, JsUint)>) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut record = self.claim.record.clone();
+        if !record.set_departing(departing) {
+            return Ok(());
+        }
+        let line = record.later_line().map_err(io::Error::other)?;
+        let end = record.record_line().map_err(io::Error::other)?.len();
+        let end = u64::try_from(end).map_err(io::Error::other)?;
+        // A line that a write cut short goes away here, so the new one never joins it.
+        self.file.set_len(end)?;
+        self.file.write_all_at(line.as_bytes(), end)?;
+        // Only now: a word that did not reach the file is said again at the next call.
+        self.claim.record = record;
+        Ok(())
+    }
+
     /// The lock file, to write the record of the daemon under the lock, or for a copy of its descriptor in a test.
     pub(crate) fn file(&self) -> &File {
         &self.file
@@ -76,15 +109,15 @@ impl Drop for DaemonLock {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
+    use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
     use std::{env, process, thread};
 
-    use super::{DaemonClaim, DaemonLock};
+    use super::{DaemonClaim, DaemonLock, Departure, JsUint};
     use crate::daemon::registry::{self, DaemonRecord};
     use crate::protocol::{MeshId, Nickname};
-    use crate::util::js_number::JsUint;
 
     /// A folder that goes away when the test ends, also when an assert fails.
     struct TestFolder(PathBuf);
@@ -148,5 +181,140 @@ mod tests {
             "the wait on the first lock file ended while the daemon still ran"
         );
         assert!(ended_at_drop, "the wait did not end when the daemon ended");
+    }
+
+    /// A lock on a new file in `folder` that holds the record of this process, as a start leaves it.
+    fn held_in(folder: &TestFolder, file_name: &str) -> (DaemonLock, PathBuf) {
+        let path = folder.0.join(file_name);
+        let record = DaemonRecord::new(
+            process::id(),
+            JsUint::new(1).expect("a start below the bound"),
+            MeshId::from("abcdefghijkmnpqr"),
+            Nickname::from("nick"),
+            folder.0.join("nick.state.json"),
+        );
+        let mut file = File::create(&path).expect("a lock file");
+        file.lock().expect("the lock of a new file");
+        let line = record.to_line().expect("a line");
+        file.write_all(line.as_bytes()).expect("the record");
+        let claim = DaemonClaim {
+            base: folder.0.clone(),
+            lock_path: path.clone(),
+            record,
+        };
+        (DaemonLock::new(file, claim), path)
+    }
+
+    fn folder(name: &str) -> TestFolder {
+        let folder =
+            TestFolder(env::temp_dir().join(format!("daemon-lock-{name}-{}", process::id())));
+        drop(fs::remove_dir_all(&folder.0));
+        fs::create_dir_all(&folder.0).expect("a test folder");
+        folder
+    }
+
+    #[test]
+    fn a_run_that_says_how_it_is_keeps_1_line_after_its_record() {
+        let folder = folder("says-departs");
+        let (mut lock, path) = held_in(&folder, "nick.lock");
+        let text = || fs::read_to_string(&path).expect("the lock file reads");
+        let departure = || {
+            let read = registry::read_record(&path).expect("the lock file reads");
+            read.expect("a record").departure()
+        };
+        let before = text();
+
+        lock.say_serves().expect("a run that serves writes nothing");
+        let silent = text();
+        lock.say_departs(Departure::Retires).expect("a line");
+        lock.say_departs(Departure::Retires)
+            .expect("a second word writes nothing");
+        let (retiring, retires) = (text(), departure());
+        lock.say_serves().expect("a cut");
+        let (serving, serves) = (text(), departure());
+        lock.say_departs(Departure::Ends).expect("a line");
+
+        assert_eq!(silent, before, "a run that serves wrote a line");
+        assert!(
+            retiring.starts_with(&before),
+            "the record was written again"
+        );
+        assert_eq!(retiring.lines().count(), 2, "{retiring:?}");
+        assert_eq!(retires, Some(Departure::Retires), "{retiring:?}");
+        assert_eq!(serving, before, "a run that serves again keeps no line");
+        assert_eq!(serves, None, "{serving:?}");
+        assert_eq!(text().lines().count(), 2, "{:?}", text());
+        assert_eq!(departure(), Some(Departure::Ends), "{:?}", text());
+    }
+
+    #[test]
+    fn a_line_that_was_not_written_is_written_at_the_next_call() {
+        let folder = folder("refused-write");
+        let (mut lock, path) = held_in(&folder, "nick.lock");
+        lock.replace_file(File::open(&path).expect("a handle that cannot write"));
+
+        let refused = lock.say_departs(Departure::Ends);
+        let writable = File::options().write(true).open(&path);
+        lock.replace_file(writable.expect("a handle that writes"));
+        lock.say_departs(Departure::Ends).expect("a line");
+
+        assert!(refused.is_err(), "a read-only handle took the write");
+        let read = registry::read_record(&path).expect("the lock file reads");
+        assert_eq!(
+            read.expect("a record").departure(),
+            Some(Departure::Ends),
+            "the call that failed changed the claim"
+        );
+    }
+
+    #[test]
+    fn a_line_that_was_cut_does_not_spoil_the_next_one() {
+        use std::os::unix::fs::FileExt as _;
+
+        let folder = folder("cut-line");
+        let (mut lock, path) = held_in(&folder, "nick.lock");
+        let end = fs::metadata(&path).expect("the lock file").len();
+        lock.file().write_all_at(b"{\"en", end).expect("a cut line");
+
+        lock.say_departs(Departure::Ends).expect("a line");
+
+        let read = registry::read_record(&path).expect("the lock file reads");
+        assert_eq!(
+            read.expect("a record").departure(),
+            Some(Departure::Ends),
+            "the next line was added to the cut one"
+        );
+    }
+
+    #[test]
+    fn a_reader_never_finds_a_record_empty_or_cut_while_runs_say_that_they_end() {
+        let folder = folder("reader");
+        for round in 0..1000 {
+            let (mut lock, path) = held_in(&folder, &format!("{round}.lock"));
+            let (reads_tx, reads_rx) = mpsc::channel();
+            let reader = thread::spawn(move || {
+                loop {
+                    let read = registry::read_record(&path).expect("the lock file reads");
+                    let ends = read.as_ref().map(DaemonRecord::departure);
+                    reads_tx
+                        .send(())
+                        .expect("the writer waits for the first read");
+                    match ends {
+                        Some(None) => {}
+                        Some(Some(_)) => return true,
+                        None => return false,
+                    }
+                }
+            });
+            reads_rx.recv().expect("the reader reads");
+
+            lock.say_departs(Departure::Ends)
+                .expect("the line is written");
+
+            assert!(
+                reader.join().expect("the reader ends"),
+                "round {round}: a reader found no record while the run said that it ends"
+            );
+        }
     }
 }

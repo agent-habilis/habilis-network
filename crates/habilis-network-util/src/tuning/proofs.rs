@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::tuning::{self, NODE_LEAVE, ROUTER_SHUTDOWN, Tuning};
+use crate::tuning::{self, Tuning};
 
 /// Every relay time has a floor of one millisecond, and the cap of the backoff is never under the
 /// return probe interval, for any override.
@@ -36,22 +36,6 @@ fn the_relay_times_keep_their_floors_for_any_override() {
         tuning.relay_reprobe_backoff_max < tuning.relay_return_probe_interval,
         "a cap under the base is raised"
     );
-}
-
-/// The leave wait never drops under the bound that the leave itself needs, for any router bound.
-#[kani::proof]
-fn the_leave_wait_covers_the_router_shutdown() {
-    let router = any_span();
-
-    let wait = tuning::node_leave_for(router);
-
-    assert!(wait >= NODE_LEAVE, "the leave wait is at least the default");
-    assert!(
-        wait >= router.max(ROUTER_SHUTDOWN),
-        "the leave wait covers the router bound"
-    );
-    kani::cover!(router < ROUTER_SHUTDOWN, "a router bound under the default");
-    kani::cover!(router > ROUTER_SHUTDOWN, "a router bound over the default");
 }
 
 /// A symbolic span.

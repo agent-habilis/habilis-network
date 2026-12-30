@@ -4,11 +4,12 @@ use crate::daemon::claim_gate::{ClaimGate, Probe, Reading};
 
 /// Any answer of a probe.
 fn any_probe() -> Probe {
-    match kani::any_where(|kind: &u8| *kind < 4) {
+    match kani::any_where(|kind: &u8| *kind < 5) {
         0 => Probe::FoundRival,
         1 => Probe::ReadFree,
         2 => Probe::Refused,
-        _ => Probe::RefusedLongEnough,
+        3 => Probe::RefusedLongEnough,
+        _ => Probe::ReadNothing,
     }
 }
 
@@ -38,8 +39,8 @@ fn a_claim_needs_two_free_readings_in_a_row_or_long_refusals() {
     );
     assert_eq!(
         gate == ClaimGate::ProbeAgain,
-        probe == Probe::Refused,
-        "a refused dial probes again, whatever came before it"
+        probe == Probe::Refused || probe == Probe::ReadNothing,
+        "a refused dial or a probe with no reading probes again, whatever came before it"
     );
     assert_eq!(
         gate.reading_after() == Reading::Free,
@@ -61,6 +62,10 @@ fn a_claim_needs_two_free_readings_in_a_row_or_long_refusals() {
     kani::cover!(
         gate == ClaimGate::ProbeAgain && previous_read_free,
         "a refusal after a free reading starts the count again"
+    );
+    kani::cover!(
+        gate == ClaimGate::ProbeAgain && probe == Probe::ReadNothing && previous_read_free,
+        "a probe with no reading after a free one starts the count again"
     );
 }
 

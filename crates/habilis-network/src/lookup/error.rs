@@ -32,6 +32,7 @@ mod refusal_tests {
     use super::EndpointError;
 
     use std::io;
+    use std::sync::Arc;
     /// A refusal names the exchange error it came from, so the log shows both.
     #[test]
     fn a_refusal_keeps_the_exchange_error_as_its_source() {
@@ -40,7 +41,8 @@ mod refusal_tests {
         let exchange = io::Error::other("connection reset by peer");
         let refusal = EndpointError::CapRefused {
             remote,
-            source: Box::new(exchange),
+            // the error keeps its cause shared
+            source: Arc::new(exchange),
         };
         let text = format!("{:#}", anyhow::Error::new(refusal));
         assert!(text.contains("connection reset by peer"), "{text}");

@@ -178,6 +178,12 @@ impl Pair {
         (previous.1 > 0.0).then_some(previous)
     }
 
+    /// Close the server end alone. The client end stays open.
+    pub(crate) async fn close_server(self) -> (Endpoint, Arc<BrowserHubTransport>) {
+        let _ = self.router.shutdown().await;
+        (self.client, self.client_hub)
+    }
+
     pub(crate) async fn shutdown(self) {
         let _ = self.router.shutdown().await;
         self.client.close().await;

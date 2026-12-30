@@ -1,11 +1,13 @@
 //! The offer round: sends one offer and waits for its answer.
 
+use super::signal_deadlines::SignalDeadlines;
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::transport::{AdmissionGuard, RoundEpoch, SignalAdmission};
+use crate::transport::admission::AdmissionGuard;
+use crate::transport::ceiling::DialReason;
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::{EndpointAddr, EndpointId};
+use iroh::EndpointAddr;
 
 use crate::transport::LOG_TARGET;
 
@@ -51,6 +53,19 @@ pub(crate) struct Admitted {
     pub(crate) guard: AdmissionGuard,
     pub(crate) offer: Offer,
     pub(crate) origin: Origin,
+    /// Whether the session evicts at the ceiling, when `origin` lets it.
+    pub(crate) reason: DialReason,
+}
+
+/// Note what a lane round that ended with `error` says about the peer. A peer that turns us away as a stranger counts
+/// as a failure too. The underlay offers again soon after such an answer, because its link vector is on the way, and a
+/// lane has no such reason.
+fn note_error(guard: &AdmissionGuard, error: &EndpointError) {
+    if matches!(error, EndpointError::CapRefused { .. }) {
+        guard.note_refused();
+    } else {
+        guard.note_failed();
+    }
 }
 
 /// The shared tail of every offer: hold the admission slot in a spawned
@@ -58,14 +73,12 @@ pub(crate) struct Admitted {
 /// returns, is dropped, or is aborted at shutdown), run the JSEP round,
 /// note a cap refusal — and on attach report the proven path, so the
 /// loop's `DirectOutcome` arm grafts inside the freshly proven window.
-/// Without that send nothing ever moves a webrtc-shaped peer out of
-/// `Pending`: the session attaches and the graft still never fires
-/// (observed native↔browser: `links_pending=1` for the life of a cell).
+/// Without that send nothing grafts a webrtc-shaped peer: the session
+/// attaches and the graft never fires.
 /// Written once — the two offer entry points had grown diverging copies.
 pub(crate) fn spawn_offer_round(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
-    peer: EndpointId,
     address: EndpointAddr,
     handle: WebRtcHandle,
     round: Admitted,
@@ -74,26 +87,31 @@ pub(crate) fn spawn_offer_round(
         guard,
         offer,
         origin,
+        reason,
     } = round;
+    state.idle.offers += 1;
+    let peer = address.id;
     let endpoint = context.endpoint.clone();
     let book = state.address_book.clone();
-    let admission = state.webrtc_admission.clone();
     let ice = state.webrtc_ice;
     let proven = state.direct_proven.clone();
     let pool = state.unicast_pool.clone();
     let epoch = guard.epoch();
     let node = endpoint.id();
     let task = task::spawn(async move {
-        let _guard = guard;
         let started = Instant::now();
-        tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.get_endpoint_info(peer), "offer round started");
-        if let Err(error) = Box::pin(dial_signal(&endpoint, &book, address, &handle, ice)).await {
-            if matches!(error, EndpointError::CapRefused { .. })
-                && admission.is_live_round(peer, epoch)
-            {
-                admission.note_refused(peer);
-            }
-            admission.note_round_failed_of(peer, epoch);
+        tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.info_of(peer), "offer round started");
+        let dialed = dial_signal::dial_signal(
+            &endpoint,
+            &book,
+            address,
+            &handle,
+            SignalDeadlines::DEFAULT,
+            ice,
+            &guard,
+        );
+        if let Err(error) = Box::pin(dialed).await {
+            note_error(&guard, &error);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
             return;
         }
@@ -104,26 +122,23 @@ pub(crate) fn spawn_offer_round(
             // The race is judged on the connection after the nudge, before taking a ceiling unit:
             // if UDP already won, detaching immediately must not evict an existing direct peer.
             if pool.udp_won(peer).await {
-                admission.forget_refusal(peer);
+                guard.forget_rounds();
                 if handle.detach(&peer) {
                     tracing::debug!(target: LOG_TARGET, %peer, "udp won the race; webrtc session detached");
                 }
                 return;
             }
-            if !registers(&admission, peer, origin, epoch) {
+            if !registers(&guard, origin, reason) {
                 return;
             }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(epoch),
+                news: probe::PathNews::Offered(epoch),
             });
             return;
         }
         // The peer took the round: it is not refusing us, so its wait starts over.
-        if !registers(&admission, peer, origin, epoch) {
+        if !registers(&guard, origin, reason) {
             return;
         }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
@@ -137,10 +152,7 @@ pub(crate) fn spawn_offer_round(
             }
             let _ = proven.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: false,
-                running: None,
-                round: Some(epoch),
+                news: probe::PathNews::Offered(epoch),
             });
         }
     });
@@ -151,23 +163,58 @@ pub(crate) fn spawn_offer_round(
 
 /// Put the session of a round of `origin` in the ledger. Returns whether it stays: the admission
 /// table detaches one that does not, and a session of a door evicts nobody.
-fn registers(
-    admission: &SignalAdmission,
-    peer: EndpointId,
-    origin: Origin,
-    epoch: RoundEpoch,
-) -> bool {
+fn registers(guard: &AdmissionGuard, origin: Origin, reason: DialReason) -> bool {
     match origin {
-        Origin::Member => admission.note_success_of_round(peer, epoch),
-        Origin::Door => admission.note_success_without_eviction(peer, epoch),
+        Origin::Member => guard.note_session_for(reason),
+        Origin::Door => guard.note_session_of_door(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, SignalAdmission, registers};
+    use super::{Origin, registers};
+    use crate::lookup::EndpointError;
     use crate::testing::{self, FakeHub};
     use crate::transport::Sessions;
+    use crate::transport::admission::SignalAdmission;
+    use crate::transport::ceiling::DialReason;
+
+    use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+    use std::io;
+    use std::sync::Arc;
+    use tokio::time;
+
+    /// **Each error of a lane round but a refusal at the cap makes the peer rest.** An error that starts no rest lets
+    /// the next round start at once.
+    #[test]
+    fn a_lane_round_that_is_turned_away_counts_as_a_failed_round() {
+        // The end of a rest is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            time::pause();
+            let remote = testing::endpoint_id(1);
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(2)));
+            // the error keeps its cause shared
+            let source = || Arc::new(io::Error::other("the exchange ended"));
+            let turned_away = EndpointError::NotANeighbor {
+                remote,
+                source: source(),
+            };
+            let at_cap = EndpointError::CapRefused {
+                remote,
+                source: source(),
+            };
+            for (error, rests) in [
+                (turned_away, true),
+                (EndpointError::Internal(source()), true),
+                (at_cap, false),
+            ] {
+                let admission = SignalAdmission::new(8);
+                let round = admission.try_admit_offer(remote, &hub).expect("a round");
+                super::note_error(&round, &error);
+                assert_eq!(admission.is_resting(&remote), rests, "{error}");
+            }
+        });
+    }
 
     #[test]
     fn a_stale_door_round_keeps_the_session_of_a_later_one() {
@@ -180,7 +227,7 @@ mod tests {
         let _later = admission.try_admit(joiner, &hub).expect("a later round");
         hub.attach(joiner);
 
-        let kept = registers(&admission, joiner, Origin::Door, first.epoch());
+        let kept = registers(&first, Origin::Door, DialReason::Unprompted);
 
         assert!(!kept, "a stale round registered");
         assert!(hub.has_session(&joiner), "the later round lost its session");
@@ -199,7 +246,7 @@ mod tests {
         }
         hub.attach(joiner);
 
-        let kept = registers(&admission, joiner, Origin::Door, round.epoch());
+        let kept = registers(&round, Origin::Door, DialReason::Unprompted);
 
         assert!(!kept, "a session fitted over the cap");
         assert!(!hub.has_session(&joiner), "the session stays attached");

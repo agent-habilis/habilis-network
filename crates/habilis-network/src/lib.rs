@@ -135,6 +135,9 @@ pub mod util {
     // The walks that keep the files of a live run fresh: the state refresh and the blob server use them.
     #[cfg(all(unix, feature = "host"))]
     pub use habilis_network_util::folder_walk;
+    // The clock of the departure lines in a lock file: its writer and its reader use it.
+    #[cfg(all(unix, feature = "host"))]
+    pub use habilis_network_util::awake_clock;
 
     /// Deferred `tracing` sink and the pinned directive filter.
     pub mod logging {

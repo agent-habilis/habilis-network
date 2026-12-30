@@ -12,7 +12,8 @@ use crate::{AuthorKey, ContentHash, DedupKey};
 
 use super::{
     AppFrameParams, Channel, MAX_MESSAGE_SIZE, MessageBody, MessageError, MessageId, MessageKind,
-    PresenceSubtype, Shard, Signer, VERSION, Verified, Wire, WireIn, default_ext, empty_body,
+    NameHeld, PresenceSubtype, Shard, Signer, VERSION, Verified, Wire, WireIn, default_ext,
+    empty_body,
 };
 
 /// A protocol frame — serialized as JSON on the wire. The transport
@@ -179,6 +180,32 @@ impl Message {
     #[must_use]
     pub fn new_proof_request(mesh: &MeshId, author: &Nickname, to: AuthorKey) -> Self {
         Self::new(mesh, author, MessageKind::ProofRequest { to }, empty_body())
+    }
+
+    /// A [`Self::new_proof_request`] to a session that claims a nickname that a member holds.
+    #[must_use]
+    pub fn new_held_name_request(
+        mesh: &MeshId,
+        author: &Nickname,
+        to: AuthorKey,
+        held: &NameHeld,
+    ) -> Self {
+        // A struct of a key and a number always encodes, to less than a body holds.
+        let body: MessageBody = serde_json::to_string(held)
+            .ok()
+            .and_then(|text| MessageBody::try_new(&text).ok())
+            .unwrap_or_else(empty_body);
+        Self::new(mesh, author, MessageKind::ProofRequest { to }, body)
+    }
+
+    /// Who holds the nickname that a proof request asks about. A request with an empty or bad body, and a
+    /// frame of another kind, give `None`.
+    #[must_use]
+    pub fn name_held(&self) -> Option<NameHeld> {
+        if !matches!(self.kind, MessageKind::ProofRequest { .. }) {
+            return None;
+        }
+        serde_json::from_str(self.body.as_str()).ok()
     }
 
     /// A liveness probe (broadcast). Receivers auto-respond with a

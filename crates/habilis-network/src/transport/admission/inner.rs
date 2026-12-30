@@ -12,7 +12,7 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
+use super::{BeaconBegun, Refusal, RefusalBackoff, RoundEpoch, Sessions, Side, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -28,11 +28,8 @@ pub(crate) struct Inner {
     /// The rounds that were given up, by take-back, by the offer of the peer, or for a new holder of
     /// its identity. A slot can be sampled away, and a success of such a round is still stale.
     pub(crate) given_up: BoundedFifoSet<(EndpointId, RoundEpoch)>,
-    /// Peers that refused us at their cap, each with its wait.
+    /// What the ended rounds with each peer said, and how long our next offer to it waits.
     pub(crate) refused: RefusalBackoff,
-    /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
-    /// session success or refusal reset.
-    pub(crate) failed_rounds: HashSet<EndpointId>,
     /// When a remote endpoint last completed a handshake with this one, our own beacon apart.
     pub(crate) answered_at: Option<Instant>,
     /// The rendezvous identity of the mesh, and whether this run has begun to bind it.
@@ -41,6 +38,8 @@ pub(crate) struct Inner {
     /// The hub whose sessions the cap counts, learned at the first admission.
     pub(crate) hub: Option<Arc<dyn Sessions>>,
     pub(crate) sampler_running: bool,
+    /// Whether the wake of `SignalAdmission::offer_again_soon` is still to come.
+    pub(crate) wake_is_out: bool,
     pub(crate) closed: bool,
     /// The direct connections of the node against the ceiling, see [`crate::transport::ceiling`].
     pub(crate) ceiling: ceiling::Ceiling,
@@ -53,15 +52,22 @@ pub(crate) struct Inner {
     /// Where the close of a dialed gossip link by a peer that refuses it as relay-only is reported to
     /// the event loop, set with the sinks above.
     pub(crate) relay_refused_sink: Option<mpsc::UnboundedSender<probe::RelayRefused>>,
+    /// Where the watch of each connection reports that it took a direct path or left one, set with the
+    /// sinks above.
+    pub(crate) pair_moved_sink: Option<mpsc::UnboundedSender<probe::PairMoved>>,
     /// The peers that we evicted. A peer whose session we detach has no connection to read the code
-    /// on, so we refuse its offer for the same minute instead.
-    pub(crate) we_evicted: ceiling::EvictionBackoff,
+    /// on, so we refuse its offer for the same minute instead. `None` for the beacon: it can be the only
+    /// way into the mesh for a joiner, so it refuses no peer for that.
+    pub(crate) we_evicted: Option<ceiling::EvictionBackoff>,
     /// The peers that a test denied (see `SignalAdmission::deny`). Empty in a product build:
     /// only `deny` fills it.
     pub(crate) denied: HashSet<EndpointId>,
     /// The endpoint that this table serves, so that the pin of a peer reaches the path selector of
     /// that endpoint. Set once by the pool.
     pub(crate) local: Option<EndpointId>,
+    /// How many rounds the table admitted.
+    #[cfg(test)]
+    pub(crate) rounds_begun: usize,
 }
 
 impl fmt::Debug for Inner {
@@ -153,11 +159,63 @@ impl Inner {
         false
     }
 
+    /// The session of `peer` is attached: the peer is no longer refusing us, so its wait starts over, and the session
+    /// takes its unit in the ledger. It evicts for it at the ceiling only when `reason` is
+    /// [`ceiling::DialReason::Demand`]. The caller ends the victims once it has dropped the lock.
+    pub(crate) fn session_attached(
+        &mut self,
+        peer: EndpointId,
+        reason: ceiling::DialReason,
+    ) -> Victims {
+        let now = Instant::now();
+        self.refused.note_session(peer, now);
+        let evictions = match reason {
+            ceiling::DialReason::Demand => self.ceiling.register_session(peer, now),
+            ceiling::DialReason::Unprompted => self.ceiling.register_unprompted_session(peer, now),
+        };
+        self.take_victims(&evictions, "a session")
+    }
+
     /// Remember the last round that was admitted to the slot of `peer` as given up.
     pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
         if let Some(slot) = self.slots.get(&peer) {
             self.given_up.insert((peer, slot.admitted));
         }
+    }
+
+    /// Whether a round with `peer` runs, offered or answered.
+    pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
+        self.slots
+            .get(&peer)
+            .is_some_and(|slot| slot.state.is_held())
+    }
+
+    /// Why no round with `peer` can start now, for what the table knows of the peer alone. Only our own offer waits
+    /// after a refusal: a peer that offers is not refusing us now.
+    pub(crate) fn round_refusal(
+        &self,
+        peer: EndpointId,
+        side: Side,
+        now: Instant,
+    ) -> Option<Refusal> {
+        if self.denied.contains(&peer) {
+            Some(Refusal::Denied)
+        } else if self.negotiating(peer) {
+            Some(Refusal::InFlight)
+        } else if side == Side::Offering && self.refused.on_cooldown(&peer, now) {
+            Some(Refusal::Cooling)
+        } else {
+            None
+        }
+    }
+
+    /// The rounds in flight that take a place at the cap for themselves. A peer that holds a unit keeps that place
+    /// through its round.
+    pub(crate) fn places_of_rounds(&self) -> usize {
+        let rounds = self.slots.iter().filter(|(_, slot)| slot.state.is_held());
+        rounds
+            .filter(|(peer, _)| !self.ceiling.holds(**peer))
+            .count()
     }
 
     pub(crate) fn rounds_in_flight(&self) -> usize {
@@ -230,7 +288,9 @@ impl Inner {
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
             let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-            self.we_evicted.note(*peer, Instant::now(), spread);
+            if let Some(we_evicted) = &mut self.we_evicted {
+                we_evicted.note(*peer, Instant::now(), spread);
+            }
             if let Some(hub) = self.hub.as_ref().filter(|hub| hub.has_session(peer)) {
                 victims.sessions.push((*peer, Arc::clone(hub)));
             }

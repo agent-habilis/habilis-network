@@ -126,12 +126,11 @@ impl WebRtcHandle {
         self.inner.detach(remote)
     }
 
-    /// Tests only: abort every session without a close. See
-    /// `WebRtcTransport::abort_sessions`.
-    #[cfg(feature = "test-hooks")]
+    /// End every session, and say how many were live. For the owner of an endpoint that closes it and keeps a handle:
+    /// the sessions go with the last handle otherwise.
     #[must_use]
-    pub fn abort_sessions(&self) -> usize {
-        self.inner.abort_sessions()
+    pub fn detach_all(&self) -> usize {
+        self.inner.detach_all()
     }
 }
 
@@ -270,5 +269,12 @@ impl WebRtcHandle {
     #[must_use]
     pub fn detach(&self, remote: &iroh_base::EndpointId) -> bool {
         self.inner.detach(remote)
+    }
+
+    /// End every session, and say how many were live. For the owner of an endpoint that closes it and keeps a handle:
+    /// the sessions go with the last handle otherwise.
+    #[must_use]
+    pub fn detach_all(&self) -> usize {
+        self.inner.detach_all()
     }
 }

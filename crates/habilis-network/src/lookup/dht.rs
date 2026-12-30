@@ -133,9 +133,8 @@ mod tests {
     async fn endpoint_with_key(secret: SecretKey) -> Endpoint {
         let lookups = LookupOpts::loopback();
         let handles = lookup::TransportHandles::default();
-        let bound =
-            lookup::build_endpoint_keeping_mdns(&lookups, Some(secret), None, Vec::new(), handles);
-        let (endpoint, _) = bound.await.expect("a loopback endpoint");
+        let bound = lookup::build_endpoint(&lookups, Some(secret), None, Vec::new(), handles);
+        let endpoint = bound.await.expect("a loopback endpoint");
         let closer = endpoint.clone();
         habilis_network_test_tracing::at_end(async move { closer.close().await });
         endpoint
@@ -232,10 +231,9 @@ mod tests {
                 let prober = endpoint_with_key(SecretKey::generate()).await;
                 let target = EndpointAddr::from_parts(id, foreign);
                 let answer = ask_who(&prober, target, older_member, Duration::from_secs(5)).await;
-                assert_eq!(
-                    answer,
-                    WhoAnswer::Rival(newer_member),
-                    "the older holder hears the member that serves the newer record"
+                assert!(
+                    matches!(answer, WhoAnswer::Rival(member, _) if member == newer_member),
+                    "the older holder hears the member that serves the newer record: {answer:?}"
                 );
 
                 older_router

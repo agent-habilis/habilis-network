@@ -1,4 +1,5 @@
 //! The admission gate of the signalling plane.
+use crate::lookup::EndpointError;
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
@@ -16,8 +17,8 @@ use crate::util::jitter::Spread;
 use crate::util::tuning;
 
 use super::{
-    AdmissionGuard, BeaconBegun, BusyGuard, ConnectionHook, Inner, LedgerView, Preempted, Refusal,
-    RefusalBackoff, RoundEpoch, Sessions, Side, Slot, sampler,
+    AdmissionGuard, BeaconBegun, BusyGuard, Claim, ConnectionHook, Inner, LedgerView, NewRest,
+    Preempted, Refusal, RefusalBackoff, RoundEpoch, RoundFailure, Sessions, Side, Slot, sampler,
 };
 use tokio::sync::mpsc;
 
@@ -28,7 +29,7 @@ pub(crate) const ANSWER_HOLDS: Duration = Duration::from_secs(60);
 
 use crate::transport;
 use iroh::endpoint::ConnectionError;
-use n0_future::task;
+use n0_future::{task, time};
 use tokio::sync::{Notify, Notify as tokio_Notify};
 /// The one place a direct-peer slot is granted, for both roles.
 ///
@@ -48,13 +49,16 @@ pub struct SignalAdmission {
     // the table and the sampler share the inner state
     pub(crate) inner: Arc<Mutex<Inner>>,
     pub(crate) cap: usize,
-    /// The mesh lets no payload ride the relay, so the hook keeps watch over the
-    /// gossip connections that this node dialed (see [`ConnectionHook`]). Set once
-    /// the router, which knows the mesh policy, is built.
-    pub(crate) watch_dialed_gossip: Arc<AtomicBool>,
+    /// The mesh lets no payload ride the relay, so the hook keeps watch over the paths
+    /// of the connections (see [`ConnectionHook`]). Set once the router, which knows the
+    /// mesh policy, is built.
+    pub(crate) watch_paths: Arc<AtomicBool>,
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
+    /// Wakes each caller that waits for the end of a round (see [`Self::round_over`]). It is not `freed`, which keeps
+    /// one permit for the one loop that spends the budget.
+    pub(crate) round_ended: Arc<tokio_Notify>,
 }
 
 impl SignalAdmission {
@@ -69,11 +73,29 @@ impl SignalAdmission {
         table
     }
 
+    /// The table of the beacon of a public rendezvous: it answers offers and makes none. The link to its `holder` joins
+    /// the rendezvous to the mesh, so it is held like the link to the rendezvous in the table of a member
+    /// (see [`Self::set_rendezvous`]).
+    #[must_use]
+    pub(crate) fn of_the_beacon(holder: EndpointId) -> Self {
+        let table = Self::new(tuning::MAX_CONNECTIONS);
+        {
+            let mut inner = table.lock();
+            inner.refused = RefusalBackoff::of_an_answerer();
+            inner.we_evicted = None;
+            inner.ceiling.set_rendezvous(holder);
+        }
+        table
+    }
+
     /// Whether a table that refuses at its ceiling refuses `peer` now: it holds no unit, and the units
     /// and the rounds in flight fill the cap.
     fn refuses_at_cap(&self, inner: &Inner, peer: EndpointId) -> bool {
-        let taken = inner.ceiling.units() + inner.rounds_in_flight();
-        inner.ceiling.refuses() && !inner.ceiling.holds(peer) && taken >= self.cap
+        if !inner.ceiling.refuses() || inner.ceiling.holds(peer) {
+            return false;
+        }
+        let own_round = usize::from(inner.negotiating(peer));
+        inner.ceiling.units() + inner.places_of_rounds() - own_round >= self.cap
     }
 
     /// How many new rounds the table admits now: the cap less the units and the rounds in flight.
@@ -85,7 +107,7 @@ impl SignalAdmission {
         // right after a session ends, and must see the unit free.
         inner.sample();
         self.cap
-            .saturating_sub(inner.ceiling.units() + inner.rounds_in_flight())
+            .saturating_sub(inner.ceiling.units() + inner.places_of_rounds())
     }
 
     /// An admission table with a ceiling of `cap` direct connections and none in use.
@@ -98,27 +120,32 @@ impl SignalAdmission {
                 epoch_floor: RoundEpoch::FIRST,
                 given_up: BoundedFifoSet::new(tuning::GIVEN_UP_ROUNDS),
                 refused: RefusalBackoff::default(),
-                failed_rounds: HashSet::new(),
                 answered_at: None,
                 rendezvous: None,
                 own_beacon: BeaconBegun::default(),
                 hub: None,
                 sampler_running: false,
+                wake_is_out: false,
                 closed: false,
                 ceiling: ceiling::Ceiling::new(cap),
                 evicted_by: ceiling::EvictionBackoff::default(),
-                we_evicted: ceiling::EvictionBackoff::default(),
+                we_evicted: Some(ceiling::EvictionBackoff::default()),
                 denied: HashSet::new(),
                 proven_sink: None,
                 relay_refused_sink: None,
                 path_sink: None,
+                pair_moved_sink: None,
                 local: None,
+                #[cfg(test)]
+                rounds_begun: 0,
             })),
             cap,
-            // the flag is shared by the table and the gossip watch
-            watch_dialed_gossip: Arc::new(AtomicBool::new(false)),
+            // the flag is shared by the table and the hook
+            watch_paths: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
+            // each caller that waits for a round shares the wake with the table
+            round_ended: Arc::new(tokio_Notify::new()),
         }
     }
 
@@ -128,13 +155,13 @@ impl SignalAdmission {
         self.cap
     }
 
-    /// Whether the hook keeps the relay policy on the gossip connections that
-    /// this node dials: on when the mesh lets no payload ride the relay.
-    pub(crate) fn watch_dialed_gossip(&self, on: bool) {
-        self.watch_dialed_gossip.store(on, Ordering::Relaxed);
+    /// Whether the hook watches the paths of the connections: on when the mesh lets no
+    /// payload ride the relay.
+    pub(crate) fn watch_paths(&self, on: bool) {
+        self.watch_paths.store(on, Ordering::Relaxed);
     }
 
-    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     /// Tests only: whether the hook recorded a live connection to `peer`.
     pub(crate) fn has_live_connection(&self, peer: EndpointId) -> bool {
         self.lock().slots.get(&peer).is_some_and(|slot| {
@@ -200,15 +227,9 @@ impl SignalAdmission {
         }
     }
 
-    /// Claim a negotiation slot for `peer`.
-    ///
-    /// Synchronous by design: the whole decision happens under one lock with
-    /// nothing awaited inside, which is what lets in-flight rounds be counted
-    /// against the cap without a lock ever crossing a suspension point.
-    ///
-    /// # Errors
-    /// A [`Refusal`] saying which gate closed. All of them are "not now" — none
-    /// is a fault, and all but `ShuttingDown` clear on their own.
+    /// Tests only: a round that answers `peer`, for a slot that no round holds. The accept claims with
+    /// [`Self::try_admit_answer`].
+    #[cfg(test)]
     pub(crate) fn try_admit<Handle>(
         &self,
         peer: EndpointId,
@@ -220,6 +241,8 @@ impl SignalAdmission {
         self.try_admit_at(peer, handle, Instant::now())
     }
 
+    /// Tests only: [`Self::try_admit`] at the time `now`.
+    #[cfg(test)]
     pub(crate) fn try_admit_at<Handle>(
         &self,
         peer: EndpointId,
@@ -229,15 +252,45 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, false)
+        self.admit(peer, handle, now, Side::Answering, Claim::Free)
     }
 
+    /// Claim the slot of `peer` for the answer to its offer. The newest offer of a peer is its round, so it takes the
+    /// slot from the answer to an older one, and from the offer of this node when `peer` has the lower id than `local`.
+    ///
+    /// The claim is one step: the round that yields ends only when the offer is admitted, and nobody else takes the
+    /// slot between the two. Each round has an epoch, so the guard of the round that yielded releases nothing.
+    ///
+    /// # Errors
+    /// A [`Refusal`] saying which gate closed. All of them are "not now": none is a fault, and all but `ShuttingDown`
+    /// clear on their own. A refused offer ends no round.
+    pub(crate) fn try_admit_answer<Handle>(
+        &self,
+        peer: EndpointId,
+        handle: &Handle,
+        local: EndpointId,
+    ) -> Result<AdmissionGuard, Refusal>
+    where
+        Handle: Sessions + Clone,
+    {
+        let claim = if peer < local {
+            Claim::FromAnyRound
+        } else {
+            Claim::FromAnswer
+        };
+        self.admit(peer, handle, Instant::now(), Side::Answering, claim)
+    }
+
+    /// The one way to a slot, offered or answered. Synchronous by design: the whole decision happens under one lock with
+    /// nothing awaited inside, which is what lets in-flight rounds be counted against the cap without a lock ever
+    /// crossing a suspension point.
     pub(crate) fn admit<Handle>(
         &self,
         peer: EndpointId,
         handle: &Handle,
         now: Instant,
-        outgoing: bool,
+        side: Side,
+        claim: Claim,
     ) -> Result<AdmissionGuard, Refusal>
     where
         Handle: Sessions + Clone,
@@ -246,31 +299,33 @@ impl SignalAdmission {
         if inner.closed {
             return Err(Refusal::ShuttingDown);
         }
-        if inner.denied.contains(&peer) {
-            return Err(Refusal::Denied);
-        }
-        if inner
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
-        {
-            return Err(Refusal::InFlight);
-        }
+        // Our own offer needs no round while the pair has a session. A peer that offers can have lost its half: the answer
+        // finds out, and replaces the session.
         // Nesting the transport's own lock is safe: it is a leaf, with no path
         // back into us.
-        if handle.has_session(&peer) {
+        if side == Side::Offering && handle.has_session(&peer) {
             return Err(Refusal::HaveSession);
         }
-        if inner.refused.on_cooldown(&peer, now) {
-            return Err(Refusal::Cooling);
+        let yields = inner
+            .slots
+            .get(&peer)
+            .is_some_and(|slot| slot.yields_to(claim));
+        match inner.round_refusal(peer, side, now) {
+            Some(Refusal::InFlight) if yields => {}
+            Some(refusal) => return Err(refusal),
+            None => {}
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
-        if !outgoing && inner.we_evicted.holds(&peer, now) {
+        let evicted_lately = inner
+            .we_evicted
+            .as_ref()
+            .is_some_and(|we_evicted| we_evicted.holds(&peer, now));
+        if side == Side::Answering && evicted_lately {
             return Err(Refusal::Evicted);
         }
         // The remote side of a pinned pair is not pinned on its own side, and offers. A session
         // would take a unit, or evict a peer, at the ceiling that pinned the pair.
-        if !outgoing && inner.ceiling.pinned(peer) {
+        if side == Side::Answering && inner.ceiling.pinned(peer) {
             return Err(Refusal::Pinned);
         }
         // At the cap, a sample first: a session that ended frees its unit only when it is reaped.
@@ -284,13 +339,23 @@ impl SignalAdmission {
             // the table keeps the hub as a shared trait object
             inner.hub = Some(Arc::new(handle.clone()));
         }
-        let side = if outgoing {
-            Side::Offering
-        } else {
-            Side::Answering
-        };
+        let yielded = inner.slot(peer).yield_to(claim);
+        if matches!(yielded, Preempted::GivenUp(_)) {
+            inner.give_up_admitted(peer);
+        }
         let epoch = inner.slot(peer).begin(side);
+        #[cfg(test)]
+        {
+            inner.rounds_begun += 1;
+        }
         drop(inner);
+        if let Preempted::GivenUp(task) = yielded {
+            if let Some(abort) = task {
+                abort.abort();
+            }
+            tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "gave up our round for the next offer of the peer");
+            self.round_ended.notify_waiters();
+        }
         Ok(AdmissionGuard {
             admission: self.clone(),
             peer,
@@ -298,8 +363,8 @@ impl SignalAdmission {
         })
     }
 
-    /// [`Self::try_admit`] for a round that this node offers, not one that it answers. Only such
-    /// a round can be given up for an offer of the peer, see [`Self::preempt_offer`].
+    /// Claim the slot of `peer` for an offer of this node. It takes the slot from no round. It gives the slot up only to
+    /// the offer of a peer with a lower id, see [`Self::try_admit_answer`].
     pub(crate) fn try_admit_offer<Handle>(
         &self,
         peer: EndpointId,
@@ -320,44 +385,31 @@ impl SignalAdmission {
     where
         Handle: Sessions + Clone,
     {
-        self.admit(peer, handle, now, true)
-    }
-
-    /// The peer offers a session while this node's own offer to it runs: give ours up, so that the
-    /// peer's offer is answered. Returns whether an offer was given up. A round that answers is
-    /// never given up.
-    ///
-    /// Each round has an epoch, and a guard releases the slot only if its round still holds it.
-    /// Without it, the guard of the round that was given up would drop later, and release the slot of
-    /// the answer that took its place, so that a third round could start beside the answer.
-    pub(crate) fn preempt_offer(&self, peer: EndpointId) -> bool {
-        let mut inner = self.lock();
-        let preempted = inner
-            .slots
-            .get_mut(&peer)
-            .map_or(Preempted::Kept, Slot::preempt_offer);
-        let Preempted::GivenUp(task) = preempted else {
-            return false;
-        };
-        if let Some(abort) = task {
-            abort.abort();
-        }
-        inner.give_up_admitted(peer);
-        true
+        self.admit(peer, handle, now, Side::Offering, Claim::Free)
     }
 
     /// The identity of `peer` has a new holder, or none: a round of this node that was started
     /// against the previous holder cannot find the new one, and holds the slot for the whole round
     /// deadline. End it, so that the next offer is made at once, and forget the wait that the
-    /// refusals of the previous holder earned. An aborted round never reaches its error branch, so
-    /// this records no wait of its own. Returns whether a round was ended.
+    /// refusals of the previous holder earned. The round that was ended holds no slot any more, so whatever its
+    /// task still notes is dropped (see [`AdmissionGuard`]). Returns whether a round was ended.
     pub(crate) fn cancel_round(&self, peer: EndpointId) -> bool {
+        self.cancel_round_if(peer, |_slot| true)
+    }
+
+    /// [`Self::cancel_round`] for a beacon that is no other one than before: a round that reached somebody reached
+    /// that beacon, and stays. A round with no signal connection can have started while nobody held the identity.
+    pub(crate) fn cancel_unreached_round(&self, peer: EndpointId) -> bool {
+        self.cancel_round_if(peer, |slot| !slot.reached)
+    }
+
+    fn cancel_round_if(&self, peer: EndpointId, ends: impl FnOnce(&Slot) -> bool) -> bool {
         let mut inner = self.lock();
         inner.refused.forget(&peer);
         let Some(slot) = inner
             .slots
             .get_mut(&peer)
-            .filter(|slot| slot.state.is_held())
+            .filter(|slot| slot.state.is_held() && ends(slot))
         else {
             return false;
         };
@@ -367,8 +419,25 @@ impl SignalAdmission {
         inner.give_up_admitted(peer);
         drop(inner);
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
-        self.freed.notify_one();
+        self.note_round_ended();
         true
+    }
+
+    /// The signal connection of the round `epoch` with `peer` is up, from [`AdmissionGuard::note_reached`].
+    pub(crate) fn note_reached(&self, peer: EndpointId, epoch: RoundEpoch) {
+        if let Some(slot) = self.lock().slots.get_mut(&peer) {
+            slot.note_reached(epoch);
+        }
+    }
+
+    /// The round `epoch` with `peer` failed, from [`AdmissionGuard::share_failure`]. The error is there before the lock
+    /// goes, so a caller that finds the next failure in the slot reads this one first.
+    pub(crate) fn share_failure(&self, peer: EndpointId, epoch: RoundEpoch, error: &EndpointError) {
+        let mut inner = self.lock();
+        let slot = inner.slots.get_mut(&peer);
+        if let Some(failure) = slot.and_then(|slot| slot.fail(epoch)) {
+            failure.note(error);
+        }
     }
 
     /// Take back the round `round` of `peer`: cancel it if it still runs, and detach the session of
@@ -402,13 +471,13 @@ impl SignalAdmission {
         let _ = handle.detach(&peer);
         drop(inner);
         if held {
-            self.freed.notify_one();
+            self.note_round_ended();
         }
     }
 
     /// Record the task holding `peer`'s slot, so shutdown can cancel it.
     ///
-    /// Separate from `try_admit` because the slot must be claimed *before* the
+    /// Separate from the claim because the slot must be claimed *before* the
     /// task is spawned — that ordering is what bounds the task count — and the
     /// abort handle does not exist until after.
     ///
@@ -425,16 +494,15 @@ impl SignalAdmission {
         }
     }
 
-    /// Note that `peer` refused us at its cap; stop offering for a while, longer
-    /// each time in a row.
+    /// Tests only: `peer` refused us at its cap, with no round that says so (see [`AdmissionGuard::note_refused`]).
+    #[cfg(test)]
     pub(crate) fn note_refused(&self, peer: EndpointId) {
         self.lock().refused.note(peer, Instant::now());
     }
 
-    /// Note that the underlay of `peer` turned our offer away as not a neighbor. Whether to offer
-    /// again soon: only the first time in a row. A second one waits like a refusal at the cap,
-    /// and a success starts the row over.
-    #[cfg(any(feature = "multihop", test))]
+    /// Tests only: the underlay of `peer` turned us away, with no round that says so (see
+    /// [`AdmissionGuard::note_not_a_neighbor`]).
+    #[cfg(test)]
     pub(crate) fn note_not_a_neighbor(&self, peer: EndpointId) -> bool {
         self.lock().refused.note_stranger(peer, Instant::now())
     }
@@ -443,45 +511,77 @@ impl SignalAdmission {
     /// turn-away earned: this node just sent its link vector, and the vector is what they lacked.
     #[cfg(any(feature = "multihop", test))]
     pub(crate) fn forget_not_a_neighbor(&self) {
-        self.lock().refused.forget_strangers();
+        self.lock().refused.forget_strangers(Instant::now());
     }
 
-    /// A round with `peer` ended in a session: it is no longer refusing us, so
-    /// its wait starts over.
+    /// Tests only: a round with `peer` ended in a session, with no round that says so (see
+    /// [`AdmissionGuard::note_session_for`]).
     #[cfg(test)]
     pub(crate) fn note_success(&self, peer: EndpointId) {
-        let mut inner = self.lock();
-        inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
-        let evictions = inner.ceiling.register_session(peer, Instant::now());
-        let victims = inner.take_victims(&evictions, "a session");
-        drop(inner);
+        let victims = self
+            .lock()
+            .session_attached(peer, ceiling::DialReason::Demand);
         victims.end();
     }
 
-    /// The round `round` with `peer` ended in a session: it is no longer refusing us, so its wait
-    /// starts over, and the session is registered. Only while that round holds the slot; returns
-    /// whether it did, see [`Inner::holds_or_drops`].
-    pub(crate) fn note_success_of_round(&self, peer: EndpointId, round: RoundEpoch) -> bool {
+    /// The round `round` with `peer` ended in a session, from [`AdmissionGuard::note_session_for`]. Only while that
+    /// round holds the slot; returns whether it did, see [`Inner::holds_or_drops`].
+    #[must_use]
+    pub(super) fn note_success_of_round(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+        reason: ceiling::DialReason,
+    ) -> bool {
         let mut inner = self.lock();
         if !inner.holds_or_drops(peer, round) {
             return false;
         }
-        inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
-        let evictions = inner.ceiling.register_session(peer, Instant::now());
-        let victims = inner.take_victims(&evictions, "a session");
+        let victims = inner.session_attached(peer, reason);
         drop(inner);
         victims.end();
         true
     }
 
-    /// Drop the wait that `peer`'s refusals earned, because the peer at that
-    /// address is not the one that refused: a new holder of the rendezvous id.
-    pub(crate) fn forget_refusal(&self, peer: EndpointId) {
+    /// [`Self::note_success_of_round`] for a session that may evict nobody, from
+    /// [`AdmissionGuard::note_session_of_door`]: registers it only if it fits, and returns whether it did. The check
+    /// and the registration are under one lock, and so is the detach of a session that did not fit. A stale round is
+    /// [`Inner::holds_or_drops`]'s to drop.
+    #[must_use]
+    pub(super) fn note_success_without_eviction(
+        &self,
+        peer: EndpointId,
+        round: RoundEpoch,
+    ) -> bool {
         let mut inner = self.lock();
-        inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
+        if !inner.holds_or_drops(peer, round) {
+            return false;
+        }
+        // A session that ended holds its unit until a sample reaps it.
+        if !inner.ceiling.registers_without_eviction(peer) {
+            inner.sample();
+        }
+        if !inner.ceiling.registers_without_eviction(peer) {
+            // The peer took the round, so it is not refusing us.
+            inner.refused.forget(&peer);
+            // Under the lock, so that it is this round's session. The lock of the transport is a
+            // leaf.
+            if let Some(hub) = &inner.hub {
+                let _ = hub.detach(&peer);
+            }
+            tracing::debug!(target: transport::LOG_TARGET, %peer, "no room for the session of a knock: detached");
+            return false;
+        }
+        let victims = inner.session_attached(peer, ceiling::DialReason::Demand);
+        drop(inner);
+        victims.end();
+        true
+    }
+
+    /// Drop what the ended rounds with `peer` said, and the wait that its refusals earned: the peer at that
+    /// address is not the one that refused (a new holder of the rendezvous id), or the endpoint is gone.
+    pub(crate) fn forget_refusal(&self, peer: EndpointId) {
+        self.lock().refused.forget(&peer);
     }
 
     /// `peer` is the rendezvous identity of the mesh, and `begun` says whether this run has
@@ -504,29 +604,136 @@ impl SignalAdmission {
             .is_some_and(|noted| now.saturating_duration_since(noted) < ANSWER_HOLDS)
     }
 
-    /// Record that a `WebRTC` negotiation round with `peer` failed (ICE, signaling, or timeout).
+    /// Tests only: a round with `peer` failed, with no round that says so (see [`AdmissionGuard::note_failed`]).
     #[cfg(test)]
     pub(crate) fn note_round_failed(&self, peer: EndpointId) {
-        self.lock().failed_rounds.insert(peer);
-    }
-
-    /// Record that the negotiation round `round` with `peer` failed (ICE, signaling, or timeout),
-    /// only while it holds the slot: the record of a round that was given up would stay, and ids
-    /// are free.
-    pub(crate) fn note_round_failed_of(&self, peer: EndpointId, round: RoundEpoch) {
-        let mut inner = self.lock();
-        if inner
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.epoch.holds(round))
-        {
-            inner.failed_rounds.insert(peer);
+        let rest = self.lock().refused.note_failed(peer, Instant::now());
+        if let Some(rest) = rest {
+            self.end_rest_later(peer, rest);
         }
     }
 
-    /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
+    /// Read at `now` which sessions ended since the last call. Each one gives its unit back, and a short one is a failed
+    /// round, see [`LastRound::Session`](super::LastRound::Session).
+    pub(crate) fn note_ended_sessions(&self, now: Instant) {
+        let mut rests = Vec::new();
+        let mut inner = self.lock();
+        let Some(hub) = inner.hub.clone() else {
+            return;
+        };
+        inner.sample();
+        let ended: Vec<(EndpointId, Instant)> = inner
+            .refused
+            .with_session()
+            .filter(|(peer, _)| !hub.has_session(peer))
+            .collect();
+        for (peer, since) in ended {
+            let rest = inner.refused.session_ended(peer, now);
+            let lived = now.saturating_duration_since(since);
+            tracing::debug!(target: transport::LOG_TARGET, %peer, lived_ms = lived.as_millis(), rests = rest.is_some(), "a session ended");
+            rests.extend(rest.map(|rest| (peer, rest)));
+        }
+        drop(inner);
+        for (peer, rest) in rests {
+            self.end_rest_later(peer, rest);
+        }
+    }
+
+    /// The network of this node changed (an outage, or a new own address that says so): the rounds that failed before it
+    /// say nothing about the paths of now. The peers that rest are offered again at once, and the next failure starts
+    /// at the first step of the wait.
+    pub(crate) fn note_network_changed(&self) {
+        self.lock().refused.network_changed(Instant::now());
+        self.freed.notify_one();
+    }
+
+    /// `peer` names another address. That ends the longest rest after its failed rounds, and no shorter one: the peer
+    /// says it, and it can say it at any time.
+    pub(crate) fn note_peer_moved(&self, peer: EndpointId) {
+        let ended = self.lock().refused.peer_moved(peer, Instant::now());
+        if ended {
+            self.freed.notify_one();
+        }
+    }
+
+    /// End `rest` of `peer` after its window, and wake the loop, so that the peer is offered again.
+    pub(crate) fn end_rest_later(&self, peer: EndpointId, rest: NewRest) {
+        let admission = self.clone();
+        task::spawn(async move {
+            time::sleep(rest.window).await;
+            let ended = Instant::now();
+            admission.lock().refused.end_rest(peer, rest.since, ended);
+            admission.freed.notify_one();
+        });
+    }
+
+    /// Wake the loop after [`tuning::FAILED_ROUND_RETRY`], as the end of a round does, so that it offers to the members
+    /// that need a session. One wake is out at a time: its pass reads each member that the node heard before it.
+    pub(crate) fn offer_again_soon(&self) {
+        let mut inner = self.lock();
+        if inner.wake_is_out {
+            return;
+        }
+        inner.wake_is_out = true;
+        drop(inner);
+        let admission = self.clone();
+        task::spawn(async move {
+            time::sleep(tuning::FAILED_ROUND_RETRY).await;
+            admission.lock().wake_is_out = false;
+            admission.freed.notify_one();
+        });
+    }
+
+    /// Whether the transport holds a session with `peer`.
+    pub(crate) fn has_session(&self, peer: &EndpointId) -> bool {
+        let inner = self.lock();
+        inner.hub.as_ref().is_some_and(|hub| hub.has_session(peer))
+    }
+
+    /// Whether `peer` rests after a round that failed: the pass at the end of a round leaves it out, until
+    /// [`Self::end_rest_later`] ends the rest.
+    pub(crate) fn is_resting(&self, peer: &EndpointId) -> bool {
+        self.lock().refused.rests(peer, Instant::now())
+    }
+
+    /// Whether an offer of this node to `peer` can start a round now: the table refuses none with the peer, and the
+    /// pair is not pinned to multihop, which the plan of a session leaves alone. This reads the reasons of the peer
+    /// alone. A table that is closed refuses each peer, and only a route table ([`Self::new_route_table`]) refuses at
+    /// its cap.
+    pub(crate) fn can_offer(&self, peer: EndpointId) -> bool {
+        let inner = self.lock();
+        let refusal = inner.round_refusal(peer, Side::Offering, Instant::now());
+        refusal.is_none() && !inner.ceiling.pinned(peer)
+    }
+
+    /// Whether a `WebRTC` negotiation round with `peer` has failed, or was refused, since its last success. A peer
+    /// that no round was tried with for [`tuning::CAP_REFUSAL_COOLDOWN_MAX`] counts as untried.
     pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
-        self.lock().failed_rounds.contains(peer)
+        self.lock().refused.has_failed(peer, Instant::now())
+    }
+
+    /// When the last round with `peer` ended, whatever its end: the order of the offers. `None` for a peer that no
+    /// round was tried with, and it comes first.
+    pub(crate) fn last_round_end(&self, peer: &EndpointId) -> Option<Instant> {
+        self.lock().refused.last_end(peer)
+    }
+
+    /// Drop what the ended rounds left of each peer that `is_member` does not name. The release of an endpoint drops
+    /// it too (see [`Self::forget_refusal`]), but a round that runs then notes its end after the release.
+    pub(crate) fn retain_rounds(&self, is_member: impl Fn(&EndpointId) -> bool) {
+        self.lock().refused.retain(is_member);
+    }
+
+    /// How many rounds the table admitted, offered and answered.
+    #[cfg(all(test, feature = "host"))]
+    pub(crate) fn rounds_begun(&self) -> usize {
+        self.lock().rounds_begun
+    }
+
+    /// How many peers have an entry that says how their ended rounds went.
+    #[cfg(test)]
+    pub(crate) fn remembered_rounds(&self) -> usize {
+        self.lock().refused.len()
     }
 
     /// Cancel every round in flight and refuse all later admissions.
@@ -550,22 +757,13 @@ impl SignalAdmission {
 
     /// Whether a round with `peer` holds a slot right now, in either role.
     pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
-        self.lock()
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
-    }
-
-    /// Whether `peer` is currently on the `WebRTC` refusal cooldown.
-    pub(crate) fn on_refusal_cooldown(&self, peer: &EndpointId) -> bool {
-        self.lock().refused.on_cooldown(peer, Instant::now())
+        self.lock().negotiating(peer)
     }
 
     /// Woken once, with a stored permit, after any round ended: several ends in a row wake it
     /// once, and the pass that follows spends the whole budget that they freed, so one wake is
     /// enough. The end of a round that failed counts as much as one that attached, and no
-    /// `DirectOutcome` is sent for it, because a verdict of `direct: false` would mark a lane peer
-    /// relay-only.
+    /// `DirectOutcome` is sent for it: a round writes no `Pending` mark, so there is none to end.
     pub(crate) fn slot_freed(&self) -> Arc<Notify> {
         Arc::clone(&self.freed)
     }
@@ -579,8 +777,45 @@ impl SignalAdmission {
                 .is_some_and(|slot| slot.release(epoch))
         };
         if ended {
-            self.freed.notify_one();
+            self.note_round_ended();
         }
+    }
+
+    /// A round let its slot go: wake the loop, and each caller that waits for a round.
+    fn note_round_ended(&self) {
+        self.freed.notify_one();
+        self.round_ended.notify_waiters();
+    }
+
+    /// Wait until no round with `peer` runs, offered or answered. An offer that was given up for the offer of the peer is
+    /// not over, because the answer to that one is the round of the pair now.
+    ///
+    /// # Errors
+    /// The error of the round, if it failed: the one that its own caller gets.
+    pub(crate) async fn round_over(&self, peer: EndpointId) -> Result<(), EndpointError> {
+        let mut waited: Option<RoundFailure> = None;
+        loop {
+            // Made before the look at the slot, so an end between the look and the wait wakes it too.
+            let ended = self.round_ended.notified();
+            let running = self.running_round(peer);
+            // Read after the look at the slot: a round that holds it no more has said all that it says.
+            if let Some(error) = waited.as_ref().and_then(RoundFailure::error) {
+                return Err(error);
+            }
+            if running.is_none() {
+                return Ok(());
+            }
+            waited = running;
+            ended.await;
+        }
+    }
+
+    /// The round that holds the slot of `peer`, if one does, by its failure to come.
+    fn running_round(&self, peer: EndpointId) -> Option<RoundFailure> {
+        let inner = self.lock();
+        let slot = inner.slots.get(&peer);
+        slot.filter(|slot| slot.state.is_held())
+            .map(|slot| slot.failure.clone())
     }
 
     pub(crate) fn in_flight(&self) -> usize {
@@ -702,15 +937,21 @@ impl SignalAdmission {
     /// How a new dial to `peer` goes, decided under the lock of the table so that parallel dials
     /// cannot all take the last unit. `route` says whether multihop reaches the peer. A pinned peer
     /// reaches the path selector of the endpoint before the dial starts.
-    pub(crate) fn plan_dial(&self, peer: EndpointId, route: bool) -> ceiling::DialPlan {
+    pub(crate) fn plan_dial(
+        &self,
+        peer: EndpointId,
+        route: bool,
+        reason: ceiling::DialReason,
+    ) -> ceiling::DialPlan {
         let mut inner = self.lock();
-        let plan = inner.ceiling.plan_dial(peer, route);
+        let plan = inner.ceiling.plan_dial(peer, route, reason);
         inner.sync_pin(peer, "plan_dial");
         plan
     }
 
     /// Whether a dial that no send asked for may take a unit for `peer` now (see
     /// [`ceiling::Ceiling::has_room`]). It reserves nothing.
+    #[cfg(test)]
     pub(crate) fn has_room(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.has_room(peer)
     }
@@ -734,26 +975,31 @@ impl SignalAdmission {
 
     /// Whether a signalling round with `peer` runs.
     pub(crate) fn holds_round(&self, peer: EndpointId) -> bool {
-        self.lock()
-            .slots
-            .get(&peer)
-            .is_some_and(|slot| slot.state.is_held())
+        self.negotiating(peer)
     }
 
-    /// Whether a new session with `peer` fits without an eviction: [`Self::has_room`], with the
-    /// rounds in flight counted as units. A round holds no unit until its session registers, so
+    /// Whether a new session with `peer` fits without an eviction: [`ceiling::Ceiling::has_room`], with
+    /// the rounds in flight counted as units. A round holds no unit until its session registers, so
     /// `has_room` alone lets every peer of a pass through, and the sessions then evict each other.
     /// A pass that offers to many peers asks this again after each offer, and stops at the free
     /// units.
     pub(crate) fn session_fits_without_eviction(&self, peer: EndpointId) -> bool {
         let inner = self.lock();
-        inner.ceiling.has_room_for(peer, inner.rounds_in_flight())
+        inner.ceiling.has_room_for(peer, inner.places_of_rounds())
     }
 
     /// Reserve a unit for a dial that no send asked for, or refuse it when the ceiling is full (see
     /// [`ceiling::Ceiling::reserve_proactive`]).
     pub(crate) fn reserve_proactive(&self, peer: EndpointId) -> bool {
         self.lock().ceiling.reserve_proactive(peer)
+    }
+
+    /// [`Self::reserve_proactive`] for a probe. A peer that evicted our connection lately gets no probe, unless it
+    /// holds a unit of this node now.
+    pub(crate) fn reserve_probe(&self, peer: EndpointId) -> bool {
+        let mut inner = self.lock();
+        let evicted = inner.evicted_by.holds(&peer, Instant::now());
+        (!evicted || inner.ceiling.holds(peer)) && inner.ceiling.reserve_proactive(peer)
     }
 
     /// The dial of `peer` that [`Self::plan_dial`] planned ended without a connection.
@@ -788,10 +1034,11 @@ impl SignalAdmission {
     /// A send or a stream is in flight on the connection of `peer`: the ledger does not
     /// evict it until the guard is dropped.
     pub(crate) fn busy(&self, peer: EndpointId) -> BusyGuard {
-        self.lock().ceiling.busy_begin(peer);
+        let mark = self.lock().ceiling.busy_begin(peer);
         BusyGuard {
             admission: self.clone(),
             peer,
+            mark,
         }
     }
 
@@ -867,6 +1114,15 @@ impl SignalAdmission {
         self.lock().path_sink = Some(sink);
     }
 
+    /// The event loop's channel for the connections that took a direct path or left one.
+    pub(crate) fn set_pair_moved_sink(&self, sink: mpsc::UnboundedSender<probe::PairMoved>) {
+        self.lock().pair_moved_sink = Some(sink);
+    }
+
+    pub(crate) fn pair_moved_sink(&self) -> Option<mpsc::UnboundedSender<probe::PairMoved>> {
+        self.lock().pair_moved_sink.clone()
+    }
+
     pub(crate) fn set_relay_refused_sink(&self, sink: mpsc::UnboundedSender<probe::RelayRefused>) {
         self.lock().relay_refused_sink = Some(sink);
     }
@@ -885,47 +1141,9 @@ impl SignalAdmission {
         if let Some(sink) = &self.lock().proven_sink {
             let _ = sink.send(probe::DirectOutcome {
                 peer,
-                direct: true,
-                answered: true,
-                running: None,
-                round: Some(round),
+                news: probe::PathNews::Answered(round),
             });
         }
-    }
-
-    /// [`Self::note_success_of_round`] for a session that may evict nobody: registers it only if it fits, and
-    /// returns whether it did. The check and the registration are under one lock, and so is the
-    /// detach of a session that did not fit. A stale round is [`Inner::holds_or_drops`]'s to drop.
-    #[must_use]
-    pub(crate) fn note_success_without_eviction(
-        &self,
-        peer: EndpointId,
-        round: RoundEpoch,
-    ) -> bool {
-        let mut inner = self.lock();
-        if !inner.holds_or_drops(peer, round) {
-            return false;
-        }
-        inner.refused.forget(&peer);
-        inner.failed_rounds.remove(&peer);
-        // A session that ended holds its unit until a sample reaps it.
-        if !inner.ceiling.registers_without_eviction(peer) {
-            inner.sample();
-        }
-        if !inner.ceiling.registers_without_eviction(peer) {
-            // Under the lock, so that it is this round's session. The lock of the transport is a
-            // leaf.
-            if let Some(hub) = &inner.hub {
-                let _ = hub.detach(&peer);
-            }
-            tracing::debug!(target: transport::LOG_TARGET, %peer, "no room for the session of a knock: detached");
-            return false;
-        }
-        let evictions = inner.ceiling.register_session(peer, Instant::now());
-        let victims = inner.take_victims(&evictions, "a session");
-        drop(inner);
-        victims.end();
-        true
     }
 
     /// The ledger of direct connections, read at one instant.

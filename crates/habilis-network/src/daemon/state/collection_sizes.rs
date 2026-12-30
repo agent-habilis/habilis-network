@@ -27,6 +27,7 @@ pub(crate) struct CollectionSizes {
     pub(crate) peers: usize,
     pub(crate) last_seen: usize,
     pub(crate) peer_endpoints: usize,
+    pub(crate) card_addresses: usize,
     pub(crate) quiet_since: usize,
     pub(crate) surfaced: usize,
     pub(crate) direct: usize,
@@ -73,6 +74,7 @@ impl CollectionSizes {
         sizes.peers = state.peers.len();
         sizes.last_seen = state.heard.len();
         sizes.peer_endpoints = state.peer_endpoints.len();
+        sizes.card_addresses = state.card_addresses.len();
         sizes.quiet_since = state.quiet_since.len();
         sizes.surfaced = state.exposure.surfaced_len();
         sizes.direct = state.direct.len();

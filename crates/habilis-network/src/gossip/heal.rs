@@ -20,8 +20,8 @@ use n0_future::task;
 /// notice. The link is never closed from here: an early close would reach the
 /// beacon as a lost connection, not as a leave. The `WebRTC` session, which
 /// gossip does not own, is not touched here either: once the link is down and
-/// the rendezvous is not wanted, the heal tick detaches it
-/// (`negotiate_rendezvous_session`). A timer here could detach the session of a
+/// the rendezvous is not wanted, the next held reading or heal tick detaches it
+/// (`release_unwanted_session`). A timer here could detach the session of a
 /// later visit.
 pub(crate) async fn release_rendezvous_if_due(
     state: &mut EventLoopState,
@@ -153,7 +153,7 @@ pub(crate) async fn rebridge_known(state: &mut EventLoopState, context: &Handler
 /// ([`EventLoopState::starvation_due`]) — the roster-collapse signature,
 /// where the overlay is wedged but heal's rendezvous re-graft alone
 /// never re-admits us. Degrade `meshed` (outbound buffers until traffic
-/// proves the mesh again), reset the per-peer throttles, re-dial every
+/// proves the mesh again), forget the old proofs and the relink cooldowns, re-dial every
 /// remembered peer directly, and re-announce (`joined` + `PeerInfo`) so
 /// peers that evicted us re-seed their rosters the moment a link
 /// re-forms. Loud by design: this is the watchdog the 11h silent
@@ -169,11 +169,8 @@ pub(crate) async fn recover_from_starvation(state: &mut EventLoopState, context:
     context.sink.emit(NodeEvent::Info(format!(
         "mesh starvation: no traffic for {starved_secs}s; attempting recovery"
     )));
-    state.note_degraded();
-    state.relink.clear();
+    state.note_outage();
     rebridge_known(state, context).await;
     super::merge_ctx::announce_arrival(state, context).await;
-    let now = Instant::now();
-    state.last_sent_at = now;
-    state.note_recovery(now);
+    state.note_recovery(Instant::now());
 }

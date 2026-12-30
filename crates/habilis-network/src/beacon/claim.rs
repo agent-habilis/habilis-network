@@ -1,17 +1,17 @@
+use crate::lookup::AddressBook;
 use iroh::Endpoint;
-use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lookup::{add_peer_addr, build_mesh, replace_peer_addr};
 use crate::util::tuning;
 
 use super::rung_ladder::{holder_entry, rung_of, settle_on_rung};
-use super::{
-    BEACON_WHO_ALPN, BeaconWho, Doors, Held, Rendezvous, RendezvousLane, RendezvousParams,
-    RungWatch, Walk, rendezvous_bind,
-};
 #[cfg(test)]
-use super::{RivalProbe, walk_ladder};
+use super::{Ask, RivalProbe, walk_ladder};
+use super::{
+    BEACON_WHO_ALPN, BeaconWho, Doors, Held, HolderContest, Rendezvous, RendezvousLane,
+    RendezvousParams, RungWatch, Walk, rendezvous_bind,
+};
 
 use crate::{lookup, transport};
 use iroh_gossip::api::Event;
@@ -26,9 +26,9 @@ use std::time::Duration;
 pub(crate) async fn ensure_holder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
-    probe_first: bool,
+    ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
 ) -> Held {
     use crate::util::clock::Instant;
@@ -37,13 +37,7 @@ pub(crate) async fn ensure_holder(
     let mut rungs = RungWatch::new(reports);
     loop {
         let held = walk_ladder(
-            params,
-            peer,
-            peer_book,
-            current,
-            probe_first,
-            probe,
-            &mut rungs,
+            params, peer, peer_book, current, ask_first, probe, &mut rungs,
         )
         .await;
         if held != Held::Idle || !rungs.waiting() {
@@ -67,12 +61,12 @@ pub(crate) async fn ensure_holder(
 pub(crate) async fn ensure(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
-    probe_first: bool,
+    ask_first: Option<Ask>,
     probe: &mut Option<RivalProbe>,
 ) -> bool {
-    ensure_holder(params, peer, peer_book, current, probe_first, probe).await == Held::Claimed
+    ensure_holder(params, peer, peer_book, current, ask_first, probe).await == Held::Claimed
 }
 
 /// Bind the rendezvous endpoint and stand the beacon up on it. The rival
@@ -83,7 +77,7 @@ pub(crate) async fn ensure(
 pub(crate) async fn claim(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
 ) -> bool {
     claim_holder(params, peer, peer_book, current, &mut RungWatch::detached()).await
@@ -102,7 +96,7 @@ pub(crate) async fn claim(
 pub(crate) async fn claim_again(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
     closing: &mut Option<oneshot::Receiver<()>>,
@@ -115,6 +109,9 @@ pub(crate) async fn claim_again(
         old.doors = doors;
     }
     let claimed = held == Held::Claimed;
+    if let (Some(new), Some(old)) = (current.as_mut(), old.as_ref()) {
+        new.contest = HolderContest::carried_from(&old.contest);
+    }
     match old {
         Some(old) if claimed => {
             // The slot holds one close. A close that is still pending ends first: it is bounded, and
@@ -133,7 +130,7 @@ pub(crate) async fn claim_again(
 pub(crate) async fn claim_holder(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
 ) -> Held {
@@ -145,7 +142,7 @@ pub(crate) async fn claim_holder(
 async fn claim_holder_keeping(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     current: &mut Option<Rendezvous>,
     rungs: &mut RungWatch,
     kept: &mut Option<Doors>,
@@ -178,7 +175,9 @@ async fn claim_holder_keeping(
         ),
     }
     let doors = kept.take();
-    *current = Some(stand_up_rendezvous(params, peer, endpoint, lane, doors));
+    *current = Some(stand_up_rendezvous(
+        params, peer, peer_book, endpoint, lane, doors,
+    ));
     Held::Claimed
 }
 
@@ -187,7 +186,7 @@ async fn claim_holder_keeping(
 pub(crate) fn finish_public_claim(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     rungs: &RungWatch,
     endpoint: Endpoint,
     lane: RendezvousLane,
@@ -197,17 +196,19 @@ pub(crate) fn finish_public_claim(
         peer_book,
         holder_entry(endpoint.addr(), params, &rungs.offered_rungs()),
     );
-    stand_up_rendezvous(params, peer, endpoint, lane, kept)
+    stand_up_rendezvous(params, peer, peer_book, endpoint, lane, kept)
 }
 
 /// Wire gossip, router, address book, and relay monitor onto an already-bound rendezvous endpoint.
 fn stand_up_rendezvous(
     params: &RendezvousParams,
     peer: &Endpoint,
+    peer_book: &AddressBook,
     endpoint: Endpoint,
     lane: RendezvousLane,
     kept: Option<Doors>,
 ) -> Rendezvous {
+    let table = lane.as_ref().map(|(_, admission)| admission.clone());
     let doors = kept.or_else(|| params.doors.open(peer.id(), params.bind_options));
     let (gossip, router, book) = build_mesh(
         endpoint.clone(),
@@ -235,6 +236,8 @@ fn stand_up_rendezvous(
     );
 
     add_peer_addr(&book, peer.addr());
+    // Only the member reads the `PeerInfo` of the others, so its beacon finds them in the book of the member.
+    lookup::read_book_of_member(&endpoint, peer_book);
     let topic_id = params.topic_id;
     let list: Vec<_> = lookup::relay_list(&params.lookups.relay_lookup).collect();
     let monitors_relay = !params.lookups.is_loopback() && !list.is_empty();
@@ -257,8 +260,15 @@ fn stand_up_rendezvous(
         let _gossip = gossip;
         let (_sender, mut receiver) = topic.split();
         while let Some(event) = receiver.next().await {
-            if let Ok(Event::NeighborUp(id)) = event {
-                let _ = arrivals_tx.try_send(id);
+            let Ok(Event::NeighborUp(id) | Event::NeighborDown(id)) = &event else {
+                continue;
+            };
+            // The table evicts no gossip neighbor, so it must know them.
+            if let Some(table) = &table {
+                table.set_neighbors(&receiver.neighbors().collect());
+            }
+            if matches!(event, Ok(Event::NeighborUp(_))) {
+                let _ = arrivals_tx.try_send(*id);
             }
         }
     });
@@ -281,6 +291,7 @@ fn stand_up_rendezvous(
         arrivals,
         released: false,
         republished: 0,
+        contest: HolderContest::default(),
         generation,
         doors,
     }

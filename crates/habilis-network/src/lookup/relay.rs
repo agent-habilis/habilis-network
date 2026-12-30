@@ -48,7 +48,7 @@ use futures_util::future as future_util;
 use futures_util::stream::FuturesUnordered;
 use iroh::defaults::DEFAULT_RELAY_QUIC_PORT;
 use iroh::endpoint::{RelayStatus, presets};
-use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
+use iroh::{Endpoint, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher};
 use tokio::sync::{mpsc, watch};
 
 pub use default_relay::DefaultRelay;
@@ -102,6 +102,10 @@ use n0_future::{task as n0future_task, time as n0future_time};
 /// and their limits are not ours to set. The list is hardcoded, so members on
 /// different iroh versions still agree on the *same* one. Keep rung 0 the same
 /// across releases: a joiner looks for the rendezvous there first.
+///
+/// A member leaves out a relay that is not on its own list. The list is not on
+/// the wire, so all nodes of a mesh must have the same one: a change of it is a
+/// breaking change.
 pub const DEFAULT_RELAY_LIST: &[DefaultRelay] = &[
     // No trailing-dot FQDN on any rung. Safari rejects the certificate of a
     // dotted host, so a browser member could reach none of them.
@@ -1002,6 +1006,22 @@ fn home_connected(statuses: &[RelayStatus], rung: &RelayUrl) -> bool {
         .any(|status| status.url() == rung && status.is_connected())
 }
 
+/// Whether the endpoint holds a live connection to its home relay, whichever it is.
+pub(crate) fn relay_is_connected(endpoint: &Endpoint) -> bool {
+    let statuses = endpoint.home_relay_status().get();
+    statuses.iter().any(RelayStatus::is_connected)
+}
+
+/// Wait until the endpoint holds a live connection to its home relay, whichever it is, or closes.
+pub(crate) async fn relay_connects(endpoint: &Endpoint) {
+    let mut status = endpoint.home_relay_status();
+    while !status.get().iter().any(RelayStatus::is_connected) {
+        if status.updated().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Wait until the endpoint holds a live relay connection to `rung`. `false` once the watcher ends.
 async fn wait_for_home_connection(
     status: &mut impl Watcher<Value = Vec<RelayStatus>>,
@@ -1231,6 +1251,15 @@ fn probe_relay_mode(rung: &RelayUrl) -> RelayMode {
     RelayMode::Custom([config].into_iter().collect())
 }
 
+/// The net report of a probe endpoint: without the captive portal check. That check is 1 more request
+/// to the relay, and no caller of the probe reads its result. It has a time limit of its own, below the
+/// one of the probe, and a relay that is silent for that long would put a warning of iroh in the log.
+fn probe_net_report() -> NetReportConfig {
+    let mut config = NetReportConfig::default();
+    config.captive_portal_check = false;
+    config
+}
+
 /// Probe a single relay rung: bind an ephemeral endpoint pinned to just
 /// this relay and wait for `online()` within `timeout`, or until `stop`'s
 /// sender is dropped. Closes the probe endpoint before returning either way.
@@ -1258,6 +1287,7 @@ async fn relay_rung_reachable_at(
     }
     let Ok(endpoint) = Endpoint::builder(presets::Minimal)
         .relay_mode(probe_relay_mode(rung))
+        .net_report_config(probe_net_report())
         .bind()
         .await
     else {
@@ -1525,7 +1555,8 @@ mod tests {
             .collect();
         assert_eq!(
             actual, expected,
-            "each default rung, in order, with its QUIC address discovery port"
+            "each default rung, in order, with its QUIC address discovery port. All nodes of a mesh \
+             must have the same list: a change of it needs a change file with `default: major`"
         );
     }
 
@@ -3013,11 +3044,13 @@ mod tests {
         }
     }
 
-    /// Wait until the home relay of the endpoint is `rung`.
+    /// Wait until the home relay of the endpoint is `rung`, and holds its connection. The endpoint names its home before
+    /// it connects, so a test that closes it on the name alone can cut the handshake, and the relay warns.
     async fn home_becomes(endpoint: &iroh::Endpoint, rung: &RelayUrl) {
         loop {
             let home: Vec<RelayUrl> = endpoint.addr().relay_urls().cloned().collect();
-            if home == [rung.clone()] {
+            let connected = super::home_connected(&endpoint.home_relay_status().get(), rung);
+            if home == [rung.clone()] && connected {
                 return;
             }
             time::sleep(std_Duration::from_millis(500)).await;
@@ -3057,6 +3090,20 @@ mod tests {
             .parse()
             .expect("a literal http URL parses");
         (url, accepted)
+    }
+
+    /// How many connections a closing rung ([`spawn_closing_rung`]) accepted, with 1 of our own as
+    /// the last. The rung accepts in turn, so each earlier connection is in the count once ours is
+    /// closed.
+    async fn accepted_up_to_now(rung: &RelayUrl, accepted: &AtomicUsize) -> usize {
+        use tokio::io::AsyncReadExt as _;
+        let port = rung.port().expect("the rung URL has a port");
+        let mut own = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("the rung accepts");
+        let mut nothing = Vec::new();
+        drop(own.read_to_end(&mut nothing).await);
+        accepted.load(Ordering::SeqCst)
     }
 
     /// **A peer endpoint homes on the fastest relay that accepts it.** The relay of rung 1 is as
@@ -3651,13 +3698,21 @@ mod tests {
         });
     }
 
+    /// **The member and the blob endpoint share one measurement, and so one home.**
+    ///
+    /// The first relay of the list closes each connection, so no endpoint homes on it and only a
+    /// measurement connects to it. An endpoint has its home after its measurement closed its probes,
+    /// so a count that grows after the first home is a second measurement.
     #[test]
     fn the_member_and_the_blob_endpoint_share_one_home_rung() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (behind, slow_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
+            ::habilis_network_test_tracing::expect_warn(
+                "iroh::net_report::reportgen",
+                "probe failed",
+            );
+            let (closing, accepted) = spawn_closing_rung().await;
             let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let lookups = lookups_on(vec![slow, fast.clone()]);
+            let lookups = lookups_on(vec![closing.clone(), fast.clone()]);
             let blob = build_peer_endpoint(&lookups)
                 .await
                 .expect("a blob endpoint");
@@ -3666,17 +3721,20 @@ mod tests {
                 vec![fast.clone()],
                 "the blob endpoint"
             );
+            let measured = accepted_up_to_now(&closing, &accepted).await;
+            assert!(measured > 1, "the measurement asked each relay of the list");
 
             let (member, _handle) = build_peer_webrtc(&lookups, TransportOpts::default())
                 .await
                 .expect("a member endpoint");
             assert_eq!(home_of(&member).await, vec![fast], "the member endpoint");
-            time::sleep(std_Duration::from_secs(2)).await;
+            let at_the_end = accepted_up_to_now(&closing, &accepted).await;
             blob.close().await;
             member.close().await;
 
-            // No endpoint homes on the slow relay, so only a measurement connects to it.
-            assert_eq!(relay_clients(&slow_server), 1, "1 measurement serves both");
+            // The member measures the list again if its home does not answer in `RELAY_KEPT_PROBE`,
+            // 2 s. The home is a relay on loopback.
+            assert_eq!(at_the_end, measured + 1, "1 measurement serves both");
         });
     }
 
@@ -3775,7 +3833,9 @@ mod tests {
             let bogus: RelayUrl = "https://192.0.2.1./"
                 .parse()
                 .expect("a literal https URL parses");
-            let selected = select_bootstrap_rung(&[bogus], std_Duration::from_secs(2), None).await;
+            // The product gives a rung 10 s, longer than each check of the net report takes. A budget
+            // that ends before them would close the endpoint before a warning of theirs can come.
+            let selected = select_bootstrap_rung(&[bogus], std_Duration::from_secs(4), None).await;
             assert!(
                 selected.is_none(),
                 "an unreachable relay must not be selected as a live rung"

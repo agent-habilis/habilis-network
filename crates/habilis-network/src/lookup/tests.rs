@@ -2,14 +2,15 @@ use super::{GatePolicy, TransportOpts, build_peer_endpoint};
 #[cfg(feature = "host")]
 use crate::protocol::meshes::RelayChoice;
 use crate::protocol::meshes::{LookupOpts, TransportPolicy};
+use crate::testing;
 #[cfg(feature = "host")]
 use crate::transport::{PathGate, PayloadPath};
 #[cfg(feature = "host")]
 use std::collections::HashSet;
 
-use crate::transport::webrtc;
 #[cfg(feature = "host")]
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
+use crate::transport::webrtc;
 #[cfg(feature = "host")]
 use iroh::endpoint;
 #[cfg(feature = "host")]
@@ -25,58 +26,65 @@ use n0_future::{task, time};
 use std::io;
 use std::net;
 use std::time::Duration as std_Duration;
-#[cfg(all(feature = "host", feature = "mdns"))]
+#[cfg(feature = "host")]
 use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time as tokio_time;
-/// R1: the tag of a mesh is the same for one topic, differs between topics (the topic id
-/// folds in the password: two rooms of one name with two passwords are two topics) and fits the
-/// user data of an endpoint.
+/// The service of a mesh follows its topic (the topic id folds in the password: two rooms of one name with two
+/// passwords are two topics), and its name fits the 15 characters that DNS-SD takes. The endpoints of no mesh share
+/// one service, and a member endpoint has none at its bind.
 #[cfg(all(feature = "host", feature = "mdns"))]
 #[test]
-fn the_lan_tag_follows_the_topic() {
-    let _guard = ::habilis_network_test_tracing::init();
-    let one = proto::TopicId::from_bytes([1u8; 32]);
-    let other = proto::TopicId::from_bytes([2u8; 32]);
+fn the_lan_service_follows_the_topic() {
+    use super::LanService;
 
-    assert_eq!(
-        super::lan::lan_member_tag(&one),
-        super::lan::lan_member_tag(&one),
-        "the lan tag is the same for the same topic"
-    );
+    let _guard = ::habilis_network_test_tracing::init();
+    let of = |byte| LanService::Mesh(proto::TopicId::from_bytes([byte; 32])).name();
+
+    assert_eq!(of(1), of(1), "one topic has one service");
+    assert_ne!(of(1), of(2), "two topics have two services");
     assert_ne!(
-        super::lan::lan_member_tag(&one),
-        super::lan::lan_member_tag(&other),
-        "the lan tag differs between topics"
+        LanService::NoMesh.name(),
+        of(1),
+        "a mesh does not use the service of the endpoints of no mesh"
     );
-    let user_data: Result<endpoint_info::UserData, _> = super::lan::lan_member_tag(&one).parse();
-    assert!(user_data.is_ok(), "the tag must fit the user data");
+    assert_eq!(
+        LanService::OfTheMember.name(),
+        None,
+        "a member endpoint speaks in no service at its bind"
+    );
+    let names: Vec<String> = [LanService::NoMesh.name(), of(1)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let fits = |name: &String| {
+        let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+        name.len() <= 15 && name.bytes().all(plain)
+    };
+    assert!(
+        names.iter().all(fits),
+        "a name that DNS-SD refuses: {names:?}"
+    );
 }
 
-/// R1: our tag in, a foreign tag out, no user data out.
+/// Only a record with the mark of a member is one: a beacon, a probe and an underlay speak in the service too.
 #[cfg(all(feature = "host", feature = "mdns"))]
 #[test]
-fn only_our_tag_is_a_member_of_our_mesh() {
+fn only_a_marked_record_is_a_member() {
     let _guard = ::habilis_network_test_tracing::init();
-    let ours = super::lan::lan_member_tag(&proto::TopicId::from_bytes([1u8; 32]));
-    let foreign = super::lan::lan_member_tag(&proto::TopicId::from_bytes([2u8; 32]));
     let user = |text: &str| -> endpoint_info::UserData { text.parse().expect("fits") };
 
     assert!(
-        super::mdns::is_member_tag(Some(&user(&ours)), &ours),
-        "only our tag counts as a member of our mesh"
+        super::mdns::is_member(Some(&user(super::mdns::MEMBER_MARK))),
+        "a record with the mark is not a member"
     );
     assert!(
-        !super::mdns::is_member_tag(Some(&user(&foreign)), &ours),
-        "a foreign tag is not a member of our mesh"
+        !super::mdns::is_member(Some(&user("republish-1"))),
+        "the record of a beacon is a member"
     );
     assert!(
-        !super::mdns::is_member_tag(Some(&user("hello")), &ours),
-        "a tag that is not a mesh tag is not a member of our mesh"
-    );
-    assert!(
-        !super::mdns::is_member_tag(None, &ours),
-        "a missing tag is not a member of our mesh"
+        !super::mdns::is_member(None),
+        "a record with no user data is a member"
     );
 }
 
@@ -128,6 +136,89 @@ fn the_forwarder_passes_news_only() {
     );
 }
 
+/// A topic that no other process on the LAN has.
+#[cfg(all(feature = "host", feature = "mdns"))]
+fn own_topic() -> proto::TopicId {
+    proto::TopicId::from_bytes(rand::random())
+}
+
+/// The endpoint of a member, on the LAN and with no other lookup.
+#[cfg(all(feature = "host", feature = "mdns"))]
+async fn lan_member(topic: proto::TopicId) -> (iroh::Endpoint, mpsc::Receiver<super::LanEvent>) {
+    let lookups = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+    let handles = super::TransportHandles {
+        lan_service: super::LanService::OfTheMember,
+        ..super::TransportHandles::default()
+    };
+    let endpoint = super::build_endpoint(&lookups, None, None, Vec::new(), handles);
+    let endpoint = endpoint.await.expect("a LAN endpoint");
+    let events = join_lan(&endpoint, topic).await;
+    (endpoint, events)
+}
+
+/// Open the LAN service of `topic` on `endpoint`, as a mesh does.
+#[cfg(all(feature = "host", feature = "mdns"))]
+async fn join_lan(
+    endpoint: &iroh::Endpoint,
+    topic: proto::TopicId,
+) -> mpsc::Receiver<super::LanEvent> {
+    let lookups = LookupOpts::new(RelayChoice::Disabled).mdns(true);
+    let contacts = super::lan_contacts(endpoint, &lookups, topic).await;
+    let contacts = contacts.expect("the LAN service of the mesh opens");
+    contacts.expect("the lookups have mDNS")
+}
+
+/// An injected endpoint can carry more than 1 mesh. It is a member on the LAN in each of them, and no more in one that
+/// it left.
+#[cfg(all(feature = "host", feature = "mdns"))]
+#[test]
+#[ignore = "needs a host that sends mDNS multicast: run with --ignored --nocapture"]
+fn an_endpoint_of_2_meshes_is_a_member_in_each_until_it_leaves() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let topics = [own_topic(), own_topic()];
+        let (shared, first) = lan_member(topics[0]).await;
+        let second = join_lan(&shared, topics[1]).await;
+        let is_heard_in = async |topic, limit| {
+            let (other, mut events) = lan_member(topic).await;
+            let heard = async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, super::LanEvent::Seen(address) if address.id == shared.id())
+                    {
+                        break;
+                    }
+                }
+            };
+            let heard = tokio_time::timeout(limit, heard).await.is_ok();
+            other.close().await;
+            heard
+        };
+        let limit = std_Duration::from_secs(10);
+        let in_each = [
+            is_heard_in(topics[0], limit).await,
+            is_heard_in(topics[1], limit).await,
+        ];
+
+        drop(first);
+        let after_the_leave = [
+            is_heard_in(topics[0], limit).await,
+            is_heard_in(topics[1], limit).await,
+        ];
+        drop(second);
+        shared.close().await;
+
+        assert_eq!(
+            in_each,
+            [true, true],
+            "[first, second] mesh of the endpoint"
+        );
+        assert_eq!(
+            after_the_leave,
+            [false, true],
+            "[first, second] mesh after the endpoint left the first"
+        );
+    });
+}
+
 /// R3: two members of one mesh and a stranger of another, all on the LAN with mDNS and no
 /// beacon at all. The members hear each other through the mDNS stream, graft each other, and
 /// become gossip neighbors; the stranger is never reported. The test runs on a host that sends
@@ -148,15 +239,14 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             use iroh_gossip::api::Event;
 
             use iroh::Endpoint;
-            use iroh::address_lookup::memory::MemoryLookup;
             use iroh::protocol::Router;
             use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
 
-            use super::{LanEvent, TransportHandles, address_book};
+            use super::{AddressBook, LanEvent, add_peer_addr, address_book};
 
             struct Member {
                 endpoint: Endpoint,
-                book: MemoryLookup,
+                book: AddressBook,
                 sender: api::GossipSender,
                 receiver: api::GossipReceiver,
                 events: mpsc::Receiver<LanEvent>,
@@ -164,17 +254,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
             }
 
             async fn member(topic: proto::TopicId) -> Member {
-                let lan = LookupOpts::new(RelayChoice::Disabled).mdns(true);
-                let (endpoint, handle) = super::build_endpoint_keeping_mdns(
-                    &lan,
-                    None,
-                    None,
-                    Vec::new(),
-                    TransportHandles::default(),
-                )
-                .await
-                .expect("a LAN endpoint");
-                super::lan::tag_as_member(&endpoint, &topic).expect("the tag fits");
+                let (endpoint, events) = lan_member(topic).await;
                 let gossip = Gossip::builder().spawn(endpoint.clone());
                 let router_builder =
                     Router::builder(endpoint.clone()).accept(GOSSIP_ALPN, gossip.clone());
@@ -184,12 +264,6 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                     .await
                     .expect("subscribe without a bootstrap")
                     .split();
-                let events = super::mdns::spawn_lan_contacts(
-                    &handle.expect("mDNS is wired on a LAN endpoint"),
-                    super::lan::lan_member_tag(&topic),
-                    endpoint.id(),
-                )
-                .await;
                 Member {
                     book: address_book(&endpoint),
                     endpoint,
@@ -200,8 +274,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                 }
             }
 
-            let topic = proto::TopicId::from_bytes([3u8; 32]);
-            let other_topic = proto::TopicId::from_bytes([4u8; 32]);
+            let (topic, other_topic) = (own_topic(), own_topic());
             let started = Instant::now();
             let mut first = member(topic).await;
             let mut second = member(topic).await;
@@ -221,7 +294,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                         if let LanEvent::Seen(address) = event {
                             let _ = writeln!(stderr, "lan: first saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_first.insert(address.id);
-                            first.book.add_endpoint_info(address.clone());
+                            add_peer_addr(&first.book, address.clone());
                             first.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
@@ -229,7 +302,7 @@ fn two_members_on_the_lan_link_with_no_beacon() {
                         if let LanEvent::Seen(address) = event {
                             let _ = writeln!(stderr, "lan: second saw {} at {:?}", address.id.fmt_short(), started.elapsed());
                             seen_second.insert(address.id);
-                            second.book.add_endpoint_info(address.clone());
+                            add_peer_addr(&second.book, address.clone());
                             second.sender.neighbor_peers(vec![address.id]).await.expect("graft request");
                         }
                     }
@@ -270,7 +343,7 @@ fn replacing_a_peer_address_leaves_exactly_the_new_one() {
     use super::{add_peer_addr, replace_peer_addr};
 
     let _guard = ::habilis_network_test_tracing::init();
-    let book = memory::MemoryLookup::new();
+    let book = AddressBook::default();
     let id = iroh::SecretKey::generate().public();
     let at = |port: u16| {
         iroh::EndpointAddr::new(id)
@@ -280,10 +353,7 @@ fn replacing_a_peer_address_leaves_exactly_the_new_one() {
 
     replace_peer_addr(&book, at(5000));
 
-    let entry = book
-        .get_endpoint_info(id)
-        .expect("an entry")
-        .into_endpoint_addr();
+    let entry = book.info_of(id).expect("an entry").into_endpoint_addr();
     let ip_addrs: Vec<_> = entry.ip_addrs().copied().collect();
     assert_eq!(
         ip_addrs,
@@ -586,14 +656,14 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
                 None,
                 super::multihop_handle_config(PayloadPath::DirectOnly),
                 cap,
+                None,
                 super::HomePolicy::default(),
             )
             .await
             .expect("a multihop peer binds")
         };
 
-        let (endpoint, handle, _webrtc, leg, _mdns) =
-            build(TransportOpts::default(), Some(5)).await;
+        let (endpoint, handle, _webrtc, leg) = build(TransportOpts::default(), Some(5)).await;
         let leg = leg.expect("a leg when a cap is given");
         assert_eq!(leg.admission.cap(), 5, "the table has the cap of G");
         assert_eq!(
@@ -609,7 +679,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
         handle.close().await;
         endpoint.close().await;
 
-        let (capless_endpoint, capless_handle, _, without_cap, _) =
+        let (capless_endpoint, capless_handle, _, without_cap) =
             build(TransportOpts::default(), None).await;
         capless_handle.close().await;
         capless_endpoint.close().await;
@@ -618,7 +688,7 @@ fn the_underlay_leg_takes_the_cap_it_is_given_and_needs_webrtc_on() {
             webrtc: false,
             ..TransportOpts::default()
         };
-        let (off_endpoint, off_handle, _, webrtc_off, _) = build(off, Some(5)).await;
+        let (off_endpoint, off_handle, _, webrtc_off) = build(off, Some(5)).await;
         off_handle.close().await;
         off_endpoint.close().await;
         assert!(webrtc_off.is_none(), "WebRTC off, no leg");
@@ -690,11 +760,6 @@ fn an_injected_multihop_handle_must_obey_the_mesh_relay_rule() {
     });
 }
 
-/// The window of a starting holder: the rung is bound with an empty ALPN list and its router
-/// has not set `GOSSIP_ALPN` yet (`build_endpoint` gives a rung exactly this before
-/// `Router::spawn`). A dial on `GOSSIP_ALPN` then fails on the ALPN, which a listener sends
-/// before any certificate: it proves nothing about the identity, so the probe must not
-/// answer `Foreign`, which makes a walk bind a second rung.
 /// **The endpoint of a loopback mesh listens on loopback sockets only, the `IPv6` ones included.** A
 /// bind address replaces the default of its own family and no other, so the default `[::]`, which
 /// listens on every interface, stayed beside the loopback `127.0.0.1` that the branch bound: the mesh
@@ -751,6 +816,65 @@ fn the_application_endpoint_of_a_node_that_asks_for_a_loopback_bind_listens_on_t
         assert!(
             sockets.iter().all(|socket| socket.ip().is_loopback()),
             "the endpoint of a mesh with a relay on this host listens beyond it: {sockets:?}"
+        );
+    });
+}
+
+/// **An address of a member names only a relay of the mesh.** A node with no IP socket, as a browser
+/// is, reaches a member over a rung of a custom list. A relay that the list does not hold gets
+/// no request.
+#[test]
+#[cfg(all(feature = "host", feature = "iroh-test-utils"))]
+fn an_address_names_only_a_relay_of_the_mesh() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::{TransportHandles, build_endpoint, test_relay};
+
+        const ALPN: &[u8] = b"habilis-network/test-named-relay";
+        let (rung, _relay) = test_relay::spawn_plain().await.expect("a local relay");
+        let other = net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a listener");
+        other.set_nonblocking(true).expect("a listener to poll");
+        let named = format!("http://{}/", other.local_addr().expect("its address"));
+        let named: iroh::RelayUrl = named.parse().expect("the URL of the listener");
+        let lookups = LookupOpts::new(RelayChoice::Custom(vec![rung.clone()]));
+        let options = TransportOpts {
+            udp: false,
+            ..TransportOpts::default()
+        };
+        let bind = async || {
+            let handles = TransportHandles {
+                options,
+                ..TransportHandles::default()
+            };
+            let endpoint = build_endpoint(&lookups, None, None, vec![ALPN.to_vec()], handles);
+            let endpoint = endpoint.await.expect("an endpoint");
+            endpoint.online().await;
+            endpoint
+        };
+        let (member, node) = (bind().await, bind().await);
+        let accepting = member.clone();
+        let accept = task::spawn(async move { accepting.accept().await?.await.ok() });
+
+        let address = iroh::EndpointAddr::new(member.id())
+            .with_relay_url(rung)
+            .with_relay_url(named);
+        let dial = node.connect(address, ALPN);
+        let dialed = time::timeout(std_Duration::from_secs(10), dial).await;
+        let refused = node.metrics().socket.remote_relays_refused.get();
+        // The dial of a relay starts with the connection, so a request is there by now.
+        time::sleep(std_Duration::from_secs(1)).await;
+        let request = other.accept();
+
+        node.close().await;
+        member.close().await;
+        accept.abort();
+        assert!(
+            matches!(dialed, Ok(Ok(_))),
+            "no connection over a rung of the list: {dialed:?}"
+        );
+        assert!(refused > 0, "no relay was refused");
+        assert!(
+            request.is_err(),
+            "a relay that is not in the list got a request"
         );
     });
 }
@@ -825,8 +949,10 @@ fn the_underlay_of_a_node_that_binds_loopback_binds_loopback_too() {
     );
 }
 
+/// A listener that serves no protocol of the dial is another service, also on the identity that was
+/// asked for: the router of a rendezvous sets its protocols before its first accept.
 #[test]
-fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
+fn a_listener_that_serves_no_protocol_is_not_a_rendezvous() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use std::net::SocketAddr;
 
@@ -836,9 +962,7 @@ fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let holder = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -873,15 +997,10 @@ fn a_holder_of_our_identity_that_serves_no_alpn_yet_is_not_a_foreign_mesh() {
         prober.close().await;
         holder.close().await;
         task.abort();
-        assert_ne!(
+        assert_eq!(
             answer,
             ProbeAnswer::Foreign,
-            "a holder of our mesh that has no ALPN yet is not another mesh"
-        );
-        assert_ne!(
-            answer,
-            ProbeAnswer::Ours,
-            "a dial that failed on the ALPN did not open"
+            "no rendezvous refuses the protocol of the dial"
         );
     });
 }
@@ -901,9 +1020,7 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let listener = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -945,6 +1062,183 @@ fn a_refusal_from_a_listener_of_our_identity_is_not_a_foreign_mesh() {
     });
 }
 
+/// The router of a peer serves each protocol that another peer dials. A dial with a protocol that the router does not
+/// serve fails in the handshake, and a member that sends takes the relay or tries again: nothing else tells that a
+/// protocol is gone. The chunk protocol is added by the caller of `build_mesh`, and `chunked_state_loopback` covers it.
+#[test]
+fn the_router_of_a_peer_serves_each_protocol_that_a_peer_dials() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
+        use iroh_gossip::net::GOSSIP_ALPN;
+
+        use super::{TransportHandles, build_endpoint, build_mesh};
+        use crate::transport::{self, IceProfile, SignalAdmission, UnicastAcceptor};
+
+        let bind = |protocols: Vec<Vec<u8>>| async {
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, protocols, handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let node = bind(vec![GOSSIP_ALPN.to_vec()]).await;
+        let address = node.addr();
+        let handle = WebRtcHandle::new(WebRtcTransport::new(node.id()));
+        let (frames_tx, _frames) = mpsc::channel(1);
+        let (_gossip, router, _book) = build_mesh(
+            node,
+            5,
+            Some(UnicastAcceptor::for_test(
+                frames_tx,
+                PayloadPath::RelayAllowed,
+            )),
+            Some((
+                handle,
+                SignalAdmission::new(4),
+                IceProfile { host_only: true },
+            )),
+            PathGate::SelectedOnly,
+            habilis_network_iroh_transport_util::ProtocolSet::default(),
+            GatePolicy {
+                relay_transport: true,
+                needs_session: false,
+            },
+        );
+        let dialer = bind(Vec::new()).await;
+
+        let mut refused = Vec::new();
+        for protocol in [
+            GOSSIP_ALPN,
+            webrtc::NUDGE_ALPN,
+            transport::UNICAST_ALPN,
+            transport::MESH_WEBRTC_SIGNAL_ALPN,
+        ] {
+            if let Err(error) = dialer.connect(address.clone(), protocol).await {
+                refused.push((String::from_utf8_lossy(protocol), error.to_string()));
+            }
+        }
+
+        dialer.close().await;
+        let _ = router.shutdown().await;
+        assert!(refused.is_empty(), "protocols not served: {refused:?}");
+    });
+}
+
+/// The address of a peer has one source, its signed `PeerInfo`. The peer here sends none, so a member that hears of it in a
+/// membership message has no address to dial.
+#[test]
+fn the_address_of_a_peer_has_one_source() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use iroh::protocol::Router;
+        use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+        use iroh_gossip::proto::TopicId;
+
+        use super::{TransportHandles, add_peer_addr, address_book, build_endpoint, build_mesh};
+
+        let bind = || async {
+            let protocols = vec![GOSSIP_ALPN.to_vec()];
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, protocols, handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let member = |endpoint| {
+            let protocols = habilis_network_iroh_transport_util::ProtocolSet::default();
+            let policy = GatePolicy {
+                relay_transport: true,
+                needs_session: false,
+            };
+            let gate = PathGate::SelectedOnly;
+            build_mesh(endpoint, 5, None, None, gate, protocols, policy)
+        };
+        let topic = TopicId::from_bytes([7; 32]);
+
+        let (first, second, peer) = (bind().await, bind().await, bind().await);
+        let (first_gossip, first_router, _first_book) = member(first.clone());
+        let (second_gossip, second_router, second_book) = member(second.clone());
+        add_peer_addr(&second_book, first.addr());
+        let _first_topic = first_gossip
+            .subscribe(topic, Vec::new())
+            .await
+            .expect("the first member opens the topic");
+        let mut second_topic = second_gossip
+            .subscribe(topic, vec![first.id()])
+            .await
+            .expect("the second member opens the topic");
+        second_topic.joined().await.expect("the members link");
+
+        // The gossip of the library, with its defaults: this peer is no member of the engine.
+        add_peer_addr(&address_book(&peer), second.addr());
+        let peer_gossip = Gossip::builder().spawn(peer.clone());
+        let peer_router: Router = Router::builder(peer.clone())
+            .accept(GOSSIP_ALPN, peer_gossip.clone())
+            .spawn();
+        let mut peer_topic = peer_gossip
+            .subscribe(topic, vec![second.id()])
+            .await
+            .expect("the peer opens the topic");
+        peer_topic.joined().await.expect("the peer links");
+
+        // The second member tells the first one of the peer, and the first one dials it.
+        let dials = first_gossip.metrics();
+        let connected = || dials.actor_tick_dialer_success.get();
+        let failed = || dials.actor_tick_dialer_failure.get();
+        let dialed = time::timeout(std_Duration::from_secs(10), async {
+            while connected() + failed() == 0 {
+                time::sleep(std_Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let connected = connected();
+
+        let _ = peer_router.shutdown().await;
+        let _ = first_router.shutdown().await;
+        let _ = second_router.shutdown().await;
+        assert!(dialed.is_ok(), "the first member never dialed the peer");
+        assert_eq!(
+            connected, 0,
+            "a member dials only an address that a `PeerInfo` gave"
+        );
+    });
+}
+
+/// A process that is not a node of the test can dial a port of the test. An example is a member of another mesh of the
+/// host, which looks for its rendezvous at a port that the holder left. The router of the node logs a WARN for that dial,
+/// and the guard allows none: a test that can meet such a dial names this WARN.
+#[test]
+fn a_dial_of_a_stranger_with_an_unknown_protocol_is_a_warn_of_the_router() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use iroh::protocol::Router;
+
+        use super::{TransportHandles, build_endpoint};
+        ::habilis_network_test_tracing::expect_warn("iroh::protocol", "error 120");
+
+        let bind = || async {
+            let handles = TransportHandles::default();
+            build_endpoint(&LookupOpts::loopback(), None, None, Vec::new(), handles)
+                .await
+                .expect("a loopback endpoint")
+        };
+        let node = bind().await;
+        let router = Router::builder(node.clone())
+            .accept(webrtc::NUDGE_ALPN, webrtc::NudgeAcceptor)
+            .spawn();
+        let stranger = bind().await;
+
+        let dialed = stranger.connect(node.addr(), b"stranger/1").await;
+
+        assert!(dialed.is_err(), "the node serves no protocol of a stranger");
+        let logged = time::timeout(std_Duration::from_secs(5), async {
+            while !::habilis_network_test_tracing::saw_warn("iroh::protocol", "error 120") {
+                time::sleep(std_Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stranger.close().await;
+        let _ = router.shutdown().await;
+        assert!(logged.is_ok(), "the router did not log the dial");
+    });
+}
+
 /// A session that attaches to the rendezvous is followed by a nudge: a dial on the nudge ALPN
 /// that does its work only when it completes. The router of the beacon is built with no
 /// unicast acceptor, so it has to serve the nudge ALPN all the same, or the handshake fails
@@ -961,9 +1255,7 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
 
         let secret = SecretKey::generate();
         let id = secret.public();
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_rung_port();
         let beacon = build_endpoint(
             &LookupOpts::loopback(),
             Some(secret),
@@ -1013,10 +1305,10 @@ fn a_router_that_carries_no_unicast_completes_a_nudge() {
     });
 }
 
-/// What each way a dial can end proves: only the verdict of our verifier on the key is another
-/// mesh. An alert that is sent before a certificate (`no_application_protocol`, from a holder
-/// of our own mesh whose router has not set its ALPN yet), a close, a reset and a version
-/// mismatch say nothing of the identity; a local failure says nothing.
+/// What each way a dial can end proves: the verdict of our verifier on the key, and the close of a
+/// listener without our protocol, are another service. Another close, a reset, a version mismatch
+/// and an alert of our own that is not about the key say nothing of the identity; a local failure
+/// says nothing.
 #[test]
 fn every_way_a_dial_ends_is_read_by_what_it_proves() {
     use iroh::endpoint::{ConnectionError, TransportError, TransportErrorCode};
@@ -1037,6 +1329,14 @@ fn every_way_a_dial_ends_is_read_by_what_it_proves() {
         answer_of_connection_error(&unknown_ca),
         ProbeAnswer::Foreign,
         "the verifier rejected the key"
+    );
+    let listener_without_our_protocol = ConnectionError::ConnectionClosed(
+        TransportError::new(TransportErrorCode::crypto(120), String::new()).into(),
+    );
+    assert_eq!(
+        answer_of_connection_error(&listener_without_our_protocol),
+        ProbeAnswer::Foreign,
+        "no rendezvous sends this, so this listener is not one"
     );
     for refused in [
         no_application_protocol,

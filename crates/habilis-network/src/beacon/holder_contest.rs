@@ -6,7 +6,8 @@ use iroh::{EndpointId, RelayUrl};
 
 use std::fmt;
 
-use super::{Cause, Contest, Held, WhoAnswer};
+use super::{Ask, Cause, Contest, Held, ProbePurpose, WhoAnswer};
+use crate::lookup::Generation;
 
 /// How many answers of `Unknown` in a row a holder reads before it claims its rendezvous again.
 pub(crate) const UNKNOWN_BEFORE_CLAIM: u32 = 3;
@@ -73,8 +74,10 @@ pub(crate) fn log_holder_probe(node: EndpointId, answer: WhoAnswer, action: Cont
     }
     let cause = answer.cause().map_or("-", Cause::word);
     let rival = match answer {
-        WhoAnswer::Rival(id) => id.fmt_short().to_string(),
-        WhoAnswer::Ours | WhoAnswer::Reached(_) | WhoAnswer::Unknown(_) => "-".to_owned(),
+        WhoAnswer::Rival(id, _) => id.fmt_short().to_string(),
+        WhoAnswer::Ours | WhoAnswer::Reached(_) | WhoAnswer::Unknown(_) | WhoAnswer::NoWay => {
+            "-".to_owned()
+        }
     };
     tracing::info!(
         target: "habilis_network::beacon",
@@ -159,6 +162,7 @@ pub(crate) fn log_claim_missed(node: EndpointId, miss: Miss) {
 /// What a holder remembers between two answers.
 #[derive(Debug)]
 pub(crate) struct HolderContest<Peer = EndpointId> {
+    generation: Generation,
     unknown: u32,
     ours: u32,
     claims: Option<(Peer, u32)>,
@@ -167,6 +171,7 @@ pub(crate) struct HolderContest<Peer = EndpointId> {
 impl<Peer> Default for HolderContest<Peer> {
     fn default() -> Self {
         Self {
+            generation: Generation::next(),
             unknown: 0,
             ours: 0,
             claims: None,
@@ -174,7 +179,26 @@ impl<Peer> Default for HolderContest<Peer> {
     }
 }
 
+impl<Peer> HolderContest<Peer> {
+    /// The ask whose answer goes to this contest. A contest that starts anew is another one.
+    pub(crate) fn ask(&self) -> Ask {
+        Ask {
+            purpose: ProbePurpose::OfHolder,
+            state: self.generation,
+        }
+    }
+}
+
 impl<Peer: Copy + Ord> HolderContest<Peer> {
+    /// The contest of `old`, for the beacon of its next claim. The counts go on. An answer to an ask about the old
+    /// beacon says nothing about the new one, so the asks of `old` are not asks of this contest.
+    pub(crate) fn carried_from(old: &Self) -> Self {
+        Self {
+            generation: Generation::next(),
+            ..*old
+        }
+    }
+
     /// The action for `answer`, from the holder `own`.
     ///
     /// `Ours` clears the count of `Unknown`, and `OURS_BEFORE_PEACE` of them in a row clear the
@@ -184,7 +208,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
     /// every rule of the relay, and the higher id keeps the rendezvous where the relay lets it.
     /// `Reached` and `Unknown` say nothing about a rival: only `UNKNOWN_BEFORE_CLAIM` of them in a
     /// row make us claim again, which repairs a beacon that stopped answering and a claim that the
-    /// relay lost.
+    /// relay lost. `NoWay` is no reading: it moves no count.
     pub(crate) fn on_answer(&mut self, own: Peer, answer: WhoAnswer<Peer>) -> ContestAction<Peer> {
         match answer {
             WhoAnswer::Ours => {
@@ -195,7 +219,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
                 }
                 ContestAction::Stay
             }
-            WhoAnswer::Rival(rival) => {
+            WhoAnswer::Rival(rival, _) => {
                 self.unknown = 0;
                 self.ours = 0;
                 let contest = Contest { own, rival };
@@ -223,6 +247,7 @@ impl<Peer: Copy + Ord> HolderContest<Peer> {
                 }
                 ContestAction::Stay
             }
+            WhoAnswer::NoWay => ContestAction::Stay,
         }
     }
 }
@@ -238,10 +263,13 @@ mod tests {
         ContestAction, HolderContest, Miss, Newest, how_to_be_newest, log_claim_missed,
         log_claim_on_free, log_holder_probe,
     };
-    use crate::beacon::{Cause, Held, WhoAnswer, holder_can_ask};
+    use crate::beacon::{BeaconNumber, Cause, Held, WhoAnswer, holder_can_ask};
     use crate::daemon::{CoHostPolicy, rival_recheck_applies};
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::testing::LogCapture;
+
+    /// The number of each beacon: the contest does not read it.
+    const BEACON: BeaconNumber = BeaconNumber(1);
 
     /// After the two holders have yielded, nobody holds the rendezvous and both start clean: the
     /// higher id yields at once, the lower id claims again `CLAIMS_BEFORE_YIELD` times against a relay that
@@ -254,19 +282,19 @@ mod tests {
         let mut higher: HolderContest<u8> = HolderContest::default();
 
         assert_eq!(
-            higher.on_answer(high, WhoAnswer::Rival(low)),
+            higher.on_answer(high, WhoAnswer::Rival(low, BEACON)),
             ContestAction::YieldTo(low),
             "the higher id yields at once"
         );
         for _ in 0..super::CLAIMS_BEFORE_YIELD {
             assert_eq!(
-                lower.on_answer(low, WhoAnswer::Rival(high)),
+                lower.on_answer(low, WhoAnswer::Rival(high, BEACON)),
                 ContestAction::ClaimAgain,
                 "the lower id claims again while the relay serves the higher id"
             );
         }
         assert_eq!(
-            lower.on_answer(low, WhoAnswer::Rival(high)),
+            lower.on_answer(low, WhoAnswer::Rival(high, BEACON)),
             ContestAction::YieldTo(high),
             "the lower id yields when its claims are not served"
         );
@@ -372,7 +400,7 @@ mod tests {
             match self.served {
                 None => WhoAnswer::Unknown(Cause::NoConnection),
                 Some(served) if served == holder => WhoAnswer::Ours,
-                Some(served) => WhoAnswer::Rival(ids[served]),
+                Some(served) => WhoAnswer::Rival(ids[served], BEACON),
             }
         }
 
@@ -509,6 +537,48 @@ mod tests {
         count + 2 + older
     }
 
+    /// An ask with no way to a holder moves no count: neither the unknown answers that make a holder claim again, nor
+    /// the claims against a rival.
+    #[test]
+    fn an_ask_with_no_way_moves_no_count() {
+        let (own, rival) = (1_u8, 2_u8);
+        let unknown = WhoAnswer::Unknown(Cause::NoConnection);
+        let mut contest: HolderContest<u8> = HolderContest::default();
+        let mut on = |answer| contest.on_answer(own, answer);
+
+        let of_unknown = [unknown, unknown, WhoAnswer::NoWay, unknown].map(&mut on);
+        let of_rival = [
+            WhoAnswer::Rival(rival, BEACON),
+            WhoAnswer::NoWay,
+            WhoAnswer::NoWay,
+            WhoAnswer::Rival(rival, BEACON),
+            WhoAnswer::Rival(rival, BEACON),
+        ]
+        .map(&mut on);
+
+        assert_eq!(
+            of_unknown,
+            [
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::ClaimAgain
+            ],
+            "the third unknown answer claims again"
+        );
+        assert_eq!(
+            of_rival,
+            [
+                ContestAction::ClaimAgain,
+                ContestAction::Stay,
+                ContestAction::Stay,
+                ContestAction::ClaimAgain,
+                ContestAction::YieldTo(rival)
+            ],
+            "2 claims against a rival, then the yield"
+        );
+    }
+
     /// The words of the log line of the holder probe are a contract with the parsers of the soak and
     /// of the analysers: a test fails if one changes, so that no parser reads a renamed word as zero.
     #[test]
@@ -516,7 +586,7 @@ mod tests {
         let id = SecretKey::from_bytes(&[3u8; 32]).public();
         let answers = [
             (WhoAnswer::Ours, "ours", None),
-            (WhoAnswer::Rival(id), "rival", None),
+            (WhoAnswer::Rival(id, BEACON), "rival", None),
             (
                 WhoAnswer::Reached(Cause::NoFrame),
                 "reached",
@@ -527,6 +597,7 @@ mod tests {
                 "unknown",
                 Some(Cause::NoConnection),
             ),
+            (WhoAnswer::NoWay, "no_way", None),
         ];
         for (answer, kind, cause) in answers {
             assert_eq!(answer.kind(), kind, "the word of {answer:?}");
@@ -542,9 +613,10 @@ mod tests {
         }
         let causes = [
             (Cause::DialOrAlpnRefused, "dial_or_alpn_refused"),
+            (Cause::DialFailed, "dial_failed"),
             (Cause::NoConnection, "no_connection"),
             (Cause::NoFrame, "no_frame"),
-            (Cause::FrameNot32Bytes, "frame_not_32_bytes"),
+            (Cause::FrameWrongLength, "frame_wrong_length"),
             (Cause::FrameNotAnId, "frame_not_an_id"),
             (Cause::NoStream, "no_stream"),
             (Cause::FrameNotRead, "frame_not_read"),
@@ -580,14 +652,14 @@ mod tests {
         let rival_short = rival.fmt_short().to_string();
         let cases = [
             (
-                WhoAnswer::Rival(rival),
+                WhoAnswer::Rival(rival, BEACON),
                 ContestAction::ClaimAgain,
                 format!(
                     "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=claim_again"
                 ),
             ),
             (
-                WhoAnswer::Rival(rival),
+                WhoAnswer::Rival(rival, BEACON),
                 ContestAction::YieldTo(rival),
                 format!(
                     "holder probe node={node_short} kind=rival cause=- rival={rival_short} action=yield"

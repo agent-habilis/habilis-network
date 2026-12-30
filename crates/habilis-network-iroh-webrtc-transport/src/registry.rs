@@ -43,7 +43,7 @@ use iroh_base::EndpointId;
 use tokio::sync::Notify;
 
 use std::marker::PhantomData;
-use std::{mem, sync};
+use std::sync;
 /// One peer's slot: reserved while `value` is `None`, live once it is `Some`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Slot<T> {
@@ -94,6 +94,7 @@ impl<T> Registry<T> {
             registry: Arc::clone(self),
             remote,
             generation,
+            fulfilled: false,
         })
     }
 
@@ -289,6 +290,7 @@ pub(crate) struct Reservation<T> {
     registry: Arc<Registry<T>>,
     remote: EndpointId,
     generation: u64,
+    fulfilled: bool,
 }
 
 impl<T> Reservation<T> {
@@ -305,21 +307,20 @@ impl<T> Reservation<T> {
     /// own generation while the spawn was still returning. Re-inserting there
     /// would record a session nothing is driving; instead `value` drops here,
     /// running whatever teardown it owns.
-    pub(crate) fn fulfil(self, value: T) -> Option<SessionGuard<T>> {
-        let registry = Arc::clone(&self.registry);
-        let remote = self.remote;
-        let generation = self.generation;
-        // Take the reservation apart without running its `Drop`, which would
-        // release the very slot we are about to fill.
-        mem::forget(self);
-
-        if !registry.lock().fulfil(&remote, generation, value) {
+    pub(crate) fn fulfil(mut self, value: T) -> Option<SessionGuard<T>> {
+        self.fulfilled = true;
+        if !self
+            .registry
+            .lock()
+            .fulfil(&self.remote, self.generation, value)
+        {
             return None;
         }
         Some(SessionGuard {
-            registry,
-            remote,
-            generation,
+            // the guard keeps the registry alive while the slot is held
+            registry: Arc::clone(&self.registry),
+            remote: self.remote,
+            generation: self.generation,
             committed: false,
         })
     }
@@ -327,6 +328,9 @@ impl<T> Reservation<T> {
 
 impl<T> Drop for Reservation<T> {
     fn drop(&mut self) {
+        if self.fulfilled {
+            return;
+        }
         self.registry
             .remove_if_generation(&self.remote, self.generation);
     }
@@ -412,6 +416,19 @@ mod tests {
     // `Registry::new` hands out the registry that the transport and its sessions share
     fn probe_registry() -> Arc<Registry<Probe>> {
         Registry::new()
+    }
+
+    /// A registry goes with its last holder, and the sessions in it go too.
+    #[test]
+    fn the_sessions_go_with_the_last_holder_of_the_registry() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let registry = probe_registry();
+        let (session, dropped) = probe();
+        let reservation = registry.reserve(peer(1)).expect("reserve");
+        reservation.fulfil(session).expect("slot is ours").commit();
+
+        drop(registry);
+        assert!(dropped.get(), "the session outlives its registry");
     }
 
     /// Whether `ended` rang since it was last read.

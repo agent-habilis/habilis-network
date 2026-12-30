@@ -59,21 +59,22 @@ use crate::util::jitter::Spread;
 // `tokio::time::Instant`). Aliased rather than path-qualified, matching
 // `daemon::state` / `daemon::app`.
 use crate::util::tuning::{
-    ALIVE_INTERVAL, CLAIM_TURN_STEP, DIGEST_ROUND_TICK, LINKSTATE_INTERVAL, RECLAIM_INTERVAL,
-    STATE_REFRESH, backfill_interval, heal_interval, sweep_interval,
+    ALIVE_INTERVAL, CLAIM_TURN_STEP, DIGEST_ROUND_TICK, LEFT_PROPAGATION, LINKSTATE_INTERVAL,
+    RECLAIM_INTERVAL, STATE_REFRESH, backfill_interval, heal_interval, sweep_interval,
 };
 use n0_future::time::Instant as TokioInstant;
 // Gated with `spawn_orphan_watch`, its only caller.
 use crate::{beacon, gossip, lifecycle};
 
 use super::app::NodeDriver;
-use super::claim_gate::{ClaimGate, Probe, Reading};
+use super::claim_gate::ClaimGate;
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    apply_later_rung_answer, arm_holder_probe, claims_at_startup, maybe_cohost_with_bind,
+    apply_later_rung_answer, apply_rung_report, arm_holder_probe, awaited_answer,
+    claims_at_startup, end_an_ask_not_awaited, gate_of_verdict, maybe_cohost_with_bind,
     maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
     reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
-    start_later_rung_probe_if_due, verdict_after_known_holders,
+    start_later_rung_probe_if_due,
 };
 use super::config::{
     CoHostPolicy, DriverMode, EventLoopConfig, MeshSpec, RendezvousConfig, RuntimeConfig,
@@ -93,10 +94,14 @@ use super::kept_socket::{KeptSocket, ServeSpawner};
 #[cfg(feature = "host")]
 use super::locks_folder::LocksFolder;
 #[cfg(feature = "host")]
+use super::registry::Departure;
+#[cfg(feature = "host")]
 use super::shutdown;
-use super::shutdown::{OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit};
-use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
-use super::takeover::{self, Due, Ended, Refusal};
+use super::shutdown::{
+    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit, say_goodbye,
+};
+use super::state::{EventLoopState, FrameOverheads, HealAnchor, MeshChunks, MeshSecrets};
+use super::takeover::{self, Due, Ended};
 use super::timers;
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
@@ -191,7 +196,6 @@ async fn run_checked<Driver: NodeDriver>(
     #[cfg(not(feature = "host"))]
     let state_file = runtime.state_file.take();
     let started = Instant::now();
-    let leave_label = leave_label(&mesh);
     let chunks = open_run_chunks(&runtime, &mesh, &entry.owned, &mut rendezvous).await?;
     let mut state: EventLoopState = initial_state(
         mesh.keys.for_mesh(&mesh.mesh),
@@ -230,7 +234,7 @@ async fn run_checked<Driver: NodeDriver>(
         runtime.live_count.take(),
         &rendezvous.rendezvous_params,
     );
-    let relay_refused_rx = wire_relay_refused(&state);
+    let (relay_refused_rx, pair_moved_rx) = wire_connection_reports(&state);
 
     let (rendezvous_state, rival_probe, rung_reports) = start_rendezvous(
         &mut state,
@@ -288,9 +292,9 @@ async fn run_checked<Driver: NodeDriver>(
         receiver,
         gossip: endpoints.gossip,
         endpoint: endpoints.endpoint,
+        leave_label: leave_label(mesh.topic_string.as_deref(), &mesh.name),
         mesh: mesh.mesh,
         name: mesh.name,
-        leave_label,
         author: mesh.author,
         sink: runtime.sink,
         max_connections: runtime.max_connections,
@@ -322,6 +326,7 @@ async fn run_checked<Driver: NodeDriver>(
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         owned: entry.owned,
         owned_files,
     }))
@@ -506,9 +511,9 @@ async fn release_setup_probes(rendezvous: &mut RendezvousConfig) {
     super::cohost_arm::wait_for_prober_closes(mem::take(&mut rendezvous.prober_closes)).await;
 }
 
-/// Whether the member key and the run counter stay at a clean end. A state file that the caller named, or an
-/// owner of the run, is what ties a kept member key to one node: the default path of a run with neither is
-/// not named by anyone, and the key leaves with the run.
+/// Whether the member key and the run counter stay at a clean end, so that the next start on the same path is
+/// the same member. A state file that the caller named, or a session that owns the run, says that the node comes
+/// back. A run with neither leaves no identity behind.
 #[cfg(feature = "host")]
 fn keeps_identity(explicit_state_file: bool, has_owner: bool) -> bool {
     explicit_state_file || has_owner
@@ -609,9 +614,9 @@ fn host_state_file<Driver: NodeDriver>(
 /// The label of the departure line: a topic gossip shows `topic` plus the raw string it was
 /// derived from (the name is lossy, and the wording mirrors the `joined topic …` startup line),
 /// every other gossip its `#name`.
-fn leave_label(mesh: &MeshSpec) -> String {
-    mesh.topic_string.as_deref().map_or_else(
-        || format!("#{}", mesh.name),
+fn leave_label(topic: Option<&str>, name: &MeshName) -> String {
+    topic.map_or_else(
+        || format!("#{name}"),
         |raw_topic| format!("topic {raw_topic}"),
     )
 }
@@ -699,12 +704,16 @@ fn keep_fresh(
         .runtime_base
         .as_deref()
         .map(|base| setup::default_chunks_path(base, &mesh.mesh, &mesh.author));
-    KeepFresh::new(
+    let mut kept = KeepFresh::new(
         daemon_lock,
         mesh.keys.key_lock.clone(),
         mesh.keys.keys_state.as_deref(),
         chunk_folder,
-    )
+    );
+    if let Some(owner) = runtime.owner {
+        kept.say_owner(owner);
+    }
+    kept
 }
 
 /// The state file a daemon seeds its state with: a host daemon has one, and a browser keeps its path.
@@ -745,13 +754,20 @@ fn initial_state(
     )
 }
 
-/// The peers that close a gossip dial of ours as relay-only report to the receiver that this
-/// returns, through the sink of the admission table. The channel never closes: the table holds
-/// the sender for the life of the loop.
-fn wire_relay_refused(state: &EventLoopState) -> mpsc::UnboundedReceiver<probe::RelayRefused> {
-    let (sink, refused) = mpsc::unbounded_channel();
-    state.webrtc_admission.set_relay_refused_sink(sink);
-    refused
+/// The peers that close a gossip dial of ours as relay-only, and the connections whose direct path
+/// comes or goes, report to the receivers that this returns, through the sinks of the admission
+/// table. The channels never close: the table holds the senders for the life of the loop.
+fn wire_connection_reports(
+    state: &EventLoopState,
+) -> (
+    mpsc::UnboundedReceiver<probe::RelayRefused>,
+    mpsc::UnboundedReceiver<probe::PairMoved>,
+) {
+    let (refused_tx, refused_rx) = mpsc::unbounded_channel();
+    state.webrtc_admission.set_relay_refused_sink(refused_tx);
+    let (moved_tx, moved_rx) = mpsc::unbounded_channel();
+    state.webrtc_admission.set_pair_moved_sink(moved_tx);
+    (refused_rx, moved_rx)
 }
 
 /// Wires the transports into the state, and returns the receivers of the three channels that
@@ -853,7 +869,7 @@ async fn start_rendezvous(
             endpoint,
             &state.address_book,
             &mut rendezvous,
-            probes_before_claim(cohost),
+            probes_before_claim(cohost).then(|| state.claim_readings.ask()),
             &mut rival_probe,
             &mut state.rungs,
         )
@@ -900,7 +916,9 @@ fn join_gossip(
     let (gossip_sender, receiver) = topic.split();
     let receiver = gossip::split::spawn_split(receiver);
 
-    let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
+    let sender: MeshSender = MeshSender::new(gossip_sender)
+        .counting(state.idle.wire_out.clone())
+        .alive_clock(state.alive_clock.clone());
     (sender, receiver)
 }
 
@@ -922,11 +940,13 @@ fn announce_ready(
     });
 }
 
-/// The alive tick: note the gap, broadcast the keepalive presence, then pay a held-back `PeerInfo` flood.
+/// The alive tick: note the gap, broadcast the keepalive presence if due, pay a held-back
+/// `PeerInfo` flood, and re-arm the interval to the next keepalive deadline.
 async fn alive_arm(
     anchors: &mut TickAnchors,
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
+    alive: &mut time::Interval,
 ) {
     timers::note_tick_gap(
         "alive",
@@ -938,8 +958,8 @@ async fn alive_arm(
     // A neighbor that came up inside the window of a flood is owed our address.
     if state.take_deferred_peerinfo(Instant::now()) {
         gossip::broadcast_peer_info(state, context).await;
-        state.last_sent_at = Instant::now();
     }
+    alive.reset_at(state.alive_clock.next_deadline(TokioInstant::now()));
 }
 
 /// The backfill tick: note the gap, then send the backfill that a newcomer is still owed. Loss
@@ -1260,6 +1280,9 @@ struct EventLoop<Driver: NodeDriver> {
     send_started_rx: mpsc::UnboundedReceiver<EndpointId>,
     /// The peers that closed a gossip dial of ours as relay-only. Never closes, like `direct_rx`.
     relay_refused_rx: mpsc::UnboundedReceiver<probe::RelayRefused>,
+    /// The connections that took a direct path, left one, or got none. Never closes, like
+    /// `direct_rx`.
+    pair_moved_rx: mpsc::UnboundedReceiver<probe::PairMoved>,
     /// Closed with the rendezvous as the loop ends.
     owned: OwnedEndpoints,
     /// Removed when the loop ends clean.
@@ -1325,22 +1348,27 @@ struct Loop<'node, Driver: NodeDriver> {
     path_rx: mpsc::UnboundedReceiver<probe::PathChange>,
     send_started_rx: mpsc::UnboundedReceiver<EndpointId>,
     relay_refused_rx: mpsc::UnboundedReceiver<probe::RelayRefused>,
+    pair_moved_rx: mpsc::UnboundedReceiver<probe::PairMoved>,
     anchors: TickAnchors,
     resubscribe_attempts: u32,
-    owned: OwnedEndpoints,
+    /// `None` once the loop left the network.
+    owned: Option<OwnedEndpoints>,
     owned_files: OwnedFiles,
 }
 impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The app's startup hook, and the first offer of the rendezvous.
     async fn start(&mut self) {
+        self.state.heal_anchor = HealAnchor::now();
         let context = self.parts.handler_ctx(&self.sender);
         self.app.on_startup(&mut self.state, &context).await;
         webrtc::rendezvous::offer_rendezvous_off_tick(&mut self.state, &context);
     }
 
-    /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
-    /// run asked for it. An error ends the run as it returns.
-    async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+    /// Releases the beacon and the endpoints that the loop owns. A second call does nothing.
+    async fn leave_network(&mut self) {
+        let Some(owned) = self.owned.take() else {
+            return;
+        };
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -1348,11 +1376,69 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             &mut self.holder_prober,
             &mut self.rung_probe,
             &mut self.state.rungs,
-            self.owned,
+            owned,
         )
         .await;
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
-        super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
+        super::cohost_arm::wait_for_prober_closes(mem::take(&mut self.prober_closes)).await;
+    }
+
+    /// A newer run of our member is active elsewhere: this run stops as that member. It says the goodbye of its own
+    /// session and leaves the network. A peer that got the proof of the newer run ended this session already, and a
+    /// peer that did not drops it now, not at the quiet timeout. The control socket stays, so that the app can read
+    /// what happened.
+    async fn retire(&mut self) {
+        // The loop answers nobody until the end of this call.
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_departs(Departure::Retires);
+        let context = self.parts.handler_ctx(&self.sender);
+        self.app.on_shutdown(&mut self.state, &context).await;
+        // No pong can reach a ping round of a run that leaves: its caller hears now that the round ended.
+        self.state.ping_round = None;
+        self.app.drain_surfaced();
+        // The next start here counts from the newer run, so it takes the member back: the last start wins.
+        #[cfg(all(unix, feature = "host"))]
+        if let (Some(state), Some(seen)) = (&self.state.keys_state, self.state.superseded_by())
+            && let Err(error) = setup::keep_seen_run(state, seen)
+        {
+            tracing::warn!(target: "habilis_network::lifecycle", %error, "the newer run could not be recorded");
+        }
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_replaced();
+        // This run is no member now, so no reader may show it as one. Its app still finds it by the state file.
+        #[cfg(feature = "host")]
+        if let Some(newer) = self.state.superseded_by()
+            && let Some(file) = self.state.state_file.as_mut()
+        {
+            file.mark_superseded(newer);
+        }
+        self.state.write_peer_count();
+        say_goodbye(&mut self.state, &context).await;
+        time::sleep(LEFT_PROPAGATION).await;
+        self.leave_network().await;
+        // Nobody answers a request of the local HTTP binding now: its sender must see that. The requests of the
+        // app itself stay: it reads what happened through them.
+        self.http_rx = None;
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_serves();
+        tracing::info!(target: "habilis_network::lifecycle", "left the mesh: a newer run of our member is active");
+    }
+
+    /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
+    /// run asked for it. An error ends the run as it returns.
+    async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        // A superseded run and a run that ends by an error come here with no `shutdown()` before them.
+        #[cfg(feature = "host")]
+        self.state.keep_fresh.say_ends();
+        // A replaced run keeps its state file, and no reader may take it for a daemon that serves. Before the
+        // exit below, which skips every destructor.
+        #[cfg(feature = "host")]
+        if self.state.superseded_by().is_some()
+            && let Some(state_file) = self.state.state_file.as_ref()
+        {
+            state_file.write(0, false);
+        }
+        self.leave_network().await;
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
@@ -1424,6 +1510,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             self.state.end_later_rung_asks();
             self.holder_prober.retire(&mut self.prober_closes);
         }
+        end_an_ask_not_awaited(
+            &mut self.rival_probe,
+            &self.state,
+            self.rendezvous.as_ref(),
+            &mut self.holder_prober,
+            &mut self.prober_closes,
+        );
         // A member that links to our beacon and that we do not know is a sign of another group.
         if let Some(held) = self.rendezvous.as_mut() {
             for arrived in held.take_arrivals() {
@@ -1487,13 +1580,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             response,
             name: &self.mesh_name,
         };
-        if self
-            .app
+        self.app
             .handle_ipc(request, &mut self.state, &context)
-            .await
-        {
-            self.state.last_sent_at = Instant::now();
-        }
+            .await;
     }
 
     async fn http(&mut self, request: Driver::Http) {
@@ -1519,6 +1608,34 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.endpoint.id(),
             context.rendezvous_id,
         );
+    }
+
+    /// The endpoint published its own address. One that differs from the address of our last flood goes out now. One
+    /// that names another network also has the members that rest after a failed round offered again.
+    async fn own_address(&mut self, address: EndpointAddr) {
+        self.state.idle.ext.address += 1;
+        if self.state.note_own_address(&address) {
+            let context = self.parts.handler_ctx(&self.sender);
+            gossip::broadcast_peer_info(&mut self.state, &context).await;
+        }
+    }
+
+    async fn wake(&mut self, wake: Wake) {
+        match wake {
+            Wake::Offers => self.top_up_lanes().await,
+            Wake::Underlay => {
+                self.state.idle.ext.other += 1;
+                #[cfg(feature = "multihop")]
+                self.underlay_round_ended().await;
+            }
+            Wake::Route => {
+                // The vector first: a hop that was admitted again is back in our own table, so the
+                // pass over the pairs reads the table as it stands.
+                #[cfg(feature = "multihop")]
+                self.gate_changed_links().await;
+                self.route_wake();
+            }
+        }
     }
 
     /// A lane slot freed: the offers that waited for it are made now.
@@ -1592,21 +1709,16 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         gossip::directed_send_started(&mut self.state, &context, peer);
     }
 
-    fn relay_refused(&mut self, refused: probe::RelayRefused) {
+    async fn relay_refused(&mut self, refused: probe::RelayRefused) {
         self.state.idle.ext.relay_refused += 1;
-        let local = self.parts.handler_ctx(&self.sender).endpoint.id();
-        let probe::RefusalEffect {
-            outcome,
-            stamp_cleared,
-        } = self.state.note_relay_refused(refused.peer);
-        tracing::debug!(
-            target: transport::LOG_TARGET,
-            local = %local.fmt_short(),
-            peer = %refused.peer.fmt_short(),
-            outcome,
-            stamp_cleared,
-            "a peer closed our gossip dial as relay-only"
-        );
+        let context = self.parts.handler_ctx(&self.sender);
+        probe::on_relay_refused(refused, &mut self.state, &context).await;
+    }
+
+    fn pair_moved(&mut self, moved: probe::PairMoved) {
+        self.state.idle.ext.path_rx += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        probe::on_pair_moved(moved, &mut self.state, &context);
     }
 
     /// Says why this joiner has no link to a member yet, when the cause is new.
@@ -1679,12 +1791,19 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A node that cannot reach the overlay keeps the frames for when it meshes.
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
+        let offers = self.state.idle.offers;
         let context = self.parts.handler_ctx(&self.sender);
-        alive_arm(&mut self.anchors, &mut self.state, &context).await;
+        alive_arm(
+            &mut self.anchors,
+            &mut self.state,
+            &context,
+            &mut self.intervals.alive,
+        )
+        .await;
         // Retry WebRTC negotiation for any peer we still have no
         // session with. Without this a pair gets exactly one attempt
-        // ever: negotiation fires on `PeerInfo`, and once the pair is
-        // linked, `PeerInfo` stops re-flooding — so a first attempt
+        // ever: negotiation fires on `PeerInfo`, and that signal does not
+        // come again for a round that failed — so a first attempt
         // lost to a transient (the peer not yet reachable, an ICE
         // hiccup) is never retried, and the pair stays relay-only for
         // the life of the link. Observed exactly that, CLI↔browser.
@@ -1705,6 +1824,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             context.rendezvous_id,
         );
         probe::nudge_webrtc_riders(&mut self.state, &context);
+        self.state.idle.note_tick_offers(offers);
     }
 
     async fn sweep(&mut self) {
@@ -1718,7 +1838,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // A `PeerInfo` that a member missed is repaired by no frame, only by the flood of its sender: send it again by period.
         if self.state.peerinfo_refresh_due(Instant::now()) {
             gossip::broadcast_peer_info(&mut self.state, &context).await;
-            self.state.last_sent_at = Instant::now();
         }
         probe::prove_routed_pairs(&mut self.state, &context);
         chunk_fetch::on_sweep(&mut self.state, &context, Instant::now()).await;
@@ -1748,15 +1867,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// A door answered our knock, or gave up.
     fn door_answered(&mut self, answer: Option<beacon::DoorAnswer>) {
-        let held = take_door_answer(
+        take_door_answer(
             &mut self.state,
             self.parts.endpoint.id(),
             self.rendezvous.is_some(),
+            self.pending_bind.as_mut(),
             answer,
         );
-        if held && let Some(pending) = self.pending_bind.as_mut() {
-            pending.mark_stale();
-        }
     }
 
     /// The doors of our beacon answer with the room that the links leave now.
@@ -1783,10 +1900,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn heal(&mut self) -> Result<()> {
         self.state.idle.heal += 1;
         self.knock_doors();
+        let offers = self.state.idle.offers;
         let (mono_gap, wall_gap) = timers::note_tick_gap(
             "heal",
-            &mut self.anchors.heal,
-            &mut self.anchors.heal_wall,
+            &mut self.state.heal_anchor.mono,
+            &mut self.state.heal_anchor.wall,
             heal_interval(),
         );
         if self.state.standing.contains(&Standing::GossipOpen) {
@@ -1799,9 +1917,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.state,
                 &context,
                 &self.rendezvous_params,
+                self.rendezvous.as_mut(),
                 &mut self.rival_probe,
             )
             .await;
+            self.state.idle.note_tick_offers(offers);
             maybe_cohost_with_bind(
                 &mut self.state,
                 &context,
@@ -1874,10 +1994,21 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// An off-loop probe answered. A probe before a claim goes to the claim path. The probe of the
     /// holder goes to its contest.
-    async fn probe_answer(&mut self, purpose: beacon::ProbePurpose, answer: beacon::WhoAnswer) {
+    async fn probe_answer(&mut self, outcome: beacon::AskOutcome) {
+        let asked_at = outcome.asked_at;
+        let awaited = awaited_answer(
+            outcome,
+            &self.state,
+            self.rendezvous.as_ref(),
+            &mut self.holder_prober,
+            &mut self.prober_closes,
+        );
+        let Some((purpose, answer)) = awaited else {
+            return;
+        };
         match purpose {
             beacon::ProbePurpose::BeforeClaim => {
-                self.probe_verdict(answer).await;
+                self.probe_verdict(answer, asked_at).await;
             }
             beacon::ProbePurpose::OfLaterRung => {
                 let context = self.parts.handler_ctx(&self.sender);
@@ -1936,73 +2067,38 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// tick: the probe already cost up to `HEAL_PROBE`, and making a free rendezvous wait out
     /// another 15s interval before anyone binds it would hand back the claim latency this change
     /// was meant to leave untouched.
-    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
+    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer, asked_at: Instant) {
         self.state.idle.ext.probe_verdict += 1;
-        let now = Instant::now();
-        let probe = self.probe_reading(answer, now);
-        // A refusal is no holder and no free reading, so it moves no wait of the back-off.
-        if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
-            let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-            self.state
-                .probe_backoff
-                .note_verdict(probe == Probe::FoundRival, now, spread);
-        }
-        // One free verdict is not enough to claim: one probe can read
-        // "free" while a live holder is slow to answer (a lost datagram, a
-        // holder in the middle of a bind), and claiming on it stands up a
-        // second copy of the id. Two frees in a row (the next reclaim tick
-        // re-probes) cut those odds; a genuinely dead beacon costs one
-        // extra probe round. This reason is read, not measured.
-        let before = if self
-            .state
-            .rendezvous_flags
-            .contains(&RendezvousFlag::ProbeReadFree)
-        {
-            Reading::Free
-        } else {
-            Reading::NoneKept
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
+        let arm = CohostArm {
+            policy: self.cohost,
+            params: &self.rendezvous_params,
+            started: self.started,
         };
-        let gate = ClaimGate::after(probe, before);
-        // A free reading alone does not end the refusals: the two in turn would never claim.
-        if matches!(gate, ClaimGate::StayPeer | ClaimGate::Claim) {
-            self.state.takeover.end_refusals();
-        }
-        if gate.reading_after() == Reading::Free {
-            self.state
-                .rendezvous_flags
-                .insert(RendezvousFlag::ProbeReadFree);
-        } else {
-            self.state
-                .rendezvous_flags
-                .remove(&RendezvousFlag::ProbeReadFree);
-        }
+        let may_host = arm.may_host(&self.state);
+        let public = self.rendezvous_params.bind_ports.is_empty();
+        let now = Instant::now();
+        let gate = gate_of_verdict(
+            &mut self.state,
+            answer,
+            asked_at,
+            now,
+            spread,
+            may_host,
+            public,
+        );
         match gate {
-            ClaimGate::WaitForSecondReading => {}
-            ClaimGate::ProbeAgain => self.state.takeover.probe_again_after(now),
+            ClaimGate::WaitForSecondReading | ClaimGate::ProbeAgain => {}
             ClaimGate::StayPeer => {
                 tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "public rendezvous already served by a beacon; staying peer");
-                note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+                note_rival_holds(
+                    &mut self.state,
+                    &self.parts.handler_ctx(&self.sender),
+                    answer,
+                );
             }
             ClaimGate::Claim => self.claim_at_our_turn(now).await,
         }
-    }
-
-    /// What the answer of a probe before a claim says, with the holders that we know and the
-    /// refusals before it.
-    fn probe_reading(&mut self, answer: beacon::WhoAnswer, now: Instant) -> Probe {
-        if verdict_after_known_holders(beacon::holder_is_there(answer), &self.state) {
-            return Probe::FoundRival;
-        }
-        // The ports of a private ladder arbitrate at the bind, so only a public mesh waits.
-        if self.rendezvous_params.bind_ports.is_empty()
-            && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused)
-        {
-            return match self.state.takeover.note_refusal(now) {
-                Refusal::TooEarly => Probe::Refused,
-                Refusal::LongEnough => Probe::RefusedLongEnough,
-            };
-        }
-        Probe::ReadFree
     }
 
     /// The rendezvous read free. One event starts the probes of many members at once, so they take
@@ -2034,17 +2130,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Something of the takeover is due: the probe after a refused one, or our turn to claim.
     async fn takeover_due(&mut self) {
         self.state.idle.ext.deadlines += 1;
-        match self
-            .state
-            .takeover
-            .take_due(Instant::now(), SystemTime::now())
-        {
+        let now = Instant::now();
+        match self.state.takeover.take_due(now, SystemTime::now()) {
             Some(Due::Turn) => {
                 if self.state.claims_are_held() || self.rendezvous.is_some() {
                     return;
                 }
-                if self.state.rival_holder_known() {
-                    note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+                if self.state.rival_holder_known(now) {
+                    self.stay_with_the_named_holder();
                     return;
                 }
                 self.claim_on_free().await;
@@ -2063,15 +2156,24 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         let probe = self
             .rival_probe
             .as_mut()
-            .filter(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim);
+            .filter(|probe| probe.ask.purpose == beacon::ProbePurpose::BeforeClaim);
         let voided = probe.is_some();
         if let Some(probe) = probe {
             probe.void();
         }
         if voided || ended == Ended::Turn {
             tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "a member holds the rendezvous; staying peer");
-            note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
+            self.stay_with_the_named_holder();
         }
+    }
+
+    /// A flag named the holder: no ask of ours reached it, so no beacon of it is known.
+    fn stay_with_the_named_holder(&mut self) {
+        note_rival_holds(
+            &mut self.state,
+            &self.parts.handler_ctx(&self.sender),
+            beacon::WhoAnswer::Reached(beacon::Cause::Cancelled),
+        );
     }
 
     /// Claim the rendezvous, which read free.
@@ -2146,9 +2248,31 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// it walks again at once and no tick has to wait.
     async fn rung_report(&mut self, report: beacon::RungReport) {
         self.state.idle.ext.rung_report += 1;
-        self.state.rungs.note(report, Instant::now());
-        self.walk_to_claim().await;
         let context = self.parts.handler_ctx(&self.sender);
+        let arm = CohostArm {
+            policy: self.cohost,
+            params: &self.rendezvous_params,
+            started: self.started,
+        };
+        apply_rung_report(
+            &mut self.state,
+            &context,
+            &arm,
+            &mut self.rendezvous,
+            &mut self.rival_probe,
+            &mut self.pending_bind,
+            report,
+        )
+        .await;
+        maybe_cohost_with_bind(
+            &mut self.state,
+            &context,
+            &arm,
+            &mut self.rendezvous,
+            &mut self.rival_probe,
+            &mut self.pending_bind,
+        )
+        .await;
         read_ladder_while_unmeshed(
             &mut self.state,
             &self.rendezvous_params,
@@ -2182,10 +2306,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         .await;
     }
 
-    async fn reclaim(&mut self) {
+    async fn reclaim(&mut self) -> Result<()> {
         self.state.idle.reclaim += 1;
-        door_links::expire(&mut self.state, Instant::now());
+        // Only the heal tick handles a wake, and its ticker can be 15 s away. It comes before the asks of this tick,
+        // which can read a network that is not back yet.
+        if self.state.heal_anchor.slept_before(&HealAnchor::now()) {
+            self.heal().await?;
+        }
         let now = Instant::now();
+        door_links::expire(&mut self.state, now);
         // A held claim outlasts the window, and the holder may take us only at a later round.
         if self.state.reclaim_until.is_some_and(|until| now < until)
             || self.state.door_links.holds_claim(now)
@@ -2242,6 +2371,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         probe::regraft_due(&mut self.state, &context).await;
         probe::refill_isolated(&mut self.state, &context).await;
         webrtc::session_policy::detach_sessions_under_udp(&mut self.state, &context);
+        Ok(())
     }
 
     async fn backfill(&mut self) {
@@ -2271,13 +2401,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn session_request(&mut self, request: Driver::Session) {
         self.state.idle.ext.session += 1;
         let context = self.parts.handler_ctx(&self.sender);
-        if self
-            .app
+        self.app
             .handle_session(request, &mut self.state, &context)
-            .await
-        {
-            self.state.last_sent_at = Instant::now();
-        }
+            .await;
     }
 
     /// A quit from the app (MCP): never hard-exit.
@@ -2353,6 +2479,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         owned,
         owned_files,
     } = loop_state;
@@ -2360,10 +2487,7 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     log_daemon_start(&author);
     // The rendezvous takes no unit of the ceiling: a member at its ceiling may still return to it.
     state.webrtc_admission.set_rendezvous(rendezvous_params.id);
-    let slot_freed = state.webrtc_admission.slot_freed();
-    let underlay_slot_freed = underlay_slot_freed_of(&state);
-    let underlay_session_ended = underlay_session_ended_of(&state);
-    let route_wake = route_wake_of(&state);
+    let wakes = Wakes::of(&state);
 
     // The surfaced-events ring (`poll`/`fetch` history) lives app-side, fed by
     // the tap the caller attached to `output` before handing it in (both this
@@ -2397,11 +2521,10 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // the next flood, and the watcher keeps only the latest value.
     let mut address_changes = endpoint.watch_addr().stream_updates_only();
 
-    let join_watch = join_watch(cohost, &rendezvous_params, &mesh_str, &mesh_name);
-
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
+        join_watch: join_watch(cohost, &rendezvous_params, &mesh_str, &mesh_name),
         sender,
         receiver,
         gossip,
@@ -2414,7 +2537,6 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         rendezvous,
         rival_probe,
         pending_bind: None,
-        join_watch,
         holder_prober: beacon::HolderProber::default(),
         rendezvous_params,
         rung_rx,
@@ -2438,26 +2560,68 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         path_rx,
         send_started_rx,
         relay_refused_rx,
+        pair_moved_rx,
         anchors: TickAnchors::now(),
         // Consecutive failed resubscribe attempts (reset on success); at
         // `RESUBSCRIBE_MAX_ATTEMPTS` the gossip actor itself is gone and the daemon shuts down.
         resubscribe_attempts: 0,
-        owned,
+        owned: Some(owned),
         owned_files,
     };
     lp.start().await;
     let mut underlay_changes = underlay_relay_changes(&lp.state);
-    let outcome = run_loop(
-        &mut lp,
-        &mut address_changes,
-        &mut underlay_changes,
-        &slot_freed,
-        &underlay_slot_freed,
-        &underlay_session_ended,
-        &route_wake,
-    )
-    .await;
+    let outcome = run_loop(&mut lp, &mut address_changes, &mut underlay_changes, &wakes).await;
     lp.finish(outcome).await
+}
+
+/// The wakes of the loop that carry no value: the holder of each one rings it.
+pub(crate) struct Wakes {
+    /// See [`SignalAdmission::slot_freed`](transport::SignalAdmission::slot_freed).
+    slot_freed: Arc<Notify>,
+    /// See [`session_ended_of`].
+    session_ended: Arc<Notify>,
+    /// See [`underlay_slot_freed_of`].
+    underlay_slot_freed: Arc<Notify>,
+    /// See [`underlay_session_ended_of`].
+    underlay_session_ended: Arc<Notify>,
+    /// See [`route_wake_of`].
+    route: Arc<Notify>,
+}
+
+/// What a wake of [`Wakes`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// An offer of a session that waited can start now.
+    Offers,
+    /// A round or a session of the multihop underlay ended.
+    Underlay,
+    /// The best first hop to a pair can be another now.
+    Route,
+}
+
+impl Wakes {
+    pub(crate) fn of(state: &EventLoopState) -> Self {
+        Self {
+            slot_freed: state.webrtc_admission.slot_freed(),
+            session_ended: session_ended_of(state),
+            underlay_slot_freed: underlay_slot_freed_of(state),
+            underlay_session_ended: underlay_session_ended_of(state),
+            route: route_wake_of(state),
+        }
+    }
+
+    /// The next wake. A call that is dropped takes no wake with it.
+    pub(crate) async fn next(&self) -> Wake {
+        let (slot_freed, session_ended) =
+            (self.slot_freed.notified(), self.session_ended.notified());
+        tokio::select! {
+            () = slot_freed => Wake::Offers,
+            () = session_ended => Wake::Offers,
+            () = self.underlay_slot_freed.notified() => Wake::Underlay,
+            () = self.underlay_session_ended.notified() => Wake::Underlay,
+            () = self.route.notified() => Wake::Route,
+        }
+    }
 }
 
 /// The daemon's `select!` loop. Returns whether the process exits once the beacon is released:
@@ -2466,10 +2630,7 @@ async fn run_loop<Driver: NodeDriver>(
     lp: &mut Loop<'_, Driver>,
     address_changes: &mut (impl n0_future::Stream<Item = EndpointAddr> + Unpin),
     underlay_changes: &mut BoxStream<EndpointAddr>,
-    slot_freed: &Notify,
-    underlay_slot_freed: &Notify,
-    underlay_session_ended: &Notify,
-    route_wake: &Notify,
+    wakes: &Wakes,
 ) -> Result<bool> {
     use n0_future::StreamExt as _;
     let mut exit_after_release = false;
@@ -2498,24 +2659,7 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.gossip_event(event).await;
             }
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
-            () = slot_freed.notified() => { lp.top_up_lanes().await; },
-            () = underlay_slot_freed.notified() => {
-                lp.state.idle.ext.other += 1;
-                #[cfg(feature = "multihop")]
-                lp.underlay_round_ended().await;
-            }
-            () = underlay_session_ended.notified() => {
-                lp.state.idle.ext.other += 1;
-                #[cfg(feature = "multihop")]
-                lp.underlay_round_ended().await;
-            }
-            () = route_wake.notified() => {
-                // The vector first: a hop that was admitted again is back in our own table, so the
-                // pass over the pairs reads the table as it stands.
-                #[cfg(feature = "multihop")]
-                lp.gate_changed_links().await;
-                lp.route_wake();
-            }
+            wake = wakes.next() => { lp.wake(wake).await; },
             () = sleep_until_opt(linkstate_due_at(&lp.state)) => {
                 #[cfg(feature = "multihop")]
                 lp.linkstate_due().await;
@@ -2524,18 +2668,12 @@ async fn run_loop<Driver: NodeDriver>(
                 None => { lp.lan_contacts = None; },
                 Some(event) => { lp.lan_event(event).await; },
             },
-            Some(address) = address_changes.next() => {
-                lp.state.idle.ext.address += 1;
-                if lp.state.address_flood_due(&address) {
-                    let context = lp.parts.handler_ctx(&lp.sender);
-                    gossip::broadcast_peer_info(&mut lp.state, &context).await;
-                    lp.state.last_sent_at = Instant::now();
-                }
-            }
+            Some(address) = address_changes.next() => { lp.own_address(address).await; }
             Some(_) = underlay_changes.next() => { lp.underlay_moved().await; },
             Some(change) = lp.path_rx.recv() => { lp.path_change(change).await; },
             Some(peer) = lp.send_started_rx.recv() => { lp.directed_send_started(peer); },
-            Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused); },
+            Some(refused) = lp.relay_refused_rx.recv() => { lp.relay_refused(refused).await; },
+            Some(moved) = lp.pair_moved_rx.recv() => { lp.pair_moved(moved); },
             frame = recv_opt(&mut lp.unicast_rx) => match frame {
                 Some(frame) => { lp.unicast(frame).await; },
                 None => { lp.unicast_rx = None; },
@@ -2559,12 +2697,12 @@ async fn run_loop<Driver: NodeDriver>(
             Some(decision) = lp.rung_rx.recv() => { lp.rung_change(decision); },
             Some(knock) = lp.knock_rx.recv() => { lp.knocked(knock).await; },
             answer = lp.knocker.answer(), if lp.knocker.is_waiting() => { lp.door_answered(answer); },
-            (purpose, answer) = beacon::probe_outcome(&mut lp.rival_probe, &mut lp.prober_closes) => { lp.probe_answer(purpose, answer).await; },
+            outcome = beacon::probe_outcome(&mut lp.rival_probe, &mut lp.prober_closes) => { lp.probe_answer(outcome).await; },
             () = sleep_until_opt(takeover_due_at(&lp.state)) => { lp.takeover_due().await; },
             outcome = beacon::bind_outcome(&mut lp.pending_bind) => { lp.bind_finished(outcome); },
             Some(report) = lp.rung_reports.recv() => { lp.rung_report(report).await; },
             () = closed_opt(&mut lp.state.beacon_closing) => { lp.beacon_closed().await; },
-            _ = lp.intervals.reclaim.tick() => { lp.reclaim().await; },
+            _ = lp.intervals.reclaim.tick() => { lp.reclaim().await?; },
             _ = lp.intervals.backfill.tick() => { lp.backfill().await; },
             _ = lp.intervals.state_refresh.tick() => { lp.state_refresh().await; },
             _ = lp.intervals.linkstate.tick(), if multihop_on(&lp.state) => { lp.linkstate().await; },
@@ -2583,8 +2721,43 @@ async fn run_loop<Driver: NodeDriver>(
         }
         lp.state.idle.wakeups += 1;
         lp.app.drain_surfaced();
+        if lp.state.superseded_by().is_some() {
+            lp.retire().await;
+            exit_after_release = run_superseded(lp).await;
+            break;
+        }
     }
     Ok(exit_after_release)
+}
+
+/// The rest of a run that a newer run of our member replaced: no network, only the requests of the app about
+/// what it has, until a quit. The result says whether the process exits once the files are released.
+async fn run_superseded<Driver: NodeDriver>(lp: &mut Loop<'_, Driver>) -> bool {
+    loop {
+        tokio::select! {
+            () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
+            () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            // The run can stay for days, and a cleaner deletes a file that nobody touches.
+            _ = lp.intervals.state_refresh.tick() => { timers::keep_files(&mut lp.state); },
+            ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
+                None => { lp.ipc_rx = None; },
+                Some(message) => { lp.ipc(message).await; },
+            },
+            request = recv_opt(&mut lp.external_req_rx) => match request {
+                None => { lp.external_req_rx = None; },
+                Some(request) => { lp.session_request(request).await; },
+            },
+            _ = recv_opt(&mut lp.external_quit_rx) => {
+                lp.app.close_poll_waiters();
+                return false;
+            }
+            _ = lp.quit_rx.recv() => {
+                lp.app.close_poll_waiters();
+                return lp.exit_on_quit && !cfg!(feature = "dhat-heap");
+            }
+        }
+        lp.app.drain_surfaced();
+    }
 }
 
 /// Resolve the IPC receiver: reuse a pre-wired channel (MCP / library API) or,
@@ -2732,6 +2905,17 @@ fn underlay_slot_freed_of(_state: &EventLoopState) -> Arc<Notify> {
     Arc::new(Notify::new())
 }
 
+/// The wake of the `WebRTC` sessions of this node, which rings when one ends, whatever ended it. A wake is no queue:
+/// one turn of the loop serves each session that ended before it.
+// the wake is the session registry's, which the loop and the sessions share
+fn session_ended_of(state: &EventLoopState) -> Arc<Notify> {
+    state.webrtc.as_ref().map_or_else(
+        // a node with no sessions gets a fresh wake that nothing rings
+        || Arc::new(Notify::new()),
+        habilis_network_iroh_webrtc_transport::WebRtcHandle::session_ended,
+    )
+}
+
 /// The wake of the `WebRTC` sessions of the multihop underlay, which rings when one ends: a
 /// detach of ours, or a close of the far end. A member that a session held is an edge of this
 /// node, so its end sends the vector, as a session that attached does (`underlay_round_ended`).
@@ -2785,20 +2969,17 @@ fn finalize_ping_round(state: &mut EventLoopState, sink: &dyn NodeSink) {
     sink.emit(NodeEvent::PingReport { peers, known });
 }
 
-/// Per-timer gap anchors; the heal gap also drives the resume-edge hard
-/// re-bootstrap. Each timer carries a monotonic anchor AND a wall-clock
+/// Per-timer gap anchors. Each timer carries a monotonic anchor AND a wall-clock
 /// anchor: on macOS the monotonic clock pauses in lockstep with a
 /// sleeping process, so only the wall gap reveals a suspend (see
-/// `note_tick_gap` / `run_heal`).
+/// `note_tick_gap`). The anchor of the heal tick is in the state ([`HealAnchor`]).
 #[derive(Clone, Copy)]
 struct TickAnchors {
     alive: Instant,
     sweep: Instant,
-    heal: Instant,
     backfill: Instant,
     alive_wall: UnixSecs,
     sweep_wall: UnixSecs,
-    heal_wall: UnixSecs,
     backfill_wall: UnixSecs,
 }
 
@@ -2809,11 +2990,9 @@ impl TickAnchors {
         Self {
             alive: mono,
             sweep: mono,
-            heal: mono,
             backfill: mono,
             alive_wall: wall,
             sweep_wall: wall,
-            heal_wall: wall,
             backfill_wall: wall,
         }
     }
@@ -3749,7 +3928,9 @@ mod route_wake_tests {
                 );
                 state.multihop = Some(me.clone());
                 state.note_peer_endpoint(nick("dst"), EndpointAddr::new(dst.app_id().get()));
-                state.path_kinds.insert(dst.app_id().get(), PathKind::Relay);
+                state
+                    .path_watches
+                    .assume_kind(dst.app_id().get(), PathKind::Relay);
 
                 nudge_climbing_pairs(&mut state, &context, true);
                 let dst_key = dst.app_id().get();
@@ -4026,7 +4207,7 @@ mod rung_arm_tests {
             let node = Node::spawn(config, membership::MembershipApp::new(inbound_tx), None);
 
             let registered = || -> Vec<RelayUrl> {
-                let Some(info) = book.get_endpoint_info(rendezvous) else {
+                let Some(info) = book.info_of(rendezvous) else {
                     return Vec::new();
                 };
                 let address = info.into_endpoint_addr();
@@ -4046,6 +4227,596 @@ mod rung_arm_tests {
             assert!(
                 rungs.contains(&first),
                 "the loop skipped the first of 2 decisions that were in the channel (or a `Moved` decision no longer merges into the book): {rungs:?}"
+            );
+        });
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod alive_clock_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, EndpointAddr, SecretKey};
+    use iroh_gossip::api::{Event, Message as GossipMessage};
+    use iroh_gossip::net::Gossip;
+    use iroh_gossip::proto;
+    use n0_future::time::{self, Instant as TokioInstant};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time as tokio_time;
+
+    use super::{TickAnchors, alive_arm, build_maintenance_intervals};
+    use crate::daemon::app::NodeDriver;
+    use crate::daemon::handler_ctx::HandlerCtx;
+    use crate::daemon::state::EventLoopState;
+    use crate::gossip;
+    use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+    use crate::gossip::event::SilentSink;
+    use crate::membership::{MembershipApp, Messaging, Request};
+    use crate::protocol::identity::Identity;
+    use crate::protocol::messages::{Authored, MessageBody, MessageKind, PresenceSubtype, Signer};
+    use crate::protocol::{
+        AppFrameParams, AppTag, AuthorKey, MeshId, Message, Nickname, peer_addr_error,
+    };
+    use crate::testing::{self, endpoint_id, fresh_state, nick};
+    use crate::transport::{MeshSender, proven_endpoints};
+    use crate::util::clock::Instant;
+    use crate::util::tuning::ALIVE_INTERVAL;
+
+    struct InertApp;
+
+    #[async_trait::async_trait]
+    impl NodeApp for InertApp {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::NONE
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _context: &HandlerCtx<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    struct AliveRig {
+        endpoint: Endpoint,
+        _gossip: Gossip,
+        sender: MeshSender,
+        mesh: MeshId,
+        author: Nickname,
+        sink: SilentSink,
+        // shared with the test rig so HandlerCtx borrows the identity while state is mutably borrowed
+        identity: Arc<Identity>,
+        our_pubkey: AuthorKey,
+    }
+
+    impl AliveRig {
+        async fn spawn() -> (Self, EventLoopState) {
+            Self::spawn_with(SecretKey::generate()).await
+        }
+
+        async fn spawn_with(key: SecretKey) -> (Self, EventLoopState) {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .bind()
+                .await
+                .expect("bind a local endpoint");
+            let gossip = Gossip::builder().spawn(endpoint.clone());
+            let topic = gossip
+                .subscribe(proto::TopicId::from_bytes([11u8; 32]), vec![])
+                .await
+                .expect("subscribe to a peerless topic");
+            let (gossip_sender, _receiver) = topic.split();
+            let state = fresh_state();
+            let our_pubkey = state.identity.author_key();
+            let identity = Arc::clone(&state.identity);
+            let sender = MeshSender::new(gossip_sender).alive_clock(state.alive_clock.clone());
+            let rig = Self {
+                endpoint,
+                _gossip: gossip,
+                sender,
+                mesh: MeshId::from("test"),
+                author: nick("alice"),
+                sink: SilentSink,
+                identity,
+                our_pubkey,
+            };
+            (rig, state)
+        }
+
+        fn context(&self) -> HandlerCtx<'_> {
+            HandlerCtx {
+                sender: &self.sender,
+                endpoint: &self.endpoint,
+                mesh: &self.mesh,
+                author: &self.author,
+                identity: self.identity.as_ref(),
+                our_pubkey: self.our_pubkey,
+                max_connections: 16,
+                rendezvous_id: endpoint_id(9),
+                external_msg_tx: None,
+                sink: &self.sink,
+            }
+        }
+    }
+
+    fn count_own_alive(sender: &MeshSender, own_key: AuthorKey) -> usize {
+        let frames = sender.broadcast_frames();
+        let parsed = frames.iter().filter_map(|raw| Message::parse(raw).ok());
+        parsed
+            .filter(|message| {
+                message.signer.as_ref().map(Signer::key) == Some(own_key)
+                    && matches!(
+                        message.kind,
+                        MessageKind::Presence {
+                            subtype: PresenceSubtype::Alive
+                        }
+                    )
+            })
+            .count()
+    }
+
+    fn count_peer_info(sender: &MeshSender, only_own: Option<AuthorKey>) -> usize {
+        let frames = sender.broadcast_frames();
+        let parsed = frames.iter().filter_map(|raw| Message::parse(raw).ok());
+        parsed
+            .filter(|message| {
+                matches!(message.kind, MessageKind::PeerInfo)
+                    && match only_own {
+                        Some(own) => message.signer.as_ref().map(Signer::key) == Some(own),
+                        None => true,
+                    }
+            })
+            .count()
+    }
+
+    fn foreign_peer_info_event(mesh: &MeshId, peer_key: &SecretKey, index: u8) -> Event {
+        let signer = Identity::generate();
+        let address = EndpointAddr::new(peer_key.public());
+        let mut json = peer_addr_error::endpoint_addr_to_json(&address);
+        let seal = x25519_dalek::PublicKey::from([9u8; 32]);
+        let seal_text: String = bs58::encode(seal.as_bytes()).into_string();
+        json["seal"] = serde_json::Value::String(seal_text);
+        json["number"] = serde_json::Value::from(1);
+        let proof = proven_endpoints::sign(peer_key, mesh, &signer.author_key());
+        json["proof"] = serde_json::Value::String(proof);
+        let body = MessageBody::try_new(&json.to_string()).expect("valid peerinfo body");
+        let name = nick(&format!("peer-{index}"));
+        let verified = Message::new_peer_info(mesh, &name, body).sign(&signer);
+        let frame = verified.serialize().expect("serialize peerinfo");
+        Event::Received(GossipMessage {
+            content: frame.into_bytes(),
+            scope: proto::DeliveryScope::Neighbors,
+            delivered_from: endpoint_id(9),
+        })
+    }
+
+    /// A node below the graft cap that hears a new member's `PeerInfo` every 20 s sends none of them
+    /// again, and sends its own `Alive` broadcast every 30 s.
+    #[test]
+    fn foreign_peerinfo_below_graft_cap_keeps_alive_cadence() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            // Each new member has a higher id than ours, so the first-sighting tie-break does not defer its dial.
+            let keys: [SecretKey; 7] = testing::keys_in_order();
+            let [ours, members @ ..] = keys;
+            let (rig, mut state) = AliveRig::spawn_with(ours).await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let mut app = InertApp;
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+            let mut next_foreign = started + Duration::from_secs(20);
+            let mut foreign_index = 1_u8;
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_foreign), if next_foreign <= end => {
+                        let member = &members[usize::from(foreign_index) - 1];
+                        let event = foreign_peer_info_event(&rig.mesh, member, foreign_index);
+                        foreign_index = foreign_index.wrapping_add(1);
+                        let context = rig.context();
+                        gossip::handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;
+                        next_foreign += Duration::from_secs(20);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                        if count > last_alive_count {
+                            last_alive_count = count;
+                            alive_times.push(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            let total_peer_info = count_peer_info(&rig.sender, None);
+            let own_peer_info = count_peer_info(&rig.sender, Some(rig.our_pubkey));
+            let foreign_forwards: usize = total_peer_info.saturating_sub(own_peer_info);
+            rig.endpoint.close().await;
+
+            assert!(
+                foreign_index > 5,
+                "the run hears at least 5 new members: next={foreign_index}"
+            );
+            assert_eq!(
+                foreign_forwards, 0,
+                "a node broadcasts only its own PeerInfo"
+            );
+            assert!(
+                alive_times.len() >= 4,
+                "a node with no live broadcast of its own sends its alive frames: times={alive_times:?}"
+            );
+            let mut previous = Duration::ZERO;
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "Alive gap exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// A node sending only directed messages through `MembershipApp::handle_session` every 15 s
+    /// still broadcasts its own `Alive` frames each 30 s.
+    #[test]
+    fn directed_messages_alone_keep_alive_cadence() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let bob_identity = Identity::generate();
+            let bob_key = bob_identity.author_key();
+            let bob_endpoint = Endpoint::builder(presets::Minimal)
+                .bind()
+                .await
+                .expect("bind bob endpoint");
+            state.peers.insert(bob_key);
+            state.names.insert(bob_key, nick("bob"));
+            state.place_endpoint(bob_key, &nick("bob"), bob_endpoint.addr());
+            state.note_seal_key(bob_key, bob_identity.seal_public(), Instant::now());
+
+            let (inbound_tx, _inbound_rx) = mpsc::channel(8);
+            let mut app = MembershipApp::new(inbound_tx);
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+            let mut next_directed = started + Duration::from_secs(15);
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_directed), if next_directed <= end => {
+                        let (reply, _answer) = oneshot::channel();
+                        let body = MessageBody::try_new("hello bob").expect("valid body");
+                        let context = rig.context();
+                        app.handle_session(
+                            Request::Messaging(Messaging::SendToKey {
+                                to: bob_key,
+                                body,
+                                reply,
+                            }),
+                            &mut state,
+                            &context,
+                        )
+                        .await;
+                        next_directed += Duration::from_secs(15);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                        if count > last_alive_count {
+                            last_alive_count = count;
+                            alive_times.push(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            bob_endpoint.close().await;
+            rig.endpoint.close().await;
+
+            assert!(
+                alive_times.len() >= 4,
+                "a node with no undirected live broadcast of its own sends its alive frames: times={alive_times:?}"
+            );
+            let mut previous = Duration::ZERO;
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "Alive gap exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// Driving the alive loop arm with no other broadcasts sends `Alive` each 30 s,
+    /// including after an off-boundary arrival broadcast.
+    #[test]
+    fn idle_alive_arm_period_is_thirty_seconds() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(125);
+
+            // Simulate the arrival `Joined` broadcast 1 s after startup, then total silence.
+            let joined_at = started + Duration::from_secs(1);
+            time::sleep_until(joined_at).await;
+            let joined_verified =
+                Message::new_joined(&rig.mesh, &rig.author).sign(rig.identity.as_ref());
+            let joined = joined_verified.serialize().expect("serialize joined");
+            rig.sender
+                .broadcast(joined)
+                .await
+                .expect("broadcast joined");
+
+            let mut alive_times: Vec<Duration> = Vec::new();
+            let mut last_alive_count = 0_usize;
+            loop {
+                alive.tick().await;
+                if TokioInstant::now() > end {
+                    break;
+                }
+                let context = rig.context();
+                alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                let count = count_own_alive(&rig.sender, rig.our_pubkey);
+                if count > last_alive_count {
+                    last_alive_count = count;
+                    alive_times.push(TokioInstant::now().duration_since(started));
+                }
+            }
+
+            rig.endpoint.close().await;
+
+            assert_eq!(
+                alive_times.len(),
+                4,
+                "expected 4 Alive broadcasts in 125 s after t=1 s Joined, got {alive_times:?}"
+            );
+            let mut previous = Duration::from_secs(1);
+            for at in &alive_times {
+                let gap = at.saturating_sub(previous);
+                assert!(
+                    gap <= ALIVE_INTERVAL + Duration::from_secs(1),
+                    "alive cadence exceeded {ALIVE_INTERVAL:?}: gap={gap:?} times={alive_times:?}"
+                );
+                previous = *at;
+            }
+        });
+    }
+
+    /// A chatty node broadcasting an own live message every 5 s still runs the alive arm
+    /// within `ALIVE_INTERVAL` to pay a held-back `PeerInfo` flood, while emitting zero `Alive`.
+    #[test]
+    fn chatty_node_still_pays_deferred_peerinfo_within_alive_interval() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            state.defer_peerinfo();
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(35);
+            let mut next_chat = started + Duration::from_secs(5);
+            let mut paid_at: Option<Duration> = None;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = time::sleep_until(next_chat), if next_chat <= end => {
+                        let tag = AppTag::try_new("chat").expect("valid tag");
+                        let body = MessageBody::try_new("hi").expect("valid body");
+                        let params = AppFrameParams::new(tag, None, None, body);
+                        let verified = Message::new_app(&rig.mesh, &rig.author, params)
+                            .sign(rig.identity.as_ref());
+                        let message = verified.serialize().expect("serialize chat");
+                        rig.sender.broadcast(message).await.expect("broadcast chat");
+                        next_chat += Duration::from_secs(5);
+                    }
+                    _ = alive.tick() => {
+                        if TokioInstant::now() > end {
+                            break;
+                        }
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                        if paid_at.is_none() && count_peer_info(&rig.sender, Some(rig.our_pubkey)) > 0 {
+                            paid_at = Some(TokioInstant::now().duration_since(started));
+                        }
+                    }
+                }
+            }
+
+            let own_alive = count_own_alive(&rig.sender, rig.our_pubkey);
+            let own_peerinfo = count_peer_info(&rig.sender, Some(rig.our_pubkey));
+            rig.endpoint.close().await;
+
+            assert_eq!(
+                own_peerinfo, 1,
+                "a chatty node pays its deferred PeerInfo flood within ALIVE_INTERVAL: count={own_peerinfo} paid_at={paid_at:?}"
+            );
+            assert!(
+                paid_at.is_some_and(|at| at <= ALIVE_INTERVAL),
+                "deferred PeerInfo flood was paid late: paid_at={paid_at:?}"
+            );
+            assert_eq!(
+                own_alive, 0,
+                "chatty node should emit zero Alive broadcasts, got {own_alive}"
+            );
+        });
+    }
+
+    /// Under irregular live broadcasts, `alive_arm` fires at most twice in any half-open
+    /// `ALIVE_INTERVAL` window `[t, t + ALIVE_INTERVAL)` (including the tight case of firing at
+    /// `T` and `T + 1 s`).
+    #[test]
+    fn alive_arm_fires_at_most_twice_in_any_alive_interval() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            tokio_time::pause();
+            let (rig, mut state) = AliveRig::spawn().await;
+            let mut alive = build_maintenance_intervals().await.alive;
+            let mut anchors = TickAnchors::now();
+            let started = TokioInstant::now();
+            let end = started + Duration::from_secs(300);
+
+            // Irregular broadcast timestamps chosen to land just after startup, right after arm
+            // fires, and in rapid pairs to stress re-arming.
+            let send_offsets_ms: [u64; 14] = [
+                1_000, 30_500, 31_500, 60_600, 61_200, 90_700, 91_000, 120_800, 121_500, 151_000,
+                181_100, 211_200, 241_300, 271_400,
+            ];
+            let mut send_index = 0_usize;
+            let mut fire_times: Vec<Duration> = Vec::new();
+
+            loop {
+                let next_send = send_offsets_ms
+                    .get(send_index)
+                    .map(|millis| started + Duration::from_millis(*millis));
+                tokio::select! {
+                    biased;
+                    () = async {
+                        if let Some(deadline) = next_send {
+                            time::sleep_until(deadline).await;
+                        }
+                    }, if next_send.is_some() => {
+                        let tag = AppTag::try_new("chat").expect("valid tag");
+                        let body = MessageBody::try_new("burst").expect("valid body");
+                        let params = AppFrameParams::new(tag, None, None, body);
+                        let verified = Message::new_app(&rig.mesh, &rig.author, params)
+                            .sign(rig.identity.as_ref());
+                        let message = verified.serialize().expect("serialize burst");
+                        rig.sender.broadcast(message).await.expect("broadcast burst");
+                        send_index += 1;
+                    }
+                    _ = alive.tick() => {
+                        let now = TokioInstant::now();
+                        if now > end {
+                            break;
+                        }
+                        fire_times.push(now.duration_since(started));
+                        let context = rig.context();
+                        alive_arm(&mut anchors, &mut state, &context, &mut alive).await;
+                    }
+                }
+            }
+
+            rig.endpoint.close().await;
+
+            let mut max_in_window = 0_usize;
+            for index in 0..fire_times.len() {
+                let start_at = fire_times[index];
+                let window_end = start_at + ALIVE_INTERVAL;
+                let count = fire_times[index..]
+                    .iter()
+                    .take_while(|&&at| at < window_end)
+                    .count();
+                if count > max_in_window {
+                    max_in_window = count;
+                }
+            }
+
+            assert!(
+                max_in_window <= 2,
+                "alive_arm fired more than twice in one {ALIVE_INTERVAL:?} window: max={max_in_window} times={fire_times:?}"
+            );
+            assert_eq!(
+                max_in_window, 2,
+                "test schedule must exercise the tight 2-fire bound: max={max_in_window} times={fire_times:?}"
+            );
+        });
+    }
+
+    /// The process sleeps for an hour before the first turn of a real loop, so only the wall clock moves. The next heal
+    /// tick is 15 s away. The reclaim ticker runs it at once, 1 time, and the window of the wake is open.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_loop_that_wakes_runs_its_heal_tick_at_once() {
+        use crate::daemon::app::NodeDriver;
+        use crate::daemon::node::Node;
+        use crate::daemon::setup;
+        use crate::gossip::app::{AppClass, InboundApp, NodeApp};
+        use crate::membership;
+        use crate::protocol::messages::Authored;
+
+        /// It moves the wall clock at the start, and says at the end what the loop did.
+        struct Sleeper(Option<oneshot::Sender<(bool, u64)>>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for Sleeper {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::VALID
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _context: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NodeDriver for Sleeper {
+            type Session = ();
+            type Http = ();
+            type Ipc = ();
+
+            async fn on_startup(&mut self, state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
+                state.heal_anchor.wall = state.heal_anchor.wall - Duration::from_hours(1);
+            }
+
+            async fn on_shutdown(&mut self, state: &mut EventLoopState, _context: &HandlerCtx<'_>) {
+                if let Some(seen) = self.0.take() {
+                    let open = state.just_woke(Instant::now());
+                    let _ = seen.send((open, state.idle.heal));
+                }
+            }
+        }
+
+        let guard = ::habilis_network_test_tracing::init();
+        guard.expect_warn("habilis_network::lifecycle", "maintenance timer stalled");
+        guard.expect_warn("habilis_network::gossip", "hard re-bootstrap edge");
+        ::habilis_network_test_tracing::run(guard, async {
+            let options = membership::JoinOptions::default();
+            let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+            let params = setup::SetupParams::new(author, SilentSink).max_connections(8);
+            let config = setup::setup_mesh(kind, params)
+                .await
+                .expect("a loopback mesh sets up");
+            let (seen_tx, seen) = oneshot::channel();
+            let node = Node::spawn(config, Sleeper(Some(seen_tx)), None);
+            time::sleep(Duration::from_secs(3)).await;
+            node.leave().await.expect("the node leaves");
+
+            assert_eq!(
+                seen.await,
+                Ok((true, 1)),
+                "whether the window of the wake is open, and the heal ticks of the first 3 s"
             );
         });
     }

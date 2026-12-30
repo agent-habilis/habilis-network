@@ -91,6 +91,42 @@ impl Member {
     }
 }
 
+/// 2 members with each transport that know each other, the lower id first, and their relay.
+async fn linked_pair() -> (Member, Member, impl Sized) {
+    let (relay, server) = test_relay::spawn_plain().await.expect("a local relay");
+    let on_local_relay = membership::JoinOptions::default()
+        .lookup(vec![Lookup::Relay])
+        .relay_urls(vec![relay.to_string()]);
+    let with_every_transport = on_local_relay.transport(vec![
+        Transport::Udp,
+        Transport::WebRtc,
+        Transport::Multihop,
+        Transport::Relay,
+    ]);
+    let creator = Member::open("creator", with_every_transport).await;
+    let mesh = creator.membership.node.mesh_id().to_string();
+    let joiner = Member::open(
+        "joiner",
+        membership::JoinOptions::default().mesh(Some(mesh)),
+    )
+    .await;
+    let (lower, higher) = if creator.id().await < joiner.id().await {
+        (creator, joiner)
+    } else {
+        (joiner, creator)
+    };
+    time::timeout(Duration::from_secs(60), async {
+        while lower.reading_of(&higher).await.is_none() || higher.reading_of(&lower).await.is_none()
+        {
+            time::sleep(SAMPLE).await;
+        }
+    })
+    .await
+    .expect("the members link");
+
+    (lower, higher, server)
+}
+
 /// What the samples of one step saw.
 #[derive(Debug, Default)]
 struct Watched {
@@ -133,37 +169,7 @@ async fn watch(
 #[test]
 fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
-        let on_local_relay = membership::JoinOptions::default()
-            .lookup(vec![Lookup::Relay])
-            .relay_urls(vec![relay.to_string()]);
-        let with_every_transport = on_local_relay.transport(vec![
-            Transport::Udp,
-            Transport::WebRtc,
-            Transport::Multihop,
-            Transport::Relay,
-        ]);
-        let creator = Member::open("creator", with_every_transport).await;
-        let mesh = creator.membership.node.mesh_id().to_string();
-        let joiner = Member::open(
-            "joiner",
-            membership::JoinOptions::default().mesh(Some(mesh)),
-        )
-        .await;
-        let (lower, higher) = if creator.id().await < joiner.id().await {
-            (creator, joiner)
-        } else {
-            (joiner, creator)
-        };
-        time::timeout(Duration::from_secs(60), async {
-            while lower.reading_of(&higher).await.is_none()
-                || higher.reading_of(&lower).await.is_none()
-            {
-                time::sleep(SAMPLE).await;
-            }
-        })
-        .await
-        .expect("the members link");
+        let (lower, higher, _server) = linked_pair().await;
 
         // A send opens the connection that the path watcher of the lower id reads.
         tokio::join!(lower.send_to(&higher), higher.send_to(&lower));
@@ -202,5 +208,36 @@ fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
                 watched.longest_row
             );
         }
+    });
+}
+
+/// The watcher of a pair is at the lower id alone, so a reading gives its report there and nowhere else.
+#[test]
+fn a_reading_gives_the_report_of_the_watcher_at_the_lower_id_alone() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (lower, higher, _server) = linked_pair().await;
+        tokio::join!(lower.send_to(&higher), higher.send_to(&lower));
+        time::timeout(Duration::from_secs(60), async {
+            while lower
+                .reading_of(&higher)
+                .await
+                .and_then(|reading| reading.watched)
+                .as_deref()
+                != Some("Ip")
+            {
+                time::sleep(SAMPLE).await;
+            }
+        })
+        .await
+        .expect("the watcher of the lower id reports the path");
+        let higher_reads = higher.reading_of(&lower).await.expect("a known peer");
+        assert_eq!(higher_reads.watched, None, "the higher id has no watcher");
+
+        let (left_lower, left_higher) = tokio::join!(
+            lower.membership.node.leave(),
+            higher.membership.node.leave()
+        );
+        left_lower.expect("the lower id leaves");
+        left_higher.expect("the higher id leaves");
     });
 }

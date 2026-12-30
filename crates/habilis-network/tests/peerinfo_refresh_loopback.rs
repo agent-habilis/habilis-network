@@ -62,7 +62,7 @@ impl NodeDriver for Probe {
         request: Self::Session,
         state: &mut EventLoopState,
         _context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         match request {
             Request::ForgetProof(peer, done) => {
                 state.forget_endpoint_proof(&peer);
@@ -72,7 +72,6 @@ impl NodeDriver for Probe {
                 let _ = answer.send(state.endpoint_is_proven(&peer));
             }
         }
-        false
     }
 }
 

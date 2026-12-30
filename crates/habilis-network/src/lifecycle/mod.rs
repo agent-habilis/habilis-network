@@ -7,6 +7,7 @@
 //! roster directly — that separation is the layer split documented in
 //! the Concept Glossary (AGENTS.md).
 
+mod alive_clock;
 #[cfg(test)]
 mod churn_red;
 #[cfg(all(test, feature = "host"))]
@@ -20,6 +21,7 @@ mod presence_event;
 mod run_step;
 mod surfacing;
 pub(crate) mod suspend_ledger;
+pub(crate) use alive_clock::AliveClock;
 pub(crate) use logs::{log_leaving, log_ready};
 pub(crate) use observed::{Observed, observe};
 pub(crate) use presence_event::{
@@ -117,8 +119,9 @@ mod departed_tests {
         }
     }
 
-    /// One bound endpoint and a sender on a peerless topic: what a `HandlerCtx` needs.
-    async fn endpoint_and_sender() -> (iroh::Endpoint, MeshSender) {
+    /// One bound endpoint and a sender on a peerless topic: what a `HandlerCtx` needs. The caller
+    /// keeps the gossip, because the sender sends to its actor.
+    async fn endpoint_and_sender() -> (iroh::Endpoint, MeshSender, Gossip) {
         let (endpoint, handle, _webrtc) = build_peer_multihop(
             &LookupOpts::loopback(),
             TransportOpts::default(),
@@ -134,7 +137,7 @@ mod departed_tests {
             .await
             .expect("subscribe to a peerless topic");
         let (gossip_sender, _receiver) = topic.split();
-        (endpoint, MeshSender::new(gossip_sender))
+        (endpoint, MeshSender::new(gossip_sender), gossip)
     }
 
     /// A key that is not in the roster can keep a retained endpoint (its `PeerInfo` came before its
@@ -142,7 +145,7 @@ mod departed_tests {
     #[test]
     fn the_goodbye_of_a_stranger_releases_its_retained_endpoint() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -193,7 +196,7 @@ mod departed_tests {
     #[test]
     fn a_replayed_left_leaves_the_nickname_to_its_new_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -269,7 +272,7 @@ mod departed_tests {
     #[test]
     fn a_surfaced_peer_that_says_goodbye_is_shown_leaving() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -321,7 +324,7 @@ mod departed_tests {
     #[test]
     fn a_flood_of_unknown_goodbyes_keeps_the_tombstone_of_a_departed_peer() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -413,7 +416,7 @@ mod departed_tests {
     #[test]
     fn the_app_hears_the_recorded_nickname_of_the_key_that_left() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -503,7 +506,7 @@ mod departed_tests {
     #[test]
     fn the_app_hears_the_goodbye_of_a_peer_that_was_never_shown() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -561,7 +564,7 @@ mod departed_tests {
     #[test]
     fn a_goodbye_that_names_another_nickname_ends_the_key_under_its_recorded_nickname() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -626,7 +629,7 @@ mod departed_tests {
     #[test]
     fn the_app_hears_of_each_key_that_leaves_also_when_another_key_holds_its_nickname() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -684,7 +687,7 @@ mod departed_tests {
     #[test]
     fn the_goodbye_of_a_key_that_outlived_the_quiet_ttl_removes_its_dial_hint() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -754,7 +757,7 @@ mod departed_tests {
     #[test]
     fn the_goodbye_of_a_key_outside_the_roster_removes_the_dial_hints_it_owns() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -823,7 +826,7 @@ mod departed_tests {
     #[test]
     fn the_goodbye_of_a_key_that_proved_an_endpoint_and_owns_no_hint_ends_its_pool_state() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -881,7 +884,7 @@ mod departed_tests {
     #[test]
     fn the_goodbye_of_a_key_that_renamed_ends_the_pool_state_of_each_endpoint_it_used() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -953,7 +956,7 @@ mod departed_tests {
     #[test]
     fn a_replayed_left_does_not_return_a_quiet_holder() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");
@@ -1003,7 +1006,7 @@ mod departed_tests {
     #[test]
     fn a_stale_frame_of_a_departed_key_does_not_refresh_liveness() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (endpoint, sender) = endpoint_and_sender().await;
+            let (endpoint, sender, _gossip) = endpoint_and_sender().await;
             let identity = Identity::generate();
             let our_pubkey = identity.author_key();
             let mesh = MeshId::from("test");

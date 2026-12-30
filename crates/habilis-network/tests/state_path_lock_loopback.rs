@@ -48,9 +48,8 @@ impl NodeDriver for Idle {
         request: Self::Session,
         _state: &mut EventLoopState,
         _context: &HandlerCtx<'_>,
-    ) -> bool {
+    ) {
         let _ = request.send(());
-        true
     }
 }
 

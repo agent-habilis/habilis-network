@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inspect, InspectHost, InspectTest, LinkHold, Linking, Membership, Request,
-    Routing, Rung,
+    Routing, Rung, UnderlayCut,
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -95,6 +95,14 @@ impl Member {
 
     fn ports(&self) -> Vec<u16> {
         self.membership.node.bound_ports().to_vec()
+    }
+
+    /// Take a path away from the underlay of this member.
+    async fn cut_underlay(&self, cut: UnderlayCut) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::CutUnderlay { cut, reply }))
+            .await
+            .expect("multihop is on");
     }
 
     async fn block_ip_to(&self, ports: Vec<u16>) {
@@ -364,29 +372,21 @@ async fn cut_ip_between(first: &Member, second: &Member) {
     first.block_ip_to(second.ports()).await;
     second.block_ip_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
-        let underlay = from.membership.node.underlay_id().expect("multihop is on");
-        habilis_network_iroh_webrtc_transport::block_ip_to(
-            underlay,
-            to.membership.node.underlay_ports().iter().copied(),
-        );
+        let ports = to.membership.node.underlay_ports().to_vec();
+        from.cut_underlay(UnderlayCut::IpTo(ports)).await;
     }
 }
 
 /// Take the `WebRTC` rung away from both ends, on the application endpoint and on
-/// the underlay, through the shared tables. Since an underlay may open a `WebRTC`
-/// session to a neighbor of its own, as the lower underlay id offers one, cutting
-/// only alice's application endpoint leaves a direct underlay edge on about half
-/// of the draws of the two ids, and carol then forwards nothing.
+/// the underlay. Since an underlay may open a `WebRTC` session to a neighbor of its
+/// own, as the lower underlay id offers one, cutting only alice's application
+/// endpoint leaves a direct underlay edge on about half of the draws of the two ids,
+/// and carol then forwards nothing.
 async fn cut_webrtc_between(first: &Member, second: &Member) {
     first.block_rung(Rung::WebRtc, true).await;
     second.block_rung(Rung::WebRtc, true).await;
     for member in [first, second] {
-        let underlay = member
-            .membership
-            .node
-            .underlay_id()
-            .expect("multihop is on");
-        habilis_network_iroh_webrtc_transport::block_rung(underlay, Rung::WebRtc, true);
+        member.cut_underlay(UnderlayCut::Rung(Rung::WebRtc)).await;
     }
 }
 

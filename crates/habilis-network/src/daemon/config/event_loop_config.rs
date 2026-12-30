@@ -24,10 +24,10 @@ use crate::protocol::{AuthorKey, MeshId, Nickname};
 use crate::beacon;
 
 use crate::daemon::state::RunKeys;
+use crate::lookup::AddressBook;
 use crate::protocol::crypto;
 #[cfg(feature = "multihop")]
 use crate::transport::underlay_webrtc;
-use iroh::address_lookup::memory;
 
 use crate::{lookup, protocol, transport};
 use iroh_gossip::net;
@@ -116,7 +116,7 @@ pub(crate) struct TransportSet {
     pub(crate) webrtc_ice: transport::IceProfile,
     /// The address book of the member endpoint. `run()` moves it into
     /// `EventLoopState::address_book`, where the addresses of the peers are registered.
-    pub(crate) address_book: memory::MemoryLookup,
+    pub(crate) address_book: AddressBook,
     /// See `EventLoopState::local_udp_transport`. With `relay_transport` it
     /// also decides `EventLoopState::rendezvous_graft_needs_session`.
     pub(crate) local_udp_transport: UdpTransport,
@@ -138,6 +138,22 @@ pub(crate) struct TransportSet {
     /// injected endpoint, whose underlay the caller built.
     #[cfg(feature = "multihop")]
     pub(crate) underlay_webrtc: Option<underlay_webrtc::UnderlayWebRtc>,
+}
+
+impl TransportSet {
+    /// The `WebRTC` handle of each endpoint: the one of the member, and the one of its multi-hop underlay.
+    pub(crate) fn webrtc_handles(
+        &self,
+    ) -> Vec<habilis_network_iroh_webrtc_transport::WebRtcHandle> {
+        #[cfg(feature = "multihop")]
+        let underlay = self.underlay_webrtc.as_ref().map(|leg| leg.handle.clone());
+        #[cfg(not(feature = "multihop"))]
+        let underlay = None;
+        [Some(self.webrtc.clone()), underlay]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
 }
 
 /// The endpoint the loop runs on, the gossip topic on it, and the accept loop that serves it.
@@ -258,10 +274,6 @@ impl EventLoopConfig {
     pub fn set_owner_pid(mut self, pid: u32) -> Result<Self, OwnerPidError> {
         let owner = Owner::try_new(pid)?;
         self.runtime.owner = Some(owner);
-        // The pair of files that holds the identity of this member belongs to this owner, and to no
-        // later process that gets the same pid.
-        let keys = self.mesh.keys.clone();
-        self.mesh.keys = super::super::setup::bind_keys_to_owner(keys, Some(owner.start()));
         Ok(self)
     }
 

@@ -9,9 +9,12 @@ use std::{fs, mem, str};
 
 use habilis_network_util::js_number::{JsUint, MAX_SAFE_INTEGER};
 use habilis_network_util::unix_secs::UnixSecs;
+use iroh_base::SecretKey;
 use serde_json::json;
 
-use super::{Channel, Message, MessageId, MessageKind, PresenceSubtype, Shard, ShardGroup};
+use super::{
+    Channel, Message, MessageId, MessageKind, NameHeld, PresenceSubtype, Shard, ShardGroup,
+};
 use crate::digest::{DigestEntry, DigestPage, DigestRoot};
 use crate::identity::{self, Identity};
 use crate::messages::CorrId;
@@ -248,6 +251,20 @@ const ROWS: &[Row] = &[
         value: || {
             let kind = MessageKind::ProofRequest { to: key_of_seed(4) };
             Message::fixture(kind, "")
+        },
+    },
+    Row {
+        file: "message-v18-proof-request-name-held.json",
+        text: include_str!("../../wire-vectors/message-v18-proof-request-name-held.json"),
+        value: || {
+            let kind = MessageKind::ProofRequest { to: key_of_seed(4) };
+            let held = NameHeld {
+                by: SecretKey::from_bytes(&[5; 32]).public(),
+                silent_secs: JsUint::new(120),
+            };
+            let body =
+                serde_json::to_string(&held).expect("a struct of a key and a number encodes");
+            Message::fixture(kind, &body)
         },
     },
     Row {

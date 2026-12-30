@@ -4,11 +4,12 @@
 //! and with a short dial budget so a send to an unreachable peer fails fast
 //! rather than stalling the event loop.
 
+mod asker;
 mod committed;
 mod hold;
 mod in_flight_dial;
 mod outgoing_frame;
-mod plan_release;
+mod probe_place;
 mod registration;
 mod send_fault;
 mod uncommitted_stream;
@@ -17,7 +18,7 @@ mod timeouts;
 pub use timeouts::LONGEST_SEND_CALL;
 #[cfg(test)]
 pub(crate) use timeouts::SEND_ANSWER_TIMEOUT;
-pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT};
+pub(crate) use timeouts::{COOLDOWN_REFUSED, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT};
 mod unicast_pool;
 pub(crate) use unicast_pool::UnicastPool;
 mod warm_send;
@@ -30,6 +31,7 @@ mod tests {
     use std::time::Duration;
 
     use super::timeouts::DIAL_FAILURE_COOLDOWN;
+    use super::unicast_pool::DialEnd;
     use crate::util::cooldown::Cooldown;
 
     use crate::lookup;
@@ -39,9 +41,9 @@ mod tests {
     use iroh::endpoint::{ConnectionError, presets};
     use iroh::{endpoint, protocol};
     use std::collections::HashSet;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{future, mem, net};
+    use std::sync::{Arc, Mutex};
+    use std::{future, mem, net, thread};
     use tokio::sync::{Notify, mpsc};
     use tokio::{runtime, task, time};
     #[test]
@@ -238,7 +240,7 @@ mod tests {
                 "a direct connection keeps the idle timeout of the pool"
             );
 
-            admission.plan_dial(server, true);
+            admission.plan_dial(server, true, super::super::ceiling::DialReason::Demand);
             admission.note_connection(&connection);
             assert!(admission.is_pinned(server), "the ledger pins the peer");
             {
@@ -400,7 +402,7 @@ mod tests {
             let _busy = admission.busy(testing::endpoint_id(7));
             pool.set_admission(admission.clone());
             let connection = pool.warm_or_dial(server).await.expect("dial");
-            admission.plan_dial(server, true);
+            admission.plan_dial(server, true, super::super::ceiling::DialReason::Demand);
             admission.note_connection(&connection);
             assert!(
                 admission.pinned_peers().contains(&server),
@@ -536,7 +538,8 @@ mod tests {
                 "the dial that the cooldown stopped gave its unit back"
             );
 
-            pool.inner.dial_failures.lock().await.forget(&server);
+            let basis = pool.dial_basis(server);
+            pool.inner.dial_failures.lock().await.forget(&basis);
             pool.warm_or_dial(server).await.expect("dial");
             admission.release_dial(server);
             let warm_registration = pool.register_planned_dial(server, || None);
@@ -662,15 +665,74 @@ mod tests {
             let _gate = pool.hold_next_dial();
             let probing = pool.clone();
             let probe = tokio::spawn(async move { probing.probe_connection(server).await });
-            while admission.has_room(testing::endpoint_id(8)) {
-                task::yield_now().await;
-            }
+            time::timeout(Duration::from_secs(10), async {
+                while admission.has_room(testing::endpoint_id(8)) {
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the probe takes a unit");
             probe.abort();
             let _ = probe.await;
             assert!(
                 admission.has_room(testing::endpoint_id(8)),
                 "the probe that was dropped gave its unit back"
             );
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **A place always goes back.** A place whose task never ran gives its unit and its registration back, and a place
+    /// whose peer has an open connection gives its unit back.
+    #[test]
+    fn a_place_that_starts_no_dial_gives_its_unit_back() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            pool.warm_or_dial(server).await.expect("dial");
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+
+            let unused = pool.probe_place(server).expect("a free unit");
+            assert!(!admission.has_room(other), "the place holds the unit");
+            assert!(pool.probe_place(other).is_none(), "one unit, one place");
+            drop(unused);
+            assert!(admission.has_room(other), "the place that was dropped");
+            assert!(!pool.is_dialing(server), "no later send waits for it");
+
+            let place = pool.probe_place(server).expect("a free unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(admission.has_room(other), "no dial took the unit");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **The end of a place takes no unit from an open connection.** The ledger keeps the place and the connection of a
+    /// peer as 2 records, and the end of the place removes its own.
+    #[test]
+    fn a_place_for_a_connected_peer_leaves_the_unit_of_its_connection() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let other = testing::endpoint_id(8);
+            let connection = pool.warm_or_dial(server).await.expect("dial");
+            admission.note_connection(&connection);
+            assert!(!admission.has_room(other), "the connection holds the unit");
+
+            drop(pool.probe_place(server).expect("the peer holds a unit"));
+            assert!(!admission.has_room(other), "a place with no probe ended");
+            let place = pool.probe_place(server).expect("the peer holds a unit");
+            pool.probe_from(place).await.expect("an open connection");
+            assert!(!admission.has_room(other), "a place with a probe ended");
+
+            connection.close(0_u32.into(), b"the test closes it");
+            assert_eq!(admission.room(), 1, "the ledger reads that it closed");
+            assert!(admission.has_room(other), "no place left a reservation");
             router.shutdown().await.expect("shutdown");
             client.close().await;
         });
@@ -688,7 +750,7 @@ mod tests {
             admission.note_success(testing::endpoint_id(7));
             pool.set_admission(admission.clone());
             let connection = pool.warm_or_dial(server).await.expect("dial");
-            admission.plan_dial(server, true);
+            admission.plan_dial(server, true, super::super::ceiling::DialReason::Demand);
             admission.note_connection(&connection);
             assert!(admission.is_pinned(server), "the ledger pins the peer");
             admission.set_neighbors(&HashSet::from([server]));
@@ -712,8 +774,8 @@ mod tests {
             admission.note_success(testing::endpoint_id(7));
             pool.set_admission(admission.clone());
             assert!(
-                !pool.has_room_for_unprompted_dial(server),
-                "a ceiling of 1 with 1 unit has no room"
+                pool.probe_place(server).is_none(),
+                "a ceiling of 1 with 1 unit has no place"
             );
 
             let probe = pool.probe_connection(server).await;
@@ -754,7 +816,7 @@ mod tests {
                 !pool.close_pinned(server).await && connection.close_reason().is_none(),
                 "a direct connection stays"
             );
-            admission.plan_dial(server, true);
+            admission.plan_dial(server, true, super::super::ceiling::DialReason::Demand);
             admission.note_connection(&connection);
             assert!(
                 pool.close_pinned(server).await,
@@ -1016,6 +1078,528 @@ mod tests {
             );
             client.close().await;
         });
+    }
+
+    /// **A caller that waits on the network of now does not get the failure of a dial of before.** The network changes
+    /// between the end of the dial and its verdict: the dialer waits for the registry then.
+    #[test]
+    fn a_network_change_before_the_verdict_of_a_dial_is_no_failure_for_its_waiter() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let pool = super::UnicastPool::disconnected();
+                let peer = testing::endpoint_id(1);
+                let dialer = pool.register_dial(peer);
+                let super::registration::Registration::Waiter(outcome) = pool.register_dial(peer)
+                else {
+                    panic!("the second caller waits for the first");
+                };
+                let ended = {
+                    let _registry = pool.inner.dialing.lock();
+                    let sending = pool.clone();
+                    let ended = task::spawn(async move {
+                        let frame = bytes::Bytes::from_static(b"a frame");
+                        sending.send_registered(dialer, peer, frame).await
+                    });
+                    while pool.dial_attempts() == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // The dial of a pool with no endpoint fails at once, on the other thread.
+                    thread::sleep(Duration::from_millis(200));
+                    pool.note_network_changed();
+                    ended
+                };
+
+                let failed = ended.await.expect("the send task ends");
+
+                assert!(failed.is_err(), "the dialer itself failed");
+                let end = outcome.borrow().clone();
+                assert!(
+                    matches!(end, Some(DialEnd::DialerLeft)),
+                    "the waiter takes the place of the dialer, and does not fail: {end:?}"
+                );
+            },
+        );
+    }
+
+    /// **A courtesy reply that waited for a dial evicts nobody.** The dialer is dropped, and the courtesy reply takes
+    /// its place. At the ceiling with no route it has no dial, as a courtesy reply that asks first.
+    #[test]
+    fn a_courtesy_reply_in_the_place_of_a_dropped_dialer_dials_nobody_at_the_ceiling() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            admission.note_success(testing::endpoint_id(7));
+            pool.set_admission(admission);
+            let dialer = pool.register_dial(server);
+            let reply = bytes::Bytes::from_static(b"hi");
+            assert!(
+                pool.dial_and_send_in_background(server, reply, || None)
+                    .await,
+                "the reply waits for the dial"
+            );
+            wait_until(|| pool.waiting_callers() == 1).await;
+
+            drop(dialer);
+            wait_until(|| pool.waiting_callers() == 0).await;
+            wait_until(|| !pool.is_dialing(server)).await;
+
+            assert_eq!(pool.dials_to(server), 0, "dials of the courtesy reply");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **A probe that waited for a dial evicts nobody.** The ceiling fills while the probe waits,
+    /// then the dialer drops: at the ceiling the probe must not take over and dial.
+    #[test]
+    fn a_probe_in_the_place_of_a_dropped_dialer_dials_nobody_at_the_ceiling() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let dialer = pool.register_dial(server);
+            let probe = {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.probe_connection(server).await })
+            };
+            wait_until(|| pool.waiting_callers() == 1).await;
+            admission.set_neighbors(&HashSet::from([testing::endpoint_id(7)]));
+
+            drop(dialer);
+            let outcome = probe.await.expect("the probe task ends");
+            let dials = pool.dials_to(server);
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+            assert!(
+                outcome.is_err(),
+                "a probe at the ceiling must not take over a dropped dialer: {outcome:?}"
+            );
+            assert_eq!(dials, 0, "dials of the probe");
+        });
+    }
+
+    /// **A courtesy reply with a route whose unit was taken while its dial ran evicts nobody.**
+    /// One unit is free when the courtesy reply plans its dial with a route, so it takes a direct
+    /// plan. A neighbor then fills the ceiling before the dial completes. When the connection opens,
+    /// the existing non-neighbor unit must stay open and the courtesy connection must be an extra.
+    #[test]
+    fn a_courtesy_reply_with_a_route_whose_unit_was_taken_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                use iroh::endpoint::Connection;
+                use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+
+                #[derive(Debug, Clone, Copy)]
+                struct Hold;
+                impl ProtocolHandler for Hold {
+                    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+                        connection.closed().await;
+                        Ok(())
+                    }
+                }
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    builder.bind().await.expect("server")
+                };
+                let admission = SignalAdmission::new(2);
+                let victim_server: iroh::Endpoint = bind_server().await;
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(super::super::UNICAST_ALPN, Hold)
+                    .spawn();
+                let target_server: iroh::Endpoint = bind_server().await;
+                let target_router = Router::builder(target_server.clone())
+                    .accept(super::super::UNICAST_ALPN, Hold)
+                    .spawn();
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                assert_eq!(admission.direct_units(), 1, "victim holds unit 1");
+
+                let gate = pool.hold_next_dial();
+                let target_id = target_server.id();
+                let started: bool = pool
+                    .dial_and_send_in_background(
+                        target_id,
+                        bytes::Bytes::from_static(b"hi"),
+                        || Some(a_route()),
+                    )
+                    .await;
+                wait_until(|| pool.is_dialing(target_server.id())).await;
+                admission.set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+                let units_before = admission.direct_units();
+
+                gate.notify_one();
+                wait_until(|| !pool.is_dialing(target_server.id())).await;
+
+                let victim_closed = victim_connection.close_reason();
+                let target_is_extra = admission.is_extra(target_server.id());
+                let units_after = admission.direct_units();
+
+                victim_router.shutdown().await.expect("shutdown victim");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+
+                assert!(
+                    started,
+                    "courtesy reply with a route starts when 1 unit is free"
+                );
+                assert_eq!(
+                    units_before, 2,
+                    "a neighbor fills unit 2 while the courtesy dial runs"
+                );
+                assert!(
+                    victim_closed.is_none(),
+                    "courtesy dial with a route evicted victim: {victim_closed:?}"
+                );
+                assert!(
+                    target_is_extra,
+                    "courtesy connection at a full ceiling must be an extra"
+                );
+                assert_eq!(units_after, 2, "units stay at the ceiling");
+            },
+        );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct HoldConnection;
+
+    impl protocol::ProtocolHandler for HoldConnection {
+        async fn accept(
+            &self,
+            connection: endpoint::Connection,
+        ) -> Result<(), protocol::AcceptError> {
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordFrames {
+        // shared between the test handler and the assertions
+        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl protocol::ProtocolHandler for RecordFrames {
+        async fn accept(
+            &self,
+            connection: endpoint::Connection,
+        ) -> Result<(), protocol::AcceptError> {
+            while let Ok((acknowledgement, stream)) = connection.accept_bi().await {
+                if let Some(frame) =
+                    super::super::unicast_acceptor::receive_for_test(acknowledgement, stream).await
+                {
+                    self.frames.lock().expect("frames").push(frame);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// **A send waiting on an unprompted dial at a full ceiling rides the extra and evicts nobody.**
+    /// The waiter does not change the dial kind to demand: when a neighbor fills the ceiling while
+    /// the unprompted dial runs, the connection becomes an extra, the existing direct peer stays
+    /// open, and the waiting send delivers its frame over that extra connection.
+    #[test]
+    fn a_send_waiting_on_an_unprompted_dial_at_the_ceiling_delivers_over_the_extra_and_evicts_nobody()
+     {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                use iroh::endpoint::Connection;
+                use iroh::protocol::Router;
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    builder.bind().await.expect("server")
+                };
+                let admission = SignalAdmission::new(2);
+                let victim_server: iroh::Endpoint = bind_server().await;
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                // shared between the test handler and the assertions
+                let frames = Arc::new(Mutex::new(Vec::new()));
+                let target_server: iroh::Endpoint = bind_server().await;
+                let target_router: Router = Router::builder(target_server.clone())
+                    .accept(
+                        super::super::UNICAST_ALPN,
+                        RecordFrames {
+                            frames: Arc::clone(&frames),
+                        },
+                    )
+                    .spawn();
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                let units_start = admission.direct_units();
+
+                let gate = pool.hold_next_dial();
+                let target_id = target_server.id();
+                let started: bool = pool
+                    .dial_and_send_in_background(
+                        target_id,
+                        bytes::Bytes::from_static(b"courtesy"),
+                        || None,
+                    )
+                    .await;
+                wait_until(|| pool.is_dialing(target_server.id())).await;
+
+                let registration = pool.register_planned_dial(target_server.id(), || None);
+                let send_task = {
+                    let pool = pool.clone();
+                    let target = target_server.id();
+                    tokio::spawn(async move {
+                        pool.send_registered(
+                            registration,
+                            target,
+                            bytes::Bytes::from_static(b"demand"),
+                        )
+                        .await
+                    })
+                };
+                wait_until(|| pool.waiting_callers() == 1).await;
+
+                admission.set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+                gate.notify_one();
+                let send_outcome = send_task.await.expect("send task ends");
+                wait_until(|| !pool.is_dialing(target_server.id())).await;
+
+                let victim_closed = victim_connection.close_reason();
+                let target_is_extra = admission.is_extra(target_server.id());
+                let units_after = admission.direct_units();
+                let delivered: bool = {
+                    let recorded = frames.lock().expect("frames");
+                    recorded.iter().any(|frame| frame.as_slice() == b"demand")
+                };
+
+                victim_router.shutdown().await.expect("shutdown victim");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+
+                assert_eq!(units_start, 1, "victim holds unit 1");
+                assert!(started, "courtesy dial starts when 1 unit is free");
+                assert!(
+                    send_outcome.is_ok(),
+                    "waiting send must deliver over the extra connection: {send_outcome:?}"
+                );
+                assert!(delivered, "server must receive the waiting send frame");
+                assert!(
+                    victim_closed.is_none(),
+                    "waiting send on unprompted dial evicted victim: {victim_closed:?}"
+                );
+                assert!(
+                    target_is_extra,
+                    "connection stays an extra at a full ceiling"
+                );
+                assert_eq!(units_after, 2, "units stay at the ceiling");
+            },
+        );
+    }
+
+    /// **A demand dial that ended with no connection leaves no entry in the ledger.**
+    /// The demand dial plans while the peer holds a unit (`Demand { unit: false }`), then ends
+    /// without a connection (its guard drops). A later unprompted dial to that peer at the
+    /// ceiling must become an extra and evict nobody.
+    #[test]
+    fn a_demand_dial_that_ended_with_no_connection_leaves_no_entry() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                use iroh::endpoint::Connection;
+                use iroh::protocol::Router;
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    builder.bind().await.expect("server")
+                };
+                let admission = SignalAdmission::new(2);
+                let victim_server: iroh::Endpoint = bind_server().await;
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let target_server: iroh::Endpoint = bind_server().await;
+                let target_router = Router::builder(target_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                let target_id = target_server.id();
+                // Target holds a unit as a neighbor, so plan_dial records Demand { unit: false }.
+                admission.set_neighbors(&HashSet::from([target_id]));
+                let abandoned = pool.register_planned_dial(target_id, || None);
+                drop(abandoned);
+                admission.set_neighbors(&HashSet::new());
+
+                let gate = pool.hold_next_dial();
+                let started: bool = pool
+                    .dial_and_send_in_background(
+                        target_id,
+                        bytes::Bytes::from_static(b"hi"),
+                        || None,
+                    )
+                    .await;
+                wait_until(|| pool.inner.dial_gate.lock().expect("gate").is_none()).await;
+                admission.set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+
+                gate.notify_one();
+                wait_until(|| !pool.is_dialing(target_id)).await;
+
+                let victim_closed = victim_connection.close_reason();
+                let target_is_extra = admission.is_extra(target_id);
+                let units_after = admission.direct_units();
+
+                victim_router.shutdown().await.expect("shutdown victim");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+
+                assert!(started, "courtesy dial starts when 1 unit is free");
+                assert!(
+                    victim_closed.is_none(),
+                    "proactive dial after ended demand dial evicted victim: {victim_closed:?}"
+                );
+                assert!(
+                    target_is_extra,
+                    "proactive connection at the ceiling must be an extra"
+                );
+                assert_eq!(units_after, 2, "units stay at the ceiling");
+            },
+        );
+    }
+
+    /// **An unprompted dial followed by `forget` at the ceiling evicts nobody when it connects.**
+    /// While the unprompted dial is in flight, a neighbor fills the ceiling and `forget` runs
+    /// (graceful `Left`). Because only the end of the dial removes its ledger entry, a handshake
+    /// that still connects becomes an extra and evicts nobody.
+    #[test]
+    fn an_unprompted_dial_at_the_cap_followed_by_forget_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                use iroh::endpoint::Connection;
+                use iroh::protocol::Router;
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    builder.bind().await.expect("server")
+                };
+                let admission = SignalAdmission::new(2);
+                let victim_server: iroh::Endpoint = bind_server().await;
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let target_server: iroh::Endpoint = bind_server().await;
+                let target_router = Router::builder(target_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                assert_eq!(admission.direct_units(), 1, "victim holds unit 1");
+
+                let gate = pool.hold_next_dial();
+                let target_id = target_server.id();
+                let started: bool = pool
+                    .dial_and_send_in_background(
+                        target_id,
+                        bytes::Bytes::from_static(b"hi"),
+                        || None,
+                    )
+                    .await;
+                // Wait until dial_now has read the address and parked at the dial gate.
+                wait_until(|| pool.inner.dial_gate.lock().expect("gate").is_none()).await;
+                admission.set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+                pool.forget(target_id).await;
+
+                gate.notify_one();
+                wait_until(|| !pool.is_dialing(target_id)).await;
+
+                let dials = pool.dials_to(target_id);
+                let connected = pool.connection(target_id).is_some();
+                let victim_closed = victim_connection.close_reason();
+                let target_is_extra = admission.is_extra(target_id);
+                let units_after = admission.direct_units();
+
+                victim_router.shutdown().await.expect("shutdown victim");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+
+                assert!(started, "courtesy dial starts when 1 unit is free");
+                assert_eq!(dials, 1, "the held dial must attempt the connect");
+                assert!(connected, "the held dial must finish connecting");
+                assert!(
+                    victim_closed.is_none(),
+                    "unprompted dial after forget evicted victim: {victim_closed:?}"
+                );
+                assert!(
+                    target_is_extra,
+                    "unprompted connection after forget must stay an extra at the ceiling"
+                );
+                assert_eq!(units_after, 2, "units stay at the ceiling");
+            },
+        );
     }
 
     /// **A probe that waits behind the dial of a send leaves the connection held as used.** The
@@ -1626,6 +2210,96 @@ mod tests {
         );
     }
 
+    /// A replacement in vain holds back the next one on its own network only.
+    #[test]
+    fn a_pair_that_was_refused_is_dialed_again_on_another_network() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"one"))
+                    .await
+                    .expect("the first send");
+                pool.inner.lost.lock().expect("lost paths").every = true;
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"two"))
+                    .await
+                    .expect_err("no allowed path");
+                assert_eq!(pool.dials_to(server), 2, "1 replacement on this network");
+
+                pool.note_network_changed();
+                pool.dial_and_send(server, bytes::Bytes::from_static(b"three"))
+                    .await
+                    .expect_err("no allowed path");
+                assert_eq!(pool.dials_to(server), 3, "1 more on another network");
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// A courtesy reply replaces a connection with no path, and a neighbor takes its unit while the
+    /// replacement dials. The new connection is an extra: a courtesy reply evicts nobody.
+    #[test]
+    fn a_courtesy_reply_that_replaces_a_connection_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    let server: iroh::Endpoint = builder.bind().await.expect("server");
+                    let router = protocol::Router::builder(server.clone())
+                        .accept(super::super::UNICAST_ALPN, HoldConnection)
+                        .spawn();
+                    (server, router)
+                };
+                let (other_server, other_router) = bind_server().await;
+                let (target_server, target_router) = bind_server().await;
+                let admission = SignalAdmission::new(2);
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, other_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                let other = pool.warm_or_dial(other_server.id()).await;
+                let other: endpoint::Connection = other.expect("the other connection");
+                let target = target_server.id();
+                pool.warm_or_dial(target).await.expect("the connection");
+                assert_eq!(admission.direct_units(), 2, "each connection has a unit");
+
+                let stale = lose(&pool, target, Lost::NoPath);
+                let gate = pool.hold_next_dial();
+                let started = pool
+                    .dial_and_send_in_background(target, bytes::Bytes::from_static(b"hi"), || None)
+                    .await;
+                assert!(started, "the peer has a unit, so the reply starts");
+                wait_until(|| stale.close_reason().is_some()).await;
+                wait_until(|| admission.direct_units() == 1).await;
+                admission.set_neighbors(&HashSet::from([testing::endpoint_id(1)]));
+                assert_eq!(admission.direct_units(), 2, "a neighbor took the unit");
+                gate.notify_one();
+                wait_until(|| pool.connection(target).is_some()).await;
+                wait_until(|| !pool.is_dialing(target)).await;
+
+                let ended = other.close_reason();
+                let is_extra = admission.is_extra(target);
+                other_router.shutdown().await.expect("shutdown other");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+                assert!(ended.is_none(), "the reply evicted a peer: {ended:?}");
+                assert!(is_extra, "the new connection takes no unit");
+            },
+        );
+    }
+
     /// A dial that stood still in a freeze says nothing of the peer: the next send dials again at
     /// once. A dial that failed while the node ran starts the cooldown.
     #[test]
@@ -1697,13 +2371,14 @@ mod tests {
             2,
             async {
                 use super::super::admission::SignalAdmission;
+                use super::super::ceiling::DialReason;
 
                 let (pool, server, router, client, _frames) = pool_with_collecting_server().await;
                 let admission = SignalAdmission::new(1);
                 admission.note_success(testing::endpoint_id(7));
                 pool.set_admission(admission.clone());
                 let connection = pool.warm_or_dial(server).await.expect("dial");
-                admission.plan_dial(server, true);
+                admission.plan_dial(server, true, DialReason::Demand);
                 admission.note_connection(&connection);
                 assert!(admission.is_pinned(server), "the premise: a pinned peer");
                 lose(&pool, server, Lost::NoPath);
@@ -1774,7 +2449,7 @@ mod tests {
                     .vain_replacements
                     .lock()
                     .await
-                    .note(bob, Instant::now());
+                    .note(pool.dial_basis(bob), Instant::now());
                 pool.forget(bob).await;
                 assert!(
                     !pool
@@ -1782,7 +2457,7 @@ mod tests {
                         .vain_replacements
                         .lock()
                         .await
-                        .on_cooldown(&bob, Instant::now()),
+                        .on_cooldown(&pool.dial_basis(bob), Instant::now()),
                     "the cooldown left with the peer"
                 );
             },
@@ -1896,7 +2571,7 @@ mod tests {
                         .vain_replacements
                         .lock()
                         .await
-                        .note(server, Instant::now());
+                        .note(pool.dial_basis(server), Instant::now());
                 };
                 let (sent, ()) = tokio::join!(
                     pool.dial_and_send(server, bytes::Bytes::from_static(b"two")),
@@ -2002,7 +2677,7 @@ mod tests {
             let super::registration::Registration::Dialer(first) = pool.register_dial(bob) else {
                 panic!("the first register of a peer is its dialer");
             };
-            first.publish(Err("an old dial failed".to_owned()));
+            first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             let second = pool.register_dial(bob);
             let is_dialer = matches!(second, super::registration::Registration::Dialer(_));
             drop(second);
@@ -2032,7 +2707,7 @@ mod tests {
 
             let first = pool.register_planned_dial(bob, || None);
             if let super::registration::Registration::Dialer(first) = &first {
-                first.publish(Err("an old dial failed".to_owned()));
+                first.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let second = pool.register_planned_dial(bob, || None);
             drop(first);
@@ -2057,7 +2732,7 @@ mod tests {
 
             let old = pool.register_dial(bob);
             if let super::registration::Registration::Dialer(old) = &old {
-                old.publish(Err("an old dial failed".to_owned()));
+                old.publish(pool.dial_basis(bob), Err("an old dial failed".to_owned()));
             }
             let new = pool.register_dial(bob);
             drop(old);
@@ -2255,11 +2930,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let pool = super::UnicastPool::disconnected();
             let bob = testing::endpoint_id(1);
-            pool.inner
-                .dial_failures
-                .lock()
-                .await
-                .note(bob, Instant::now());
+            pool.note_dial_failure(bob).await;
 
             pool.forget(bob).await;
 

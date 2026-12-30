@@ -16,10 +16,6 @@
 //! `--transport udp,webrtc,relay`), never gossip, and the reader paces the writer.
 
 use std::io::ErrorKind;
-#[cfg(unix)]
-use std::mem;
-#[cfg(unix)]
-use std::ptr;
 use std::{fmt, future, io, process, thread};
 use tokio::signal;
 #[cfg(unix)]
@@ -30,6 +26,8 @@ use std::io::{IsTerminal as _, Write as _};
 
 use anyhow::{Context as _, Result, bail};
 use habilis_network_stream::{Producer, StreamHash, StreamNode};
+#[cfg(unix)]
+use habilis_network_util::process as host_process;
 use tokio::sync::mpsc;
 
 use crate::args::Args;
@@ -96,6 +94,9 @@ async fn until_stopped(work: impl Future<Output = Result<()>>) -> Result<Result<
 /// `examples/tail/tail.ts` relies on that. A handler that cannot be installed
 /// never fires, as the default action then still applies.
 async fn stop_signal() -> i32 {
+    // Asked before this function registers a handler.
+    #[cfg(unix)]
+    let hangup_is_ignored = host_process::hangup_ignored();
     let interrupt = async {
         match signal::ctrl_c().await {
             Ok(()) => 130,
@@ -106,7 +107,7 @@ async fn stop_signal() -> i32 {
     let others = async {
         use tokio::signal::unix::SignalKind;
         let hangup = async {
-            if hangup_ignored() {
+            if hangup_is_ignored {
                 future::pending().await
             } else {
                 unix_signal(SignalKind::hangup(), 129).await
@@ -123,22 +124,6 @@ async fn stop_signal() -> i32 {
         code = interrupt => code,
         code = others => code,
     }
-}
-
-/// Whether this process started with SIGHUP ignored, as under `nohup`. Then
-/// a closed terminal must not stop it, so no handler is installed: tokio's
-/// would replace the inherited ignore.
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "libc::sigaction read; std has no way to query a signal's disposition"
-)]
-fn hangup_ignored() -> bool {
-    // SAFETY: `sigaction` is plain data, and all-zero is a valid value of it.
-    let mut old: libc::sigaction = unsafe { mem::zeroed() };
-    // SAFETY: a null new action only reads the current one into `old`.
-    let read = unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), &raw mut old) } == 0;
-    read && old.sa_sigaction == libc::SIG_IGN
 }
 
 /// Resolves with `code` at the first `kind` signal.
@@ -277,10 +262,90 @@ mod wire_vectors;
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind, Read};
+    #[cfg(unix)]
+    use std::pin::pin;
+    #[cfg(unix)]
+    use std::process::{Command, ExitStatus, Output};
+    #[cfg(unix)]
+    use std::time::Duration;
 
+    #[cfg(unix)]
+    use tokio::runtime::{Builder, Runtime};
     use tokio::sync::mpsc;
+    #[cfg(unix)]
+    use tokio::time;
 
+    #[cfg(unix)]
+    use std::{env, process};
     use std::{io, thread};
+
+    /// The test binary runs the test below again, in a process of its own, when this variable is set.
+    #[cfg(unix)]
+    const STOP_CHILD: &str = "HABILIS_TEST_STOP_SIGNAL_CHILD";
+
+    /// Sends `signal` to this process.
+    #[cfg(unix)]
+    fn signal_self(signal: &str) {
+        let sent: ExitStatus = Command::new("kill")
+            .args([format!("-{signal}"), process::id().to_string()])
+            .status()
+            .expect("kill can be run");
+        assert!(sent.success(), "kill could not signal this process");
+    }
+
+    /// What 1 call of `stop_signal` does at a hangup and then at an interrupt.
+    #[cfg(unix)]
+    async fn hangup_then_interrupt() -> String {
+        let settle = Duration::from_millis(500);
+        let mut stop = pin!(super::stop_signal());
+        // The first poll registers the handlers, so the signals below land on them.
+        let early = time::timeout(settle, &mut stop).await.ok();
+        signal_self("HUP");
+        let hangup = time::timeout(settle, &mut stop).await.ok();
+        signal_self("INT");
+        let interrupt = time::timeout(Duration::from_secs(10), &mut stop).await.ok();
+        format!("early={early:?} hangup={hangup:?} interrupt={interrupt:?}")
+    }
+
+    /// `run` asks `stop_signal` once for the work and once for the close. In a process that started with SIGHUP
+    /// and SIGINT ignored, each call does the same: a hangup does not stop it, an interrupt does.
+    #[cfg(unix)]
+    #[test]
+    fn each_stop_signal_call_keeps_an_ignored_hangup_and_takes_an_ignored_interrupt() {
+        const NAME: &str =
+            "tests::each_stop_signal_call_keeps_an_ignored_hangup_and_takes_an_ignored_interrupt";
+        let _guard = ::habilis_network_test_tracing::init();
+        if env::var_os(STOP_CHILD).is_some() {
+            let runtime: Runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async {
+                for call in [1, 2] {
+                    println!("CALL {call} {}", hangup_then_interrupt().await);
+                }
+            });
+            return;
+        }
+        let binary = env::current_exe().expect("the test binary");
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-c", "trap '' HUP INT; exec \"$0\" \"$@\""])
+            .arg(binary);
+        shell
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(STOP_CHILD, "1");
+        let output: Output = shell.output().expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for call in [1, 2] {
+            let expected = format!("CALL {call} early=None hangup=None interrupt=Some(130)");
+            assert!(
+                stdout.contains(&expected),
+                "{expected} (child {}): {stdout}",
+                output.status
+            );
+        }
+    }
     /// Returns `Interrupted` once, then `data`, then the end.
     struct InterruptedOnce {
         interrupted: bool,

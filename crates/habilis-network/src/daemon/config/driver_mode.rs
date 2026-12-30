@@ -27,6 +27,9 @@ pub enum DriverMode {
     /// SIGHUP and SIGQUIT take the graceful shutdown, then `std::process::exit`. Once every
     /// run of the process is over, a signal takes its default action again: a run that ended
     /// before its loop (a failed start, a refused claim) leaves a process that still ends on it.
+    /// A signal that the process started with as ignored takes no default action, and an ignored
+    /// SIGHUP (`nohup`) is not listened to. A watch aborts the process when its runtime runs no
+    /// task for 30 seconds.
     Cli,
     /// Fully in-process, driven by a [`Node`](crate::daemon::node::Node). Outbound sends +
     /// polls arrive **typed** on the `session_rx` that [`run`](crate::daemon::run) takes

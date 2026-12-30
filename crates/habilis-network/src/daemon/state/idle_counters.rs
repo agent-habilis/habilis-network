@@ -59,6 +59,10 @@ pub(crate) struct IdleCounters {
     /// The arms driven by something other than a maintenance timer. Their sum
     /// is the census field `idle_external`.
     pub ext: ExternalArms,
+    /// The offers of a session that this node started, to a member or to the rendezvous.
+    pub offers: u64,
+    /// Those of [`Self::offers`] that the alive tick or the heal tick started. An event starts the others.
+    pub tick_offers: u64,
     /// Signed frames put on the wire by a maintenance tick. The direct cost
     /// driver behind `user` CPU: each one is an Ed25519 signature plus a
     /// serialization.
@@ -165,6 +169,11 @@ pub(crate) struct IdleReading {
 }
 
 impl IdleCounters {
+    /// A tick is done that began when [`Self::offers`] was `before`.
+    pub(crate) fn note_tick_offers(&mut self, before: u64) {
+        self.tick_offers += self.offers.saturating_sub(before);
+    }
+
     /// Read the counters and zero them, so each census line carries the
     /// interval's own work rather than a running total a reader has to
     /// difference (and that a rotated log would corrupt).

@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
 
 use crate::lookup::{add_peer_addr, relay_list, replace_peer_addr};
@@ -116,7 +116,7 @@ pub(crate) fn rung_of(endpoint: &Endpoint, ladder: &[u16]) -> Option<usize> {
 pub(crate) async fn forget_rungs(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     forget: impl Fn(u16) -> bool,
 ) {
     let forgotten: EndpointAddr = params
@@ -138,10 +138,10 @@ pub(crate) async fn forget_rungs(
 /// a later tick.
 pub(crate) fn forget_rungs_in_book(
     params: &RendezvousParams,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     forget: impl Fn(u16) -> bool,
 ) {
-    if let Some(info) = peer_book.get_endpoint_info(params.id) {
+    if let Some(info) = peer_book.info_of(params.id) {
         replace_peer_addr(
             peer_book,
             keeping_rungs(info.into_endpoint_addr(), |port| !forget(port)),
@@ -155,7 +155,7 @@ pub(crate) fn forget_rungs_in_book(
 pub(crate) async fn settle_on_rung(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     port: u16,
 ) {
     forget_rungs(params, peer, peer_book, |rung| rung != port).await;
@@ -173,7 +173,7 @@ pub(crate) async fn settle_on_rung(
 pub(crate) async fn refresh_holder_rung(
     params: &RendezvousParams,
     peer: &Endpoint,
-    peer_book: &memory::MemoryLookup,
+    peer_book: &AddressBook,
     rungs: &mut RungWatch,
 ) {
     let now = Instant::now();

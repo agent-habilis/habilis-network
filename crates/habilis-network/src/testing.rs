@@ -4,8 +4,10 @@
 //! made [`StateInit`] painful to extend: one new field meant editing six test
 //! modules that had no reason to know about it. One home instead.
 
-use crate::transport;
+use crate::transport::{self, webrtc};
+use iroh::protocol::{ProtocolHandler, RouterBuilder};
 use iroh_gossip::net::Gossip;
+use std::array;
 #[cfg(feature = "host")]
 use std::net;
 use std::time::Duration;
@@ -17,9 +19,10 @@ mod log_capture;
 mod wire_counter;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use sha2::{Digest as _, Sha256};
 
 use crate::daemon::state::{
@@ -31,13 +34,38 @@ use crate::transport::Sessions;
 use crate::util::clock::Instant;
 use crate::util::tuning;
 
-use iroh::address_lookup::memory;
+use crate::lookup::AddressBook;
 
 #[cfg(feature = "host")]
 pub(crate) use lane_node::LaneNode;
 #[cfg(feature = "multihop")]
 pub(crate) use log_capture::LogCapture;
 pub(crate) use wire_counter::{FrameClass, WireCounter};
+
+/// The join of a test state lies this far back, so a frame that a test builds before its state is from after it.
+pub(crate) const TEST_JOIN_AGE: Duration = Duration::from_secs(10);
+
+/// A free loopback port for a ladder rung that the code under test binds later. A socket of port 0
+/// cannot give it: when that socket closes, the next bind of port 0 can get the same port. So it
+/// comes from below the ephemeral ports (they start at 32768 on Linux, at 49152 on macOS). Its
+/// place comes from the process id and a count of the calls, so 2 tests that run at the same time
+/// ask for different ports. Another program can still take the port before that bind.
+pub(crate) fn free_rung_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{net, process};
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    // A prime, so the places of 2 processes with near ids do not meet.
+    const PORTS: u32 = 11_987;
+    const CALLS_OF_A_PROCESS: u32 = 40;
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let from = process::id() * CALLS_OF_A_PROCESS + call;
+    let port_at =
+        |place: u32| 20_000 + u16::try_from(place % PORTS).expect("below the count of the ports");
+    let is_free = |port: &u16| net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, *port)).is_ok();
+    let free = (from..from + PORTS).map(port_at).find(is_free);
+    free.expect("a free loopback port")
+}
 
 /// Stops `gossip`, and returns when `sender` refuses a request.
 ///
@@ -59,11 +87,11 @@ pub(crate) async fn stop_gossip(gossip: &Gossip, sender: &transport::MeshSender)
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer
 /// gate. The starting point for a test that only cares about one field.
 pub(crate) fn fresh_state() -> EventLoopState {
-    fresh_state_with_book(memory::MemoryLookup::new())
+    fresh_state_with_book(AddressBook::default())
 }
 
 /// [`fresh_state`] with the given address book.
-pub(crate) fn fresh_state_with_book(address_book: memory::MemoryLookup) -> EventLoopState {
+pub(crate) fn fresh_state_with_book(address_book: AddressBook) -> EventLoopState {
     fresh_state_that_waits_with_book(address_book)
 }
 
@@ -71,7 +99,7 @@ pub(crate) fn fresh_state_with_book(address_book: memory::MemoryLookup) -> Event
 /// no proof request.
 pub(crate) fn fresh_state_without_member_key() -> EventLoopState {
     fresh_state_that_waits_with_book_and_member(
-        memory::MemoryLookup::new(),
+        AddressBook::default(),
         false,
         MeshSecrets::default(),
     )
@@ -83,19 +111,19 @@ pub(crate) fn fresh_state_with_mesh_key(key: SymmetricKey) -> EventLoopState {
         password: None,
         key: Some(key),
     };
-    fresh_state_that_waits_with_book_and_member(memory::MemoryLookup::new(), true, secrets)
+    fresh_state_that_waits_with_book_and_member(AddressBook::default(), true, secrets)
 }
 
-fn fresh_state_that_waits_with_book(address_book: memory::MemoryLookup) -> EventLoopState {
+fn fresh_state_that_waits_with_book(address_book: AddressBook) -> EventLoopState {
     fresh_state_that_waits_with_book_and_member(address_book, true, MeshSecrets::default())
 }
 
 fn fresh_state_that_waits_with_book_and_member(
-    address_book: memory::MemoryLookup,
+    address_book: AddressBook,
     member_key: bool,
     secrets: MeshSecrets,
 ) -> EventLoopState {
-    EventLoopState::new(
+    let mut state: EventLoopState = EventLoopState::new(
         StateInit {
             #[cfg(feature = "host")]
             state_file: None,
@@ -122,7 +150,6 @@ fn fresh_state_that_waits_with_book_and_member(
             },
             // the keys are shared with the loop and its handlers, which hold clones
             keys: RunKeys {
-                member_new: false,
                 // shared with the loop and its handlers, which hold clones
                 session: Arc::new(Identity::generate()),
                 // shared with the loop and its handlers, which hold clones
@@ -137,15 +164,58 @@ fn fresh_state_that_waits_with_book_and_member(
             webrtc_ice: transport::IceProfile::default(),
         },
         Instant::now(),
-    )
+    );
+    state.joined_at = state.joined_at - TEST_JOIN_AGE;
+    state
 }
 
-/// The JSON body of a `PeerInfo` for `address`, with a seal key: the body of this wire version
-/// names one, and a receiver refuses a body that does not.
-pub(crate) fn address_json_with_seal(address: &iroh::EndpointAddr) -> serde_json::Value {
+/// An address of `endpoint` with 1 IP address, 1 relay and 1 custom address for each number.
+pub(crate) fn addresses_of_each_kind(endpoint: EndpointId, numbers: Range<u16>) -> EndpointAddr {
+    let addresses = numbers.flat_map(|number| {
+        let at = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, number));
+        let relay = format!("https://relay{number}.example");
+        [
+            TransportAddr::Ip(at),
+            TransportAddr::Relay(relay.parse().expect("a relay url")),
+            TransportAddr::Custom((7_u64, &number.to_be_bytes()[..]).into()),
+        ]
+    });
+    EndpointAddr::from_parts(endpoint, addresses)
+}
+
+/// The key of the endpoint [`endpoint_id`] of `seed`.
+pub(crate) fn endpoint_key(seed: u8) -> SecretKey {
+    SecretKey::from_bytes(&[seed; 32])
+}
+
+/// New keys in the order of their endpoint ids. A test gives each end of a pair its key, so the end that it looks at
+/// has the lower or the higher id in each run.
+pub(crate) fn keys_in_order<const N: usize>() -> [SecretKey; N] {
+    let mut keys = array::from_fn(|_| SecretKey::generate());
+    keys.sort_unstable_by_key(SecretKey::public);
+    keys
+}
+
+/// The JSON body of the `PeerInfo` that `signer` signs for its endpoint at `address`: with the proof of
+/// `endpoint_key`, a seal key and the number 1. A receiver refuses a body that has not all of them.
+pub(crate) fn peer_info_json(
+    mesh: &MeshId,
+    endpoint_key: &SecretKey,
+    address: &EndpointAddr,
+    signer: &Identity,
+) -> serde_json::Value {
+    let mut json = address_json_with_seal(address);
+    let proof = transport::proven_endpoints::sign(endpoint_key, mesh, &signer.author_key());
+    json["proof"] = serde_json::Value::String(proof);
+    json
+}
+
+/// The JSON body of a `PeerInfo` for `address`, with a seal key, the number 1 and no proof.
+pub(crate) fn address_json_with_seal(address: &EndpointAddr) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     let seal = x25519_dalek::PublicKey::from([9u8; 32]);
     json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["number"] = serde_json::Value::from(1);
     json
 }
 
@@ -194,7 +264,16 @@ pub(crate) fn longest_mesh_id() -> MeshId {
 /// A deterministic endpoint id from `seed`, so a test can name the same peer
 /// twice and assert on identity.
 pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
-    SecretKey::from_bytes(&[seed; 32]).public()
+    endpoint_key(seed).public()
+}
+
+/// Registers `signal` as the signal acceptor of a router, and the nudge with it:
+/// the peer that answers an offer of this node dials the nudge when the session
+/// attaches, and a node that does not serve it rejects that dial with a WARN.
+pub(crate) fn serve_signal(router: RouterBuilder, signal: impl ProtocolHandler) -> RouterBuilder {
+    router
+        .accept(transport::MESH_WEBRTC_SIGNAL_ALPN, signal)
+        .accept(webrtc::NUDGE_ALPN, webrtc::NudgeAcceptor)
 }
 
 /// A relay url for a loopback listener that never accepts: the relay

@@ -18,7 +18,7 @@ mod probe_answer;
 
 mod lan;
 mod lan_event;
-mod mdns_handle;
+mod lan_service;
 mod nic;
 mod prefix;
 mod subnet_binds;
@@ -75,11 +75,11 @@ pub use relay::{
 };
 pub(crate) use relay::{
     Generation, RungChange, RungDecision, RungRefresh, StoppableTask, plan_rung_refresh,
-    select_bootstrap_rung, spawn_relay_monitor,
+    relay_connects, relay_is_connected, select_bootstrap_rung, spawn_relay_monitor,
 };
 pub use transport_handles::TransportHandles;
 pub use transport_opts::TransportOpts;
-pub(crate) use transport_opts::{bind_only, stays_on_this_host};
+pub(crate) use transport_opts::{bind_only, binds_loopback_only, stays_on_this_host};
 
 #[cfg(all(feature = "multihop", not(feature = "host")))]
 pub(crate) use peer::browser_handle_config;
@@ -95,15 +95,17 @@ pub(crate) use peer::{build_peer_webrtc_with, build_webrtc_handle, check_injecte
 #[cfg(all(feature = "host", feature = "dht"))]
 pub(crate) use dht::read_record;
 pub use probe::probe_connect;
-pub(crate) use probe_answer::{ProbeAnswer, probe_answer};
+pub(crate) use probe_answer::{ProbeAnswer, answer_of_connect_error, probe_answer};
 
 pub use endpoint::build_endpoint;
 
 pub(crate) use build_mesh::build_mesh;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub(crate) use build_mesh::stall_router;
 pub(crate) use gate_policy::GatePolicy;
 
-pub(crate) use address_book::replace_peer_addr;
-pub use address_book::{add_peer_addr, address_book};
+pub use address_book::{AddressBook, add_peer_addr, address_book};
+pub(crate) use address_book::{read_book_of_member, replace_peer_addr};
 
 #[cfg(all(feature = "host", feature = "iroh-test-utils"))]
 pub use underlay_leg::set_underlay_leg_off;
@@ -111,9 +113,9 @@ pub use underlay_leg::set_underlay_leg_off;
 pub(crate) use underlay_leg::underlay_cap;
 
 pub(crate) use endpoint::install_transports;
-pub(crate) use lan::{build_endpoint_keeping_mdns, lan_contacts};
+pub(crate) use lan::lan_contacts;
 pub(crate) use lan_event::LanEvent;
-pub use mdns_handle::MdnsHandle;
+pub(crate) use lan_service::LanService;
 
 #[cfg(test)]
 mod tests;

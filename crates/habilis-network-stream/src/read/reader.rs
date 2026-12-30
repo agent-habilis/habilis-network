@@ -11,6 +11,9 @@ use crate::error::StreamError;
 /// The largest chunk one `read` hands back.
 const CHUNK: usize = 64 * 1024;
 
+#[cfg(test)]
+mod tests;
+
 /// One stream's reading end.
 ///
 /// # Examples
@@ -48,8 +51,9 @@ impl Reader {
     pub async fn read(&mut self) -> Result<Option<Bytes>, StreamError> {
         match self.recv.read_chunk(CHUNK).await {
             Ok(chunk) => {
+                // The producer takes this close as "each byte is read", so no other place sends it.
                 if chunk.is_none() {
-                    self.connection.close(code::DONE.into(), b"done");
+                    self.connection.close(code::DONE.into(), code::DONE_REASON);
                 }
                 Ok(chunk)
             }

@@ -1,11 +1,10 @@
-use iroh::EndpointAddr;
+use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
 use crate::lookup::LanEvent;
 use crate::util::clock::Instant;
 
-use crate::lookup;
 mod lan_grafts;
 
 pub(crate) use lan_grafts::LanGrafts;
@@ -24,7 +23,7 @@ pub(crate) async fn on_lan_event(
                 state.note_second_group_sign(Instant::now());
             }
             if state.lan_grafts.plan(&address, linked, Instant::now()) {
-                ask(address, state, context).await;
+                ask(address.id, state, context).await;
             }
         }
         LanEvent::Gone(id) => state.lan_grafts.forget(&id),
@@ -37,16 +36,15 @@ pub(crate) async fn ask_unlinked_again(state: &mut EventLoopState, context: &Han
     for address in state.lan_grafts.asked_records() {
         let linked = state.linked_endpoints.contains(&address.id);
         if state.lan_grafts.plan(&address, linked, Instant::now()) {
-            ask(address, state, context).await;
+            ask(address.id, state, context).await;
         }
     }
 }
 
-/// Ask one member of the LAN to be a neighbor. An error only logs: the record stays, and the
-/// member is asked again when its wait is over.
-async fn ask(address: EndpointAddr, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
-    let peer = address.id;
-    lookup::add_peer_addr(&state.address_book, address);
+/// Ask one member of the LAN, whose record is planned, to be a neighbor. An error only logs: the
+/// record stays, and the member is asked again when its wait is over.
+async fn ask(peer: EndpointId, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    state.register_addresses(peer);
     if let Err(error) = context.sender.neighbor_peers(vec![peer]).await {
         tracing::warn!(
             target: "habilis_network::lookup",

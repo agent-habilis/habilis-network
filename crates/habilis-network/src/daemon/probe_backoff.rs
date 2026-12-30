@@ -9,8 +9,8 @@
 //! next heal tick, as before.
 //!
 //! Only the heal tick is held back. The reclaim window, which a `NeighborDown` of the
-//! rendezvous opens, probes at once, and so does anything that reopens the arbitration: see
-//! [`ProbeBackoff::reset`].
+//! rendezvous and the end of the word of the last known holder open, probes at once, and so does
+//! anything that reopens the arbitration: see [`ProbeBackoff::reset`].
 
 use std::time::Duration;
 

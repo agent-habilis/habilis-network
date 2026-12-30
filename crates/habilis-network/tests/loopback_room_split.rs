@@ -958,9 +958,7 @@ async fn a_start_burst_on_a_host_that_answers_late_binds_no_second_rung() {
 async fn a_holder_whose_beacon_stops_answering_serves_again_and_a_joiner_finds_it() {
     let _serial = SERIAL.lock().await;
     let round = Round::begin("holder-stalled");
-    // The test wedges the beacon: it serves no ALPN, so the dials of the members fail the handshake,
-    // and the router of the beacon logs each one.
-    round.expect_warn("iroh::protocol", "error 120");
+    // The test wedges the beacon: it takes no connection, so the dials of the members get no answer.
     let mut members = Vec::new();
     let verdict = holder_whose_beacon_stops_answering(&round, &mut members).await;
     finish(round, members, verdict).await;

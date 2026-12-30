@@ -29,16 +29,13 @@ doc = false
 
 [dependencies]
 habilis-network = { path = "../habilis-network", default-features = false }
+habilis-network-util = { path = "../habilis-network-util" }
 habilis-network-stream = { path = "../habilis-network-stream" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
 serde_json.workspace = true
 tracing-subscriber.workspace = true
-
-# One `sigaction` read: whether SIGHUP was inherited as ignored (`nohup`).
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 # The binary end to end in `tests/`: an in-process relay for the two
 # processes to meet on, with no network of the machine's own. Only `cargo

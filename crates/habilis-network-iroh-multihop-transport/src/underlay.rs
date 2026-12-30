@@ -39,6 +39,7 @@ use n0_future::time as n0future_time;
 use tokio::sync;
 mod byte_budget;
 mod delivered;
+mod drop_counts;
 mod forward_acceptor;
 mod forwarder;
 mod gate_reading;
@@ -992,7 +993,7 @@ mod tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             ::habilis_network_test_tracing::expect_warn(
                 "habilis_network_iroh_multihop_transport::underlay",
-                "multihop transport dropping packets",
+                "reason=\"packet larger than the receive buffer\"",
             );
             let (forwarder, _app, _received) = forwarder().await;
             forwarder.note_oversized(2000, 1500);
@@ -1474,7 +1475,7 @@ mod tests {
                 "the receiver refuses the relay"
             );
             assert!(
-                to.forwarder.dropped.load(Ordering::Relaxed) > 0,
+                to.forwarder.counters().dropped > 0,
                 "a cell on a relay-selected path is dropped"
             );
         });
@@ -1788,7 +1789,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                from.forwarder.dropped.load(Ordering::Relaxed),
+                from.forwarder.counters().dropped,
                 u64::try_from(extra + 1).expect("small"),
                 "the cells past the bound are dropped and counted: the first cell takes one place"
             );
@@ -1889,10 +1890,6 @@ mod tests {
     #[test]
     fn a_cell_for_a_next_hop_without_a_vector_is_dropped_and_releases_its_bytes() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network_iroh_multihop_transport::underlay",
-                "reason=\"next hop has no vector\"",
-            );
             let (forwarder, _app, _received) = forwarder().await;
             let stranger_hop = stranger(7);
 
@@ -1908,6 +1905,117 @@ mod tests {
                 "the bytes of the cell are released"
             );
             assert_eq!(forwarder.counters().dropped, 1, "the drop is counted");
+            forwarder.underlay.close().await;
+        });
+    }
+
+    /// A cell that does not fit the byte budget of the writers is dropped with a warning, and no writer is spawned.
+    #[test]
+    fn a_cell_beyond_the_byte_budget_is_dropped_with_a_warning() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "reason=\"forwarding byte budget exhausted\"",
+            );
+            let (forwarder, _app, _received) = forwarder().await;
+            let neighbor = stranger(7);
+            learn_vector(&forwarder, 7, &underlay_of(7), &[]);
+            let queued = &forwarder.pool.queued_bytes;
+            queued.store(super::FORWARD_QUEUE_BYTES, Ordering::Relaxed);
+
+            let one_more = cell(neighbor.app_id, stranger(1).app_id, 3);
+            forwarder.enqueue(neighbor.app_id, one_more);
+
+            assert_eq!(live_writers(&forwarder), 0, "no writer is spawned");
+            assert_eq!(forwarder.counters().dropped, 1, "the drop is counted");
+            forwarder.underlay.close().await;
+        });
+    }
+
+    const BUDGET: &str = "reason=\"forwarding byte budget exhausted\"";
+    const INBOX: &str = "reason=\"inbox of the local transport is full\"";
+
+    /// Drop `count` cells because the byte budget of the writers is full.
+    fn overrun_the_byte_budget(forwarder: &Forwarder, count: usize) {
+        let queued = &forwarder.pool.queued_bytes;
+        let before = queued.swap(super::FORWARD_QUEUE_BYTES, Ordering::Relaxed);
+        for _ in 0..count {
+            let neighbor = stranger(7).app_id;
+            forwarder.enqueue(neighbor, cell(neighbor, stranger(1).app_id, 3));
+        }
+        queued.store(before, Ordering::Relaxed);
+    }
+
+    /// Drop 1 cell because the inbox of the fixture, which holds 4 cells and is never read, is full.
+    fn overrun_the_inbox(forwarder: &Forwarder, app: AppId) {
+        let source = stranger(1);
+        for _ in 0..5 {
+            forwarder.handle_cell(cell(app, source.app_id, MAX_CELL_HOPS), source.underlay_id);
+        }
+    }
+
+    /// A drop that is normal takes no line from a fault that comes after it.
+    #[test]
+    fn a_normal_drop_hides_no_fault() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(super::LOG_TARGET, BUDGET);
+            let (forwarder, _app, _received) = forwarder().await;
+            let gone = stranger(8).app_id;
+
+            forwarder.enqueue(gone, cell(gone, stranger(1).app_id, 3));
+            overrun_the_byte_budget(&forwarder, 1);
+
+            let warned = ::habilis_network_test_tracing::warn_count(super::LOG_TARGET, BUDGET);
+            assert_eq!(warned, 1, "the first fault is a warning");
+            assert_eq!(forwarder.counters().dropped, 2, "all reasons are counted");
+            forwarder.underlay.close().await;
+        });
+    }
+
+    /// The first drop of each reason is a line of its own.
+    #[test]
+    fn a_fault_hides_no_fault_of_another_reason() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(super::LOG_TARGET, BUDGET);
+            ::habilis_network_test_tracing::expect_warn(super::LOG_TARGET, INBOX);
+            let (forwarder, app, _received) = forwarder().await;
+
+            overrun_the_byte_budget(&forwarder, 1);
+            overrun_the_inbox(&forwarder, app);
+
+            let warned = ::habilis_network_test_tracing::warn_count(super::LOG_TARGET, INBOX);
+            assert_eq!(warned, 1, "the second reason is a warning too");
+            forwarder.underlay.close().await;
+        });
+    }
+
+    /// A storm of one reason gives a line at its first drop and at its 256th, also when a drop of another reason
+    /// comes between them.
+    #[test]
+    fn each_256th_drop_of_a_reason_is_a_line() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(super::LOG_TARGET, BUDGET);
+            ::habilis_network_test_tracing::expect_warn(super::LOG_TARGET, INBOX);
+            let (forwarder, app, _received) = forwarder().await;
+
+            overrun_the_byte_budget(&forwarder, 255);
+            overrun_the_inbox(&forwarder, app);
+            overrun_the_byte_budget(&forwarder, 1);
+
+            let warned =
+                |text: &str| ::habilis_network_test_tracing::warn_count(super::LOG_TARGET, text);
+            assert_eq!(
+                warned(BUDGET),
+                2,
+                "the first and the 256th drop of the budget"
+            );
+            assert_eq!(
+                warned(&format!("count=256 {BUDGET}")),
+                1,
+                "the 256th of its reason"
+            );
+            assert_eq!(warned(INBOX), 1, "the first drop of the inbox");
+            assert_eq!(forwarder.counters().dropped, 257, "all reasons are counted");
             forwarder.underlay.close().await;
         });
     }
@@ -2335,7 +2443,7 @@ mod tests {
                 "a cell that came over IP is not a cell over the relay"
             );
             assert_eq!(
-                to.forwarder.dropped.load(Ordering::Relaxed),
+                to.forwarder.counters().dropped,
                 0,
                 "the accepting end drops the cell it selected no path for"
             );

@@ -112,7 +112,8 @@ impl<Time> Default for Takeover<Time> {
 }
 
 impl<Time: Moment> Takeover<Time> {
-    /// A probe was refused at `now`. A refusal long after the last one starts a new row.
+    /// A probe was refused at `now`. A refusal long after the last one starts a new row. The row stays until a claim or
+    /// a holder ends it, so a member that may not claim yet waits for one row only.
     pub(crate) fn note_refusal(&mut self, now: Time) -> Refusal {
         let since = self
             .refusals
@@ -120,7 +121,6 @@ impl<Time: Moment> Takeover<Time> {
             .map_or(now, |row| row.since);
         self.refusals = Some(Refusals { since, last: now });
         if now.since(since) >= REFUSED_LONG_ENOUGH {
-            self.end_refusals();
             Refusal::LongEnough
         } else {
             Refusal::TooEarly

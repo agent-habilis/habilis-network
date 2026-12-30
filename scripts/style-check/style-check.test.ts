@@ -545,3 +545,35 @@ test("catch_unwind: a catch_unwind in the body of an extern C fn passes", () => 
 test("catch_unwind: a catch_unwind in a helper marked as a C boundary passes", () => {
   expectExit("src/a.rs", "// C boundary: the extern \"C\" entry points call this\nfn guard() -> i32 {\n    std::panic::catch_unwind(|| 1).unwrap_or(0)\n}", 0);
 });
+
+// The underlay_cut rule: the hook alone gives iroh no path event.
+const CUT_FILE = "crates/habilis-network/tests/cut_loopback.rs";
+const HOOK = "habilis_network_iroh_webrtc_transport::";
+test("underlay_cut: a hook call with the id of an underlay fails", () => {
+  expectExit(CUT_FILE, `fn f(a: &M, b: &M) {\n    ${HOOK}block_ip_to(\n        a.underlay_id(),\n        b.underlay_ports(),\n    );\n}`, 1);
+});
+test("underlay_cut: a hook call with an id from a variable fails", () => {
+  expectExit(CUT_FILE, `fn f(from: Id, to: Id) {\n    ${HOOK}block_rung_to(from, Rung::WebRtc, to, true);\n}`, 1);
+});
+test("underlay_cut: an imported hook fails", () => {
+  expectExit(CUT_FILE, `use ${HOOK}{Rung, block_ip_to};`, 1);
+});
+test("underlay_cut: an import of all names fails", () => {
+  expectExit(CUT_FILE, `use ${HOOK}*;`, 1);
+});
+test("underlay_cut: the crate with a new name fails", () => {
+  expectExit(CUT_FILE, "use habilis_network_iroh_webrtc_transport as t;", 1);
+  expectExit(CUT_FILE, `use ${HOOK}{self as t, Rung};`, 1);
+});
+test("underlay_cut: a hook of the crate below fails", () => {
+  expectExit(CUT_FILE, "fn f(from: Id) {\n    habilis_network_iroh_transport_util::block_ip_to(from, []);\n}", 1);
+});
+test("underlay_cut: an import of another name passes", () => {
+  expectExit(CUT_FILE, `use ${HOOK}Rung;`, 0);
+});
+test("underlay_cut: a hook call for an application endpoint passes", () => {
+  expectExit(CUT_FILE, `async fn f(a: &M, b: &M) {\n    ${HOOK}block_rung_to(\n        a.endpoint_id().await,\n        Rung::Relay,\n        b.endpoint_id().await,\n        true,\n    );\n}`, 0);
+});
+test("underlay_cut: the cut request passes", () => {
+  expectExit(CUT_FILE, "async fn f(a: &M, b: &M) {\n    a.cut_underlay(UnderlayCut::IpTo(b.underlay_ports())).await;\n}", 0);
+});

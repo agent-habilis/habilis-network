@@ -27,9 +27,12 @@
 //!   unrelated mesh that derived the same port) ⇒ skip to the next
 //!   rung; *no answer* ⇒ wait, and bind the rung only once it has been
 //!   silent for the whole reclaim window. A listener that refuses,
-//!   closes or fails before a certificate (a busy or starting beacon of
-//!   the same mesh) is read as no answer: only a key that the verifier
-//!   rejects, or an identity that iroh reads as another, is *foreign*.
+//!   closes or fails before a certificate (a busy or closing beacon of
+//!   the same mesh) is read as no answer. A rung is *foreign* on a key
+//!   that the verifier rejects, on an identity that iroh reads as
+//!   another, and on a close that says that the listener serves no
+//!   protocol of the dial: the router of a beacon sets its protocols
+//!   before its first accept.
 //!   So independent private meshes
 //!   on one host never hijack each other. A second same-identity
 //!   co-host can still stand up when a host is too loaded to answer: a
@@ -41,6 +44,7 @@
 //! The rendezvous endpoint never authors app messages; its node id is
 //! filtered out of peer-side neighbor handling.
 
+mod ask;
 mod beacon_who;
 pub(crate) mod claim;
 mod contest;
@@ -63,7 +67,8 @@ mod rung_probe;
 mod rung_watch;
 #[cfg(test)]
 mod wire_vectors;
-pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
+pub(crate) use ask::{Ask, AskOutcome};
+pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconNumber, BeaconWho, Cause, WhoAnswer, ask_who};
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
 pub(crate) use doors::{DoorPlan, DoorSite, Doors, SharedKnockLimits};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
@@ -86,13 +91,15 @@ pub(crate) use rendezvous_bind::{
 pub(crate) use rendezvous_params::RendezvousParams;
 #[cfg(test)]
 pub(crate) use rival_probe::probe_outcome_closed;
+#[cfg(all(test, feature = "iroh-test-utils"))]
+pub(crate) use rival_probe::spawn_probe_at;
 pub(crate) use rival_probe::{
-    HolderProber, ProbePurpose, RivalProbe, holder_is_there, probe_outcome,
+    HolderProber, ProbePurpose, RivalProbe, end_ask, holder_is_there, probe_outcome,
     spawn_holder_probe_with, spawn_later_rung_probe, spawn_rival_probe,
 };
 #[cfg(test)]
 pub(crate) use rival_probe::{
-    build_prober, foreign_addresses, holder_can_ask, prober_role, record_verdict,
+    ProberSlot, build_prober, foreign_addresses, holder_can_ask, prober_role, record_verdict,
     spawn_holder_probe,
 };
 pub(crate) use rung_ladder::{

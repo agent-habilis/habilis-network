@@ -36,6 +36,12 @@ pub enum SendError {
     InvalidAddressee(String),
     /// The mesh event loop has stopped, so nothing can carry the message.
     Stopped,
+    /// A newer run of this member replaced this run, which left the network. See
+    /// [`NodeEvent::Superseded`](crate::embed::NodeEvent::Superseded).
+    Superseded {
+        /// The run number of the newer run.
+        newer_run: u64,
+    },
     /// The event loop of the node ended with an error, so a leave failed.
     EventLoop(EventLoopError),
     /// The shared state refused a write of this node, with the typed reason. A write past the rate
@@ -66,6 +72,10 @@ impl fmt::Display for SendError {
                 f.write_str("send to one key refused: the frame is directed to another key")
             }
             Self::Stopped => f.write_str("mesh event loop has stopped"),
+            Self::Superseded { newer_run } => write!(
+                f,
+                "a newer run of this member (run {newer_run}) replaced this run, which sends nothing more"
+            ),
             Self::EventLoop(_) => f.write_str("the mesh event loop failed"),
             Self::State(error) => fmt::Display::fmt(error, f),
             Self::Internal(error) => {
@@ -94,7 +104,8 @@ impl error::Error for SendError {
             | Self::InvalidAddressee(_)
             | Self::ForeignFrame
             | Self::OtherAddressee
-            | Self::Stopped => None,
+            | Self::Stopped
+            | Self::Superseded { .. } => None,
         }
     }
 }

@@ -56,13 +56,9 @@ pub struct Node<Driver: NodeDriver> {
         not(target_arch = "wasm32")
     ))]
     underlay: Option<(iroh::EndpointId, Vec<u16>)>,
-    /// What a test needs to make this node die as a process does: its sessions
-    /// and its endpoint.
+    /// The id of this node's member endpoint, for a test that reads the log of one pair of nodes.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-    crash_handles: (
-        habilis_network_iroh_webrtc_transport::WebRtcHandle,
-        iroh::Endpoint,
-    ),
+    endpoint_id: iroh::EndpointId,
 }
 
 // `A::Session` need not be `Debug`, and the channels/handle aren't useful in a
@@ -133,7 +129,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
             (handle.underlay_id().get(), ports)
         });
         #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-        let crash_handles = (config.webrtc_handle(), config.endpoints.endpoint.clone());
+        let endpoint_id = config.endpoints.endpoint.id();
         let task = task::spawn(daemon::run(config, app, Some(req_rx), None));
         Self {
             mesh_id,
@@ -151,26 +147,8 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
             ))]
             underlay,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-            crash_handles,
+            endpoint_id,
         }
-    }
-
-    /// Tests only: make this node die as a process does. The loop is aborted
-    /// with no `Left`, the `WebRTC` sessions are aborted with no close, so their
-    /// far ends find out when ICE consent times out (about 22 s), and the
-    /// endpoint is closed so nothing answers a later dial. Dropping the node
-    /// does only the first, and leaves its sessions answering ICE consent.
-    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-    pub async fn crash(mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-            // `abort` only marks the task. On a multi-thread runtime the loop can run once more
-            // and read the end of its gossip stream, which the close below causes, as a fault.
-            let _ = task.await;
-        }
-        let (webrtc, endpoint) = &self.crash_handles;
-        let _ = webrtc.abort_sessions();
-        endpoint.close().await;
     }
 
     /// Tests only: the ports this node's endpoint is bound on. A test that cuts
@@ -187,7 +165,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     #[must_use]
     pub fn endpoint_id(&self) -> iroh::EndpointId {
-        self.crash_handles.1.id()
+        self.endpoint_id
     }
 
     /// Tests only: the id of this node's multihop underlay endpoint, or `None`
@@ -261,7 +239,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     }
 
     /// Ask the loop to broadcast `Left` and wind down, waiting up to
-    /// [`tuning::node_leave`]. `Ok(())` means that the loop ended and the node is closed. When the loop
+    /// [`tuning::NODE_LEAVE`]. `Ok(())` means that the loop ended and the node is closed. When the loop
     /// does not end in that time, the loop task is aborted and the result is an error that says
     /// the node was not closed. The abort drops the endpoints open, and iroh logs an ERROR for
     /// that: it is right for a state that must not occur, so do not remove the abort to hide it.
@@ -276,7 +254,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
     pub async fn leave(mut self) -> Result<(), transport::SendError> {
         let _ = self.quit_tx.send(()).await;
         match self.task.take() {
-            Some(task) => wait_for_loop(task, tuning::node_leave()).await,
+            Some(task) => wait_for_loop(task, tuning::NODE_LEAVE).await,
             None => Ok(()),
         }
     }

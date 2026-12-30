@@ -1,5 +1,6 @@
 //! The retry tick: re-attempts the sessions a peer still lacks.
 
+use super::session_policy::SessionPlan;
 use super::{lane_needs, negotiate_session, session_policy};
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -15,7 +16,7 @@ use crate::util::{clock, tuning};
 /// Re-attempt negotiation with every known peer we hold no session with.
 ///
 /// Driven by a periodic tick rather than by `PeerInfo`, because `PeerInfo` is
-/// the *arrival* signal and stops re-flooding once a pair is linked. A single
+/// the *arrival* signal: it does not come again for a round that failed. A single
 /// failed round would otherwise be permanent — the pair keeps a working relay
 /// link and silently never gets a direct path, which is the failure mode that
 /// looks like everything is fine.
@@ -70,13 +71,29 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     peers.sort_unstable_by_key(|address| address.id);
     // The lane offers are paced like those of `retry_direct`: one helper decides how many a
     // pass starts and which, so that the two passes do not add up to a round per member.
-    let (lane, rest): (Vec<_>, Vec<_>) = peers
+    let (lane, mut offers): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let pick = probe::lane_pick();
-    let lane = probe::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick);
-    let mut offers: Vec<EndpointAddr> = rest;
-    offers.extend(lane);
+    let (mut ready, mut distrusted) = (Vec::new(), Vec::new());
+    for address in lane {
+        let facts = negotiate_session::facts_of(state, context, &address);
+        let plan = facts.map(session_policy::session_plan);
+        let Some(SessionPlan::Offer { demote, .. }) = plan else {
+            continue;
+        };
+        if demote {
+            distrusted.push(address.id);
+        }
+        ready.push(address);
+    }
+    let paced = probe::plan_lane_offers(&state.webrtc_admission, ready);
+    // A pair that this pass leaves out waits for a later one. A directed send must not trust its stale proof
+    // until then.
+    distrusted.retain(|peer| paced.iter().all(|address| address.id != *peer));
+    for peer in distrusted {
+        negotiate_session::take_proof_back(state, peer);
+    }
+    offers.extend(paced);
     for address in offers {
         negotiate_session::negotiate_session(state, context, address.id, address);
     }
@@ -95,19 +112,22 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// never dialed, so no send ever opens a connection, and its gossip graft waits
 /// for a proven direct path. A pair behind NAT, with addresses but no punched
 /// path, would wait for ever. A session is its way out.
+/// This node offers it while a unit is free: no send asked for it, so this node evicts nobody for it.
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
+    let now = clock::Instant::now();
+    let linked = state.linked_endpoints.contains(&address.id);
+    if linked || state.lane_session_demanded(address.id, now) {
+        return false;
+    }
+    let admission = &state.webrtc_admission;
     let probe_failed = !state.relay_transport.relay_allowed()
         && state.direct.get(&address.id) == Some(&DirectState::RelayOnly);
-    let linked = state.linked_endpoints.contains(&address.id);
-    let wanted = state.lane_session_wanted(address.id, clock::Instant::now());
+    let sent_lately = state.unicast_pool.used_connection(address.id).is_some();
+    let unprompted = (probe_failed || state.lane_session_wanted(address.id, now))
+        && admission.session_fits_without_eviction(address.id);
     // A peer that evicted us lately is left alone by every proactive dial, and the offer of a
     // session is one. A held frame is a send, and a send dials at once.
-    let evicted_us = !linked && !wanted && state.webrtc_admission.evicted_recently(address.id);
-    evicted_us
-        || (!linked
-            && !wanted
-            && !probe_failed
-            && state.unicast_pool.used_connection(address.id).is_none())
+    admission.evicted_recently(address.id) || !(sent_lately || unprompted)
 }
 
 /// Detach the sessions that nothing has held for
@@ -118,8 +138,8 @@ pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -
 ///
 /// The last use is the one of the ledger of the admission table. A round in flight holds a peer,
 /// and so does a live gossip connection, so a gossip neighbor never idles out. A pair detaches its
-/// session a window after its last send, plus one tick of the retry pass. A peer whose address is
-/// not known keeps its session: see [`held_back`]. Returns the peers detached.
+/// session a window after its last send, plus one tick of the retry pass. That holds for a peer whose
+/// address is not known too. Returns the peers detached.
 pub(crate) fn detach_idle_sessions_at(
     state: &mut state::EventLoopState,
     now: clock::Instant,
@@ -130,10 +150,7 @@ pub(crate) fn detach_idle_sessions_at(
     let window = tuning::DIRECT_IDLE_BACKSTOP;
     let mut detached = Vec::new();
     for peer in state.webrtc_admission.idle_sessions(now, window) {
-        // A peer whose key lapsed has no member address either, and it is gone: its session goes.
-        let unknown = state.member_address_of(peer).is_none() && !state.lapsed_endpoint(peer);
-        let kept = state.linked_endpoints.contains(&peer) || unknown;
-        if kept || !handle.detach(&peer) {
+        if state.linked_endpoints.contains(&peer) || !handle.detach(&peer) {
             continue;
         }
         tracing::debug!(target: LOG_TARGET, %peer, "detached an idle session");

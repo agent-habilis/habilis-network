@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::flag;
 
+use crate::util::process;
+
 /// Gives the termination signals their default action back once every CLI run of the process is
 /// over, while it is held by a run that owns its process.
 ///
@@ -13,7 +15,8 @@ use signal_hook::flag;
 /// longer ends. The default action is taken inside the signal handler, so it needs no runtime: the
 /// one of the run can be gone. The first run of the process registers it, on. It goes off only in
 /// [`hold_off`], once the quit handlers of a run are in, so a signal before them takes the default
-/// action and a signal after them reaches them: none is lost.
+/// action and a signal after them reaches them: none is lost. A signal that the process started
+/// with as ignored is left out: it has no default action to get back.
 pub(in crate::daemon) struct DefaultAfterRun {
     armed: bool,
 }
@@ -36,9 +39,14 @@ impl DefaultAfterRun {
             return Self { armed: false };
         }
         let runs = RUNS_OVER.get_or_init(|| {
-            // Shared with the 4 signal handlers below, which read it.
+            // Shared with the signal handlers below, which read it.
             let over = Arc::new(AtomicBool::new(true));
-            for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+            // Read before the first registration below, and before the quit handlers of the run.
+            let ignored = process::ignored_at_start();
+            let restored = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+                .into_iter()
+                .filter(|signal| !ignored.contains(signal));
+            for signal in restored {
                 // Fails only for a signal that the library does not know, not for these 4.
                 if let Err(error) = flag::register_conditional_default(signal, Arc::clone(&over)) {
                     tracing::warn!(

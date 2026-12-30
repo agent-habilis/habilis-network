@@ -3,14 +3,15 @@
 /// What a probe of the public rendezvous says to do. One free reading is not enough to claim: one probe can read
 /// free while a live holder is slow to answer (a lost datagram, a holder in the middle of a bind), and a claim on
 /// it stands up a second copy of the id. A claim needs two free readings in a row, and a reading of a rival
-/// or a refused dial between them starts the count again.
+/// or a probe with no reading or a refused dial between them starts the count again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClaimGate {
     /// The probe read the rendezvous free for the first time: remember it, and wait for the next probe.
     WaitForSecondReading,
     /// The probe found a rival that holds the rendezvous: stay a peer.
     StayPeer,
-    /// The dial was refused: something may still be closing there, so probe again.
+    /// The dial was refused, so something may still be closing there, or the prober had no way to a holder: probe
+    /// again. The next probe is a first one.
     ProbeAgain,
     /// The second free reading in a row, or refusals for long enough: claim the rendezvous.
     Claim,
@@ -23,6 +24,8 @@ pub(super) enum Probe {
     FoundRival,
     /// Nobody answered for it: it reads free.
     ReadFree,
+    /// The prober had no way to a holder.
+    ReadNothing,
     /// The dial was refused, and it was not refused for long yet.
     Refused,
     /// The dials were refused for longer than a beacon takes to close.
@@ -43,7 +46,7 @@ impl ClaimGate {
     pub(super) fn after(probe: Probe, before: Reading) -> Self {
         match (probe, before) {
             (Probe::FoundRival, _) => Self::StayPeer,
-            (Probe::Refused, _) => Self::ProbeAgain,
+            (Probe::Refused | Probe::ReadNothing, _) => Self::ProbeAgain,
             (Probe::ReadFree, Reading::NoneKept) => Self::WaitForSecondReading,
             (Probe::RefusedLongEnough, _) | (Probe::ReadFree, Reading::Free) => Self::Claim,
         }

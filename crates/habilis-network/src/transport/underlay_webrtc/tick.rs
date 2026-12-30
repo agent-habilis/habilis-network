@@ -1,9 +1,15 @@
 //! The tick of the `WebRTC` underlay: one pass that dials, keeps and reports underlays.
 
+use std::collections::HashSet;
+use std::future::Future;
+
 use super::plan;
 use super::plan::Plan;
 use super::underlay_web_rtc::UnderlayWebRtc;
+use crate::transport::admission::AdmissionGuard;
+use crate::transport::ceiling::DialReason;
 use crate::transport::webrtc;
+use crate::util::clock::Instant;
 
 use iroh::EndpointId;
 
@@ -43,17 +49,35 @@ fn neighbors_of(
     plan::undenied(neighbors, |member| state.webrtc_admission.is_denied(member))
 }
 
-/// One alive tick: offer a session to each neighbor that needs one, and drop the
+/// Note what an underlay offer that ended with `error` says about the peer. Whether the round keeps its slot for
+/// [`plan::REFUSAL_RETRY`]: a peer that turned us away once in a row is offered again soon. After each other error
+/// the peer waits or rests, because the end of the round rings the table.
+pub(super) fn note_error(guard: &AdmissionGuard, error: &EndpointError) -> bool {
+    match error {
+        EndpointError::CapRefused { .. } => guard.note_refused(),
+        EndpointError::NotANeighbor { .. } => return guard.note_not_a_neighbor(),
+        EndpointError::Crossed { .. } | EndpointError::Internal(_) => guard.note_failed(),
+    }
+    false
+}
+
+/// One tick: offer a session to each neighbor that needs one and that a round can start with, and drop the
 /// sessions that no neighbor needs. A neighbor needs one when its application
 /// path is `WebRTC`; see the module note.
 pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
     let Some(multihop) = state.multihop() else {
         return;
     };
+    underlay.admission.note_ended_sessions(Instant::now());
     let neighbors = neighbors_of(state, multihop);
+    let reachable = neighbors.iter().map(|(_, address)| address.id);
+    underlay.allowed.replace(reachable.collect());
+    let roster = state.member_addresses().into_iter();
+    let member_ids: HashSet<EndpointId> = roster.map(|address| address.id).collect();
+    let named = underlay.named.refresh(&neighbors, &member_ids);
     underlay
-        .allowed
-        .replace(neighbors.iter().map(|(_, address)| address.id).collect());
+        .admission
+        .retain_rounds(|peer| named.contains(peer));
 
     let wanted_addrs = plan::wanted_underlays(&neighbors, state.local_udp_transport, |member| {
         state.pair_path_kind(member)
@@ -63,9 +87,10 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         state.pair_path_kind(member)
     });
     let held: Vec<_> = underlay.handle.live_peer_ids().collect();
+    let ready = plan::ready_underlays(&underlay.admission, &wanted);
     let Plan { dial, detach } = plan(
         underlay.endpoint.id(),
-        &wanted,
+        &ready,
         &kept,
         &held,
         underlay.admission.room(),
@@ -84,6 +109,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
     let linked = state.linked_endpoints.len();
     let members = neighbors.len();
     let wanted_count = wanted.len();
+    let ready_count = ready.len();
     let kept_count = kept.len();
     let held_count = held.len();
     let dial_count = dial.len();
@@ -95,6 +121,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         members,
         kinds = ?kinds,
         wanted = wanted_count,
+        ready = ready_count,
         kept = kept_count,
         held = held_count,
         dial = dial_count,
@@ -102,7 +129,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         "underlay tick"
     );
 
-    for peer in &wanted {
+    for peer in &ready {
         if !held.contains(peer) && !dial.contains(peer) {
             tracing::debug!(target: LOG_TARGET, %peer, "wanted, but the neighbor is the one that offers");
         }
@@ -116,57 +143,61 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let Some(address) = wanted_addrs.iter().find(|address| address.id == peer) else {
             continue;
         };
-        let guard = match underlay.admission.try_admit(peer, &underlay.handle) {
+        let guard = match underlay.admission.try_admit_offer(peer, &underlay.handle) {
             Ok(guard) => guard,
             Err(reason) => {
                 tracing::debug!(target: LOG_TARGET, %peer, ?reason, "not offering an underlay session");
                 continue;
             }
         };
-        let (endpoint, book, handle, admission) = (
+        let (endpoint, book, handle) = (
             underlay.endpoint.clone(),
             underlay.book.clone(),
             underlay.handle.clone(),
-            underlay.admission.clone(),
         );
         let address = (*address).clone();
         let ice = state.webrtc_ice;
         let epoch = guard.epoch();
         let task = task::spawn(async move {
-            let _guard = guard;
             match Box::pin(webrtc::dial_signal::dial_signal(
-                &endpoint, &book, address, &handle, ice,
+                &endpoint,
+                &book,
+                address,
+                &handle,
+                webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
+                ice,
+                &guard,
             ))
             .await
             {
                 Ok(()) => {
-                    if !admission.note_success_of_round(peer, epoch) {
-                        return;
-                    }
                     // The acceptor of the other side nudges when it takes the
                     // session; the dialer must too. An underlay connection that
                     // was dialed before the session learns the address of the
                     // session only from a dial that names it, and iroh does not
                     // ask the lookup again for a remote it already knows.
-                    webrtc::nudge_acceptor::nudge_session(&endpoint, peer).await;
+                    let nudge = webrtc::nudge_acceptor::nudge_session(&endpoint, peer);
+                    after_attach(&guard, nudge).await;
                 }
                 Err(error) => {
-                    if matches!(error, EndpointError::CapRefused { .. }) {
-                        admission.note_refused(peer);
-                    }
                     tracing::debug!(target: LOG_TARGET, %peer, %error, "underlay webrtc offer failed");
                     // The guard of the round is held for the delay: its end rings the table, and
                     // the loop ticks and offers again (see `event_loop`). A second turn-away in
                     // a row is noted as a refusal: the peer waits, and the round ends at once.
-                    if matches!(error, EndpointError::NotANeighbor { .. })
-                        && admission.note_not_a_neighbor(peer)
-                    {
+                    if note_error(&guard, &error) {
                         time::sleep(plan::REFUSAL_RETRY).await;
                     }
                 }
             }
         });
         underlay.admission.track(peer, epoch, task.abort_handle());
+    }
+}
+
+/// An offered session attached. The `nudge` runs only when the session is the one of the round of `guard`.
+pub(super) async fn after_attach(guard: &AdmissionGuard, nudge: impl Future<Output = ()>) {
+    if guard.note_session_for(DialReason::Demand) {
+        nudge.await;
     }
 }
 

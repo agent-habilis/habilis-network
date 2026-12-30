@@ -5,11 +5,12 @@ use super::{lane_needs, offer};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::RendezvousFlag;
 
+use crate::lookup::AddressBook;
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
-use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
+use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
 
@@ -42,6 +43,42 @@ pub(crate) fn rendezvous_graftable(state: &state::EventLoopState) -> bool {
             .contains(&RendezvousFlag::OfferFallback)
 }
 
+/// Whether this node holds a session with the rendezvous.
+pub(crate) fn holds_session(state: &state::EventLoopState, context: &HandlerCtx<'_>) -> bool {
+    let handle = state.webrtc.as_ref();
+    handle.is_some_and(|handle| handle.has_session(&context.rendezvous_id))
+}
+
+/// Another beacon serves the rendezvous now: a session that waits for a link is with the beacon before it, and ends.
+/// The session of a link that is up is left to the link.
+pub(crate) fn detach_session_of_the_old_beacon(
+    state: &state::EventLoopState,
+    context: &HandlerCtx<'_>,
+) {
+    if state.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+        return;
+    }
+    if let Some(handle) = state.webrtc.as_ref()
+        && handle.detach(&context.rendezvous_id)
+    {
+        tracing::debug!(target: LOG_TARGET, "detached the session with the beacon before this one");
+    }
+}
+
+/// Ends the session with the rendezvous when this node does not want it and no link uses it: it holds one of the
+/// beacon's slots for nothing. The main case is the release: gossip closes the link, and the session ends once the link
+/// is down. The other is a joiner whose links to members came up before the link of its session.
+pub(crate) fn release_unwanted_session(state: &state::EventLoopState, context: &HandlerCtx<'_>) {
+    if state.rendezvous_wanted() || state.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+        return;
+    }
+    if let Some(handle) = state.webrtc.as_ref()
+        && handle.detach(&context.rendezvous_id)
+    {
+        tracing::debug!(target: LOG_TARGET, "detached a rendezvous session that is no longer wanted");
+    }
+}
+
 /// Offer a `WebRTC` session to the **rendezvous** itself.
 ///
 /// On a mesh whose relay is lookup only, the rendezvous link — like every
@@ -62,21 +99,8 @@ pub(crate) fn negotiate_rendezvous_session(
     state: &mut state::EventLoopState,
     context: &HandlerCtx<'_>,
 ) {
-    if !state.rendezvous_wanted() {
-        // A session to the rendezvous that this node does not want. The main
-        // case is the release: gossip closes the link, and this detaches the
-        // session once the link is down. The other is a joiner whose links to
-        // members came up before its graft to the rendezvous landed. Either
-        // would hold one of the beacon's slots for ever.
-        if !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
-            && let Some(handle) = state.webrtc.as_ref()
-            && handle.detach(&context.rendezvous_id)
-        {
-            tracing::debug!(target: LOG_TARGET, "detached a rendezvous session that is no longer wanted");
-        }
-        return;
-    }
-    if state.relay_transport.relay_allowed()
+    if !state.rendezvous_wanted()
+        || state.relay_transport.relay_allowed()
         || state.rendezvous_flags.contains(&RendezvousFlag::Linked)
     {
         return;
@@ -166,8 +190,8 @@ pub(crate) fn offer_rendezvous_on_path_loss(
 /// it. A dial by the bare id carries no ip address, so iroh opens only the custom path first and the
 /// connection waits for the first retransmit onto the ip path it learns meanwhile. The peers already
 /// dial with an explicit address; this was the one dial that did not.
-pub(crate) fn rendezvous_dial_target(book: &MemoryLookup, rendezvous: EndpointId) -> EndpointAddr {
-    book.get_endpoint_info(rendezvous).map_or_else(
+pub(crate) fn rendezvous_dial_target(book: &AddressBook, rendezvous: EndpointId) -> EndpointAddr {
+    book.info_of(rendezvous).map_or_else(
         || EndpointAddr::new(rendezvous),
         address_lookup::EndpointInfo::into_endpoint_addr,
     )
@@ -180,7 +204,7 @@ pub(crate) fn offer_to_rendezvous(
     offer: Offer,
 ) {
     let rendezvous = context.rendezvous_id;
-    let guard = match state.webrtc_admission.try_admit(rendezvous, &handle) {
+    let guard = match state.webrtc_admission.try_admit_offer(rendezvous, &handle) {
         Ok(guard) => guard,
         Err(reason) => {
             tracing::debug!(target: LOG_TARGET, %rendezvous, ?reason, "not negotiating with the rendezvous");
@@ -191,13 +215,13 @@ pub(crate) fn offer_to_rendezvous(
     offer::spawn_offer_round(
         state,
         context,
-        rendezvous,
         target,
         handle,
         Admitted {
             guard,
             offer,
             origin: Origin::Member,
+            reason: DialReason::Demand,
         },
     );
 }

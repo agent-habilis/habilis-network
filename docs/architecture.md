@@ -211,6 +211,20 @@ The key of a signer that is not known yet waits for its join: 64 keys at most, f
 A key that no `PeerInfo` named has no seal key.
 The key adds 58 bytes to each `PeerInfo` frame.
 
+A `PeerInfo` also carries a proof: the key of its endpoint signs the author key of the frame.
+The proof is required: a node takes no address and no binding from a `PeerInfo` with no valid proof.
+So a session gives an address for its own endpoint only.
+The membership messages of the gossip carry no address: a node puts none in them, and it takes none from them.
+The rendezvous endpoint of a node reads the address book of that node, so it reaches each member that the node knows.
+It takes the IP and relay addresses only, because a `WebRTC` session and a multihop route belong to one endpoint.
+A session counts its `PeerInfo` frames from 1, and the body carries the count as `number`.
+The mesh can bring the frames in another order, so a node drops a `PeerInfo` with a lower number than the last one of that session.
+The number is required: a node takes no address and no binding from a `PeerInfo` with no number.
+A node keeps the last address of the session that holds the endpoint, and the last address of 1 other session of it.
+A new address of a session replaces its last one, in the address book and in the pool.
+When one of the 2 sessions ends, its address goes.
+The number of addresses of each kind of an endpoint has a max.
+
 ## 5. Bootstrap
 
 ### 5.1 What a joiner derives
@@ -383,9 +397,10 @@ On a public mesh, three rules of `daemon/takeover.rs` keep two members from clai
 Two members that do not know each other can still claim the beacon role inside each other's probe window.
 So can two members whose readings end a whole number of steps apart, because each turn counts from the reading of its own member.
 A holder of a public rendezvous keeps its beacon and asks, every heal interval (15 s), which member serves the id on the rung of its own beacon.
-A mesh with no relay has no rung. If its DHT lookup is on, the holder reads the record of the id through the DHT lookup of its own beacon (one get from a warm client, no new DHT node). The record is the record of the newest beacon. The holder dials an address of the record that is not an address of its own beacon, and the answer says who serves it. A record of its own addresses names nobody else, and the holder reads that as `Ours`. No record with an address, or a read that does not come in the budget, is `Unknown` with the cause `no_record`: a joiner cannot find this holder either, and three of them in a row make the holder claim again, which publishes again. The read and the ask share one budget (`HEAL_PROBE`). mDNS keeps one entry for each id, so it names no other holder: on a mesh with mDNS and no relay and no DHT, a holder asks nothing, 2 claims can stay, and the LAN graft merges the groups. A holder with no relay and no lookup of either kind asks nothing too. The prober of a holder has the role `Dialer`: it dials an address that the probe names, so it wires no DHT client and no mDNS responder of its own, and the reach of its socket comes from the lookups of the mesh. A mesh with the DHT and no relay therefore has a prober that is not a loopback endpoint. On a mesh with no relay rung the prober is bound only after the record is read, and only for an address that is not the own: a record of the own addresses is `Ours`, and no endpoint is bound or closed for it. How a holder becomes the newest claim follows the kind of mesh. On a relay the claim is the session of the beacon, so the contest's `claim_again` binds a new beacon. With no relay rung the claim is the record of the id in the DHT, so `claim_again` publishes the record again from the same endpoint: no new socket, no new address, no dropped link, and the same DHT client. The log line of the probe still says `action=claim_again`, and a bind is followed by `beacon assumed` on a relay mesh and by the line `beacon record published again` (with the field `node`) on a mesh with no relay rung. A put that fails leaves the holder as it is, with the line `beacon record not published again` at WARN; the next answers ask again, and there is no rebind. The republish works by setting a generation tag (`republish-N`) as the user data of the beacon endpoint: iroh publishes again when the user data of an endpoint changes, by the path of every other change, with the data and the filters that it always uses. Three costs: it relies on a behaviour of iroh that its API does not promise (the local-DHT test of the republish is the guard, and fails if a later iroh stops publishing on that change); the public record of the rendezvous then carries the text `republish-N`, a count of repairs that anybody can read on the DHT; and the user data of the beacon is taken, so the beacon must never need a member tag (the mDNS filter drops a record with another tag, so a member never reads the tag of a beacon, and on a mesh with mDNS and no relay each republish makes one more mDNS announce that nothing reads). The record is the newest publisher: after a yield, the record of the beacon that yielded stays the newest until the survivor publishes again, which takes 3 `Unknown` answers, 45 s or more. Known limit of a DHT-only mesh: if the 2 holders of one id cannot reach each other, each ask reads `Unknown` with the cause `no_connection`, and 3 of them make a holder publish again. Each put makes that holder the newest record, so the record flips between the 2 holders and a joiner lands on 1 of 2 groups, for as long as the state lasts. The highest rate of the Unknown path is 1 put for each 3 asks, 45 s, so 80 puts an hour for each holder, and the lookup puts the same packet once an hour. The Rival path is capped as before (2 claims against one rival, then the holder yields). A rule that does not count `no_connection` to an address of the record as lost is not part of this fix.
-The beacon answers on its own ALPN, `habilis-mesh/beacon-who/1`, with the endpoint id of the member that serves it.
-The answer is `Ours`, `Rival(id)`, `Reached` or `Unknown`.
+A mesh with no relay has no rung. If its DHT lookup is on, the holder reads the record of the id through the DHT lookup of its own beacon (one get from a warm client, no new DHT node). The record is the record of the newest beacon. The holder dials an address of the record that is not an address of its own beacon, and the answer says who serves it. A record of its own addresses names nobody else, and the holder reads that as `Ours`. No record with an address, or a read that does not come in the budget, is `Unknown` with the cause `no_record`: a joiner cannot find this holder either, and three of them in a row make the holder claim again, which publishes again. The read and the ask share one budget (`HEAL_PROBE`). mDNS keeps one entry for each id, so it names no other holder: on a mesh with mDNS and no relay and no DHT, a holder asks nothing, 2 claims can stay, and the LAN graft merges the groups. A holder with no relay and no lookup of either kind asks nothing too. The prober of a holder has the role `Dialer`: it dials an address that the probe names, so it wires no DHT client and no mDNS responder of its own, and the reach of its socket comes from the lookups of the mesh. A mesh with the DHT and no relay therefore has a prober that is not a loopback endpoint. On a mesh with no relay rung the prober is bound only after the record is read, and only for an address that is not the own: a record of the own addresses is `Ours`, and no endpoint is bound or closed for it. How a holder becomes the newest claim follows the kind of mesh. On a relay the claim is the session of the beacon, so the contest's `claim_again` binds a new beacon. With no relay rung the claim is the record of the id in the DHT, so `claim_again` publishes the record again from the same endpoint: no new socket, no new address, no dropped link, and the same DHT client. The log line of the probe still says `action=claim_again`, and a bind is followed by `beacon assumed` on a relay mesh and by the line `beacon record published again` (with the field `node`) on a mesh with no relay rung. A put that fails leaves the holder as it is, with the line `beacon record not published again` at WARN; the next answers ask again, and there is no rebind. The republish works by setting a generation tag (`republish-N`) as the user data of the beacon endpoint: iroh publishes again when the user data of an endpoint changes, by the path of every other change, with the data and the filters that it always uses. Three costs: it relies on a behaviour of iroh that its API does not promise (the local-DHT test of the republish is the guard, and fails if a later iroh stops publishing on that change); the public record of the rendezvous then carries the text `republish-N`, a count of repairs that anybody can read on the DHT; and the user data of the beacon is taken, so the beacon must never need the mark of a member (the mDNS filter drops a record with no such mark, so a member never reads the tag of a beacon, and on a mesh with mDNS and no relay each republish makes one more mDNS announce that nothing reads). The record is the newest publisher: after a yield, the record of the beacon that yielded stays the newest until the survivor publishes again, which takes 3 `Unknown` answers, 45 s or more. Known limit of a DHT-only mesh: if the 2 holders of one id cannot reach each other, each ask reads `Unknown` with the cause `no_connection`, and 3 of them make a holder publish again. Each put makes that holder the newest record, so the record flips between the 2 holders and a joiner lands on 1 of 2 groups, for as long as the state lasts. The highest rate of the Unknown path is 1 put for each 3 asks, 45 s, so 80 puts an hour for each holder, and the lookup puts the same packet once an hour. The Rival path is capped as before (2 claims against one rival, then the holder yields). A rule that does not count `no_connection` to an address of the record as lost is not part of this fix.
+The beacon answers on its own ALPN, `habilis-mesh/beacon-who/1`, with the endpoint id of the member that serves it and a number that it drew when it was bound.
+The number tells a new beacon of a member from its old one, because both ids stay the same.
+The answer is `Ours`, `Rival(id, number)`, `Reached` or `Unknown`.
 `Reached` means that a connection came up and no valid frame followed.
 `Unknown` means that nothing was reached.
 A holder acts on `Rival`, and on three answers of `Reached` or `Unknown` in a row.
@@ -395,8 +410,51 @@ A rival with a higher id loses it, so the holder claims again: it binds a new be
 After two claims against the same rival, the holder yields to it, so a relay that keeps the older claim cannot hold two groups apart for ever.
 Three answers of `Reached` or `Unknown` in a row also make it claim again.
 Two answers of `Ours` in a row end a contest.
+A contest belongs to one beacon and ends with it. Only a claim again gives it to the next beacon.
 The model in `beacon/holder_contest.rs` ends a contest of k holders within k + 2 asks, on each rule that a relay can use to pick the claim that it serves.
 A flag from a proven holder with a lower id brings the next ask to now.
+
+**A member that holds nothing asks only while it knows no holder.**
+A holder says in its `PeerInfo` that it holds the rendezvous.
+Its word counts while the member has a link to it, and for 45 s after its last frame (`HOLDER_WORD`).
+When the word of the last known holder ends, the member asks at once who serves the rendezvous.
+It claims after 2 free answers in a row, and the second ask starts at the next reclaim tick.
+The reclaim window (`RECLAIM_WINDOW`) says when the first of the 2 asks can start, and the second one follows it after the window too, however long the first one took.
+An ask gives an answer only if its prober had a way to a holder: its relay is connected, or a lookup of the mesh finds a holder with no relay (mDNS or the DHT) and the prober has an address that another host can reach.
+With no way the ask is no reading (`no_way`). It claims nothing and moves no wait, and the count of free answers starts again. A holder that reads it keeps its beacon and the counts of its contest.
+Only an ask that hears no word of the far side can have no way: a refusal proves one, also when it comes before the relay counts as connected.
+Each ask ends in one of these ways:
+
+| End of the ask | Answer | Before a claim | For a holder |
+|---|---|---|---|
+| The beacon names another member | `Rival` | Held | The contest |
+| The beacon names the member that asks | `Ours` | Free | Its count of `Ours` |
+| A connection with no valid frame | `Reached` | Held | 1 of 3 to claim again |
+| The far side ended the dial | `Unknown`, `dial_or_alpn_refused` | Refused | 1 of 3 to claim again |
+| The dial failed on this side, with a way | `Unknown`, `dial_failed` | Refused | 1 of 3 to claim again |
+| No word in the time of the ask, with a way | `Unknown`, `no_connection` | Free | 1 of 3 to claim again |
+| No word, and no way | `NoWay` | No reading | No count |
+| The state that asked is over, or the node leaves | None | Nothing | Nothing |
+
+`Held` ends the row of refusals and makes the wait of the next heal tick longer.
+`Free` ends that wait, and the second one in a row claims.
+`Refused` keeps the wait, drops a free reading before it, and brings the next ask 1 s later.
+A member that holds nothing reads `Ours` from its own old beacon, which it gave up and which is not closed yet: no other member holds the rendezvous, so the reading is free.
+A dial fails on this side when the id has no address: the mesh has no relay rung, and no lookup found the holder.
+Such an ask ends before the time that a holder has for its answer, so it is not a free reading: only 5 s of them lead to a claim. A socket that sends nothing ends no dial, so it is silence.
+
+An ask ends when 2 times are over: 5 s from its start (`HEAL_PROBE`), and 4 s for the answer of the holder from the connection of its relay (`HOLDER_ANSWER`).
+So in a mesh with the relay only, no ask leads to a claim while the relay is away. With mDNS or the DHT beside it a member can claim then, and the contest ends a second holder when the relay is back.
+A member that has no link yet claims only after its grace (`cohost_grace`), whichever tick starts its asks.
+The grace gives the members that have links the time to claim first.
+The asks of each of them start and end at times of their own, and a member with no link learns of their claim only from its next ask.
+With no grace it can claim close to one of them, and the mesh then has 2 holders until the contest ends.
+An answer that names a member of the mesh owes no return to the rendezvous.
+
+**An answer counts only for the state that its ask started for.**
+An answer comes up to seconds after its ask, and it goes to one of three states: the free readings before a claim, the contest of the holder, or the asks of the later relays.
+Each state has a generation (`lookup::Generation`), a state that starts anew has a new one, and the ask carries the generation of its state (`beacon/ask.rs`).
+The event loop drops the answer of an ask from another generation, and it ends such an ask at once so that the next one can start.
 
 **A holder keeps a door on every relay of the list.**
 A door is a small endpoint with an identity of its own for each relay, derived from the seed of the mesh and the relay URL, so only a holder of the seed can compute it (`beacon/doors.rs`).
@@ -408,6 +466,7 @@ That is no guarantee of a link: until iroh 1.6, a relay of the list that refuses
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
 A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at once and 1 more each second.
 An answer that names a holder outside the mesh of the joiner holds its claim of the rendezvous back for 30 s, once for each holder, so that no second group forms.
+A hold starts the free readings anew, so a claim after it needs 2 free answers from after its start.
 The hold ends at a link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the claim window opens at once.
 What a knock made, its address and its dial, is taken back when no link comes in 30 s.
 A knock keeps to the limits of the `WebRTC` lanes of the members and evicts nobody, neither at its start nor when its round ends: with no room left by then, the new session is given up.
@@ -464,11 +523,12 @@ The cost of the ask was measured apart, in 3 runs of a lone served holder (100, 
 The UDP sockets were not counted in those 3 runs.
 A local relay has no loss and no fault, so the rate of `Unknown` on a real relay is not known from that data.
 A claim again binds a new endpoint with a new `WebRTC` handle, so a browser tab that negotiates with the old beacon loses the round.
-The tab offers again when its rendezvous link drops, and again on the next heal tick. A session that it still holds is detached on the second tick, so the loss is at most 2 heal intervals (30 s) and one round (read, not measured).
+A round is with one beacon. A member with no link reads the rendezvous again and again, and each answer names the beacon: the same beacon ends nothing, and another one ends the round, detaches the session that has no link yet, and gets an offer at once.
+A tab whose rendezvous link drops offers again at once too, and on the next heal tick.
 A joiner that claims on an old free reading holds a newer claim than the members that claimed before it.
 The relay serves the newer claim, so only an older holder can read it, and it reads it at its next ask.
 Let P be the heal interval (15 s).
-An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) later. An ask that gets no answer is not later than that: the answer goes out before the prober closes. A close in the middle of a handshake drains for about 3 s, and the end of the run waits at most `RENDEZVOUS_CLOSE` for it.
+An older holder asks at most P after the relay serves the claim, and the action of its answer applies at most `HEAL_PROBE` (5 s) after the relay of the prober is connected. An ask that gets no answer is not later than that: the answer goes out before the prober closes. A close in the middle of a handshake drains for about 3 s, and the end of the run waits at most `RENDEZVOUS_CLOSE` for it.
 The model in `beacon/holder_contest.rs` counts periods of P.
 The period model takes it that the relay serves a claim in the period of the claim.
 Under that condition, for 2 holders it ends the contest within 4 periods (60 s), on each relay rule that it tries.
@@ -486,11 +546,15 @@ The ask timer starts when the bind returns (`arm_holder_probe` in `daemon/cohost
 No log line marks that moment, so no host value of that delay exists.
 The 2 log lines `rendezvous read free twice: claiming` and `beacon assumed` of one node bound the local bind only.
 The log line of a holder probe has the fields `node`, `kind`, `cause`, `rival` and `action`, each one word, and `-` for a field that does not apply.
-The INFO line has a `kind` of `rival`, `reached` or `unknown`.
+The INFO line has a `kind` of `rival`, `reached`, `unknown` or `no_way`.
 An answer of `ours` writes the DEBUG line `holder probe: ours` and no other.
-The 15 words of `cause` are `dial_or_alpn_refused`, `no_connection`, `no_frame`, `frame_not_32_bytes`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
+The 16 words of `cause` are `dial_or_alpn_refused`, `dial_failed`, `no_connection`, `no_frame`, `frame_wrong_length`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
 A claim writes `rendezvous read free twice: claiming` at its start. It ends with `beacon assumed`, or with `rendezvous claim ended with no beacon` and a `cause` of `slot_taken` or `no_bind`.
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
+Each mesh has its own mDNS service: `hn1` and 12 characters that follow from its topic (`lookup/lan_service.rs`).
+The nodes of an mDNS service answer for each other.
+The endpoints that belong to no mesh, as a blob server and a stream node, share the service `hn1-no-mesh`.
+An injected endpoint speaks in the service of each of its meshes, and in none while it has no mesh.
 On a LAN, a member that sees a member of its mesh asks it to be a neighbor, at most 8 times a minute (`MAX_LAN_GRAFTS_PER_MINUTE` in `gossip/lan.rs`).
 The mDNS record does not change again, so no event comes for a request that was refused or lost.
 A member that was asked and is still not a neighbor is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s).
@@ -514,6 +578,9 @@ The value is the Tuning field `rendezvous_periodic_return`.
 
 A node that came back for the second, third or fourth case stays `RENDEZVOUS_DWELL` (30 s), then lets go again.
 The member that hosts the beacon keeps its link, so that the beacon's view is never empty: a joiner is introduced to the mesh through that view, and without it the mesh splits into islands that never meet.
+The beacon's admission table knows the gossip neighbors of the beacon, so at its cap it evicts none of them.
+It never evicts the member that hosts the beacon, from the first session of that member on, and that session takes no unit.
+It answers the next offer of a peer that it evicted, because it can be the only way into the mesh for a joiner.
 
 ### 5.5 The loopback ladder
 
@@ -522,13 +589,13 @@ The lowest live rung wins: the beacon is the member that holds the first rung th
 The walk of a member reads the ladder from rung 0, and it never waits:
 
 - It tries to bind the rung. A rung that binds is the beacon.
-- A rung that does not bind is read from the verdict map of the member. A probe task dials the rung from a throwaway endpoint, with no lookups, and reports one of four answers: `Ours` (the beacon of this mesh), `Foreign` (the identity failed: the verifier of the dialer rejected the key of the listener, or iroh says that the identity differs), `Refused` (a listener answered and ended the dial without proving an identity: a close, a refusal, a reset, a version mismatch, or an alert that is not about the key; a holder of this mesh that is bound and not yet serving answers this way) or `NoAnswer` (a timeout, or nothing to dial).
+- A rung that does not bind is read from the verdict map of the member. A probe task dials the rung from a throwaway endpoint, with no lookups, and reports one of four answers: `Ours` (the beacon of this mesh), `Foreign` (another service: the verifier of the dialer rejected the key of the listener, iroh says that the identity differs, or the listener closed the dial because it serves no protocol of it; only the router of a rendezvous accepts on it, and the router sets its protocols before its first accept, so a beacon of this software never sends that close), `Refused` (a listener answered and ended the dial without proving an identity or another service: another close, a refusal, a reset, a version mismatch, or an alert of the dialer that is not about the key) or `NoAnswer` (a timeout, or nothing to dial).
 - `Ours` is a holder that is not this member. The member stays a peer.
 - `Foreign` binds the next rung at once.
 - `Refused` and `NoAnswer` bind nothing in that walk. A rung that has said nothing, or has refused, in two reports that are at least `RECLAIM_WINDOW` (6 s) apart is read as foreign. One report alone is not a window, however late the walk reads it.
 - A busy rung with no fresh reading gets one probe task, one attempt of `RENDEZVOUS_PROBE` (1 s). All busy rungs are probed in parallel, so eight silent rungs resolve in one window, and the event loop never waits for a probe.
 - A reading is fresh for one heal tick (`HEAL_INTERVAL`, 15 s). The time of the first silence is kept across probes, and it restarts after a gap of three heal ticks.
-- A joiner that starts on a silent rung passes it at the first walk after its second report of silence, which comes one heal tick after the first, and binds the next free rung. The reclaim ticks (`RECLAIM_INTERVAL`, 400 ms, for `RECLAIM_WINDOW`) end before that, so in practice it is the heal tick.
+- A watch of silence starts at the first report of silence and ends once, at the first report that comes a whole `RECLAIM_WINDOW` later. If it started before the end of a reclaim window, its end gives one claim: the member binds the next free rung then, and does not wait for a heal tick.
 - When every rung is read as foreign, or as silent for the whole window, no member can serve the rendezvous. The member logs a warning and gives its sink one `NodeEvent::Info` that names the number of ports. It repeats both after `NO_RUNG_REPEAT` (300 s) and not before.
 
 A holder checks the ladder at every heal tick:
@@ -595,11 +662,13 @@ Gossip frames and unicast frames funnel into the same ingest path, so validation
 Each loop iteration ends with a drain of surfaced app events.
 **Repair between heal ticks.**
 The heal tick runs every 15 s.
-A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`).
+A faster reclaim ticker (400 ms) repairs in a window of 6 s (`RECLAIM_WINDOW`), and of 1 heal period after a wake.
 The window opens at the start of the loop, on a lost link, and when the heal tick sees that the process woke from a stall or a suspend.
-The window of a wake re-grafts only, and walks no claim: the network may still be down, a probe then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
-Claims after a wake stay on the heal tick, and the verdict of a probe before a claim that was in flight through the freeze is not read.
+A suspend stops the ticker of the heal tick too, so the reclaim ticker reads the wall clock against the last heal tick (`daemon/state/heal_anchor.rs`), and runs the heal tick at once after a suspend.
+The window of a wake re-grafts only, and walks no claim: the relay can still be away, a probe of a mesh with mDNS or the DHT then reads the rendezvous as free, and 2 such readings at the pace of the window would claim a second beacon.
+Claims after a wake stay on the heal tick, which walks none in the window either, and the verdict of a probe before a claim that was in flight through the freeze is not read.
 A link that is lost after the wake opens a claim window, as at any other time.
+The end of the word of a holder opens one too, but not before the window of the wake is over.
 A member that never linked has no link to lose, so after that first window of a start or a wake it tries the rendezvous again after about 1, 2, 4 and 8 s, each wait with a random spread of a fifth either way (`daemon/join_retry.rs`).
 A try grafts the rendezvous as the heal tick does, and claims nothing.
 It offers a WebRTC session only where the member already offers off the heal tick and holds none: a try never reads a session as stale and never arms the offer fallback.
@@ -684,7 +753,7 @@ A silent domain change makes verification fail invisibly, and the exact gate tur
 | `Presence { joined \| left \| alive }` | Arrival, departure, keepalive. |
 | `PeerInfo` | A signed card with the self-advertised endpoint and the seal key. |
 | `Ping`, `Pong { to, probe }` | Reachability rounds. A pong names the ping it answers. |
-| `ProofRequest { to }` | Unicast. A node asks one session, named by its author key, for the proof of its member. The session answers with its `joined` frame. |
+| `ProofRequest { to }` | Unicast, or the mesh between 2 sessions of 1 nickname with no path. A node asks one session, named by its author key, for the proof of its member. The session answers with its `joined` frame. |
 | `State` | One signed slice of its author on the `state` channel. |
 | `Meta` | One signed slice of its author on the `meta` channel. The shape is the same as `State`. By convention it holds the metadata of the mesh. |
 | `SliceRoot { to }` | Unicast to one linked neighbour. It holds the root of the digest of each channel: a hash and the number of pages (section 7.5). |
@@ -731,6 +800,10 @@ Another key that uses the same nickname must not act on it.
 A relay forwards a directed frame of another key and keeps no copy of it.
 No backfill carries a directed frame.
 The engine keeps no log of messages and no log of tasks.
+A member with no link yet keeps its broadcasts and sends them at its first link.
+A member that had a link and has none now gives its broadcasts to gossip.
+Gossip offers a message to a new neighbour for 30 s (`message_cache_retention` of the `iroh-gossip` fork).
+So a broadcast of a member that lost all its links reaches the others only if a link is back within about 30 s, and the send reports no error.
 A directed send that cannot go returns an error to the caller.
 The bytes are the same canonical message on both planes.
 The receive path is one pipeline for both planes:
@@ -805,21 +878,24 @@ Large groups repair through a directed shard-repair request that a sender-side c
 A node holds two keys.
 The session key is new at each start. It signs the frames, it names the slice of its node, and it seals the directed frames.
 The seed of the member key is stored in `<state>.key` (mode 0600) and does not change. The member key of a mesh is derived from the seed and the mesh id, so one state path shows another member key on each mesh, and no two meshes are linked by the key. It signs one thing: the proof of a session.
-The proof is a signature over the session key, the nickname, the mesh and the run number. The run number rises by 1 at each start (`<state>.run`).
-A lock file `<state>.key.lock` is an OS lock that the node holds for its whole life. A second start on the same state path fails and names the file. A start that finds a holder that is stopping waits up to 2 s for it. A node that leaves removes its state file. It keeps the key file and the run file when the run has an owner (`--owner-pid`) or a state file that the caller named; a run with neither removes them with the state file. The run counter has its own lock file, `<state>.run.lock`, which a start holds for one read and one write of the counter. A start that finds it held tries again every 50 ms. The wait ends with an error when the counter file has not been written for 2 s, and in any case after 30 s. The write is read from the modification time of the counter file, with no link followed, so a file system with a coarse clock (FAT keeps 2 s) shows a write late, which the cap of 30 s bounds.
+The proof is a signature over the session key, the nickname, the mesh and the run number. The run number is the time of the start in microseconds, or 1 more than the last run of the path (`<state>.run`) when the clock is not past it.
+A lock file `<state>.key.lock` is an OS lock that the node holds for its whole life. A second start on the same state path fails and names the file. A start that finds a holder that ends waits for it, 15 s at the most: the holder says so in the lock file as the first step of its shutdown, or the owner that the lock file names is gone. The line of the lock file is `<pid> <start>`, then `owner <pid> <start>` for a run with an owner, then `replaced` for a run that a newer run of its member replaced, then `ends`; it is all that a start reads about the holder. A node that leaves removes its state file. It keeps the key file and the run file when the run has an owner (`set_owner_pid`) or a state file that the caller named; a run with neither removes them with the state file. The run counter has its own lock file, `<state>.run.lock`, which a start holds for one read and one write of the counter. A start that finds it held tries again every 50 ms. The wait ends with an error when the counter file has not been written for 2 s, and in any case after 30 s. The write is read from the modification time of the counter file, with no link followed, so a file system with a coarse clock (FAT keeps 2 s) shows a write late, which the cap of 30 s bounds.
 The state folder must be private to the user. If another user owns it (root excepted), or if its group or other users can write it and it has no sticky bit (as `/tmp` has), the start fails and names the folder, because another user could remove the key file, the run file or the lock while they are held. A folder that only the group can write is refused too, because a trusted group cannot be known: a folder at mode 0775 needs `chmod g-w`. The folders above the state folder are not checked. The state folder is checked by its path, and the files in it are opened by their path, so a folder above it that others can write without the sticky bit can swap the checked folder between the check and the open. This is a known limit: the fix would open the files relative to a handle of the folder that is opened with no link followed.
 The `joined` frame carries the proof.
 A node that holds a session with no proof asks the session for it with a `ProofRequest`, addressed to the session key, and the session answers with its `joined` frame.
 The ask goes when the node admits the session: on its `joined` frame that has no proof, on the `PeerInfo` that gives its address, and on its `alive` frame.
 The request needs a warm path to the session: a pooled connection, or a linked neighbour (the send dials it in the background). A node signs no request for an address that has no such path.
-An ask that finds no warm path waits. A bounded map holds the waiting asks (64 at most: a new one takes the place of the oldest, and a session whose ask was dropped is asked again at its next `alive` frame). An ask waits 30 s at most.
+The exception is a session that claims the nickname of the node itself: with no such path, its request goes on the mesh, so the 2 sessions learn of each other with no link between them.
+The answer to a request that came from the mesh, of a session of that nickname, goes on the mesh when no unicast goes to it.
+The ask budget counts each request on the mesh under 1 destination, and the answer cap counts the answers.
+Each other ask that finds no warm path waits. A bounded map holds the waiting asks (64 at most: a new one takes the place of the oldest, and a session whose ask was dropped is asked again at its next `alive` frame). An ask waits 30 s at most.
 The ask goes when a path comes up: when the gossip link to the endpoint of the session comes up, when a frame arrives from that endpoint on a unicast connection, or at the 10 s sweep tick, which is the fallback. A session that has no gossip link and no connection of ours can still dial us: for a frame that arrives on its unicast connection, the ask goes by a dial back in the background, as for a linked neighbour, and the limits of the retry stay. A node with no waiting ask pays one comparison.
 A session is asked once for each wait (30 s, then 60 s, then 120 s, then every 10 minutes for as long as the session is visible and has no proof), whatever number of frames come. A node sends at most 8 proof requests to one endpoint for each 10 s window, and the count is made before the request is signed: a peer that makes fresh session keys cannot set off a signature and a task for each key. In all, the requests after the first of an endpoint stop when 64 requests were sent in the window. The first request to an endpoint in a window is exempt from that limit, so one peer that uses all of the 64 cannot starve the other endpoints; the first requests have a limit of their own, 256 for each window. So a window holds at most 256 first requests plus the requests after them up to the 64, whatever the number of endpoints that have a path to the node (a link, a warm connection, or the endpoint that just sent a unicast frame). A session that claims OUR nickname (another member with its own key) is asked for its proof too, on any frame that it sends (a claimant that is chatty sends no `alive`, so its `PeerInfo` and its app frames count), by the same path and under the same budgets (its requests count in the 4 open asks for a nickname and in the reserve below): its answer is the frame that tells this node that another member holds the nickname, and the start `joined` of the claimant, which a node that is not yet its neighbor misses, is sent only once. The requests for a session that claims a bound nickname (a restart of the member that holds the name, or an intruder) have a reserve of their own: 64 for each window, outside the shared 256 and the 64, and at most 4 for each nickname, while the endpoint is under its 8 requests; so they go even when an attacker has used the shared budgets and filled the table. When the table holds only live counts, such a request goes out untracked (it counts in the reserve and in the work in all), and no live count is dropped for it. The limit of the reserve: an attacker that claims 16 bound nicknames with 4 fresh sessions each uses the whole reserve in a window, and the restart of another bound nickname waits for the next window (its request comes again then; no nickname is lost). The limit of the shared budget: an attacker that keeps more than 256 endpoints with a path asking in every window delays the requests for new members under free nicknames, which wait in the map below; it costs the attacker a connection for each endpoint. The count of an endpoint is kept for its whole window: the table holds 256 endpoints, drops only a count that is outside its window, and a request from an endpoint that the full table does not track waits in the map below. An ask over the budget waits in the same map as the asks that wait for a path, and goes when the window has moved.
-A member signs its answer once for each run, and every asker gets that same frame. The member holds that frame once, so the answers of a join wave do not spread through the mesh as new frames.
+A member signs its answer once for each run, and each asker by unicast gets that same frame. The member holds that frame once, so the answers of a join wave do not spread through the mesh as new frames.
 A calm mesh carries no proof bytes beyond the `joined` frames. A host with no files (the browser) holds no member key and sends no proof.
 
-A stable member is the same node that starts again on the same state path: a leave and a join on that path keep the seed and the run counter, so the member key of a mesh is the same, one run later.
-A run that has an owner binds the key file to the start time of the owner process (`set_owner_pid`): another process that names the same state file, such as a later process with a reused pid, starts as a new member. A state file that the caller named, with no owner, is reused as it is: the engine cannot tell a path that a person chose from a path that a tool built, so a tool that names its state file by a pid must give the engine the process that the file belongs to.
+A stable member is the same node that starts again on the same state path: a leave and a join on that path keep the seed and the run counter, so the member key of a mesh is the same, and the run number is higher.
+The member does not depend on the process that runs it. An agent that restarts is a new process with a new owner, and it takes the same key from the same path, with a higher run number. The key lock allows one live node for each path on one machine. A key file that is copied to a second machine makes two nodes one member, and the newer run takes it. The older node reads the proof of the newer run, records that run as its own count, says the goodbye of its own session, leaves the network and sends nothing more: it emits `NodeEvent::Superseded` and answers only its app, until a quit or the end of its session. Its state file has `superseded_by` (the number of the newer run) and a `peer_count` of 0, so that its app still finds it and no reader shows it as a member. After that run ends, the file also says that it is not ready. A replaced run removes nothing at its state path, neither when it ends nor with no owner and no named state file: the member lives on in the newer run. So the last start wins: a later start on the older path counts from the recorded run and takes the member back. Two copies of one path get the same run only when neither clock is past the recorded run, and then neither node is told: do not start two nodes from one path at the same time.
 A member is stable for as long as its files live: the default runtime base is under `/tmp`, so a reboot, or a sweep of `/tmp`, ends it. The seed stays readable by every process of the same user for as long as the file lives, and a copy of it lets a process sign a higher run and end the session of the real node. The key links the runs of a node: the key of a mesh is derived per mesh, so two meshes are not linked by it, and a caller that wants two runs not to be linked uses two state paths.
 One runtime base holds one live daemon for each mesh and nickname. The chunk folder, the control socket and the tracing log are named by the mesh and the nickname alone, so a start takes the lock `<runtime base>/locks/<mesh folder>-<nickname>.lock` before it creates any file, and a second start of the same pair is refused at once with the pid of the holder, whatever state file it names. A start that comes right after a leave meets no holder, because the leave waits for the daemon to end (`wait_daemon_lock`). The key lock of a state file refuses at once too.
 The locks folder is a registry of the daemons. It has mode 700 and nothing removes its files: it stays until the runtime base goes (a reboot, or a sweep of `/tmp`), one small file for each mesh and nickname that was used. The daemon writes one line of JSON into its lock file after it took the lock: `{"pid":N,"start":N,"mesh":"<mesh id>","nickname":"<nickname>","state_file":"<absolute path>"}`. `start` is the start of the process (`ProcessStart`), and `state_file` is the real state file, or the default path of the pair when the run has none. `habilis_network::runtime` gives `registry` (the lock files), `read_record` and `DaemonRecord::state` (Live, Gone or Unknown, from the pid and the start, with no lock), and `wait_daemon_lock` (blocks until the daemon of a lock file ends). The record is a hint, and a reader takes no lock. A clean stop removes the socket and the chunk folder of the daemon. After a crash the next start of the same pair cleans its member: it unlinks the stale socket, clears the chunk folder, and writes its state file again; a restart with another state file leaves the old state file where it was.
@@ -828,7 +904,8 @@ What the binding covers: a nickname is protected only while a session of its hol
 
 A nickname is bound to the member key that proved it, while a session of that member is in the roster, live or quiet.
 - A session that claims a bound nickname with no proof of that member is not admitted. Its presence, ping, pong and link-state frames are dropped. Its data frames are stored and relayed and change no roster entry.
-- A second member with another member key gets the join error: its proof is not held, and the node that holds the nickname does not admit its session. The node of that second member shows an error event, once for each session.
+- A second member with another member key gets the join error: its proof is not held, and a node that holds the name does not admit its session. That node asks the session for its proof with a request that names the holder, and so tells it that it is refused.
+- The node of the second member raises `NicknameHeld` when a first peer refuses it. When only the other node of the nickname refused at first, it raises it once more at the first refusal of a member, because that one says which node must change. `name_refusal` gives the number of peers that refuse it at that moment. A refusal that is not said again ends after the alive timeout. A request counts only for the session key that it names, and each run has a new session key. A peer of an older version does not say it.
 - A nickname that no member key proved is free. A session with no proof is admitted and binds nothing, so two live keys can still use it.
 - When the proof of a member binds the nickname at a node, every session under it that belongs to another member, live or quiet, is ended at that node at once, and before the arrival of the member is shown. A session that was shown ends with a `left` line, so every `joined` that was shown gets its `left`. If the member that proved the name was shown already, its `joined` is shown again once, after all the `left` lines that its proof caused, so a reader that keys by nickname does not take the name for gone. A session that was never shown ends with none. The session said no goodbye, so its later frames are not stale, and the node admits them again.
 - The first proof that a node processes binds the name, so the order of the proofs decides at each node, and the order of the frames does not. The binding is per node and not global: two nodes can bind one nickname to two members.
@@ -838,7 +915,7 @@ A nickname is bound to the member key that proved it, while a session of that me
 - A proof that is refused because another member holds the name, and whose signature is valid, does not mark its frame as seen: when the holder has left and the same frame comes again, it is read again. A proof whose signature is not valid keeps its mark, so its copies are dropped as duplicates.
 - A second session of a bound nickname is gone at an observer at most one sweep tick (10 s) after a path to it comes up, and at once when the gossip link comes up.
 
-A member holds one session, the newest. A proof with a higher run replaces the older sessions of the member, in the proof book and in the roster, as a goodbye does, when its sender is live (in the roster after the frame). A proof of a sender that is not live, such as an old copy of a frame that a relay hands out, or the proof of a quiet session, is kept PENDING: valid (its signature was checked, and a forged one is never kept) and inactive. A pending proof binds no nickname, replaces no session and ends none, and it counts only for the admission of its own session (in the gate of our own nickname too, where it also lets a newer run of our own member be reported as superseding this node): when that session is admitted and live, the proof is activated and does what a proof of a live sender does. A quiet peer whose clock stepped back returns after a run of rising frames, and its proof is activated right after the frame that completes the run. The pending proofs have two classes of 32 at most, the oldest dropped when a class is full: the proofs of a member that already holds the nickname, with a run above every run of that member in the book (the sender can only be a restart of that member, and nobody else can sign its proofs: an old copy of the frame of a past run is not above, and goes to the other class), and all the others. In the class of the holders each member has 4 proofs at most and keeps its highest runs, so one member cannot push out the restart proof of another, however many valid proofs it signs for its own nickname; a full class drops the lowest run of the member that has the most. The limit of that isolation: the class holds 32 proofs, so when 32 different members that hold a name have one pending proof each, a proof of one more member takes the place of one of them (they tie, so the victim is any of them) and that member waits for its fresh `joined` frame. An attacker would need 32 members that hold names in the mesh, each with a valid proof, to do it. The limit of that rule: when a member already has 4 pending proofs, a new proof with a run not above the lowest of them is refused. A proof of a lower run cannot be told from an old copy of the frame of a past run, since both are valid signatures of the member, and accepting it would let a replay push out the real newest run. A member that restored an older run counter and has 4 higher pending proofs relies on the fresh `joined` frame that its new session sends at its start: that frame takes the live path, which does not use the pending proofs. So a flood of proofs that an attacker signs for its own nicknames cannot push out the proof of a restart. A dropped proof comes again with a valid `joined` frame of its session (the answer to our request, its arrival, or its re-announce): an `alive` frame carries no proof, and a request that finds no path waits for one. A duplicate `joined` frame gives a proof back to a session that lost it, when the proof passes the acceptance checks: an ACTIVE proof for a live session, and a PENDING proof for any other session (a quiet one, or one that the nickname gate refused). A session that said goodbye gets nothing. A proof with a run that is not higher than a session of the member in the roster is a late copy: the active proof book does not hold it. If its sender is not live it can stay pending, and it admits its session.
+A member holds one session, the newest. A proof with a higher run replaces the older sessions of the member, in the proof book and in the roster, as a goodbye does, when its sender is live: it is in the roster after the frame, and it is heard live. A session is heard live after a frame that is stamped at or after our join, or after a run of 3 frames at the pace of our clock (a sender whose clock is behind ours). A proof of a sender that is not live, such as an old copy of a frame that a relay hands out, or the proof of a quiet session, is kept PENDING: valid (its signature was checked, and a forged one is never kept) and inactive. A pending proof binds no nickname, replaces no session and ends none, and it counts only for the admission of its own session (in the gate of our own nickname too, where it also lets a newer run of our own member be reported as superseding this node): when that session is admitted and live, the proof is activated and does what a proof of a live sender does. A quiet peer whose clock stepped back returns after a run of rising frames, and its proof is activated right after the frame that completes the run. The pending proofs have two classes of 32 at most, the oldest dropped when a class is full: the proofs of a member that already holds the nickname, with a run above every run of that member in the book (the sender can only be a restart of that member, and nobody else can sign its proofs: an old copy of the frame of a past run is not above, and goes to the other class), and all the others. In the class of the holders each member has 4 proofs at most and keeps its highest runs, so one member cannot push out the restart proof of another, however many valid proofs it signs for its own nickname; a full class drops the lowest run of the member that has the most. The limit of that isolation: the class holds 32 proofs, so when 32 different members that hold a name have one pending proof each, a proof of one more member takes the place of one of them (they tie, so the victim is any of them) and that member waits for its fresh `joined` frame. An attacker would need 32 members that hold names in the mesh, each with a valid proof, to do it. The limit of that rule: when a member already has 4 pending proofs, a new proof with a run not above the lowest of them is refused. A proof of a lower run cannot be told from an old copy of the frame of a past run, since both are valid signatures of the member, and accepting it would let a replay push out the real newest run. A member that restored an older run counter and has 4 higher pending proofs relies on the fresh `joined` frame that its new session sends at its start: that frame takes the live path, which does not use the pending proofs. So a flood of proofs that an attacker signs for its own nicknames cannot push out the proof of a restart. A dropped proof comes again with a valid `joined` frame of its session (the answer to our request, its arrival, or its re-announce): an `alive` frame carries no proof, and a request that finds no path waits for one. A duplicate `joined` frame gives a proof back to a session that lost it, when the proof passes the acceptance checks: an ACTIVE proof for a live session, and a PENDING proof for any other session (a quiet one, or one that the nickname gate refused). A session that said goodbye gets nothing. A proof with a run that is not higher than a session of the member in the roster is a late copy: the active proof book does not hold it. If its sender is not live it can stay pending, and it admits its session.
 The proof book holds 1024 sessions at most. When it is full, the oldest session that is not in the roster goes first, and a book of sessions in the roster refuses the new proof.
 
 ## 8. Shared state: one signed slice for each author
@@ -953,6 +1030,7 @@ Transport *policy* is part of the mesh id, beside the lookups.
 `MeshConfig::transport` says what the relay may carry.
 By default the relay also carries payload, as the last path (`relay` is in the default `transport` list, and a mesh with no relay lookup leaves it out).
 Without `relay` in the list, the relay is lookup only: it carries the bootstrap dial, JSEP signalling, and the NAT-traversal frames of a new connection, and no payload.
+The one exception is a gossip connection that loses its direct path: its frames can ride the relay until it is closed (below).
 The rest of this paragraph describes that lookup-only mode.
 A payload lane (gossip graft, unicast, blob) sends to a peer only after iroh selected a non-relay path to it, or a WebRTC session is attached.
 A gossip graft waits for that proof (`transport::probe`), so a pair never dials a link through the relay.
@@ -997,6 +1075,11 @@ A path watcher on the offerer's pooled connection follows the selected path to e
 - UDP back while a session exists: the session is detached, and the far side drops its half at once (a DTLS close).
 - While a pair rides WebRTC, a nudge each alive tick (a connection that completes and closes at once) makes iroh try the UDP punch again and re-run path selection; iroh alone retries only every 60 s.
 
+A pair that only gossips has no pooled connection.
+On a mesh whose relay is lookup only, each connection therefore reports when it takes a direct path, when it leaves one, and when it got none in its first 5 s (`transport::probe::watch_pair`).
+When no connection of the pair has a direct path any more, the node offers a session at once, 1 time for each loss.
+A direct path that comes back proves the pair again.
+
 A live connection gains a path only when another connection to the peer completes, which is why the graft follows the attach event and the watcher nudges.
 
 Signaling is vanilla ICE, with no trickle.
@@ -1020,6 +1103,8 @@ sequenceDiagram
 
 Over the authenticated relay stream the receiver ignores the claimed endpoint id and trusts the TLS-proven remote id.
 The lower endpoint id offers, and one shared admission table caps in-flight sessions for both roles.
+An answerer that holds a session with the offerer keeps it until the offerer acknowledged the answer, for the deadline of the exchange (20 s) at most, and the pair holds one place of the table the whole time.
+A node that has no link to a member offers too after 1 s, whatever its id: the other end can be at its cap, and then it offers nothing.
 TURN is refused by policy: the project relays through its own iroh relay instead.
 A custom path selector ranks direct IP first, then WebRTC, then multihop, then relay: one ladder (`Rung` in `habilis-network-iroh-transport-util`) that both selectors take, so the order does not depend on the transport list.
 The default iroh selector skips paths with no RTT sample, and a fresh WebRTC path always is one.
@@ -1097,12 +1182,16 @@ The relay policy comes from the hash.
 With a policy that has no `relay` transport, the producer refuses a consumer whose only path is the relay.
 When one end has no IP path, the consumer negotiates the WebRTC lane over the relay before it connects, because iroh does not move a live connection onto a transport added later.
 QUIC flow control paces the producer to the consumer.
+The close of a producer succeeds when the consumer acknowledged each byte and the end of the stream, or when the consumer closes with `DONE` and the reason `done`.
+A reader sends that reason only after it read the end.
+The close fails when the connection ends in another way.
+The wait has no limit of its own: a silent consumer ends it at the idle timeout of the connection.
 
 Either end closes the connection with one of five codes. The reader sends `DONE` at the end of the stream, and a consumer whose own probe finds only the relay sends `RELAY_REFUSED`:
 
 | Code | Meaning |
 |---|---|
-| 0 `DONE` | The stream ended normally. |
+| 0 `DONE` | With the reason `done`: the stream ended normally. With no reason: the consumer dropped its reader. |
 | 1 `UNKNOWN` | No open stream has this hash: never created, closed, or abandoned. |
 | 2 `TAKEN` | Another consumer holds the stream. |
 | 3 `RELAY_REFUSED` | The only path is the relay, and the policy refuses it. |
@@ -1193,6 +1282,8 @@ Measured with the `habilis-network-stream` binary on one machine (2026-09-27), 1
 Capacity ceilings:
 
 - `max_connections` (default 16) is the one cap on the direct connections of a node: gossip neighbors, WebRTC sessions and unicast connections together.
+  At the cap a dial or an offer that this node makes unprompted, and a session that another node offers, evict nobody: they become extras.
+  A node also holds inbound connections and sessions above the cap, and sessions that wait for their first gossip link, up to twice the cap in all. They close after 1 minute with no use.
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.

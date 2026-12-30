@@ -21,6 +21,7 @@ use crate::next_hop_cache::{CacheKey, NextHopCache};
 use crate::topology::Topology;
 
 use super::delivered::Delivered;
+use super::drop_counts::{DropCounts, DropReason};
 use super::{
     Charged, LOG_TARGET, MAX_WRITERS, RelayRule, WRITER_QUEUE, WriterPool, path_list, paths_of,
     writer_task,
@@ -49,6 +50,16 @@ impl NotSent {
     }
 }
 
+/// Write the line of a drop, with the level of its reason.
+fn log_drop(reason: DropReason, count: u64, detail: Option<&str>) {
+    let text = reason.text();
+    if reason.is_fault() {
+        tracing::warn!(target: LOG_TARGET, count, reason = text, detail, "multihop forwarder dropping cells");
+    } else {
+        tracing::debug!(target: LOG_TARGET, count, reason = text, detail, "multihop forwarder dropping cells");
+    }
+}
+
 /// Picks the next hop of each cell from the table of this node, sends cells outbound to the next hops, and
 /// delivers terminal cells locally.
 #[derive(Debug)]
@@ -67,8 +78,8 @@ pub(crate) struct Forwarder {
     pub(super) pool: Arc<WriterPool>,
     /// Terminal deliveries destined for the local application endpoint.
     pub(super) inbound: mpsc::Sender<Delivered>,
-    /// Cells refused by the gates in [`Forwarder::handle_cell`] or by a budget.
-    pub(super) dropped: AtomicU64,
+    /// The cells and packets that this node dropped, by the reason.
+    drops: DropCounts,
     /// Cells passed on to a next hop for other nodes. Our own sends are not counted.
     pub(super) forwarded: AtomicU64,
     /// Cells that ended here and went into the inbox of the local transport.
@@ -106,7 +117,7 @@ impl Forwarder {
             // the writer pool is shared by the forwarder and its accept loops
             pool: Arc::new(WriterPool::default()),
             inbound,
-            dropped: AtomicU64::new(0),
+            drops: DropCounts::default(),
             forwarded: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             turned_back: AtomicU64::new(0),
@@ -170,7 +181,7 @@ impl Forwarder {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         crate::MultihopCounters {
             forwarded: read(&self.forwarded),
-            dropped: read(&self.dropped),
+            dropped: self.drops.total(),
             refused_on_relay: read(&self.pool.refused_on_relay),
             delivered: read(&self.delivered),
             turned_back: read(&self.turned_back),
@@ -181,15 +192,9 @@ impl Forwarder {
 
     /// The local transport dropped a packet that did not fit the buffer that iroh handed it.
     pub(crate) fn note_oversized(&self, len: usize, capacity: usize) {
-        if let Some(total) = self.count_drop() {
-            tracing::warn!(
-                target: LOG_TARGET,
-                total,
-                len,
-                capacity,
-                reason = "packet larger than the receive buffer",
-                "multihop transport dropping packets"
-            );
+        if let Some(count) = self.drops.add(DropReason::Oversized) {
+            let detail = format!("len={len} capacity={capacity}");
+            log_drop(DropReason::Oversized, count, Some(&detail));
         }
     }
 
@@ -257,43 +262,24 @@ impl Forwarder {
         Some(paths_of(&connection))
     }
 
-    /// Count a refused cell, and say so in the log for the first one and for each 256th.
-    fn note_drop(&self, reason: &str) {
-        if let Some(total) = self.count_drop() {
-            tracing::warn!(target: LOG_TARGET, total, reason, "multihop forwarder refusing cells");
-        }
-    }
-
-    /// Count a cell that this node dropped in a state that is normal in this design: its table and the tables
-    /// around it do not agree (no next hop, a cell sent back, no forward left) while the vectors travel, or the
-    /// queue of a hop that waits for a path is full. A person has nothing to do about it, so the line is a debug
-    /// line, for the first one and for each 256th. The counters say how many.
-    fn note_normal_drop(&self, reason: &str) {
-        if let Some(total) = self.count_drop() {
-            tracing::debug!(target: LOG_TARGET, total, reason, "multihop forwarder dropping cells");
+    /// Count a drop, and say so in the log when [`DropCounts::add`] gives its count. The counters say how many.
+    fn note_drop(&self, reason: DropReason) {
+        if let Some(count) = self.drops.add(reason) {
+            log_drop(reason, count, None);
         }
     }
 
     /// The inbound gate refused a cell: it came over the relay, and this node does not take the relay. That is
-    /// normal in this design: the first cells of a hop can come before its connection has a direct path. So it is a
-    /// debug line, like [`Self::note_normal_drop`].
+    /// normal in this design: the first cells of a hop can come before its connection has a direct path.
     pub(super) fn note_inbound_refusal(&self, hop: UnderlayId, connection: &Connection) {
-        if let Some(total) = self.count_drop() {
-            tracing::debug!(
-                target: LOG_TARGET,
-                total,
-                reason = "cell arrived over the relay",
-                hop = %hop.fmt_short(),
-                node = %self.underlay.id().fmt_short(),
-                paths = %path_list(paths_of(connection)),
-                "multihop forwarder refusing cells"
+        if let Some(count) = self.drops.add(DropReason::OverRelay) {
+            let (hop, node) = (hop.fmt_short(), self.underlay.id().fmt_short());
+            let detail = format!(
+                "hop={hop} node={node} paths={}",
+                path_list(paths_of(connection))
             );
+            log_drop(DropReason::OverRelay, count, Some(&detail));
         }
-    }
-
-    fn count_drop(&self) -> Option<u64> {
-        let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        (total == 1 || total.is_multiple_of(256)).then_some(total)
     }
 
     /// Queue `cell` on the writer of `neighbor`, spawning the writer if there is none. The dial address of the
@@ -304,7 +290,7 @@ impl Forwarder {
     /// [`super::FORWARD_QUEUE_BYTES`] bytes. A cell that does not fit is dropped, as a full NIC queue drops a packet.
     pub(crate) fn enqueue(&self, neighbor: AppId, cell: Cell) {
         let Some(mut charged) = WriterPool::charge(&self.pool, cell) else {
-            self.note_drop("forwarding byte budget exhausted");
+            self.note_drop(DropReason::ByteBudget);
             return;
         };
         let address = {
@@ -312,7 +298,7 @@ impl Forwarder {
             topology.underlay_of(neighbor)
         };
         let Some(address) = address else {
-            self.note_drop("next hop has no vector");
+            self.note_drop(DropReason::NoVector);
             return;
         };
         let key = UnderlayId::new(address.id);
@@ -322,7 +308,7 @@ impl Forwarder {
                 // The queue of a hop in wait is full: the cell does not fit, as a full NIC queue drops a
                 // packet. A new writer would only replace a live one.
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.note_normal_drop("writer queue full");
+                    self.note_drop(DropReason::WriterQueueFull);
                     return;
                 }
                 Err(mpsc::error::TrySendError::Closed(returned)) => charged = returned,
@@ -347,12 +333,12 @@ impl Forwarder {
             }
             // The transport does not keep up: a fault a person can act on.
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.note_drop("inbox of the local transport is full");
+                self.note_drop(DropReason::InboxFull);
             }
             // The transport is gone (the endpoint above it shut down) and a cell still arrived on the
             // underlay: nothing will read it, and nothing is wrong.
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.note_normal_drop("the local transport is closed");
+                self.note_drop(DropReason::TransportClosed);
             }
         }
     }
@@ -368,7 +354,7 @@ impl Forwarder {
         let hops_left = match CellFate::of(cell.hops_left, cell.dst == self.self_app_id) {
             CellFate::OverLimit => {
                 self.hop_limit.fetch_add(1, Ordering::Relaxed);
-                self.note_normal_drop("cell claims more forwards than the limit");
+                self.note_drop(DropReason::OverHopLimit);
                 return;
             }
             CellFate::Deliver => {
@@ -377,7 +363,7 @@ impl Forwarder {
             }
             CellFate::NoForwardLeft => {
                 self.hop_limit.fetch_add(1, Ordering::Relaxed);
-                self.note_normal_drop("cell has no forward left");
+                self.note_drop(DropReason::NoForwardLeft);
                 return;
             }
             CellFate::Relay { hops_left } => hops_left,
@@ -393,11 +379,11 @@ impl Forwarder {
             }
             NextHop::TurnedBack => {
                 self.turned_back.fetch_add(1, Ordering::Relaxed);
-                self.note_normal_drop("the best next hop is the hop that the cell came from");
+                self.note_drop(DropReason::TurnedBack);
             }
             NextHop::Unreachable => {
                 self.no_next_hop.fetch_add(1, Ordering::Relaxed);
-                self.note_normal_drop("no neighbor reaches the destination");
+                self.note_drop(DropReason::Unreachable);
             }
         }
     }
@@ -420,7 +406,7 @@ impl Forwarder {
             let mut writers = self.pool.writers.lock().expect("writers mutex poisoned");
             if writers.len() >= MAX_WRITERS && !writers.contains_key(&key) {
                 drop(writers);
-                self.note_drop("next-hop writer ceiling reached");
+                self.note_drop(DropReason::WriterCeiling);
                 return None;
             }
             writers.insert(key, tx.clone());

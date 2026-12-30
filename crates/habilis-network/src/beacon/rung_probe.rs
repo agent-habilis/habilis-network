@@ -34,7 +34,7 @@ use std::sync;
 ///
 /// **One attempt, and four answers.** A rung whose listener failed the identity is foreign for
 /// certain: the verifier rejected its key, or iroh reads the identity as another. A rung that
-/// refused or said nothing is not: a busy or starting beacon of our own mesh refuses, a host too
+/// refused or said nothing is not: a busy beacon of our own mesh refuses, a host too
 /// loaded to answer reads as silence, and a bind cannot be taken back. So the walk binds on
 /// [`ProbeAnswer::Foreign`] at once, and on silence or a refusal only after the rung has stayed
 /// silent for `RECLAIM_WINDOW` across walks (see `build_rendezvous_endpoint`). A walk costs

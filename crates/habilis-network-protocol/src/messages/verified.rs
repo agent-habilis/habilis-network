@@ -9,7 +9,7 @@ use serde::{Serialize, Serializer};
 use bytes::Bytes;
 
 use super::wire::WireFrame;
-use super::{Message, MessageBody, MessageError};
+use super::{Message, MessageBody, MessageError, MessageId};
 use crate::AuthorKey;
 
 /// A [`Message`] whose signature was made here or checked over its exact bytes.
@@ -118,7 +118,14 @@ impl Verified {
     /// A [`MessageError::Source`] when the JSON does not encode, or
     /// [`MessageError::Oversize`] when the bytes pass `MAX_MESSAGE_SIZE`.
     pub fn serialize(&self) -> Result<WireFrame, MessageError> {
-        Ok(WireFrame::new(Bytes::from((*self.message).serialize()?)))
+        let is_live_broadcast =
+            self.message.kind.is_live_kind() && super::sole_addressee(&self.message.kind).is_none();
+        let live_broadcast: Option<(AuthorKey, MessageId)> =
+            is_live_broadcast.then(|| (self.key, self.message.id.clone()));
+        Ok(WireFrame::new(
+            Bytes::from((*self.message).serialize()?),
+            live_broadcast,
+        ))
     }
 
     /// The proof that the author is `key`, with the message's own body.

@@ -1,10 +1,12 @@
 //! The wire vectors of the engine planes that live under `transport`: the fixtures are in `wire-vectors/` of the crate.
 
+use std::net::SocketAddr;
 use std::str;
 
-use iroh::SecretKey;
+use iroh::{EndpointAddr, RelayUrl, SecretKey};
 
 use crate::beacon::BEACON_WHO_ALPN;
+use crate::gossip;
 use crate::protocol::{AuthorKey, MeshId};
 use crate::row::{Row, bytes_of, check_text_rows, hex_of};
 use crate::transport::payload_path::GOSSIP_RELAY_REFUSED_CODE;
@@ -39,7 +41,7 @@ fn unicast_codes() -> String {
 /// The close codes of the transport plane, one line each, the name and the number, tab between. A peer that does not
 /// know a code sees a closed connection and retries, but two meanings on one number would be a silent bug.
 fn close_codes() -> String {
-    let codes: [(&str, u32); 8] = [
+    let codes: [(&str, u32); 9] = [
         ("cap-refused", close_code::CAP_REFUSED),
         ("signal-failed", close_code::SIGNAL_FAILED),
         ("signal-aborted", close_code::SIGNAL_ABORTED),
@@ -48,6 +50,7 @@ fn close_codes() -> String {
         ("idle", close_code::IDLE),
         ("not-a-neighbor", close_code::NOT_A_NEIGHBOR),
         ("evicted", close_code::EVICTED),
+        ("signal-crossed", close_code::SIGNAL_CROSSED),
     ];
     let lines: Vec<String> = codes
         .iter()
@@ -69,6 +72,19 @@ fn endpoint_proof() -> String {
     )
 }
 
+/// The body of a `PeerInfo`: the address of the endpoint, its proof, the seal key, the number of the frame in its session,
+/// and the flag of a node that holds the rendezvous.
+fn peer_info_body() -> String {
+    let endpoint = SecretKey::from_bytes(&[3; 32]).public();
+    let relay: RelayUrl = "https://relay.example.com./".parse().expect("a relay url");
+    let at = SocketAddr::from(([192, 0, 2, 1], 4001));
+    let address: EndpointAddr = EndpointAddr::new(endpoint)
+        .with_ip_addr(at)
+        .with_relay_url(relay);
+    let seal = x25519_dalek::PublicKey::from([7; 32]);
+    gossip::peer_info_json(&address, endpoint_proof(), true, &seal, 2).to_string()
+}
+
 /// The tables of names and codes.
 const TABLES: &[Row<String>] = &[
     Row {
@@ -85,6 +101,11 @@ const TABLES: &[Row<String>] = &[
         file: "peerinfo-endpoint-proof-v1-signature.hex",
         text: include_str!("../../wire-vectors/peerinfo-endpoint-proof-v1-signature.hex"),
         value: endpoint_proof,
+    },
+    Row {
+        file: "peerinfo-body.json",
+        text: include_str!("../../wire-vectors/peerinfo-body.json"),
+        value: peer_info_body,
     },
     Row {
         file: "unicast-codes.txt",
