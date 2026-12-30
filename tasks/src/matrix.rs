@@ -16,8 +16,8 @@
 //! or says nothing, and checks that it does not claim and that it meshes when the relay is back.
 //! `crates/habilis-network/tests/topology_snapshot_loopback.rs` forms a mesh of three members and
 //! reads the topology snapshot of one of them.
-//! `crates/habilis-network/tests/observer_loopback.rs` puts an observer beside three members and
-//! checks that it reads the mesh and changes nothing.
+//! `crates/habilis-network/tests/observer_loopback.rs` checks that an observer changes nothing, is
+//! a multihop hop, carries state and broadcasts to a joiner, and holds the rendezvous.
 //! `crates/habilis-network/tests/relay_lookup_only_public_link.rs` links a peer of the webrtc lane
 //! only, through the beacon lane. Its other test is not `#[ignore]` and runs in the rows too.
 //! Every other test of the eleven files is `#[ignore]`, because each stands up several real members

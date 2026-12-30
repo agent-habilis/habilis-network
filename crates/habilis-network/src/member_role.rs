@@ -27,7 +27,7 @@ pub enum MemberRole {
     /// A member that takes its full part in the mesh.
     #[default]
     Member,
-    /// A member that only reads.
+    /// A member that carries the mesh and reads it, and whose application writes nothing.
     Observer,
 }
 
