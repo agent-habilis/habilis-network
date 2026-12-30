@@ -88,7 +88,6 @@ pub(super) async fn run_heal(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     params: &beacon::RendezvousParams,
-    probe: &mut Option<beacon::RivalProbe>,
 ) {
     gossip::drop_unconfirmed_links(state, context).await;
     // A periodic return that fell due is owed from this tick, for a bounded time.
@@ -128,17 +127,9 @@ pub(super) async fn run_heal(
         // next tick.
         state.arm_after_wake(Instant::now());
         // A free reading taken before the freeze is stale for the same
-        // reason, across the widest gap any of these deadlines can span.
+        // reason, across the widest gap any of these deadlines can span. So is the answer of a
+        // probe that was dialing through the freeze: it ends over a dead connection and reads "free".
         state.forget_rendezvous_verdict();
-        // A probe before a claim that was dialing through the freeze ends over a dead
-        // connection and reads "free": nothing may read it.
-        // It stays in its slot until it ends, where the shutdown waits for the close of its
-        // endpoint.
-        if let Some(probe) = probe
-            && probe.purpose == beacon::ProbePurpose::BeforeClaim
-        {
-            probe.void();
-        }
         // An ask of who serves the rendezvous that came due while the process was frozen would read
         // a mesh that is still re-forming; push it out a period so the re-bootstrap settles first.
         if state.next_holder_probe.is_some() {
@@ -431,6 +422,8 @@ mod tests {
     #[cfg(feature = "host")]
     use crate::daemon::config::CoHostPolicy;
     #[cfg(feature = "host")]
+    use crate::daemon::event_loop;
+    #[cfg(feature = "host")]
     use crate::daemon::event_loop::ctx_parts::CtxParts;
     #[cfg(feature = "host")]
     use crate::daemon::event_loop::tick_gap::TickGap;
@@ -444,6 +437,8 @@ mod tests {
     use crate::gossip::app::NodeApp;
     #[cfg(feature = "host")]
     use crate::gossip::split;
+    #[cfg(feature = "host")]
+    use crate::lookup;
     #[cfg(feature = "host")]
     use crate::lookup::TransportOpts;
     #[cfg(feature = "host")]
@@ -747,7 +742,7 @@ mod tests {
             );
 
             let context = parts.handler_ctx(&sender);
-            run_heal(NO_GAP, &mut state, &context, &params, &mut None).await;
+            run_heal(NO_GAP, &mut state, &context, &params).await;
 
             assert!(
                 !state.linked_endpoints.contains(&gone),
@@ -972,15 +967,14 @@ mod tests {
     fn only_a_resume_edge_opens_the_wake_window() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             Box::pin(woken_member(async |state, context, params| {
-                let mut probe = None;
                 let tick = tick_after(Duration::from_secs(15));
-                run_heal(tick, state, context, params, &mut probe).await;
+                run_heal(tick, state, context, params).await;
                 assert!(
                     state.wake_until.is_none(),
                     "a plain heal tick opens no window"
                 );
                 let woke = tick_after(Duration::from_hours(1));
-                run_heal(woke, state, context, params, &mut probe).await;
+                run_heal(woke, state, context, params).await;
                 assert!(state.wake_until.is_some(), "a wake opens the window");
                 assert!(
                     state.reclaim_until.is_none(),
@@ -1001,7 +995,7 @@ mod tests {
             Box::pin(woken_member(async |state, context, params| {
                 let mut probe = None;
                 let woke = tick_after(Duration::from_hours(1));
-                run_heal(woke, state, context, params, &mut probe).await;
+                run_heal(woke, state, context, params).await;
                 let arm = CohostArm {
                     policy: CoHostPolicy::Deferred,
                     params,
@@ -1045,64 +1039,126 @@ mod tests {
     }
 
     /// A probe that was dialing when the process froze ends after the wake, over a connection that
-    /// is dead, and reads "free". Its answer is from before the freeze. The probe keeps its
-    /// endpoint, so it stays where the shutdown waits for it.
+    /// is dead, and reads "free". Its answer is from before the freeze. The probe goes on
+    /// to its own close, and the shutdown waits for it.
     #[cfg(feature = "host")]
     #[test]
-    fn a_wake_voids_the_probe_that_was_in_flight() {
+    fn the_answer_of_a_probe_of_before_a_wake_does_not_count() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             Box::pin(woken_member(async |state, context, params| {
                 // Shared with the task of the probe, which says when it has closed.
                 let closed = Arc::new(AtomicBool::new(false));
-                let mut probe = Some(slow_to_close(Arc::clone(&closed)));
+                let epoch = state.takeover.epoch();
+                let probe = slow_to_close(Arc::clone(&closed), epoch);
                 let tick = tick_after(Duration::from_secs(15));
-                run_heal(tick, state, context, params, &mut probe).await;
+                run_heal(tick, state, context, params).await;
+                assert!(state.takeover.counts(epoch), "no wake, so it counts");
                 let woke = tick_after(Duration::from_hours(1));
-                run_heal(woke, state, context, params, &mut probe).await;
-                // A leave right after the wake takes the probe and waits for its close.
-                probe
-                    .take()
-                    .expect("the shutdown still finds the probe")
-                    .abort_and_close()
-                    .await;
-                assert!(closed.load(Ordering::Acquire), "the close was waited for");
-
+                run_heal(woke, state, context, params).await;
+                assert!(!state.takeover.counts(epoch), "it started before");
+                let next = state.takeover.epoch();
+                assert!(state.takeover.counts(next), "one that starts now counts");
+                let free = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+                let now = Instant::now();
+                let read = event_loop::read_claim_answer(state, epoch, free, true, now);
+                assert_eq!(read, None, "the answer of before the wake was read");
                 // Shared with the task of the probe, which says when it has closed.
-                let mut unread = Some(slow_to_close(Arc::new(AtomicBool::new(false))));
-                run_heal(woke, state, context, params, &mut unread).await;
-                let read = time::timeout(
-                    Duration::from_millis(500),
-                    beacon::probe_outcome_closed(&mut unread),
-                )
-                .await;
-                assert!(read.is_err(), "nothing reads its verdict");
-                assert!(unread.is_none(), "the slot is free again");
+                let mut slot = Some(slow_to_close(Arc::new(AtomicBool::new(false)), epoch));
+                event_loop::stop_outdated_probe(state, slot.as_mut());
+                let moment = Duration::from_millis(500);
+                let ended = time::timeout(moment, beacon::probe_outcome_closed(&mut slot)).await;
+                assert!(ended.is_ok(), "the old probe keeps the slot after the wake");
+                assert!(slot.is_none(), "the next probe finds no slot");
+                // A leave right after the wake takes the probe and waits for its close.
+                probe.abort_and_close().await;
+                assert!(closed.load(Ordering::Acquire), "the close was waited for");
             }))
             .await;
         });
     }
 
-    /// A probe before a claim that dials until it is cancelled, then closes for a while, and then
-    /// answers, as the task of a real one does.
+    /// The dial of a probe of an old epoch is stopped at once, so its slot is free for the next probe
+    /// long before the budget of a dial ends. Its task still closes its endpoint. A probe of the
+    /// present epoch goes on.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_reset_frees_the_slot_of_the_probe_that_is_out() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut state = testing::fresh_state();
+            // Shared with the task of the probe, which says when it has closed.
+            let closed = Arc::new(AtomicBool::new(false));
+            let epoch = state.takeover.epoch();
+            let mut slot = Some(slow_to_close(Arc::clone(&closed), epoch));
+            let moment = Duration::from_millis(200);
+            // The clock moves only while every task waits, so a slow machine cannot end a wait early.
+            time::pause();
+
+            event_loop::stop_outdated_probe(&state, slot.as_mut());
+            let early = time::timeout(moment, beacon::probe_outcome_closed(&mut slot)).await;
+            assert!(early.is_err(), "a probe of the present epoch was stopped");
+
+            state.forget_rendezvous_verdict();
+            event_loop::stop_outdated_probe(&state, slot.as_mut());
+            // The next turn of the loop sees the same probe.
+            event_loop::stop_outdated_probe(&state, slot.as_mut());
+            let ended = time::timeout(moment, beacon::probe_outcome_closed(&mut slot)).await;
+            assert!(ended.is_ok(), "the old probe did not answer in 200 ms");
+            assert!(slot.is_none(), "the next probe finds no slot");
+
+            time::sleep(moment).await;
+            assert!(closed.load(Ordering::Acquire), "its close was cut short");
+        });
+    }
+
+    /// A probe before a claim that dials until it is cancelled, then answers, and then closes for a
+    /// while, as the task of a real one does.
     #[cfg(feature = "host")]
     // Shared with the task of the probe, which outlives the call.
-    fn slow_to_close(closed: Arc<AtomicBool>) -> beacon::RivalProbe {
+    fn slow_to_close(closed: Arc<AtomicBool>, epoch: beacon::ClaimEpoch) -> beacon::RivalProbe {
         let (verdict, rx) = oneshot::channel();
         let (cancel, cancelled) = oneshot::channel();
+        let (close_ended, prober_closed) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = cancelled.await;
+            let _ = verdict.send(beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection));
             time::sleep(Duration::from_millis(50)).await;
             closed.store(true, Ordering::Release);
-            let _ = verdict.send(beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection));
+            let _ = close_ended.send(());
         });
         beacon::RivalProbe {
             rx,
             task,
             endpoints: Vec::new(),
-            cancel: Some(cancel),
-            purpose: beacon::ProbePurpose::BeforeClaim,
-            void: false,
-            closed: None,
+            stop: beacon::DialStop::Ready(cancel),
+            purpose: beacon::ProbePurpose::BeforeClaim(epoch),
+            closed: Some(prober_closed),
+        }
+    }
+
+    /// A probe that dialed the old relay rung does not count after a change of the rung. The same
+    /// rung changes nothing.
+    #[cfg(feature = "host")]
+    #[test]
+    fn only_another_rung_ends_the_epoch_of_a_probe() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let rung_of = |host: &str| -> iroh::RelayUrl {
+            let url = format!("https://{host}.example/");
+            url.parse().expect("a relay url")
+        };
+        for (rung, counts) in [("first", true), ("second", false)] {
+            let mut state = testing::fresh_state();
+            let epoch = state.takeover.epoch();
+            let mut params = rendezvous_params(proto::TopicId::from_bytes([7u8; 32]));
+            params.bootstrap_relay = Some(rung_of("first"));
+            let decision = lookup::RungDecision {
+                from: None,
+                rung: Some(rung_of(rung)),
+                change: lookup::RungChange::Rehome,
+            };
+
+            super::apply_rung_change(&mut state, &mut params, &mut None, decision);
+
+            assert_eq!(state.takeover.counts(epoch), counts, "the rung {rung}");
         }
     }
 

@@ -2387,9 +2387,9 @@ impl EventLoopState {
         self.refresh_link_count();
     }
 
-    /// Another node holds the rendezvous now, in the mesh or outside of it: what we read before counts for nothing. The
-    /// free reading goes, our turn to claim goes, and the loop ends the probe that is out. A claim then needs two new free
-    /// readings.
+    /// Another node holds the rendezvous now, in the mesh or outside of it: what we read before
+    /// counts for nothing. The free reading goes, our turn to claim goes, and the answer of a probe
+    /// that is out does not count. A claim then needs two new free readings.
     pub(crate) fn end_claim_for_a_holder(&mut self) {
         self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
         self.takeover.holder_came();
@@ -2678,7 +2678,8 @@ impl EventLoopState {
     /// The rendezvous arbitration was reopened or settled, so the previous
     /// probe's free reading describes a world that is gone. Pairing it with
     /// one fresh reading claims on what is effectively a single probe, which
-    /// is the rival copy the two-verdict rule exists to stop.
+    /// is the rival copy the two-verdict rule exists to stop. The answer of a probe that is out
+    /// describes that world too, so it does not count.
     ///
     /// The same goes for a refusal of our offers: after a failover the
     /// rendezvous keeps its id, and the old holder's "at my cap" is not the new

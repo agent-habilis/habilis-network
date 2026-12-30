@@ -268,7 +268,7 @@ fn lane_has_room(state: &EventLoopState, joiner: EndpointId) -> bool {
 }
 
 /// A door named `holder` to us, a joiner. Returns whether our claim is now held back for it.
-fn note_door_answer(
+pub(super) fn note_door_answer(
     state: &mut EventLoopState,
     node: EndpointId,
     holds_beacon: bool,
@@ -448,9 +448,10 @@ mod tests {
     use super::{
         DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
     };
-    use crate::daemon::event_loop;
+    use crate::daemon::config::CoHostPolicy;
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, RendezvousFlag};
+    use crate::daemon::{cohost_arm, event_loop};
     use crate::gossip::event::SilentSink;
     use crate::gossip::heal;
     use crate::protocol::identity::Identity;
@@ -979,47 +980,75 @@ mod tests {
         );
     }
 
-    /// The answer of a probe that is out at the start of a hold reaches nobody.
+    /// A holder ends a claim that is under way when our turn waits or a probe before a claim is out.
     #[test]
-    fn the_answer_of_a_probe_of_before_a_hold_is_not_read() {
+    fn a_hold_ends_a_claim_only_if_one_is_under_way() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let read_free = |state: &mut EventLoopState| {
-                let (verdict, rx) = oneshot::channel();
-                let mut probe = Some(beacon::RivalProbe {
-                    rx,
+            for (has_turn, is_probe_out) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut state = testing::fresh_state();
+                if has_turn {
+                    let wait = Duration::from_secs(2);
+                    let (now, wall) = (Instant::now(), SystemTime::now());
+                    state.takeover.wait_for_turn(now, wall, wait);
+                }
+                let probe = is_probe_out.then(|| beacon::RivalProbe {
+                    rx: oneshot::channel().1,
                     task: tokio::spawn(async {}),
                     endpoints: Vec::new(),
-                    cancel: None,
-                    purpose: beacon::ProbePurpose::BeforeClaim,
-                    void: false,
+                    stop: beacon::DialStop::NoDial,
+                    purpose: beacon::ProbePurpose::BeforeClaim(state.takeover.epoch()),
                     closed: None,
                 });
-                let ended = event_loop::ends_claim_under_way(state, probe.as_mut());
-                let _ = verdict.send(beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection));
-                async move {
-                    let limit = Duration::from_millis(200);
-                    let answer = time::timeout(limit, beacon::probe_outcome_closed(&mut probe));
-                    (ended, answer.await.is_ok())
-                }
-            };
-            let mut state = testing::fresh_state();
-            assert_eq!(
-                read_free(&mut state).await,
-                (false, true),
-                "with no hold the answer is read"
-            );
+                assert!(
+                    !event_loop::ends_claim_under_way(&mut state, probe.as_ref()),
+                    "no holder came"
+                );
 
-            assert!(
-                note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
-                "the answer holds the claim"
-            );
+                assert!(
+                    note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+                    "the answer holds the claim"
+                );
 
-            assert_eq!(
-                read_free(&mut state).await,
-                (true, false),
-                "an answer of before the hold decides a claim after it"
-            );
+                assert_eq!(
+                    event_loop::ends_claim_under_way(&mut state, probe.as_ref()),
+                    has_turn || is_probe_out,
+                    "turn {has_turn}, probe {is_probe_out}"
+                );
+            }
         });
+    }
+
+    /// The answer of a probe that is out at the start of a hold does not count, and neither does
+    /// the one of a probe that is out when the arbitration is reopened: a link to the rendezvous
+    /// came or went, the relay rung changed, or the process slept. A member that is alone still
+    /// claims, because the next probe counts.
+    #[test]
+    fn the_answer_of_a_probe_of_before_a_hold_or_a_reopen_does_not_count() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let out = state.takeover.epoch();
+        assert!(state.takeover.counts(out), "nothing happened yet");
+        assert!(
+            note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(!state.takeover.counts(out), "it started before the hold");
+
+        let mut alone = testing::fresh_state();
+        let before = alone.takeover.epoch();
+        alone.forget_rendezvous_verdict();
+        assert!(!alone.takeover.counts(before), "it started before");
+        assert!(
+            cohost_arm::may_probe_to_claim(&alone),
+            "a member that is alone probes again"
+        );
+        let next = cohost_arm::epoch_to_probe_in(CoHostPolicy::Deferred, &alone);
+        assert!(
+            next.is_some_and(|epoch| alone.takeover.counts(epoch)),
+            "the next probe starts in an epoch that counts"
+        );
     }
 
     #[test]

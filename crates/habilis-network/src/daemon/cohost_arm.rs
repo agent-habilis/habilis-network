@@ -109,6 +109,15 @@ pub(super) fn probes_before_claim(cohost: CoHostPolicy) -> bool {
         CoHostPolicy::EagerProbed | CoHostPolicy::Deferred | CoHostPolicy::Never => true,
     }
 }
+
+/// The epoch in which a member probes before it claims. `None` for one that claims with no probe.
+pub(super) fn epoch_to_probe_in(
+    cohost: CoHostPolicy,
+    state: &EventLoopState,
+) -> Option<beacon::ClaimEpoch> {
+    probes_before_claim(cohost).then(|| state.takeover.epoch())
+}
+
 /// Whether this member claims the rendezvous **at startup** (t=0) rather
 /// than deferring to the heal gate ([`may_cohost`]) or never co-hosting.
 /// The eager policies claim immediately so a beacon exists before any
@@ -285,6 +294,7 @@ async fn maybe_cohost_inner(
                 }
                 beacon::Held::Idle
             } else {
+                let epoch = epoch_to_probe_in(arm.policy, state);
                 beacon::walk_ladder(
                     arm.params,
                     context.endpoint,
@@ -293,7 +303,7 @@ async fn maybe_cohost_inner(
                         current,
                         closing: &mut state.beacon_closing,
                     },
-                    probes_before_claim(arm.policy),
+                    epoch,
                     probe,
                     &mut state.rungs,
                 )
@@ -414,6 +424,7 @@ pub(super) async fn maybe_reclaim(
                 }
                 beacon::Held::Idle
             } else {
+                let epoch = epoch_to_probe_in(arm.policy, state);
                 beacon::walk_ladder(
                     arm.params,
                     context.endpoint,
@@ -422,7 +433,7 @@ pub(super) async fn maybe_reclaim(
                         current,
                         closing: &mut state.beacon_closing,
                     },
-                    probes_before_claim(arm.policy),
+                    epoch,
                     probe,
                     &mut state.rungs,
                 )

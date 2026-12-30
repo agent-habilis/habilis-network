@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use crate::beacon::ClaimEpoch;
 use crate::util::clock::{Instant, SystemTime};
 use crate::util::moment::Moment;
 use crate::util::tuning::{
@@ -96,8 +97,10 @@ pub(crate) struct Takeover<Time = Instant> {
     next_probe: Option<Time>,
     /// The turn of this member: it claims then, if nothing ended the claim.
     turn: Option<Turn<Time>>,
-    /// A holder came, and the loop has not ended the probe that is out yet.
+    /// A holder came, and the loop has not read yet what it ended.
     holder_came: Option<Ended>,
+    /// The arbitration that a reading must belong to. It moves on with each reset.
+    epoch: ClaimEpoch,
 }
 
 impl<Time> Default for Takeover<Time> {
@@ -107,6 +110,7 @@ impl<Time> Default for Takeover<Time> {
             next_probe: None,
             turn: None,
             holder_came: None,
+            epoch: ClaimEpoch::default(),
         }
     }
 }
@@ -145,14 +149,25 @@ impl<Time: Moment> Takeover<Time> {
         self.turn.map(|turn| turn.at).or(self.next_probe)
     }
 
-    /// The arbitration was reopened or settled: nothing read before counts.
+    /// The arbitration was reopened or settled: nothing read before counts, and the answer of a
+    /// probe that is out does not count either.
     pub(crate) fn reset(&mut self) {
         self.end_refusals();
         self.turn = None;
+        self.epoch = self.epoch.following();
     }
 
-    /// Another member holds the rendezvous now. The loop ends the probe that is out
-    /// ([`Self::take_holder_came`]).
+    /// The epoch of a probe that starts now.
+    pub(crate) fn epoch(&self) -> ClaimEpoch {
+        self.epoch
+    }
+
+    /// Whether the answer of a probe that started in `epoch` still counts.
+    pub(crate) fn counts(&self, epoch: ClaimEpoch) -> bool {
+        self.epoch == epoch
+    }
+
+    /// Another member holds the rendezvous now.
     pub(crate) fn holder_came(&mut self) {
         let turn_ended = self.turn.is_some() || self.holder_came == Some(Ended::Turn);
         self.holder_came = Some(if turn_ended {
@@ -347,6 +362,30 @@ mod tests {
             "it is due after the wait"
         );
         assert!(!takeover.holds_probe(), "the probe may start");
+    }
+
+    /// The answer of a probe counts only if nothing reset the arbitration since the probe started.
+    #[test]
+    fn only_a_probe_that_started_after_the_last_reset_counts() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let resets: [fn(&mut Takeover); 2] = [Takeover::reset, Takeover::holder_came];
+        for reset in resets {
+            let mut takeover = Takeover::default();
+            let before = takeover.epoch();
+            assert!(takeover.counts(before), "nothing was reset");
+
+            reset(&mut takeover);
+
+            assert!(!takeover.counts(before), "the probe started before");
+            let after = takeover.epoch();
+            assert!(takeover.counts(after), "the probe started after");
+
+            let (now, wall) = (Instant::now(), SystemTime::now());
+            takeover.probe_again_after(now);
+            takeover.wait_for_turn(now, wall, Duration::ZERO);
+            takeover.take_due(now, wall);
+            assert!(takeover.counts(after), "a step that resets nothing");
+        }
     }
 
     #[test]

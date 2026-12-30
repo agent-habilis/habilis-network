@@ -14,8 +14,9 @@ use n0_future::boxed::BoxStream;
 use n0_future::stream;
 
 use super::{
-    Cause, Contest, DoorPlan, ProbePurpose, Rendezvous, RendezvousParams, RivalProbe, WhoAnswer,
-    claim, releasable, rendezvous_addr, rival_probe, rung_ladder, spawn_rival_probe,
+    Cause, ClaimEpoch, Contest, DialStop, DoorPlan, ProbePurpose, Rendezvous, RendezvousParams,
+    RivalProbe, WhoAnswer, claim, releasable, rendezvous_addr, rival_probe, rung_ladder,
+    spawn_rival_probe,
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
@@ -245,7 +246,7 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -264,7 +265,7 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -280,7 +281,7 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -341,7 +342,7 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -367,7 +368,7 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -715,7 +716,7 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -736,7 +737,7 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -799,7 +800,7 @@ fn a_walk_that_reads_every_rung_as_taken_says_so() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -843,7 +844,7 @@ fn the_walk_of_a_claim_tick_returns_at_once_on_a_rung_that_says_nothing() {
                 current: &mut beacon,
                 closing: &mut None,
             },
-            false,
+            None,
             &mut probe,
             &mut rungs,
         )
@@ -965,9 +966,8 @@ async fn probe_for(rx: oneshot::Receiver<WhoAnswer>) -> (RivalProbe, Endpoint) {
         rx,
         task: n0future_task::spawn(future::pending()),
         endpoints: vec![endpoint.clone()],
-        cancel: None,
-        purpose: ProbePurpose::BeforeClaim,
-        void: false,
+        stop: DialStop::NoDial,
+        purpose: ProbePurpose::BeforeClaim(ClaimEpoch::default()),
         closed: None,
     };
     (probe, endpoint)
@@ -1171,7 +1171,7 @@ fn the_role_of_a_prober_follows_the_purpose_of_its_probe() {
         "the probe of a holder dials an address that it names"
     );
     assert_eq!(
-        super::prober_role(ProbePurpose::BeforeClaim),
+        super::prober_role(ProbePurpose::BeforeClaim(ClaimEpoch::default())),
         EndpointRole::Peer,
         "the probe before a claim has no address to dial: it resolves the id"
     );
@@ -1390,9 +1390,13 @@ fn a_dropped_rival_probe_closes_its_endpoint() {
             net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
         let mut params = public_params();
         params.bind_ports = vec![silent.local_addr().expect("its address").port()];
-        let probe = spawn_rival_probe(&params, SecretKey::generate().public())
-            .await
-            .expect("a probe with a rung to dial");
+        let probe = spawn_rival_probe(
+            &params,
+            SecretKey::generate().public(),
+            ClaimEpoch::default(),
+        )
+        .await
+        .expect("a probe with a rung to dial");
         let prober = probe.endpoints.first().cloned().expect("the probe dials");
         tokio_time::sleep(std_Duration::from_millis(200)).await;
 
@@ -1429,9 +1433,13 @@ fn a_dropped_ladder_probe_closes_the_prober_of_every_busy_rung() {
             silent_ports.push(address.port());
         }
         params.bind_ports = silent_ports;
-        let probe = spawn_rival_probe(&params, SecretKey::generate().public())
-            .await
-            .expect("a probe with rungs to dial");
+        let probe = spawn_rival_probe(
+            &params,
+            SecretKey::generate().public(),
+            ClaimEpoch::default(),
+        )
+        .await
+        .expect("a probe with rungs to dial");
         let probers = probe.endpoints.clone();
         assert_eq!(probers.len(), 2, "one prober for each busy rung");
         tokio_time::sleep(std_Duration::from_millis(200)).await;
@@ -1459,7 +1467,12 @@ fn the_rival_probe_of_a_free_ladder_reads_free_at_once() {
         drop(squat);
         let mut params = public_params();
         params.bind_ports = ports;
-        let mut probe = spawn_rival_probe(&params, SecretKey::generate().public()).await;
+        let mut probe = spawn_rival_probe(
+            &params,
+            SecretKey::generate().public(),
+            ClaimEpoch::default(),
+        )
+        .await;
         let started = Instant::now();
         let verdict = n0future_time::timeout(
             std_Duration::from_secs(5),
@@ -1506,9 +1519,13 @@ fn abort_and_close_waits_out_a_probe_mid_handshake() {
             net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
         let mut params = public_params();
         params.bind_ports = vec![silent.local_addr().expect("its address").port()];
-        let probe = spawn_rival_probe(&params, SecretKey::generate().public())
-            .await
-            .expect("a probe with a rung to dial");
+        let probe = spawn_rival_probe(
+            &params,
+            SecretKey::generate().public(),
+            ClaimEpoch::default(),
+        )
+        .await
+        .expect("a probe with a rung to dial");
         let prober = probe.endpoints.first().cloned().expect("the probe dials");
         // Let the handshake start, so there is a connection to drain.
         tokio_time::sleep(std_Duration::from_millis(200)).await;
@@ -1547,9 +1564,8 @@ fn abort_and_close_lets_a_probe_finish_closing_its_own_endpoint() {
             rx: oneshot::channel().1,
             task,
             endpoints: vec![prober.clone()],
-            cancel: None,
-            purpose: ProbePurpose::BeforeClaim,
-            void: false,
+            stop: DialStop::NoDial,
+            purpose: ProbePurpose::BeforeClaim(ClaimEpoch::default()),
             closed: None,
         };
 
@@ -2019,7 +2035,7 @@ async fn rival_verdict_past_another_meshs_rung(foreign_lower: bool) -> Option<bo
     );
 
     let node = SecretKey::generate().public();
-    let mut rival = spawn_rival_probe(&params, node).await;
+    let mut rival = spawn_rival_probe(&params, node, ClaimEpoch::default()).await;
     let verdict = n0future_time::timeout(
         std_Duration::from_secs(20),
         rival_probe::probe_verdict(&mut rival),
@@ -2911,7 +2927,7 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         ]));
         on_a.bootstrap_relay = Some(relay_a);
         let node = SecretKey::generate().public();
-        let mut probe = spawn_rival_probe(&on_a, node).await;
+        let mut probe = spawn_rival_probe(&on_a, node, ClaimEpoch::default()).await;
         let verdict = n0future_time::timeout(
             std_Duration::from_secs(20),
             rival_probe::probe_verdict(&mut probe),
@@ -3293,7 +3309,7 @@ fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
         params.bootstrap_relay = Some(relay);
         let node = SecretKey::generate().public();
 
-        let mut probe = spawn_rival_probe(&params, node).await;
+        let mut probe = spawn_rival_probe(&params, node, ClaimEpoch::default()).await;
         let verdict = n0future_time::timeout(
             std_Duration::from_secs(20),
             rival_probe::probe_verdict(&mut probe),
@@ -3325,7 +3341,7 @@ fn a_member_with_no_reachable_rung_reads_the_rendezvous_as_held() {
         params.bootstrap_relay = None;
         let node = SecretKey::generate().public();
 
-        let mut probe = spawn_rival_probe(&params, node).await;
+        let mut probe = spawn_rival_probe(&params, node, ClaimEpoch::default()).await;
         let verdict = n0future_time::timeout(
             std_Duration::from_secs(20),
             rival_probe::probe_verdict(&mut probe),
@@ -3422,7 +3438,12 @@ fn an_unanswerable_probe_reads_held_not_free() {
         // probe exists to prevent, and `gossip::recv::arms_reclaim`'s
         // widened gate leans on exactly this.
         let params = public_params();
-        let mut slot = spawn_rival_probe(&params, SecretKey::generate().public()).await;
+        let mut slot = spawn_rival_probe(
+            &params,
+            SecretKey::generate().public(),
+            ClaimEpoch::default(),
+        )
+        .await;
         assert!(
             slot.is_some(),
             "the probe reports a verdict, it does not vanish"
@@ -4003,7 +4024,7 @@ fn a_probe_answers_before_its_prober_is_closed() {
             params.bootstrap_relay = Some(relay);
             let node = SecretKey::generate().public();
 
-            let mut probe = spawn_rival_probe(&params, node)
+            let mut probe = spawn_rival_probe(&params, node, ClaimEpoch::default())
                 .await
                 .expect("the prober binds");
             let answer = (&mut probe.rx).await.expect("the probe answers");
