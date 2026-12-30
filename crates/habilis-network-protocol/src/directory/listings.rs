@@ -88,6 +88,7 @@ impl Listings {
     /// `Updated` matters because every advertiser re-ads on a fixed
     /// interval — surfacing each would spam the JSON stream every tick
     /// with identical data.
+    #[must_use = "a dropped change is a listing that the caller never hears of"]
     pub fn note(
         &mut self,
         body: &str,

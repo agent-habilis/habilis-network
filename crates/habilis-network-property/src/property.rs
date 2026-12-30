@@ -164,7 +164,8 @@ impl Property {
 }
 
 /// Names the seed of a case when its property panics. It prints from `drop`, so the runner does
-/// not catch the panic, and the panic keeps its own message and backtrace.
+/// not catch the panic, and the panic keeps its own message and backtrace. A panic on another
+/// thread prints no seed.
 struct SeedNote(u64);
 
 impl Drop for SeedNote {

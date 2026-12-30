@@ -4,17 +4,16 @@
 
 const LIGHT_CYCLES = "crates/habilis-network-netplay/examples/light-cycles";
 
-/** The `cargo test` commands of the properties. The name of each property starts with `prop_`. */
+/** The `cargo test` commands of the properties, 1 for each package. The name of each property
+ * starts with `prop_`. */
 export const COMMANDS = [
-  [
-    ...[
-      "protocol", "doc", "stream", "netplay", "iroh-multihop-transport", "iroh-webrtc-transport",
-    ].flatMap((name) => ["-p", `habilis-network-${name}`]),
-    "-p", "habilis-network",
-    // A property behind a feature that is off does not compile, and the count of the command does not show it.
-    "--features", "habilis-network/blob,habilis-network-iroh-webrtc-transport/native",
-    "--lib", "--test", "convergence",
-  ],
+  ...["protocol", "doc", "stream", "iroh-multihop-transport"].map((name) => [
+    "-p", `habilis-network-${name}`, "--lib",
+  ]),
+  // A property behind a feature that is off does not compile, and the count of the command does not show it.
+  ["-p", "habilis-network-iroh-webrtc-transport", "--features", "native", "--lib"],
+  ["-p", "habilis-network", "--features", "blob", "--lib"],
+  ["-p", "habilis-network-netplay", "--test", "convergence"],
   ["--manifest-path", `${LIGHT_CYCLES}/native/game/Cargo.toml`, "--lib"],
   ["--manifest-path", `${LIGHT_CYCLES}/web/wasm/Cargo.toml`, "--lib"],
 ].map((target) => ["cargo", "test", ...target, "prop_"]);

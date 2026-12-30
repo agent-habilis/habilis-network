@@ -46,3 +46,8 @@ test("a nightly command names each crate that has a property", () => {
   expect(crates.length).toBeGreaterThan(0);
   expect(missed).toEqual([]);
 });
+
+test("a nightly command runs 1 package, so that a package with 0 tests is red", () => {
+  const packages = COMMANDS.map((command) => command.filter((part) => part === "-p" || part === "--manifest-path"));
+  expect(packages.map((flags) => flags.length)).toEqual(COMMANDS.map(() => 1));
+});
