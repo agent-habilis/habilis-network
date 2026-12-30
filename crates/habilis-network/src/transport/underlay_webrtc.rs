@@ -448,6 +448,17 @@ mod tests {
 
             tick(&state, &underlay);
             assert_eq!(underlay.admission.in_flight(), 0, "no offer at once");
+            // The router task of the member logs the refusal, and the dial can end before that
+            // task has run: the close of its underlay waits for the line.
+            for _ in 0..100 {
+                if ::habilis_network_test_tracing::saw_warn(
+                    "iroh::protocol",
+                    "peer doesn't support any known protocol",
+                ) {
+                    break;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+            }
             my_underlay.close().await;
             member_underlay.close().await;
             endpoint.close().await;
