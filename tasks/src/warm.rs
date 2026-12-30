@@ -34,6 +34,7 @@ pub(crate) fn run(sh: &Shell, checkout: &Path) -> TaskOutcome {
         return Err("this checkout is the source: name the checkout to warm".into());
     }
     refuse_a_stranger(sh, &checkout)?;
+    refuse_another_toolchain(&checkout)?;
     let _alone = lock_alone(sh)?;
     let from = target_folder_with_the_builds(sh, &repo_root().join("Cargo.toml"))?;
     let to = {
@@ -58,9 +59,6 @@ pub(crate) fn run(sh: &Shell, checkout: &Path) -> TaskOutcome {
     if let Some(taken) = [&to, &half].into_iter().find(|folder| folder.exists()) {
         let taken = taken.display();
         return Err(format!("the checkout already has {taken}; delete it first").into());
-    }
-    if !from.exists() {
-        return Ok(());
     }
     // Read before the copy, so that a failure leaves no folder.
     let crates = crates_of_both(sh, &checkout)?;
@@ -147,6 +145,19 @@ fn refuse_a_stranger(sh: &Shell, checkout: &Path) -> TaskOutcome {
     Err(format!("{name} is no checkout of this repository").into())
 }
 
+/// Cargo cannot use a build of another toolchain, so a copy for it only costs disk.
+fn refuse_another_toolchain(checkout: &Path) -> TaskOutcome {
+    let channel = |root: &Path| -> Result<Option<String>, Failure> {
+        let file = fs::read_to_string(root.join("rust-toolchain.toml"))?;
+        let line = file.lines().find(|line| line.starts_with("channel"));
+        Ok(line.map(str::to_owned))
+    };
+    if channel(&repo_root())? == channel(checkout)? {
+        return Ok(());
+    }
+    Err("the 2 checkouts name another toolchain in rust-toolchain.toml: nothing to warm".into())
+}
+
 /// Cargo trusts the age of a file, so a copied build of this checkout's crates can count as one of
 /// the other checkout's, whose sources differ. The copy gets its name only without those crates.
 fn prepare(sh: &Shell, copy: &Copy) -> TaskOutcome {
@@ -163,11 +174,18 @@ fn prepare(sh: &Shell, copy: &Copy) -> TaskOutcome {
     } else {
         &["-a", "--reflink=auto"]
     };
+    // A cargo config of the new checkout can name a folder whose parents are not there yet.
+    if let Some(parent) = half.parent() {
+        fs::create_dir_all(parent)?;
+    }
     cmd!(sh, "cp {clone...} {from} {half}").quiet().run()?;
     for record in OWN_RECORDS {
         sh.remove_path(half.join(record))?;
     }
-    keep_what_clean_reaches(half)?;
+    keep_folders(half, &["debug", "release", TRIPLE])?;
+    if half.join(TRIPLE).is_dir() {
+        keep_folders(&half.join(TRIPLE), &["debug", "release"])?;
+    }
     // Not `--target-dir`: with it, cargo refuses a folder without its `CACHEDIR.TAG`.
     let _env = sh.push_env("CARGO_TARGET_DIR", half);
     let _build = sh.push_env("CARGO_BUILD_BUILD_DIR", half);
@@ -207,12 +225,11 @@ fn remove_outputs(target: &Path) -> Result<(), Failure> {
 
 /// `cargo clean -p` reaches the 2 profiles. Another folder, as of Kani or of mutants, could keep a
 /// crate of this repository, so it leaves the copy.
-fn keep_what_clean_reaches(target: &Path) -> Result<(), Failure> {
+fn keep_folders(target: &Path, reached: &[&str]) -> Result<(), Failure> {
     for entry in fs::read_dir(target)? {
         let entry = entry?;
         let name = entry.file_name();
-        let reached = name == "debug" || name == "release" || name == TRIPLE;
-        if entry.file_type()?.is_dir() && !reached {
+        if entry.file_type()?.is_dir() && !reached.iter().any(|kept| name == *kept) {
             fs::remove_dir_all(entry.path())?;
         }
     }

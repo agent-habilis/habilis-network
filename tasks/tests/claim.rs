@@ -28,7 +28,7 @@ BEGIN {
         # As a shared `target-dir`, and as a cargo config that only the new checkout reads.
         if (ENVIRON["FAKE_SHARED"] != "") target = "target"
         "/bin/pwd" | getline cwd
-        if (ENVIRON["FAKE_NEW_CONFIG"] != "" && cwd ~ /\/new(\/|$)/) target = "new/custom"
+        if (ENVIRON["FAKE_NEW_CONFIG"] != "" && cwd ~ /\/new(\/|$)/) target = ENVIRON["FAKE_NEW_CONFIG"] == "deep" ? "new/not/yet/custom" : "new/custom"
         # `FAKE_APART` names a checkout, `source` or `new`, with a `build-dir` of its own.
         here = index(all, "--manifest-path " dir "/new/") ? "new" : "source"
         build = ENVIRON["FAKE_APART"] == here ? "apart" : target
@@ -503,7 +503,8 @@ fn warm_fake(name: &str) -> (Fake, PathBuf) {
     for folder in [
         "target/debug",
         "target/kani",
-        "target/wasm32-unknown-unknown",
+        "target/wasm32-unknown-unknown/debug",
+        "target/wasm32-unknown-unknown/kani",
     ] {
         let build = fake.dir.join(folder).join("build");
         fs::create_dir_all(&build).expect("the folder is writable");
@@ -520,7 +521,29 @@ fn warm_fake(name: &str) -> (Fake, PathBuf) {
     }
     let new = fake.dir.join("new");
     fs::create_dir(&new).expect("the folder is writable");
+    fs::write(new.join("rust-toolchain.toml"), TOOLCHAIN).expect("the folder is writable");
     (fake, new)
+}
+
+/// The toolchain file of this checkout, which the runner reads as the source's.
+const TOOLCHAIN: &str = include_str!("../../rust-toolchain.toml");
+
+#[test]
+fn warm_refuses_a_checkout_of_another_toolchain() {
+    let (fake, new) = warm_fake("warm-toolchain");
+    fs::write(
+        new.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"beta\"\n",
+    )
+    .expect("the folder is writable");
+    let output = fake.command("warm", PAST).arg(&new).output();
+    let output = output.expect("the runner starts");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success() && printed.contains("another toolchain"),
+        "{printed}"
+    );
+    assert!(!new.join("target").exists(), "{printed}");
 }
 
 #[test]
@@ -535,13 +558,15 @@ fn warm_gives_a_checkout_the_build_without_the_crates_of_this_repository() {
     assert!(output.status.success(), "{printed}");
     assert!(new.join("target/debug/build/built").is_file());
     assert!(
-        new.join("target/wasm32-unknown-unknown/build/built")
+        new.join("target/wasm32-unknown-unknown/debug/build/built")
             .is_file()
     );
-    assert!(
-        !new.join("target/kani").exists(),
-        "`cargo clean` does not reach it"
-    );
+    for folder in ["target/kani", "target/wasm32-unknown-unknown/kani"] {
+        assert!(
+            !new.join(folder).exists(),
+            "{folder}: `cargo clean` does not reach it"
+        );
+    }
     assert!(!new.join("target.tmp").exists());
     for file in [
         "target/debug/habilis-network",
@@ -741,6 +766,20 @@ fn warm_says_that_the_2_checkouts_share_the_target_folder() {
     );
     assert!(
         printed.contains("nothing to warm") && !printed.contains("delete"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn warm_makes_the_parent_of_a_target_folder_that_has_none() {
+    let (fake, new) = warm_fake("warm-no-parent");
+    let mut command = fake.command("warm", PAST);
+    let output = command.arg(&new).env("FAKE_NEW_CONFIG", "deep").output();
+    let output = output.expect("the runner starts");
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(
+        new.join("not/yet/custom/debug/build/built").is_file(),
         "{printed}"
     );
 }

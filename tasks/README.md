@@ -23,3 +23,21 @@ Three jobs:
 
 If the gate and the workflow disagree, the workflow wins: CI is what
 gates the branch.
+
+## A new checkout
+
+`cargo task warm <checkout>` gives a new checkout of this repository a copy of
+this target folder without the builds of the crates of the repository. The new
+checkout builds its own crates and no dependency.
+
+Never copy `target` by hand. Cargo trusts the age of a file, so a copied build of
+a crate of the repository can count as fresh. A test then runs the code of the
+other checkout, and can be green where it must be red.
+
+One control (2026-12-30, macOS, 1 run of each):
+
+- `cargo clippy --workspace --all-targets` took 72.9 s with no target folder
+  and 35.9 s after `warm`. It built 437 units and 19 units.
+- `warm` took 11.7 s, with the build of the task runner.
+- With a plain copy, a test that was planted in the new checkout did not run,
+  and the result was green. After `warm`, the test ran and was red.

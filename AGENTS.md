@@ -24,6 +24,8 @@ A `cargo task` run with `-p` is the fast loop: the members that the crate depend
 
 These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
 
+A new checkout, as a new worktree, has no target folder. In a checkout that has a build, run `cargo task warm <checkout>`. Never copy `target` by hand: cargo trusts the age of a file, so a copied build of our crates can count as fresh, and a test then runs the code of the other checkout.
+
 If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
 
 The slowest test files are `door_joins_public`, `webrtc_full_roster_loopback` and `underlay_above_cap_loopback`: each takes 3 to 6 minutes. Run them when you change how members join, how the roster works or how the relay path works. `cargo task test` runs them.
