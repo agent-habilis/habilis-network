@@ -55,8 +55,8 @@ const UNSTABLE: &[&str] = &[
 
 /// The number of address bits that name an object in CBMC, where Kani takes 16. The check of a contract allocates
 /// sets with an entry for each object that these bits can name, so fewer bits make it faster. A harness with more
-/// objects than fit fails, so it cannot pass by mistake.
-const OBJECT_BITS: &[&str] = &["--cbmc-args", "--object-bits", "10"];
+/// objects than fit fails, so it cannot pass by mistake. The largest harnesses need 11 bits, and 12 leave them room.
+const OBJECT_BITS: &[&str] = &["--cbmc-args", "--object-bits", "12"];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(
             kani_arguments(&flags(&["-p", "demo"]), &[]).join(" "),
             "kani -p demo -Z function-contracts -Z stubbing -Z unstable-options --jobs --output-format=terse \
-             --cbmc-args --object-bits 10",
+             --cbmc-args --object-bits 12",
             "`--cbmc-args` takes every word after it"
         );
     }
@@ -609,14 +609,14 @@ mod tests {
         let harness = arguments.iter().position(|word| word == "--harness");
         assert!(harness < place, "{arguments:?}");
         assert!(
-            arguments.ends_with(&flags(&["--cbmc-args", "--object-bits", "10"])),
+            arguments.ends_with(&flags(&["--cbmc-args", "--object-bits", "12"])),
             "{arguments:?}"
         );
     }
 
     #[test]
     fn a_caller_that_sets_the_flag_of_cbmc_replaces_the_default() {
-        let own = flags(&["--cbmc-args", "--object-bits", "12"]);
+        let own = flags(&["--cbmc-args", "--object-bits", "14"]);
         let arguments = kani_arguments(&flags(&["-p", "demo"]), &own);
         assert!(arguments.ends_with(&own), "{arguments:?}");
         assert_eq!(
