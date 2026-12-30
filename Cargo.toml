@@ -139,14 +139,14 @@ iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh"
 # the announce, an answer after a silence, the rejoin and the late join, which
 # upstream does not have. n0 will not point their crates at ours, so delete the
 # fork when the iroh pins and our swarm-discovery become unnecessary.
-iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "fa374860c13062b99aec1b18734eea8354b782fe" }
-iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "fa374860c13062b99aec1b18734eea8354b782fe" }
+iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "84f81d68e986c8ad1b477f9b6d3bc976e48a5df9" }
+iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "84f81d68e986c8ad1b477f9b6d3bc976e48a5df9" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
 # The fork is upstream v0.103.0 with our patches on top, listed in
 # agent-habilis/iroh-gossip#13. This crate also sits between us and iroh.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "8ee547fb96479ee49989f5c40e345ac0a0ae6161", default-features = false, features = ["net"] }
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "2a39bb814c5f321184a65de811f33de9a56c88ea", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.

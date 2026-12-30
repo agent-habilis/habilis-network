@@ -1976,7 +1976,7 @@ dependencies = [
 [[package]]
 name = "iroh-gossip"
 version = "0.103.0"
-source = "git+https://github.com/agent-habilis/iroh-gossip?rev=8ee547fb96479ee49989f5c40e345ac0a0ae6161#8ee547fb96479ee49989f5c40e345ac0a0ae6161"
+source = "git+https://github.com/agent-habilis/iroh-gossip?rev=2a39bb814c5f321184a65de811f33de9a56c88ea#2a39bb814c5f321184a65de811f33de9a56c88ea"
 dependencies = [
  "blake3",
  "bytes",
@@ -2001,7 +2001,7 @@ dependencies = [
 [[package]]
 name = "iroh-mainline-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=fa374860c13062b99aec1b18734eea8354b782fe#fa374860c13062b99aec1b18734eea8354b782fe"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=84f81d68e986c8ad1b477f9b6d3bc976e48a5df9#84f81d68e986c8ad1b477f9b6d3bc976e48a5df9"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2018,7 +2018,7 @@ dependencies = [
 [[package]]
 name = "iroh-mdns-address-lookup"
 version = "0.6.1"
-source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=fa374860c13062b99aec1b18734eea8354b782fe#fa374860c13062b99aec1b18734eea8354b782fe"
+source = "git+https://github.com/agent-habilis/iroh-address-lookups?rev=84f81d68e986c8ad1b477f9b6d3bc976e48a5df9#84f81d68e986c8ad1b477f9b6d3bc976e48a5df9"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3862,7 +3862,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swarm-discovery"
 version = "0.6.6"
-source = "git+https://github.com/agent-habilis/swarm-discovery?rev=23155446741e6c54f832a2de8281f1f8af5406b9#23155446741e6c54f832a2de8281f1f8af5406b9"
+source = "git+https://github.com/agent-habilis/swarm-discovery?rev=38cd2c35aea992b13f22f8de2ba960ac4d48512e#38cd2c35aea992b13f22f8de2ba960ac4d48512e"
 dependencies = [
  "acto",
  "hickory-proto",
