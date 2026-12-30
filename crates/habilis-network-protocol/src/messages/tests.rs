@@ -628,11 +628,12 @@ mod prop {
     use habilis_network_property::{Paths, Property, bytes, mutated, text};
 
     use super::super::{
-        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageError, MessageKind,
-        Nickname, VERSION,
+        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageError, MessageId,
+        MessageKind, Nickname, VERSION,
     };
     use crate::generate::{message_body, nickname};
     use crate::identity::Identity;
+    use habilis_network_util::unix_secs::UnixSecs;
 
     /// The controls that a body refuses: each C0 one but tab, newline and carriage return, then DEL
     /// and each C1 one.
@@ -659,9 +660,20 @@ mod prop {
         Message::parse(&bytes).expect("the bytes just serialized are a valid message")
     }
 
+    /// The constructor takes the id and the time of a message from the system. Both come from the
+    /// input here, so that `PROPERTY_REPLAY` gives the same frame.
+    fn pinned(input: &mut Unstructured<'_>, mut message: Message) -> Result<Message> {
+        let sequence: u32 = input.arbitrary()?;
+        let id = format!("00000000-0000-4000-8000-{sequence:012x}");
+        message.id = MessageId::from(id.as_str());
+        message.timestamp = UnixSecs::from(i64::from(sequence));
+        Ok(message)
+    }
+
     fn round_trip(input: &mut Unstructured<'_>, max_chars: usize) -> Result<()> {
         let author = nickname(input)?;
         let message = app_message(&author, message_body(input, max_chars)?);
+        let message = pinned(input, message)?;
         let parsed = sent_and_parsed(&message);
         assert_eq!(parsed.body, message.body, "the body after the parse");
         assert_eq!(parsed.author, message.author, "the author after the parse");
@@ -690,7 +702,7 @@ mod prop {
             let body = text(input, 0..=200, &printable)?;
             let body = MessageBody::try_new(&body).expect("printable ASCII is a body");
             let author = nickname(input)?;
-            let message = app_message(&author, body);
+            let message = pinned(input, app_message(&author, body))?;
             assert_eq!(
                 sent_and_parsed(&message).body,
                 message.body,
@@ -730,8 +742,9 @@ mod prop {
         let mut paths = Paths::default();
         Property::new(512).check(|input| {
             let author = nickname(input)?;
-            let message =
-                app_message(&author, message_body(input, 20)?).sign(&Identity::generate());
+            let seed: [u8; 32] = input.arbitrary()?;
+            let message = app_message(&author, message_body(input, 20)?);
+            let message = pinned(input, message)?.sign(&Identity::from_seed(&seed));
             let frame = message.serialize().expect("a small message serializes");
             let valid = frame.as_bytes().to_vec();
             let parsed = Message::parse(&valid).expect("a written frame parses");
@@ -767,13 +780,14 @@ mod prop {
     #[test]
     fn prop_presence_round_trip() {
         let _guard = ::habilis_network_test_tracing::init();
-        Property::new(8).check(|input| {
+        Property::new(16).check(|input| {
             let author = Nickname::from("test-nick");
             let message = if input.arbitrary()? {
                 Message::new_joined(&super::sid(), &author)
             } else {
                 Message::new_left(&super::sid(), &author)
             };
+            let message = pinned(input, message)?;
             assert_eq!(
                 sent_and_parsed(&message).kind,
                 message.kind,
@@ -805,7 +819,8 @@ mod prop {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(16 * 1024).check(|input| {
             let body = message_body(input, MAX_MESSAGE_SIZE)?;
-            match app_message(&Nickname::from("nick-name"), body).serialize() {
+            let message = app_message(&Nickname::from("nick-name"), body);
+            match pinned(input, message)?.serialize() {
                 Ok(bytes) => assert!(bytes.len() <= MAX_MESSAGE_SIZE, "{}", bytes.len()),
                 Err(MessageError::Oversize { bytes }) => {
                     assert!(bytes > MAX_MESSAGE_SIZE, "refused at {bytes} bytes");

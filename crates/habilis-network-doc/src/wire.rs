@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(
             decrypt_body(sealed.as_str(), Some(&key(1))).as_deref(),
             Some(plain.as_str()),
-            "the sealed body opens"
+            "the sealed body opens: {sealed:?}"
         );
         let mut with_the_key = Paths::default();
         let mut without_a_key = Paths::default();
@@ -178,7 +178,7 @@ mod tests {
             let edited = mutated(input, sealed.as_str().as_bytes())?;
             let edited = String::from_utf8_lossy(&edited);
             if let Some(opened) = decrypt_body(&edited, Some(&key(1))) {
-                assert_eq!(opened, plain.as_str(), "{edited}");
+                assert_eq!(opened, plain.as_str(), "{edited:?}");
             }
             with_the_key.record(decrypt_body(&edited, Some(&key(1))).is_some());
             // Space around the JSON changes no sealed byte, so this body opens. Its result is
@@ -186,10 +186,18 @@ mod tests {
             let space = text(input, 0..=4, " \t\r\n")?;
             let padded = format!("{space}{}{space}", sealed.as_str());
             let opened = decrypt_body(&padded, Some(&key(1)));
-            assert_eq!(opened.as_deref(), Some(plain.as_str()), "a padded body");
+            assert_eq!(
+                opened.as_deref(),
+                Some(plain.as_str()),
+                "a padded body: {padded:?}"
+            );
             let passed = decrypt_body(&edited, None);
             if let Some(passed) = &passed {
-                assert_eq!(passed.as_str(), edited, "a plain body passes as it is");
+                assert_eq!(
+                    passed.as_str(),
+                    edited,
+                    "a plain body passes as it is: {edited:?}"
+                );
             }
             without_a_key.record(passed.is_some());
             Ok(())

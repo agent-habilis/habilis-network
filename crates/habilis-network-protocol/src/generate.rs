@@ -84,7 +84,7 @@ pub fn seed(input: &mut Unstructured<'_>) -> Result<Seed> {
 }
 
 /// The public preset, the loopback config or named relays, with or without a password verifier and
-/// an issuer key.
+/// an issuer key. A relay can repeat in the list: the config takes a repeat.
 ///
 /// # Errors
 /// The error of the input.

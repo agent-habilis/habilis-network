@@ -140,6 +140,7 @@ fn parse_binding_response(
         return Err(Rejected::OtherTransaction);
     }
 
+    // RFC 5389 lets a reader ignore the bytes after the body that the header declares.
     let body_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
     let body = message
         .get(HEADER_LEN..HEADER_LEN + body_len)
@@ -584,7 +585,7 @@ mod tests {
                 .iter()
                 .zip(mask)
                 .take(width)
-                .map(|(byte, mask)| if xored { byte ^ mask } else { *byte })
+                .map(|(byte, key)| if xored { byte ^ key } else { *byte })
                 .collect();
             let ip = match <[u8; 4]>::try_from(plain.as_slice()) {
                 Ok(octets) => net::IpAddr::from(octets),

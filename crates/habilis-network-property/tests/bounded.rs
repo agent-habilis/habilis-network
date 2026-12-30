@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use arbitrary::Unstructured;
 
 use habilis_network_property::{
-    Property, bytes, collection, mutated, text, unicode_char, unicode_text,
+    Property, bytes, collection, mutated, overwritten, text, unicode_char, unicode_text,
 };
 
 #[test]
@@ -113,6 +113,20 @@ fn mutated_takes_an_empty_value() {
         assert!(bytes(input, 0..=3)?.len() <= 3, "the count of bytes");
         Ok(())
     });
+}
+
+#[test]
+fn overwritten_bytes_keep_the_length_and_change_up_to_4_places() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let valid = [7_u8; 8];
+    let mut counts = BTreeSet::new();
+    Property::new(64).check(|input| {
+        let edited = overwritten(input, &valid)?;
+        assert_eq!(edited.len(), valid.len(), "the length stays");
+        counts.insert(edited.iter().filter(|&&byte| byte != 7).count());
+        Ok(())
+    });
+    assert_eq!(counts.last(), Some(&4), "{counts:?}");
 }
 
 #[test]

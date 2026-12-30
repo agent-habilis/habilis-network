@@ -240,6 +240,7 @@ impl TryFrom<PageWire> for DigestPage {
             entries.push(DigestEntry::new(key, version.get(), hash));
         }
         let index = usize::try_from(wire.index.get()).map_err(|_| DigestError::IndexPastTotal)?;
+        // Only a total past `usize::MAX` gives `BadTotal` here, so a 64-bit build never does.
         let total = usize::try_from(wire.total.get()).map_err(|_| DigestError::BadTotal)?;
         let hash = ContentHash::decode_hex(&wire.hash).ok_or(DigestError::NotHash)?;
         if page_hash(&entries) != hash {
@@ -591,7 +592,7 @@ mod parser_properties {
     use arbitrary::{Result, Unstructured};
     use habilis_network_property::{Paths, Property, bytes, collection, mutated, overwritten};
 
-    use super::{DigestEntry, DigestPage, page_hash};
+    use super::{DigestEntry, DigestError, DigestPage, page_hash};
     use crate::digest::DigestRoot;
     use crate::{AuthorKey, ContentHash};
 
@@ -682,11 +683,30 @@ mod parser_properties {
         Ok(serde_json::to_vec(&page).expect("a value serializes"))
     }
 
+    /// `written` as page 0 of 2 that ends at the key of its last row, which the range does not
+    /// hold. Few edits of `rehashed_page` put a row out of the range.
+    fn cut_page(written: &[u8]) -> Vec<u8> {
+        let mut page: serde_json::Value = serde_json::from_slice(written).expect("a page is JSON");
+        let rows = page["entries"].as_array().expect("rows");
+        let last = rows.last().expect("a row")[0].clone();
+        page["index"] = serde_json::Value::from(0_u8);
+        page["total"] = serde_json::Value::from(2_u8);
+        page["end_key"] = last;
+        serde_json::to_vec(&page).expect("a value serializes")
+    }
+
     #[test]
     fn prop_a_digest_is_valid() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut pages = Paths::default();
         let mut roots = Paths::default();
+        // The rules on the rows and the range of a page. Each one must refuse some pages.
+        let mut rules = [
+            (DigestError::Unsorted, 0),
+            (DigestError::OutsideRange, 0),
+            (DigestError::BadRange, 0),
+            (DigestError::IndexPastTotal, 0),
+        ];
         Property::new(1024).check(|input| {
             let written = serde_json::to_vec(&page(input)?).expect("a page serializes");
             assert!(assert_valid_page(&written), "a built page parses");
@@ -695,6 +715,17 @@ mod parser_properties {
             // hash after an edit of the rows takes the edit past it.
             let edited = rehashed_page(input, &written)?;
             pages.record(assert_valid_page(&edited));
+            let cut = cut_page(&written);
+            pages.record(assert_valid_page(&cut));
+            for broken in [edited, cut] {
+                let refused: serde_json::Result<DigestPage> = serde_json::from_slice(&broken);
+                if let Err(error) = refused {
+                    let text = error.to_string();
+                    for (rule, count) in &mut rules {
+                        *count += usize::from(text.starts_with(&rule.to_string()));
+                    }
+                }
+            }
             let counts: Vec<u8> = collection(input, 2..=2, |input| input.int_in_range(1..=9))?;
             let root = format!(
                 r#"{{"root":"{}","total":{}}}"#,
@@ -727,6 +758,10 @@ mod parser_properties {
             Ok(())
         });
         pages.assert_both("DigestPage");
+        for (rule, count) in rules {
+            eprintln!("count DigestPage {rule:?}: {count}");
+            assert!(count >= 16, "{rule:?} refused {count} pages");
+        }
         roots.assert_both("DigestRoot");
     }
 }

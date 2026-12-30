@@ -57,6 +57,8 @@ fn bytes_of(mut seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// A property run: how many bytes each case gets, and which cases run.
+///
+/// A property takes each random value from the input, or prints the bytes that it checked.
 #[derive(Debug, Clone, Copy)]
 #[must_use]
 pub struct Property {
