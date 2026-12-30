@@ -114,7 +114,7 @@ pub fn init_capturing(default_directives: &str) -> Guard {
 ///
 /// # Panics
 ///
-/// Panics under the same conditions as [`init`].
+/// Panics under the same conditions as [`init`], and if the binary has a second filter.
 #[must_use = "the guard fails the test when it drops; bind it to a local"]
 pub fn init_with_writer<Writer>(default_directives: &str, writer: Writer) -> Guard
 where
