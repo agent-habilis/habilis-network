@@ -495,7 +495,7 @@ A claim writes `rendezvous read free twice: claiming` at its start. It ends with
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
 On a LAN, a member that sees a member of its mesh asks it to be a neighbor, at most 8 times a minute (`MAX_LAN_GRAFTS_PER_MINUTE` in `gossip/lan.rs`).
 The mDNS record does not change again, so no event comes for a request that was refused or lost.
-A member that was asked or was a neighbor, and that has no link, is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s). Its record goes when it says goodbye or when the LAN reports it gone.
+A member that the LAN showed and that has no link is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s). A member that found no place in the minute of its sighting was never asked, and the tick asks those members first. Its record goes when it says goodbye or when the LAN reports it gone.
 A neighbor is not asked again, and a repeated request counts against the cap of 8.
 The rendezvous endpoint never authors application messages, and it is never a directed target.
 It accepts no unicast, so a member cannot probe it for a direct path; its accept gate is what keeps its link off the relay.

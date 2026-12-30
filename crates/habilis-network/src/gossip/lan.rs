@@ -6,6 +6,7 @@ use crate::lookup::LanEvent;
 use crate::util::clock::Instant;
 
 use crate::lookup;
+mod lan_contact;
 mod lan_grafts;
 
 pub(crate) use lan_grafts::LanGrafts;
@@ -68,7 +69,8 @@ mod tests {
     use iroh::{EndpointAddr, SecretKey};
 
     use super::LanGrafts;
-    use super::lan_grafts::{GRAFT_WINDOW, MAX_LAN_GRAFTS_PER_MINUTE, RETRY_FIRST, RETRY_STEADY};
+    use super::lan_contact::{RETRY_FIRST, RETRY_STEADY};
+    use super::lan_grafts::{GRAFT_WINDOW, MAX_LAN_GRAFTS_PER_MINUTE};
     use crate::testing;
     use crate::util::clock::Instant;
 
@@ -291,6 +293,147 @@ mod tests {
         assert_eq!(asked, [moved], "the member is asked at the address it left");
     }
 
+    /// **The order of arrival does not decide who is asked.** The first 8 members of a burst take every
+    /// request of the minute and never answer. The 4 others are asked at the first tick after it.
+    #[test]
+    fn the_members_that_found_no_place_in_a_minute_are_asked_in_the_next_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let now = Instant::now();
+        let burst: Vec<EndpointAddr> = (1..=12).map(member).collect();
+        let asked_at_once: Vec<bool> = burst
+            .iter()
+            .map(|address| grafts.plan(address, false, now))
+            .collect();
+        let (stale, good) = burst.split_at(MAX_LAN_GRAFTS_PER_MINUTE);
+        assert_eq!(
+            asked_at_once,
+            [vec![true; stale.len()], vec![false; good.len()]].concat(),
+            "the minute has a place for the first 8 only"
+        );
+
+        let asked = asked_at_a_tick(&mut grafts, false, now + GRAFT_WINDOW);
+
+        for address in good {
+            assert!(asked.contains(address), "a member was never asked");
+        }
+        assert_eq!(
+            asked.len(),
+            MAX_LAN_GRAFTS_PER_MINUTE,
+            "the cap of the minute"
+        );
+    }
+
+    /// A tick with less room than members asks the ones that were never asked first: 6 of them, and then the 2 that
+    /// were asked first of the 8 others.
+    #[test]
+    fn a_tick_asks_the_members_that_were_never_asked_first() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let start = Instant::now();
+        let burst: Vec<EndpointAddr> = (1..=14).map(member).collect();
+        let mut seen = start;
+        for address in &burst {
+            grafts.plan(address, false, seen);
+            seen += Duration::from_secs(1);
+        }
+
+        let asked = asked_at_a_tick(&mut grafts, false, start + Duration::from_mins(3));
+
+        let expected = [&burst[8..], &burst[..2]].concat();
+        assert_eq!(asked, expected, "the order of a tick");
+    }
+
+    /// Members that never answer do not take the places of a minute again and again: each member of a
+    /// large LAN is asked.
+    #[test]
+    fn each_member_of_a_large_lan_is_asked() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let start = Instant::now();
+        let members: Vec<EndpointAddr> = (1..=60).map(member).collect();
+        let mut asked = members.clone();
+        asked.retain(|address| grafts.plan(address, false, start));
+        for minute in 1..=7 {
+            asked.extend(asked_at_a_tick(
+                &mut grafts,
+                false,
+                start + GRAFT_WINDOW * minute,
+            ));
+        }
+
+        let missed = members.iter().filter(|address| !asked.contains(address));
+        assert_eq!(missed.count(), 0, "8 minutes have a place for 64 requests");
+    }
+
+    /// **A member that is gone leaves the list, also when it was never asked.** The end of its mDNS record is the only
+    /// thing that bounds these records.
+    #[test]
+    fn a_member_that_found_no_place_and_is_gone_leaves_no_record() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let now = Instant::now();
+        let first: Vec<EndpointAddr> = (1..=8).map(member).collect();
+        for address in &first {
+            assert!(grafts.plan(address, false, now), "a place in the minute");
+        }
+        let late = member(9);
+        assert!(!grafts.plan(&late, false, now), "the minute is full");
+        assert!(grafts.records().contains(&late), "it has a record");
+
+        grafts.forget(&late.id);
+
+        assert!(!grafts.records().contains(&late), "its record stays");
+        let asked = asked_at_a_tick(&mut grafts, false, now + GRAFT_WINDOW);
+        assert!(!asked.contains(&late), "a member that is gone is asked");
+    }
+
+    /// **No crowd takes a member off the list.** The LAN shows a record that did not change only 1 time, so a
+    /// member that this node drops comes back only when its record ends. A member that was asked 1 time and then
+    /// 1100 others: each of them is asked in its turn, and the member is asked again after them, in the same minute as
+    /// the last of them or in the next one.
+    #[test]
+    fn a_member_that_was_asked_stays_on_the_list_in_a_crowd() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut grafts = LanGrafts::default();
+        let start = Instant::now();
+        let numbered = |number: usize| {
+            let mut seed = [0; 32];
+            seed[..8].copy_from_slice(&number.to_le_bytes());
+            EndpointAddr::new(SecretKey::from_bytes(&seed).public())
+        };
+        let member = numbered(1);
+        assert!(grafts.plan(&member, false, start), "the first request");
+        let crowd: usize = 1100;
+        let mut asked = 0;
+        for number in 2..crowd + 2 {
+            asked += usize::from(grafts.plan(&numbered(number), false, start));
+        }
+        assert_eq!(grafts.records().len(), crowd + 1, "each one has a record");
+
+        let mut minute = 0;
+        let mut is_asked_again = false;
+        while asked < crowd {
+            minute += 1;
+            let now = start + GRAFT_WINDOW * minute;
+            let batch = asked_at_a_tick(&mut grafts, false, now);
+            assert!(!batch.is_empty(), "nobody is asked in minute {minute}");
+            asked += batch.iter().filter(|address| **address != member).count();
+            is_asked_again = batch.contains(&member);
+            assert!(
+                !is_asked_again || asked >= crowd,
+                "it is asked again before {} others",
+                crowd - asked
+            );
+        }
+        let next = asked_at_a_tick(&mut grafts, false, start + GRAFT_WINDOW * (minute + 1));
+
+        assert!(
+            is_asked_again || next.contains(&member),
+            "the member is not asked again"
+        );
+    }
+
     #[test]
     fn a_member_that_is_a_neighbor_is_not_asked_again() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -363,15 +506,7 @@ mod tests {
                 "the wait is not over, so nothing is asked"
             );
 
-            let record = state
-                .lan_grafts
-                .records
-                .get_mut(&address.id)
-                .expect("the record stays after an error");
-            record.at = record
-                .at
-                .checked_sub(RETRY_FIRST)
-                .expect("an instant that is earlier");
+            state.lan_grafts.age_contact(&address.id, RETRY_FIRST);
             super::ask_unlinked_again(&mut state, &context).await;
             assert_eq!(
                 logs.text().matches(FAILED).count(),
