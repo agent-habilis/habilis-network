@@ -20,6 +20,8 @@ A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 
+`cargo task test -p habilis-network` is green and skips most test files of that crate: they need the feature `iroh-test-utils`, and the row that runs the test files does not turn it on. After an edit in `habilis-network`, use `cargo task test --changed`: its selection holds `habilis-network-stream` and `habilis-network-stream-cli`, whose dev-dependencies turn the feature on.
+
 These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
 
 If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
