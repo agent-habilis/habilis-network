@@ -238,14 +238,14 @@ fn with_incremental(name: &str) -> Fake {
 fn a_folder_that_is_small_enough_without_incremental_keeps_its_builds() {
     let fake = with_incremental("lean");
     let mut command = fake.command("test", PAST);
-    let output = command.env("FAKE_LEAN_KIB", "31457280").output();
+    let output = command.env("FAKE_LEAN_KIB", "26214400").output();
     let printed = String::from_utf8_lossy(&output.expect("the runner starts").stdout).into_owned();
     assert_eq!(fake.cleaned(), "", "{printed}");
     for folder in INCREMENTAL {
         assert!(!fake.dir.join(folder).exists(), "{folder}: {printed}");
     }
     assert!(
-        printed.contains("40.0 GiB before, 30.0 GiB after"),
+        printed.contains("40.0 GiB before, 25.0 GiB after"),
         "{printed}"
     );
 }
@@ -258,6 +258,16 @@ fn a_folder_that_stays_past_the_limit_without_incremental_loses_the_crates_too()
     for folder in INCREMENTAL {
         assert!(!fake.dir.join(folder).exists(), "{folder}");
     }
+}
+
+#[test]
+fn a_folder_with_too_little_room_without_incremental_loses_the_crates_too() {
+    let fake = with_incremental("little-room");
+    let mut command = fake.command("test", PAST);
+    // 25 GiB and 1 KiB.
+    let output = command.env("FAKE_LEAN_KIB", "26214401").output();
+    assert!(output.expect("the runner starts").status.success());
+    assert!(fake.cleaned().contains("-p path+app"), "the second step");
 }
 
 #[test]

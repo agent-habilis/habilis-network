@@ -15,6 +15,11 @@ use crate::util::{output, repo_root};
 /// crates of this repository. The dependencies stay, because they are the slow part of a build.
 const MAX_KIB: u64 = 35 << 20;
 
+/// The loss of the `incremental` folders is enough only if it leaves this much room below
+/// [`MAX_KIB`]. With less, they grow past the limit again soon, and each cleanup takes the fast
+/// edits away for a small gain.
+const LEAN_KIB: u64 = 25 << 20;
+
 /// A cleanup that leaves the folder past [`MAX_KIB`] would else run at each start, for nothing.
 /// The next one waits until the folder grew by this much.
 const STEP_KIB: u64 = 5 << 20;
@@ -223,7 +228,7 @@ fn clean_if_large(sh: &Shell, target: &Path) -> Outcome<()> {
     );
     remove_incremental(target, 2)?;
     let mut after = kib(sh, target)?;
-    if after > limit {
+    if after > LEAN_KIB {
         remove_local_crates(sh, target)?;
         after = kib(sh, target)?;
     }
