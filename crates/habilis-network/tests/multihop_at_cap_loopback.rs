@@ -864,8 +864,9 @@ fn report_slow_closes() {
 
 #[test]
 fn a_node_at_its_cap_reaches_a_new_peer_through_a_connected_one_and_evicts_nobody() {
+    // The lines of iroh name each dial, so a refused one shows who dialed whom, where, and with which protocol.
     let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network::transport=info,habilis_network::lifecycle=info",
+        "habilis_network::transport=info,habilis_network::lifecycle=info,iroh=info,iroh::endpoint=debug,iroh::_events::conn=debug",
     );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         // The ten members of a try leave together, and on a loaded host the close of an endpoint

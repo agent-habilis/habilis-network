@@ -425,7 +425,7 @@ impl Drop for Guard {
             problems.is_empty(),
             "the test logged:\n{}{}",
             problems.join("\n"),
-            captured_context()
+            captured_context(self.slot.first_unexpected())
         );
     }
 }
@@ -433,19 +433,27 @@ impl Drop for Guard {
 /// The number of captured lines that a failure prints.
 const CONTEXT_LINES: usize = 200;
 
-/// The last lines of the capture buffer, for a failure of a test that [`init_capturing`] set up.
-/// That buffer reaches no output, so without this text a failure shows only the offending line.
-fn captured_context() -> String {
+/// The number of these lines that come after the first unexpected event.
+const LINES_AFTER: usize = 20;
+
+/// The captured lines around the first unexpected event, for a failure of a test that [`init_capturing`]
+/// set up. That buffer reaches no output, so without this text a failure shows only the offending line.
+/// `event_at` is the length of the buffer when that event came. With no such event, these are the last lines.
+fn captured_context(event_at: Option<usize>) -> String {
     if INSTALLED.get() != Some(&Mode::Capture) {
         return String::new();
     }
     let captured = CAPTURED.lock();
     let lines: Vec<&str> = captured.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(CONTEXT_LINES)..];
+    let before = event_at.and_then(|at| captured.get(..at));
+    let wanted: usize = before.map_or(lines.len(), |text| text.lines().count() + LINES_AFTER);
+    let end = wanted.min(lines.len());
+    let shown = &lines[end.saturating_sub(CONTEXT_LINES)..end];
     format!(
-        "\nthe last {} captured lines:\n{}",
-        tail.len(),
-        tail.join("\n")
+        "\n{} of {} captured lines, up to line {end}:\n{}",
+        shown.len(),
+        lines.len(),
+        shown.join("\n")
     )
 }
 
@@ -457,6 +465,16 @@ struct Slot {
 }
 
 impl Slot {
+    /// Where the capture buffer ended when the first event came that no expectation matches.
+    fn first_unexpected(&self) -> Option<usize> {
+        let expected = self.expected.lock();
+        let events = self.events.lock();
+        let first: Option<&Logged> = events.iter().find(|logged| {
+            logged.after.is_some() || !expected.iter().any(|want| want.matches(logged))
+        });
+        first.map(|logged| logged.captured_at)
+    }
+
     fn problems(&self) -> Vec<String> {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
@@ -523,6 +541,8 @@ struct Logged {
     /// The live tests that the event is filed under, when there is more than one.
     shared_with: Vec<String>,
     after: Option<String>,
+    /// The length of the capture buffer when the event came.
+    captured_at: usize,
 }
 
 fn worker_note(logged: &Logged) -> String {
@@ -580,6 +600,7 @@ impl<S: Subscriber> Layer<S> for Catch {
         if level == Level::WARN && of_the_host {
             return;
         }
+        let captured_at = CAPTURED.lock().len();
         let logged = || Logged {
             level,
             target: target.clone(),
@@ -588,6 +609,7 @@ impl<S: Subscriber> Layer<S> for Catch {
             shared,
             shared_with: Vec::new(),
             after: None,
+            captured_at,
         };
         let ended_worker = shared && test != thread;
         if live.is_empty() || ended_worker {
