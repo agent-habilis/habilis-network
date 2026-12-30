@@ -120,6 +120,15 @@ export function ffiOpener(wire: WireOpts, deps: OpenerDeps = {}): Opener {
       throw error
     }
 
+    const closeEngine = async (): Promise<void> => {
+      try {
+        await withTimeout(request({ t: 'close' }), CLOSE_TIMEOUT_MS)
+      } finally {
+        // A wedged engine must not be able to hang `leave()`.
+        await terminate()
+      }
+    }
+
     const backend: MeshBackend = {
       id: reply.id,
       name: reply.name,
@@ -132,13 +141,11 @@ export function ffiOpener(wire: WireOpts, deps: OpenerDeps = {}): Opener {
         await request({ t: 'sendToKey', key, text })
       },
       stateMerge: async (json) => (await request({ t: 'stateMerge', json })) as string,
-      close: async () => {
-        try {
-          await withTimeout(request({ t: 'close' }), CLOSE_TIMEOUT_MS)
-        } finally {
-          // A wedged engine must not be able to hang `leave()`.
-          await terminate()
-        }
+      close: closeEngine,
+      // A process has no page to unload: it leaves as `leave()` does, and nobody waits.
+      // A rejection with no handler ends a Node process, so a close that fails is dropped here.
+      goodbye: () => {
+        closeEngine().catch(() => {})
       },
     }
 

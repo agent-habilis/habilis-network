@@ -32,6 +32,8 @@ mod loopback;
 mod pin_set;
 mod protocol_set;
 mod rung;
+#[cfg(test)]
+mod test_path;
 
 #[cfg(not(target_family = "wasm"))]
 pub use loopback::loopback;
@@ -39,8 +41,9 @@ pub use pin_set::{climb_pinned, is_pinned, multihop_remote_of, pin, pin_allows, 
 pub use protocol_set::ProtocolSet;
 
 pub use rung::{
-    MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, best_of, blocked, climb, custom_rung,
-    datagrams, expected_rung, ip_remote, remote_id, remote_id_of, rung_of, split_segments,
+    Candidate, MULTIHOP_TRANSPORT_ID, Rung, WEBRTC_TRANSPORT_ID, best_of, blocked, climb,
+    custom_rung, datagrams, expected_rung, ip_remote, remote_id, remote_id_of, rung_of,
+    split_segments,
 };
 #[cfg(feature = "test-hooks")]
 pub use rung::{block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};

@@ -318,7 +318,8 @@ where
         {
             Ok(dialed) => break (endpoint, dialed),
             Err(error) => {
-                endpoint.close().await;
+                // The retry does not wait for the close of an endpoint that no peer answered.
+                drop(endpoint);
                 if started.elapsed() >= DISCOVERY_DEADLINE {
                     if is_stalled(&error) {
                         return Err(error);
@@ -334,8 +335,17 @@ where
         }
     };
     let result = transfer(&dialed.connection, ticket, token, out).await;
+    // The endpoint that carried the transfer closes before the return, and its close frame is
+    // acknowledged at once. The endpoint of a hedge that won is not the carrier: the first
+    // endpoint holds a handshake that no peer answered, and its close takes 3 s or more. The
+    // data is in `out`, so the return does not wait for it.
+    let abandoned = dialed.hedge.is_some();
     dialed.close().await;
-    endpoint.close().await;
+    if abandoned {
+        drop(endpoint);
+    } else {
+        endpoint.close().await;
+    }
     result
 }
 

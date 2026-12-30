@@ -457,6 +457,11 @@ pub enum InspectTest {
         /// Gets the endpoint id.
         reply: oneshot::Sender<iroh::EndpointId>,
     },
+    /// Tests only: the relays that the address of this node's endpoint names now.
+    HomeRelays {
+        /// Gets the relay URLs of the address.
+        reply: oneshot::Sender<Vec<iroh::RelayUrl>>,
+    },
     /// Tests only: the rung of the selected path on this node's pooled
     /// connection to the member `peer`: `ip`, `webrtc`, `multihop` or `relay`.
     /// It opens the connection first if there is none. This is the connection
@@ -1197,6 +1202,12 @@ impl MembershipApp {
         match request {
             InspectTest::EndpointId { reply } => {
                 let _ = reply.send(context.endpoint.id());
+                false
+            }
+            InspectTest::HomeRelays { reply } => {
+                let relays: Vec<iroh::RelayUrl> =
+                    context.endpoint.addr().relay_urls().cloned().collect();
+                let _ = reply.send(relays);
                 false
             }
             InspectTest::SendsStartedHandled { reply } => {

@@ -10,7 +10,7 @@ use iroh::{Endpoint, RelayMode, SecretKey};
 use super::transport_opts;
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
-use iroh_gossip::proto;
+use iroh_gossip as proto;
 /// The LAN members of our mesh, as the event loop reads them. `None` where the endpoint has no
 /// mDNS handle: that is the off switch of the LAN arm.
 ///
@@ -25,9 +25,11 @@ pub(crate) async fn lan_contacts(
     if let Some(handle) = mdns {
         // The tag first, so that the record we announce already says that we are a member.
         tag_as_member(endpoint, topic)?;
-        return Ok(Some(
-            super::mdns::spawn_lan_contacts(&handle, lan_member_tag(topic), endpoint.id()).await,
-        ));
+        return Ok(Some(super::mdns::spawn_lan_contacts(
+            &handle,
+            lan_member_tag(topic),
+            endpoint.id(),
+        )));
     }
     #[cfg(not(all(feature = "host", feature = "mdns")))]
     let _ = (endpoint, mdns, topic);
@@ -256,7 +258,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     let wires_lookups = options.udp && !dials_only;
     #[cfg(all(feature = "host", feature = "mdns"))]
     let mdns_handle = if lookups.mdns && wires_lookups {
-        Some(super::mdns::wire(&endpoint)?)
+        Some(super::mdns::wire(&endpoint).await?)
     } else {
         None
     };

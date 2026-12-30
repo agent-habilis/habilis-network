@@ -19,7 +19,7 @@ use super::{
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::TopicId;
 use tokio::sync::oneshot;
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -34,7 +34,7 @@ use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
 use std::collections::BTreeSet;
 use std::time::Duration as std_Duration;
-use std::{future, net};
+use std::{future, net, slice};
 use tokio::sync::mpsc;
 #[cfg(feature = "host")]
 use tokio::time;
@@ -44,9 +44,7 @@ use tokio::{task as tokio_task, time as tokio_time};
 fn ladder_of_two() -> (net::UdpSocket, Vec<u16>) {
     let first = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
         .expect("a loopback socket for the first rung");
-    let bound =
-        net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-    let second = bound.expect("a free loopback port").port();
+    let second = testing::free_udp_port();
     let ports = vec![first.local_addr().expect("its address").port(), second];
     (first, ports)
 }
@@ -112,7 +110,8 @@ fn a_walk_that_meets_another_meshs_beacon_binds_the_next_rung_at_once() {
                 &mut other_probe,
             )
             .await,
-            "the other mesh claims the first rung"
+            "the other mesh claims the first rung: {}",
+            testing::port_states(&other.bind_ports)
         );
 
         let mut params = public_params();
@@ -155,7 +154,6 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
         use crate::lookup::{ProbeAnswer, probe_answer};
         use iroh::{EndpointAddr, EndpointId};
         use std::net::{Ipv4Addr, SocketAddr};
-
         // One prober per probe: iroh dials an identity and keeps every path it learned for it, so
         // a second dial of the same id from one endpoint can complete on the path of the first.
         async fn asked(address: EndpointAddr, timeout: std_Duration) -> ProbeAnswer {
@@ -165,9 +163,7 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
             answer
         }
 
-        let bound =
-            net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
         let holder = loopback_endpoint().await;
@@ -184,7 +180,8 @@ fn a_probe_tells_ours_from_foreign_from_no_answer() {
                 &mut holder_probe,
             )
             .await,
-            "the beacon claims the rung"
+            "the beacon claims the rung: {}",
+            testing::port_states(&params.bind_ports)
         );
         let silent =
             net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback socket");
@@ -847,9 +844,7 @@ fn a_walk_that_reads_a_holder_of_our_mesh_says_so() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use super::{Held, claim};
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -1675,15 +1670,7 @@ fn reading_a_ladder_with_no_busy_rung_leaves_no_endpoint_open_when_the_runtime_d
 #[test]
 fn a_claim_leaves_the_endpoint_knowing_only_the_rung_it_bound() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let sockets: Vec<_> = (0..3)
-            .map(|_| {
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port")
-            })
-            .collect();
-        let socket_refs = sockets.iter();
-        let addrs = socket_refs.map(|socket| socket.local_addr().expect("its address"));
-        let rungs: Vec<u16> = addrs.map(|address| address.port()).collect();
-        drop(sockets);
+        let rungs: Vec<u16> = (0..3).map(|_| testing::free_udp_port()).collect();
         let mut params = public_params();
         params.bind_ports = rungs.clone();
         let peer = loopback_endpoint().await;
@@ -1790,7 +1777,8 @@ async fn dial_of_the_rendezvous_after_the_bind(
                 &mut other_probe,
             )
             .await,
-            "the other mesh claims the first rung"
+            "the other mesh claims the first rung: {}",
+            testing::port_states(&other.bind_ports)
         );
     }
 
@@ -2087,15 +2075,7 @@ fn a_silent_rung_stays_out_of_the_book_and_is_asked_again() {
 #[test]
 fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let sockets: Vec<_> = (0..2)
-            .map(|_| {
-                net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a free loopback port")
-            })
-            .collect();
-        let socket_refs = sockets.iter();
-        let addrs = socket_refs.map(|socket| socket.local_addr().expect("its address"));
-        let rungs: Vec<u16> = addrs.map(|address| address.port()).collect();
-        drop(sockets);
+        let rungs: Vec<u16> = (0..2).map(|_| testing::free_udp_port()).collect();
         let mut params = public_params();
         params.bind_ports = rungs.clone();
         let holder_peer = loopback_endpoint().await;
@@ -2103,7 +2083,8 @@ fn a_member_that_knows_a_holder_finds_the_rung_it_moved_to() {
         let mut beacon = None;
         assert!(
             claim::claim(&params, &holder_peer, &holder_book, &mut beacon).await,
-            "a member that knows a holder finds the rung it moved to"
+            "a member that knows a holder finds the rung it moved to: {}",
+            testing::port_states(&params.bind_ports)
         );
         let held_rung = beacon.as_ref().and_then(|held| held.rung_in(&rungs));
         let on = held_rung.expect("the beacon is bound on a rung");
@@ -2629,13 +2610,12 @@ fn unserved_rungs(names: &[&str]) -> Vec<iroh::RelayUrl> {
 /// on is always a rung of the list, so an address that names them all reaches it.
 #[test]
 fn the_rendezvous_address_names_every_rung_of_the_choice_of_the_member() {
-    use crate::protocol::meshes::RelayChoice;
     use std::collections::BTreeSet;
 
     let _guard = ::habilis_network_test_tracing::init();
     let list = unserved_rungs(&["a", "b", "c"]);
     let mut params = public_params();
-    params.lookups = LookupOpts::new(RelayChoice::Custom(list.clone()));
+    params.lookups = LookupOpts::new(testing::custom_relays(&list));
     params.bootstrap_relay = list.get(2).cloned();
 
     let address = rendezvous_addr(&params).expect("a list is nameable");
@@ -2687,7 +2667,6 @@ fn the_rendezvous_address_follows_the_relay_choice() {
 #[test]
 fn a_joiner_whose_rung_is_not_the_home_of_the_beacon_still_dials_the_beacon() {
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
     use iroh::endpoint::{Builder, presets};
     use iroh::{RelayMode, RelayUrl};
     use iroh_relay::server::Server;
@@ -2731,7 +2710,7 @@ fn a_joiner_whose_rung_is_not_the_home_of_the_beacon_still_dials_the_beacon() {
             relay_b.clone(),
             relay_c.clone(),
         ];
-        params.lookups = LookupOpts::new(RelayChoice::Custom(list));
+        params.lookups = LookupOpts::new(testing::custom_relays(&list));
         params.bootstrap_relay = Some(relay_a);
         let address = rendezvous_addr(&params).expect("an address");
         let accepts = |server: &Server| server.metrics().server.accepts.get();
@@ -2783,7 +2762,7 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         let (relay_a, _server_a) = test_relay::spawn_plain().await.expect("relay A");
         let (relay_b, _server_b) = test_relay::spawn_plain().await.expect("relay B");
         let mut on_b = public_params();
-        on_b.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay_b.clone()]));
+        on_b.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay_b)));
         on_b.bootstrap_relay = Some(relay_b.clone());
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);
@@ -2794,7 +2773,10 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
         let mut on_a = public_params();
         on_a.id = on_b.id;
         on_a.secret = on_b.secret.clone();
-        on_a.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay_a.clone(), relay_b]));
+        on_a.lookups = LookupOpts::new(RelayChoice::Custom(vec![
+            relay_a.clone().into(),
+            relay_b.into(),
+        ]));
         on_a.bootstrap_relay = Some(relay_a);
         let node = SecretKey::generate().public();
         let mut probe = spawn_rival_probe(&on_a, node).await;
@@ -2823,12 +2805,11 @@ fn a_rival_probe_from_another_rung_finds_the_beacon() {
 fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
     use super::{Held, RungWatch};
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
 
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
         let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
         params.bootstrap_relay = Some(relay);
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);
@@ -2870,14 +2851,13 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
 fn a_beacon_names_the_member_that_serves_it() {
     use super::BEACON_WHO_ALPN;
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
     use iroh::RelayMode;
     use iroh::endpoint::presets;
 
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
         let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
         params.bootstrap_relay = Some(relay.clone());
         let peer = loopback_endpoint().await;
         let member = peer.id();
@@ -2921,14 +2901,13 @@ fn a_beacon_names_the_member_that_serves_it() {
 fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
     use super::BEACON_WHO_ALPN;
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
     use iroh::RelayMode;
     use iroh::endpoint::presets;
 
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
         let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
         params.bootstrap_relay = Some(relay.clone());
         let peer = loopback_endpoint().await;
         let member = peer.id();
@@ -3003,7 +2982,6 @@ impl ProtocolHandler for StalledBeacon {
 fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
     use super::{BEACON_WHO_ALPN, WhoAnswer, beacon_who};
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
     use iroh::endpoint::{Builder, presets};
     use iroh::protocol::Router;
     use iroh::{EndpointAddr, RelayMode};
@@ -3012,7 +2990,7 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
         let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
         let budget = std_Duration::from_secs(5);
         let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
         params.bootstrap_relay = Some(relay.clone());
         let peer = loopback_endpoint().await;
         let member = peer.id();
@@ -3119,7 +3097,6 @@ fn the_ask_names_who_serves_a_beacon_and_reads_silence_as_unknown() {
 fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
     use super::BEACON_WHO_ALPN;
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
     use iroh::RelayMode;
     use iroh::endpoint::{Builder, presets};
     use iroh::protocol::Router;
@@ -3135,7 +3112,7 @@ fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
             .spawn();
         let mut params = public_params();
         params.id = stalled.id();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
         params.bootstrap_relay = Some(relay);
         let node = SecretKey::generate().public();
 
@@ -3163,11 +3140,9 @@ fn a_probe_before_a_claim_reads_a_stalled_beacon_as_held() {
 /// off nothing can resolve the id, so the probe must not dial, and reads "held".
 #[test]
 fn a_member_with_no_reachable_rung_reads_the_rendezvous_as_held() {
-    use crate::protocol::meshes::RelayChoice;
-
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         let mut params = public_params();
-        params.lookups = LookupOpts::new(RelayChoice::Custom(unserved_rungs(&["a", "b"])))
+        params.lookups = LookupOpts::new(testing::custom_relays(&unserved_rungs(&["a", "b"])))
             .mdns(false)
             .dht(false);
         params.bootstrap_relay = None;
@@ -3461,11 +3436,9 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
 fn a_rendezvous_does_not_dial_its_own_peer() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
-        let bound = net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, 0))
-            .and_then(|socket| socket.local_addr());
-        let port = bound.expect("a free loopback port").port();
+        let port = testing::free_udp_port();
         let mut params = public_params();
         params.bind_ports = vec![port];
 
@@ -3500,7 +3473,10 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) => return id,
-                    Some(_) => {}
+                    Some(
+                        Ok(Event::NeighborDown(_) | Event::Received(_) | Event::Lagged | _)
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;
@@ -3530,7 +3506,7 @@ fn a_rendezvous_does_not_dial_its_own_peer() {
 fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
         let params = public_params();
         let peer = loopback_endpoint().await;
@@ -3567,7 +3543,16 @@ fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) if id == params.id => return,
-                    Some(_) => {}
+                    Some(
+                        Ok(
+                            Event::NeighborUp(_)
+                            | Event::NeighborDown(_)
+                            | Event::Received(_)
+                            | Event::Lagged
+                            | _,
+                        )
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;
@@ -3595,7 +3580,7 @@ fn a_holder_reaches_its_own_public_rendezvous_without_lookups() {
 fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
         use futures_util::StreamExt as _;
-        use iroh_gossip::api::Event;
+        use iroh_gossip::Event;
 
         let params = public_params();
         let peer = loopback_endpoint().await;
@@ -3632,7 +3617,16 @@ fn a_member_that_links_to_the_beacon_is_reported_to_its_holder() {
             loop {
                 match receiver.next().await {
                     Some(Ok(Event::NeighborUp(id))) if id == params.id => return,
-                    Some(_) => {}
+                    Some(
+                        Ok(
+                            Event::NeighborUp(_)
+                            | Event::NeighborDown(_)
+                            | Event::Received(_)
+                            | Event::Lagged
+                            | _,
+                        )
+                        | Err(_),
+                    ) => {}
                     None => {
                         let forever: future::Pending<()> = future::pending();
                         forever.await;
@@ -3813,7 +3807,7 @@ fn a_probe_answers_before_its_prober_is_closed() {
         async {
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
             params.bootstrap_relay = Some(relay);
             let node = SecretKey::generate().public();
 
@@ -3842,7 +3836,6 @@ fn a_probe_answers_before_its_prober_is_closed() {
 #[test]
 fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
     use crate::lookup::test_relay;
-    use crate::protocol::meshes::RelayChoice;
 
     ::habilis_network_test_tracing::run_multi_thread(
         ::habilis_network_test_tracing::init(),
@@ -3854,7 +3847,7 @@ fn a_reused_holder_prober_sees_a_rival_that_claimed_on_the_relay_after_ours() {
             );
             let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
             let mut params = public_params();
-            params.lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+            params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
             params.bootstrap_relay = Some(relay.clone());
 
             let peer_a = loopback_endpoint().await;

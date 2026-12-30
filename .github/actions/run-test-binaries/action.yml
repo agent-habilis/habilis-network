@@ -117,6 +117,23 @@ runs:
             echo "::endgroup::"
           fi
         done < <(cat "$logs"/*.result 2>/dev/null)
+        # The totals of the row, from the `test result:` lines of every log. A row that ran 0 tests is void,
+        # and a green exit of a binary does not show that it ran a test.
+        read -r total_passed total_failed total_ignored < <(
+          cat "$logs"/*.log 2>/dev/null | awk '/^test result:/ { p += $4; f += $6; i += $8 } END { print p + 0, f + 0, i + 0 }'
+        )
+        empty=""
+        for result in "$logs"/*.result; do
+          [ -e "$result" ] || continue
+          name=$(basename "$result" .result)
+          ran=$(awk '/^test result:/ { p += $4 } END { print p + 0 }' "$logs/$name.log" 2>/dev/null)
+          if [ "${ran:-0}" -eq 0 ]; then empty="$empty $name"; fi
+        done
+        echo "Row totals: $total_passed passed, $total_failed failed, $total_ignored ignored; binaries with 0 tests:${empty:- none}"
+        if [ "$total_passed" -eq 0 ]; then
+          echo "::error::the row ran 0 tests"
+          status=1
+        fi
         # A binary with no result file never finished (killed before the echo of `run_one`): that is a
         # failure too, and its log is what it printed before it died.
         while IFS=$'\t' read -r exe manifest; do

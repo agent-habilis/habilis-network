@@ -176,6 +176,11 @@ async function main(): Promise<void> {
     close: () => mesh.leave(),
   }
 
+  // An app says goodbye in `pagehide`: a timer does not fire after it, so `leave()` cannot.
+  window.addEventListener('pagehide', () => {
+    mesh.goodbye()
+  })
+
   void (async () => {
     for await (const message of mesh.messages()) {
       appendItem('messages', { from: message.from, directed: String(message.directed) }, message.text)

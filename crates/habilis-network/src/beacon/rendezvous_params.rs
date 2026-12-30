@@ -1,5 +1,5 @@
 use iroh::{EndpointId, RelayUrl, SecretKey};
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::TopicId;
 use tokio::sync::mpsc;
 
 use crate::protocol::meshes::LookupOpts;

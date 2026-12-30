@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::flag;
 
+use crate::util::process;
+
 /// Gives the termination signals their default action back once every CLI run of the process is
 /// over, while it is held by a run that owns its process.
 ///
@@ -39,6 +41,11 @@ impl DefaultAfterRun {
             // Shared with the 4 signal handlers below, which read it.
             let over = Arc::new(AtomicBool::new(true));
             for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+                // A signal that the process ignores at start stays ignored, so `nohup` keeps its
+                // meaning: a handler with the default action would end that process.
+                if process::ignores_signal(signal) {
+                    continue;
+                }
                 // Fails only for a signal that the library does not know, not for these 4.
                 if let Err(error) = flag::register_conditional_default(signal, Arc::clone(&over)) {
                     tracing::warn!(
