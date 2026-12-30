@@ -43,6 +43,7 @@ pub(crate) use wire_counter::{FrameClass, WireCounter};
 ///
 /// `Gossip::shutdown` answers before the actor drops the receiver of the sender. On a runtime with more
 /// than one worker, a request in that moment is still taken, and nobody reads it.
+/// Call it with a running clock: under a paused clock, its limit can pass before the actor stops.
 pub(crate) async fn stop_gossip(gossip: &Gossip, sender: &transport::MeshSender) {
     gossip.shutdown().await.expect("the gossip actor stops");
     let refused = async {
