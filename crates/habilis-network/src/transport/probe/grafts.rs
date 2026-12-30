@@ -399,6 +399,8 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "host")]
+    use super::DirectOutcome;
     use super::{DirectPlan, LaneSession, PeerFacts, direct_plan};
     #[cfg(feature = "host")]
     use crate::daemon::state::DirectState;
@@ -467,6 +469,17 @@ mod tests {
         Failed,
     }
 
+    /// The next report of a probe. A probe ends in 18 s at the latest: 3 s for its dial and 15 s for a direct path. The
+    /// limit of 1 min is time of the paused clock, which moves by itself when each task waits, so it fires only for a
+    /// probe that never reports.
+    #[cfg(feature = "host")]
+    async fn next_report(ended: &mut mpsc::UnboundedReceiver<DirectOutcome>) -> DirectOutcome {
+        time::timeout(Duration::from_mins(1), ended.recv())
+            .await
+            .expect("no report of a probe in 1 min")
+            .expect("a probe always ends")
+    }
+
     #[cfg(feature = "host")]
     async fn probe_after_an_outage(before: DialBefore) {
         let node = testing::LaneNode::with_udp().await;
@@ -490,7 +503,7 @@ mod tests {
         let dialed = time::timeout(super::PROBE_DEADLINE, dialed).await;
         dialed.expect("the first probe dials the member");
         if before == DialBefore::Failed {
-            let outcome = ended.recv().await.expect("a probe always ends");
+            let outcome = next_report(&mut ended).await;
             super::on_outcome(outcome, &mut state, &context).await;
         }
         state.note_outage();
@@ -501,7 +514,7 @@ mod tests {
             "{before:?}: the outage lets the member be probed again"
         );
         while state.direct_counts().pending > 0 {
-            let outcome = ended.recv().await.expect("a probe always ends");
+            let outcome = next_report(&mut ended).await;
             super::on_outcome(outcome, &mut state, &context).await;
         }
 
@@ -555,7 +568,7 @@ mod tests {
                 "outage {outage}, pass {pass}: the probes that started"
             );
             for _ in 0..started {
-                let outcome = ended.recv().await.expect("a probe always ends");
+                let outcome = next_report(&mut ended).await;
                 super::on_outcome(outcome, &mut state, &context).await;
             }
             for id in &members {
