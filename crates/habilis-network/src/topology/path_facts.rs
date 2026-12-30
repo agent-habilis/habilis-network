@@ -6,7 +6,7 @@ use super::PathLabel;
 
 /// The order of the labels, best first: it is the order in which the engine prefers a path.
 const ORDER: [PathLabel; 4] = [
-    PathLabel::Ip,
+    PathLabel::Udp,
     PathLabel::Webrtc,
     PathLabel::Multihop,
     PathLabel::Relay,
@@ -75,21 +75,21 @@ mod tests {
         }
     }
 
-    /// A pair on IP that keeps its relay path reads as both, and the round trip is the one of the path in use.
+    /// A pair on UDP that keeps its relay path reads as both, and the round trip is the one of the path in use.
     #[test]
-    fn an_ip_path_beside_a_relay_path_names_both() {
+    fn an_udp_path_beside_a_relay_path_names_both() {
         let _guard = ::habilis_network_test_tracing::init();
         let facts = PathFacts::of(
             &[
                 path(PathLabel::Relay, false, Some(80)),
-                path(PathLabel::Ip, true, Some(2)),
-                path(PathLabel::Ip, true, Some(3)),
+                path(PathLabel::Udp, true, Some(2)),
+                path(PathLabel::Udp, true, Some(3)),
             ],
             None,
         );
         assert_eq!(
             facts.kinds,
-            [PathLabel::Ip, PathLabel::Relay],
+            [PathLabel::Udp, PathLabel::Relay],
             "both kinds, best first"
         );
         assert_eq!(
@@ -105,14 +105,14 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let facts = PathFacts::of(
             &[
-                path(PathLabel::Ip, false, Some(2)),
+                path(PathLabel::Udp, false, Some(2)),
                 path(PathLabel::Webrtc, true, None),
             ],
             None,
         );
         assert_eq!(
             facts.kinds,
-            [PathLabel::Ip, PathLabel::Webrtc],
+            [PathLabel::Udp, PathLabel::Webrtc],
             "an unused path is still open"
         );
         assert_eq!(facts.rtt, None, "neither path gives a reading of its use");
@@ -136,10 +136,10 @@ mod tests {
         assert_eq!(
             in_use(
                 &[
-                    path(PathLabel::Ip, false, None),
+                    path(PathLabel::Udp, false, None),
                     path(PathLabel::Relay, true, None)
                 ],
-                Some(PathLabel::Ip)
+                Some(PathLabel::Udp)
             ),
             Some(PathLabel::Relay),
             "the selected path wins over a better one and over the last reading"
@@ -150,7 +150,7 @@ mod tests {
             "with no selection the last reading stays"
         );
         assert_eq!(
-            in_use(&open, Some(PathLabel::Ip)),
+            in_use(&open, Some(PathLabel::Udp)),
             Some(PathLabel::Multihop),
             "a last reading that is closed does not stay: the best open path"
         );
@@ -160,7 +160,7 @@ mod tests {
             "with no reading at all, the best open path"
         );
         assert_eq!(
-            in_use(&[], Some(PathLabel::Ip)),
+            in_use(&[], Some(PathLabel::Udp)),
             None,
             "no open path, no path, whatever was read before"
         );

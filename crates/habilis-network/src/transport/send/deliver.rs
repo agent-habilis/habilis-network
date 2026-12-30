@@ -134,7 +134,7 @@ fn undeliverable(addressee: Option<&AuthorKey>, state: &EventLoopState) -> SendE
 /// peer is dialed by a task, and the verdict comes through [`Delivered::Pending`].
 ///
 /// Like every directed send of this module, it tells the loop that a send starts: the loop proves
-/// the pair, or asks for the lane session of a peer with no IP path. That happens on the next turn
+/// the pair, or asks for the lane session of a peer with no UDP path. That happens on the next turn
 /// of the loop, after the handler in progress ends. The send does not wait for it.
 ///
 /// # Errors

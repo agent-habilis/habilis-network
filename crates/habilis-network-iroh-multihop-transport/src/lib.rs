@@ -686,7 +686,7 @@ impl MultihopHandle {
     }
 
     /// The ports this node's underlay endpoint is bound on, for a test that
-    /// blocks IP between underlays. Not in a browser, which binds no socket.
+    /// blocks UDP between underlays. Not in a browser, which binds no socket.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn underlay_ports(&self) -> impl Iterator<Item = u16> {
         self.inner
@@ -846,7 +846,7 @@ impl MultihopHandle {
 
 /// The path selector of an underlay endpoint, whose id is `underlay_id`: the same
 /// ladder as [`MultihopHandle::path_selector`]. The underlay has an endpoint of
-/// its own, with a key of its own, so a test that takes its IP paths away
+/// its own, with a key of its own, so a test that takes its UDP paths away
 /// (`habilis-network-iroh-transport-util`'s tables) needs a selector that reads
 /// them. The handle does not exist yet when the underlay is built, hence a free
 /// function. For `Builder::path_selector`.

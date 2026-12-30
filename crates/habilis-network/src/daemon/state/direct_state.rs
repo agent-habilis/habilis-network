@@ -10,7 +10,7 @@ pub(crate) enum DirectState {
     /// A probe (or a `WebRTC` negotiation) is in flight; the peer is held off
     /// the overlay until it reports.
     Pending,
-    /// A hole-punched IP path or a custom transport (`WebRTC`, multihop).
+    /// A hole-punched UDP path or a custom transport (`WebRTC`, multihop).
     Direct,
     /// The relay is the only active path.
     RelayOnly,

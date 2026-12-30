@@ -2542,7 +2542,7 @@ fn a_rung_that_this_member_binds_is_no_longer_foreign() {
 }
 
 /// The entry after a claim holds the relay rung of the rendezvous and the direct addresses of
-/// the new holder, and none of a former holder's. A lane peer, whose IP transports are cleared,
+/// the new holder, and none of a former holder's. A lane peer, whose UDP transports are cleared,
 /// dials the bare id and can use only the relay rung.
 #[test]
 fn a_claim_keeps_the_relay_rung_of_the_rendezvous() {
@@ -2926,7 +2926,7 @@ fn a_beacon_names_its_member_to_an_asker_with_a_relay_path_only() {
             .relay_mode(RelayMode::custom([relay]))
             .bind()
             .await
-            .expect("a prober with no IP socket");
+            .expect("a prober with no UDP socket");
         let address = rendezvous_addr(&params).expect("an address");
         let started = Instant::now();
         let frame = n0future_time::timeout(tuning::HEAL_PROBE, async {
@@ -3834,7 +3834,7 @@ fn a_probe_answers_before_its_prober_is_closed() {
 }
 
 /// **A reused holder prober must still see a rival that claimed the rendezvous on the relay.**
-/// If the reused prober kept IP transports enabled, probe 1's hole-punching would cache our own
+/// If the reused prober kept UDP transports enabled, probe 1's hole-punching would cache our own
 /// beacon's local UDP address in `MagicSock` and probe 2 would answer `Ours` over localhost UDP
 /// instead of traversing the relay to the rival.
 #[cfg(feature = "host")]

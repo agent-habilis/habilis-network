@@ -58,7 +58,7 @@ fn label_of(address: &TransportAddr) -> String {
         // saying which one beats reporting "custom" and leaving the reader to
         // guess whether it was ours.
         TransportAddr::Custom(custom) => format!("custom({})", custom.id()),
-        TransportAddr::Ip(_) => String::from("ip"),
+        TransportAddr::Ip(_) => String::from("udp"),
         TransportAddr::Relay(_) => String::from("relay"),
         other => format!("{other:?}"),
     }

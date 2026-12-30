@@ -65,7 +65,7 @@ h1 {
 }
 
 .status[data-path='relay']::before,
-.status[data-path='ip']::before {
+.status[data-path='udp']::before {
   background: var(--fallback);
 }
 

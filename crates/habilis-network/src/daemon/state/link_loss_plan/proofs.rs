@@ -9,7 +9,7 @@ fn any_path() -> Option<PathKind> {
     match pick % 3 {
         0 => None,
         1 => Some(PathKind::Relay),
-        _ => Some(PathKind::Ip),
+        _ => Some(PathKind::Udp),
     }
 }
 

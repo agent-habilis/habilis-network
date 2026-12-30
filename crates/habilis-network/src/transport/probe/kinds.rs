@@ -30,7 +30,7 @@ pub(crate) fn selected_kind(connection: &Connection) -> Option<PathKind> {
 /// The kind of one path.
 fn kind_of(path: &Path<'_>) -> PathKind {
     if path.is_ip() {
-        PathKind::Ip
+        PathKind::Udp
     } else if path.is_relay() {
         PathKind::Relay
     } else if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
@@ -68,14 +68,14 @@ pub(crate) fn custom_kind(id: u64) -> PathKind {
 }
 
 /// Pure: the kind that stands for a peer whose connections read as `kinds`: the best of them, in
-/// the order of the ladder (IP, a session, multihop, the relay), and `None` when no connection has
+/// the order of the ladder (UDP, a session, multihop, the relay), and `None` when no connection has
 /// a selected path yet. iroh selects a path per connection, and a link that is still on the relay
 /// can sit beside a connection that is already direct: the first reading must not speak for the
-/// pair. The order is the ladder's: do not reorder it (`path_action` relies on `[WebRtc, Ip]`
-/// reading IP).
+/// pair. The order is the ladder's: do not reorder it (`path_action` relies on `[WebRtc, Udp]`
+/// reading UDP).
 pub(crate) fn best_kind(kinds: impl IntoIterator<Item = PathKind>) -> Option<PathKind> {
     let rank = |kind: &PathKind| match kind {
-        PathKind::Ip => 0,
+        PathKind::Udp => 0,
         PathKind::WebRtc => 1,
         PathKind::Multihop => 2,
         PathKind::Relay => 3,
@@ -83,11 +83,11 @@ pub(crate) fn best_kind(kinds: impl IntoIterator<Item = PathKind>) -> Option<Pat
     kinds.into_iter().min_by_key(rank)
 }
 
-/// Pure: whether any connection with a selected path reads as something below IP. A session
-/// that one connection rides is in use, whatever the others read: [`best_kind`] would read IP
-/// for `[Ip, WebRtc]`, and the session must stay.
-pub(crate) fn any_not_ip(kinds: impl IntoIterator<Item = PathKind>) -> bool {
-    kinds.into_iter().any(|kind| kind != PathKind::Ip)
+/// Pure: whether any connection with a selected path reads as something below UDP. A session
+/// that one connection rides is in use, whatever the others read: [`best_kind`] would read UDP
+/// for `[Udp, WebRtc]`, and the session must stay.
+pub(crate) fn any_not_udp(kinds: impl IntoIterator<Item = PathKind>) -> bool {
+    kinds.into_iter().any(|kind| kind != PathKind::Udp)
 }
 
 /// Pure: the kind of a pair's selected path, from the watcher's last report if it

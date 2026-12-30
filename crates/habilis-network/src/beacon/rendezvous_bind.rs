@@ -53,7 +53,7 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     params.beacon_begun.set();
     let lookups = beacon_lookups(params);
     // A public rendezvous carries the `WebRTC` transport and answers JSEP: a browser-shaped peer
-    // has no IP to punch with, so on a mesh whose relay is lookup only the data channel is the
+    // has no UDP to punch with, so on a mesh whose relay is lookup only the data channel is the
     // only path its rendezvous link can ever be admitted on.
     let webrtc = lookup::build_webrtc_handle(params.secret.public());
     // Made before the endpoint: the endpoint reports its connections to it from the first

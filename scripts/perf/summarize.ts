@@ -28,12 +28,12 @@
 //   repeats that the dedup caught (`idle_bin_dup`) plus the frames that were new by id but carried
 //   a change that the document had applied (`idle_bin_cdup`), by kind and in all. cdup is
 //   part of the fresh bytes, so it is added to dup, not subtracted from fresh.
-// - net_send_ip / net_send_relay / net_recv_ip / net_recv_relay / net_recv_custom / net_recv_dgrams /
+// - net_send_udp / net_send_relay / net_recv_udp / net_recv_relay / net_recv_custom / net_recv_dgrams /
 //   net_hdr_in: the sums of the `idle_net_*` deltas: the UDP payload that the iroh socket sent and
 //   received (all of QUIC: frames, acknowledgements, keep-alives, handshakes), the datagrams
 //   received, and 28 bytes of IPv4 and UDP header per received datagram. The first census of a node
 //   covers the time since its endpoint started. There is no send counter for the custom transports.
-// - net_paths_custom / net_ip_added / net_ip_removed / net_relay_added / net_relay_removed /
+// - net_paths_custom / net_udp_added / net_udp_removed / net_relay_added / net_relay_removed /
 //   net_custom_added / net_custom_removed: the sums of the `idle_net_*` path counters: custom paths
 //   made, and paths opened and closed by kind of transport (a custom path is a WebRTC or multihop
 //   path).
@@ -85,16 +85,16 @@ const TOTALS: [string, string][] = [
   ["wire_out", "idle_wire_out"],
   ["body_out", "idle_body_out"],
   ["frames_out", "idle_frames_out"],
-  ["net_send_ip", "idle_net_send_ip"],
+  ["net_send_udp", "idle_net_send_udp"],
   ["net_send_relay", "idle_net_send_relay"],
-  ["net_recv_ip", "idle_net_recv_ip"],
+  ["net_recv_udp", "idle_net_recv_udp"],
   ["net_recv_relay", "idle_net_recv_relay"],
   ["net_recv_custom", "idle_net_recv_custom"],
   ["net_recv_dgrams", "idle_net_recv_dgrams"],
   ["net_hdr_in", "idle_net_hdr_in"],
   ["net_paths_custom", "idle_net_paths_custom"],
-  ["net_ip_added", "idle_net_ip_added"],
-  ["net_ip_removed", "idle_net_ip_removed"],
+  ["net_udp_added", "idle_net_udp_added"],
+  ["net_udp_removed", "idle_net_udp_removed"],
   ["net_relay_added", "idle_net_relay_added"],
   ["net_relay_removed", "idle_net_relay_removed"],
   ["net_custom_added", "idle_net_custom_added"],
@@ -230,8 +230,8 @@ function summarize(run: string): string {
   const wireOut = totals.get("wire_out") ?? 0;
   const received = total(kinds.fresh) + total(kinds.dup);
   const netIn =
-    (totals.get("net_recv_ip") ?? 0) + (totals.get("net_recv_relay") ?? 0) + (totals.get("net_recv_custom") ?? 0);
-  const netOut = (totals.get("net_send_ip") ?? 0) + (totals.get("net_send_relay") ?? 0);
+    (totals.get("net_recv_udp") ?? 0) + (totals.get("net_recv_relay") ?? 0) + (totals.get("net_recv_custom") ?? 0);
+  const netOut = (totals.get("net_send_udp") ?? 0) + (totals.get("net_send_relay") ?? 0);
   // D: the bytes of content that came again, over all bytes received, by kind. A repeat that the
   // dedup caught is in `dup`; a frame that was new by id but carried a change that the document
   // held is in `cdup`, which is part of `fresh`, so the two do not overlap.
@@ -352,7 +352,7 @@ function phaseReport(run: string): string {
       const phase = phases.find((p) => inPhase(p, Date.parse(stamp[1] ?? "")));
       if (!phase) continue;
       add(wire, phase.name, sum(numbers(line, /\bidle_wire_in=(\d+)/)));
-      add(udp, phase.name, sum(["ip", "relay", "custom"].flatMap((via) => numbers(line, new RegExp(`\\bidle_net_recv_${via}=(\\d+)`)))));
+      add(udp, phase.name, sum(["udp", "relay", "custom"].flatMap((via) => numbers(line, new RegExp(`\\bidle_net_recv_${via}=(\\d+)`)))));
     }
   }
   // A build with no wire counters (a baseline) has no frame layer to compare: no ratio, and no failure.

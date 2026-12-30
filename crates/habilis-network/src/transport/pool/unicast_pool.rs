@@ -496,7 +496,7 @@ impl UnicastPool {
     /// answer for a pair that linked through the rendezvous.
     pub(crate) async fn udp_won(&self, eid: EndpointId) -> bool {
         let won = match self.probe_connection(eid).await {
-            Ok(connection) => payload_path::wait_ip(&connection, PATH_SELECT_TIMEOUT).await,
+            Ok(connection) => payload_path::wait_udp(&connection, PATH_SELECT_TIMEOUT).await,
             Err(_) => false,
         };
         self.probe_done(eid).await;
@@ -589,11 +589,11 @@ impl UnicastPool {
     /// offer decisions read the admission table instead, which sees every
     /// connection of the peer and not only the pooled one.
     #[cfg(test)]
-    pub(crate) fn selected_is_ip(&self, eid: EndpointId) -> bool {
+    pub(crate) fn selected_is_udp(&self, eid: EndpointId) -> bool {
         self.inner.conns.try_lock().is_ok_and(|conns| {
             conns.get(&eid).is_some_and(|pooled| {
                 pooled.connection.close_reason().is_none()
-                    && payload_path::selected_is_ip(&pooled.connection)
+                    && payload_path::selected_is_udp(&pooled.connection)
             })
         })
     }

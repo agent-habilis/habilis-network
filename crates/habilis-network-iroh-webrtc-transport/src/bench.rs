@@ -251,7 +251,7 @@ pub fn is_payload(body: &[u8]) -> bool {
 /// Does any path of this connection ride the `WebRTC` transport?
 ///
 /// A cell that claims to be `WebRTC` asserts this, so a future regression
-/// cannot silently reroute onto IP and call it a pass.
+/// cannot silently reroute onto UDP and call it a pass.
 ///
 /// # Examples
 ///

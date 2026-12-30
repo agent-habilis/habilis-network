@@ -109,7 +109,7 @@ fn the_expected_rung_is_the_first_allowed_and_available_one() {
     ];
     // The ladder as this proof reads it, so a reordered or incomplete `Rung::LADDER` is caught.
     let slot = |rung: Rung| match rung {
-        Rung::Ip => 0,
+        Rung::Udp => 0,
         Rung::WebRtc => 1,
         Rung::Multihop => 2,
         Rung::Relay => 3,
@@ -132,7 +132,7 @@ fn the_expected_rung_is_the_first_allowed_and_available_one() {
 #[kani::proof]
 fn a_pinned_connection_admits_only_the_multihop_rung() {
     let rungs = [
-        Rung::Ip,
+        Rung::Udp,
         Rung::WebRtc,
         Rung::Multihop,
         Rung::Relay,
@@ -158,7 +158,7 @@ fn a_pinned_connection_admits_only_the_multihop_rung() {
         pinned && rung != Rung::Multihop,
         "a pinned path of another rung"
     );
-    kani::cover!(!pinned && rung == Rung::Ip, "an unpinned direct path");
+    kani::cover!(!pinned && rung == Rung::Udp, "an unpinned direct path");
 }
 
 /// The split never panics, for any segment size. Its parts are never empty unless the buffer is, they

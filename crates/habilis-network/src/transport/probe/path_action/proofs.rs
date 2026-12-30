@@ -21,12 +21,12 @@ fn the_race_answers_each_selected_path_by_its_rank() {
     );
     assert_eq!(
         action == PathAction::Detach,
-        selected == Some(PathKind::Ip) && has_session,
+        selected == Some(PathKind::Udp) && has_session,
         "a session detaches exactly when UDP is selected under it"
     );
     assert_eq!(
         action == PathAction::Proven,
-        !below_a_session && !(selected == Some(PathKind::Ip) && has_session),
+        !below_a_session && !(selected == Some(PathKind::Udp) && has_session),
         "a direct path with no session to detach is proven"
     );
     kani::cover!(action == PathAction::Detach, "UDP is back under a session");
@@ -64,7 +64,7 @@ fn the_race_and_the_session_policy_agree() {
             "a pair that races again wants a session, a stale proof included"
         );
     }
-    if kind == PathKind::Ip && has_session {
+    if kind == PathKind::Udp && has_session {
         assert_eq!(
             action,
             PathAction::Detach,

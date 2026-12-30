@@ -378,7 +378,7 @@ async fn build_member_endpoint(
 
 /// Off a host (a browser): the multihop transport is built when the mesh policy has it and the
 /// node has a direct path (`build.multihop`), with the link cost of a browser, so that routes
-/// avoid it as a hop; otherwise the endpoint is the plain peer one. The underlay has no IP
+/// avoid it as a hop; otherwise the endpoint is the plain peer one. The underlay has no UDP
 /// sockets, and rides `WebRTC` and the relay.
 #[cfg(not(feature = "host"))]
 async fn build_member_endpoint(
@@ -2010,7 +2010,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     let relay_transport =
         transport::PayloadPath::from(mesh_config.transport.allows(Transport::Relay));
     // An injected endpoint has the sockets that it was bound with: one without UDP makes a
-    // node without UDP, or a pair would probe over IP and never link. Narrowed before the
+    // node without UDP, or a pair would probe over UDP and never link. Narrowed before the
     // check of `member_transports`, which refuses a node that could link to nobody.
     let injected_udp = injected.as_ref().is_none_or(|injected| injected.udp);
     let transports = transports.udp(transports.udp && injected_udp);
@@ -2043,7 +2043,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         chunk_acceptor: &chunk_acceptor,
         admission: &admission,
         // The mesh policy's `multihop`, on a node that has a direct path for its underlay to
-        // forward over: UDP, or a WebRTC data channel when IP is cleared. With neither there is
+        // forward over: UDP, or a WebRTC data channel when UDP is cleared. With neither there is
         // no direct path, and no handle.
         multihop: mesh_config.transport.allows(Transport::Multihop)
             && (transports.udp || transports.webrtc),
@@ -4718,8 +4718,8 @@ mod tests {
         });
     }
 
-    // A node run without `udp` has no IP on any of its endpoints. Its underlay rides WebRTC and
-    // the relay: it has no IP socket, and it has the WebRTC leg that carries its cells.
+    // A node run without `udp` has no UDP on any of its endpoints. Its underlay rides WebRTC and
+    // the relay: it has no UDP socket, and it has the WebRTC leg that carries its cells.
     #[test]
     fn the_underlay_of_a_member_without_udp_has_no_ip_socket_and_has_a_webrtc_leg() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -4749,7 +4749,7 @@ mod tests {
                 .expect("the underlay has a WebRTC leg");
             assert!(
                 leg.endpoint.bound_sockets().is_empty(),
-                "the underlay has no IP socket: {:?}",
+                "the underlay has no UDP socket: {:?}",
                 leg.endpoint.bound_sockets()
             );
             // Leave closes what setup bound, the endpoint, the underlay and the leg.
@@ -6369,7 +6369,7 @@ mod tests {
 }
 
 // The browser build of `build_member_endpoint` is the one that runs without `host`. A native test
-// binary built without `host` runs it, with no IP on the node, as a browser would.
+// binary built without `host` runs it, with no UDP on the node, as a browser would.
 #[cfg(all(test, feature = "multihop", not(feature = "host")))]
 mod browser_tests {
     use crate::protocol::meshes::{Lookup, Transport};

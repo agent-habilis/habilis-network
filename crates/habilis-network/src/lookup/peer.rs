@@ -159,7 +159,7 @@ pub(crate) fn check_injected_against_mesh(
 /// Getting this wrong is silent: the endpoint comes up fine and every `WebRTC`
 /// dial goes to an address nobody listens on.
 ///
-/// Registration is additive, so IP and relay stay available. A native peer
+/// Registration is additive, so UDP and relay stay available. A native peer
 /// still prefers iroh's own hole-punched paths; for a browser this is the only
 /// direct path there is.
 ///
@@ -336,8 +336,8 @@ fn underlay_handles(
         home: super::HomePolicy::KeepUntilFailed,
         webrtc,
         admission,
-        // The underlay has IP sockets only when the node does: a node run without `udp`
-        // has no IP on any of its endpoints, and its underlay rides WebRTC and the relay.
+        // The underlay has UDP sockets only when the node does: a node run without `udp`
+        // has no UDP on any of its endpoints, and its underlay rides WebRTC and the relay.
         options: underlay_options(options),
         ..super::TransportHandles::default()
     }
@@ -347,7 +347,7 @@ fn underlay_handles(
 /// `WebRTC` leg: its own `WebRtcHandle`, an admission table with that cap (G),
 /// and the signal protocol on its router, answered for gossip neighbors only.
 /// See [`crate::transport::underlay_webrtc`]. `None`, or an instance with
-/// `WebRTC` off, leaves the underlay on IP and the relay.
+/// `WebRTC` off, leaves the underlay on UDP and the relay.
 ///
 /// # Errors
 /// Returns an error if either endpoint fails to bind.

@@ -41,11 +41,11 @@ fn path_of(connection: &Connection) -> String {
     if on_webrtc(connection) {
         return "webrtc".to_owned();
     }
-    let on_ip = connection
+    let on_udp = connection
         .paths()
         .iter()
         .any(|path| matches!(path.remote_addr(), TransportAddr::Ip(_)));
-    if on_ip { "ip" } else { "other" }.to_owned()
+    if on_udp { "udp" } else { "other" }.to_owned()
 }
 
 /// Warm-up plus `rounds` transfers from `client` to `server` over one
@@ -108,7 +108,7 @@ pub(crate) fn selected_path(connection: &Connection) -> String {
         .map_or("other", |path| {
             let addr = path.remote_addr();
             if let TransportAddr::Ip(_) = addr {
-                "ip"
+                "udp"
             } else if let TransportAddr::Relay(_) = addr {
                 "relay"
             } else if let TransportAddr::Custom(custom) = addr {
@@ -171,7 +171,7 @@ fn ip_addr(endpoint: &Endpoint) -> Result<EndpointAddr, String> {
     ))
 }
 
-/// Plain iroh on loopback UDP, no relay: the base every native IP cell
+/// Plain iroh on loopback UDP, no relay: the base every native UDP cell
 /// builds on.
 fn loopback_builder() -> Result<Builder, String> {
     let loopback: SocketAddr = "127.0.0.1:0".parse().expect("a literal loopback address");
@@ -275,7 +275,7 @@ async fn bench_between<T, F: Future<Output = Result<T, String>>>(
 }
 
 /// [`bench_between`] for two endpoints that are dialed by their IP address.
-async fn bench_ip<T, F: Future<Output = Result<T, String>>>(
+async fn bench_udp<T, F: Future<Output = Result<T, String>>>(
     client: Endpoint,
     server: Endpoint,
     measure: impl FnOnce(Endpoint, EndpointAddr) -> F,
@@ -310,7 +310,7 @@ pub(crate) async fn habilis_network_native_native_webrtc(args: &Args) -> Outcome
 }
 
 /// The engine's wiring for a native peer: `UDP` on loopback, the `WebRTC`
-/// transport registered beside it, the selector that prefers direct IP.
+/// transport registered beside it, the selector that prefers direct UDP.
 async fn engine_shaped() -> Result<Endpoint, String> {
     let key = SecretKey::generate();
     let transport = WebRtcTransport::new(key.public());
@@ -347,7 +347,7 @@ async fn ip_pair<F: Future<Output = Result<Endpoint, String>>>(
 ) -> Outcome {
     let run = async {
         let (client, server) = bind_two(bind).await?;
-        bench_ip(client, server, |client, addr| async move {
+        bench_udp(client, server, |client, addr| async move {
             let samples = rounds(&client, addr, args).await?;
             Measured::summarize(0.0, samples)
         })
@@ -360,7 +360,7 @@ async fn ip_pair<F: Future<Output = Result<Endpoint, String>>>(
 pub(crate) async fn ladder_udp(args: &Args) -> Outcome {
     let run = async {
         let (client, server) = bind_two(vanilla).await?;
-        bench_ip(client, server, |client, addr| async move {
+        bench_udp(client, server, |client, addr| async move {
             ladder_measure(&client, addr, args, 0.0).await
         })
         .await
@@ -381,7 +381,7 @@ pub(crate) async fn ladder_webrtc(args: &Args) -> Outcome {
     Box::pin(run).await.into()
 }
 
-/// The ladder's relay cell: two endpoints with no IP transport, one local
+/// The ladder's relay cell: two endpoints with no UDP transport, one local
 /// relay between them, throughput and round trips.
 pub(crate) async fn ladder_relay(args: &Args) -> Outcome {
     let run = async {
@@ -409,7 +409,7 @@ pub(crate) async fn ladder_relay(args: &Args) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, BENCH_ALPN, Outcome, bench_ip, ladder_relay, ladder_udp, ladder_webrtc, rounds,
+        Args, BENCH_ALPN, Outcome, bench_udp, ladder_relay, ladder_udp, ladder_webrtc, rounds,
         vanilla,
     };
     use crate::bench::Direction;
@@ -435,7 +435,7 @@ mod tests {
             let server = vanilla().await.expect("bind the server");
             let args_ref = &args;
 
-            let samples = bench_ip(client, server, |client, addr| async move {
+            let samples = bench_udp(client, server, |client, addr| async move {
                 rounds(&client, addr, args_ref).await
             })
             .await
@@ -470,7 +470,7 @@ mod tests {
             let server = vanilla().await.expect("bind the server");
             let args_ref = &args;
 
-            let samples = bench_ip(client, server, |client, addr| async move {
+            let samples = bench_udp(client, server, |client, addr| async move {
                 rounds(&client, addr, args_ref).await
             })
             .await
@@ -489,7 +489,7 @@ mod tests {
     async fn reply_to(mode: u8, wanted: u32) -> usize {
         let client = vanilla().await.expect("bind the client");
         let server = vanilla().await.expect("bind the server");
-        bench_ip(client, server, |client, addr| async move {
+        bench_udp(client, server, |client, addr| async move {
             let connection = client
                 .connect(addr, BENCH_ALPN)
                 .await
@@ -556,15 +556,15 @@ mod tests {
     }
 
     /// The ladder's UDP cell carries both measurements: the transfer rounds
-    /// and the 1000 round trips after 50 warm-up probes, on the IP path.
+    /// and the 1000 round trips after 50 warm-up probes, on the UDP path.
     #[test]
-    fn the_ladder_udp_cell_measures_throughput_and_round_trips_on_ip() {
+    fn the_ladder_udp_cell_measures_throughput_and_round_trips_on_udp() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let Outcome::Ok(measured) = ladder_udp(&small_args()).await else {
                 panic!("the ladder udp cell did not measure");
             };
 
-            assert_eq!(measured.path, "ip");
+            assert_eq!(measured.path, "udp");
             let rtt = measured.rtt.expect("round-trip percentiles");
             assert!(rtt.p50_ms > 0.0 && rtt.p99_ms >= rtt.p50_ms);
         });
@@ -583,7 +583,7 @@ mod tests {
         });
     }
 
-    /// With no IP transport on either side and a local relay between them, the
+    /// With no UDP transport on either side and a local relay between them, the
     /// relay is the only path there is, and the cell says so.
     #[test]
     fn the_ladder_relay_cell_is_on_the_relay_path_with_round_trips() {

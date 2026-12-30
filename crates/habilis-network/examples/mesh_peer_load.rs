@@ -25,7 +25,7 @@
 //! - `MESH_FLOOD_SENDERS=S`: with `MESH_FLOOD_PEERS`, only the nodes with `MESH_NODE_INDEX` up to S
 //!   flood (`scripts/perf/run.ts` sets the index). The others only receive. Each line then ends
 //!   with `role sender` or `role receiver`. Unset, every node floods and the line has no role.
-//! - `MESH_BLOCK_UDP_AFTER_SECS=60`: after that many seconds the node takes IP away
+//! - `MESH_BLOCK_UDP_AFTER_SECS=60`: after that many seconds the node takes UDP away
 //!   from every connection of the process, once. This is the second phase of the
 //!   underlay measurement: the app endpoint and the underlay fall back to `WebRTC`.
 //! - `MESH_UNDERLAY_LEG=off`: the multihop underlay holds no `WebRTC` leg. This is
@@ -231,7 +231,7 @@ fn init_logging() {
         .init();
 }
 
-/// Take IP away from every connection of the process. The node's answer does not matter.
+/// Take UDP away from every connection of the process. The node's answer does not matter.
 async fn block_udp(sender: &mpsc::Sender<Request>) {
     let (reply, _) = oneshot::channel();
     let _ = sender

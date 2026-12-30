@@ -12,7 +12,7 @@
 //! [`crate::gossip::send_app`] frame carries it).
 //!
 //! The producer and the consumer each bind an endpoint of their own with no custom transport,
-//! so a fetch needs an IP path (or the relay, when the mesh allows it for payload).
+//! so a fetch needs a UDP path (or the relay, when the mesh allows it for payload).
 //!
 //! Raw bytes, not text: unlike a frame body, nothing here is UTF-8-constrained or
 //! re-encoded, and the transfer streams in bounded chunks so memory stays flat

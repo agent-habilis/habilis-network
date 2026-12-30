@@ -716,7 +716,7 @@ mod watcher_tests {
 
     /// A watch that starts on a link already off a direct path reports the relay
     /// at once, not after the deadline. The link is relay-only: neither end has an
-    /// IP transport.
+    /// UDP transport.
     #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn a_watch_that_starts_on_a_relay_link_reports_the_relay() {

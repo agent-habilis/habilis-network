@@ -44,7 +44,7 @@ const ROWS: &[Row] = &[
                 PeerLink {
                     endpoint: id(2),
                     nickname: Some("bob".to_owned()),
-                    path: Some(PathLabel::Ip),
+                    path: Some(PathLabel::Udp),
                     via: None,
                     neighbor: true,
                     pinned: false,
@@ -93,13 +93,13 @@ const ROWS: &[Row] = &[
             peers: vec![PeerLink {
                 endpoint: id(2),
                 nickname: Some("bob".to_owned()),
-                path: Some(PathLabel::Ip),
+                path: Some(PathLabel::Udp),
                 via: None,
                 neighbor: true,
                 pinned: false,
                 extra: false,
                 key: Some(AuthorKey::from([4u8; 32])),
-                paths: vec![PathLabel::Ip, PathLabel::Relay],
+                paths: vec![PathLabel::Udp, PathLabel::Relay],
                 rtt_ms: Some(JsUint::from(3)),
             }],
             graph: None,
@@ -232,7 +232,7 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
 /// The text of a path label: a full match, so a new label has no way past this function until it is written here.
 fn label_text(label: PathLabel) -> &'static str {
     match label {
-        PathLabel::Ip => "ip",
+        PathLabel::Udp => "udp",
         PathLabel::Webrtc => "webrtc",
         PathLabel::Multihop => "multihop",
         PathLabel::Relay => "relay",
@@ -274,7 +274,7 @@ fn each_fixture_parses_to_the_fields_of_its_snapshot() {
 fn the_path_labels_serialize_as_their_text() {
     let _guard = ::habilis_network_test_tracing::init();
     let labels = [
-        PathLabel::Ip,
+        PathLabel::Udp,
         PathLabel::Webrtc,
         PathLabel::Multihop,
         PathLabel::Relay,

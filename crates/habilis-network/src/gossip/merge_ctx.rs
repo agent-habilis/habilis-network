@@ -884,7 +884,7 @@ pub(crate) fn directed_send_started(
 }
 
 /// Offer the session of `peer` now, if a send asked for it. Without this the offer waits for the
-/// next tick of the retry pass, up to 30 s. The peer is a lane peer, or a pair with an IP path that
+/// next tick of the retry pass, up to 30 s. The peer is a lane peer, or a pair with a UDP path that
 /// reads as the relay.
 fn offer_lane_session(
     state: &mut EventLoopState,
@@ -1539,7 +1539,7 @@ mod tests {
     }
 
     /// A send through `ops::deliver_in_background` holds only a shared reference to the state, and
-    /// it still asks for the lane session of a peer that has no IP path: it tells the loop, and the
+    /// it still asks for the lane session of a peer that has no UDP path: it tells the loop, and the
     /// function that the loop runs for it marks the peer wanted and starts the offer round.
     #[cfg(feature = "host")]
     #[test]

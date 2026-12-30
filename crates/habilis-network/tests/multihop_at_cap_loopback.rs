@@ -4,7 +4,7 @@
 //! Ten native members on a local relay, with the list `udp,webrtc,multihop`. Every member has the
 //! minimum cap of 8, so alice holds 8 gossip neighbors and one member is left out of her view. The
 //! gossip view is random, so the test reads which 8: the member outside her view is the far one.
-//! IP, `WebRTC` and the relay are cut between alice and the far member, on the application endpoints
+//! UDP, `WebRTC` and the relay are cut between alice and the far member, on the application endpoints
 //! and on the underlays, and nothing else: the far member keeps its links to the 8 other members,
 //! so its own view stays full and it has no reason to ask alice for a slot. A send from alice to
 //! the far member has no free unit and no direct path, and the route alice > neighbor > far exists
@@ -36,7 +36,7 @@
 //! - alice counts 8 direct units, none over the cap, after the send. A direct dial to dave would
 //!   take a ninth unit, and an eviction would take one of her neighbors.
 //!
-//! What it does not show: that the connection of alice to dave carries no IP path. The unit tests
+//! What it does not show: that the connection of alice to dave carries no UDP path. The unit tests
 //! of the pin set and of the selectors do. This test shows that the node does not dial direct.
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
@@ -155,10 +155,10 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -293,7 +293,7 @@ async fn rosters_hold(members: &[&Member], peers: usize, deadline: Duration) -> 
 }
 
 /// The far member and each member of `others` have no direct path left: `WebRTC` refused on both
-/// ends, and IP blocked on both ends, on the application endpoints and on the underlays. The block
+/// ends, and UDP blocked on both ends, on the application endpoints and on the underlays. The block
 /// of a node REPLACES its earlier set, so each node gets one call with every port it must not
 /// reach: the far member the union of the ports of all `others`, and each other member the ports
 /// of the far member. The test passes alice alone: the far member keeps the rest of its view.
@@ -305,14 +305,14 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
         far.deny_peer(other_nick).await;
         far_app_ports.extend(other.ports());
         far_underlay_ports.extend(other.underlay_ports());
-        other.block_ip_to(far.ports()).await;
-        habilis_network_iroh_webrtc_transport::block_ip_to(
+        other.block_udp_to(far.ports()).await;
+        habilis_network_iroh_webrtc_transport::block_udp_to(
             other.underlay_id(),
             far.underlay_ports(),
         );
     }
-    far.block_ip_to(far_app_ports).await;
-    habilis_network_iroh_webrtc_transport::block_ip_to(far.underlay_id(), far_underlay_ports);
+    far.block_udp_to(far_app_ports).await;
+    habilis_network_iroh_webrtc_transport::block_udp_to(far.underlay_id(), far_underlay_ports);
 }
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no

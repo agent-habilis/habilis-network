@@ -1,9 +1,9 @@
 //! The multihop underlay gets a `WebRTC` session to a gossip neighbor that has no
-//! IP path to it, and to no other neighbor.
+//! UDP path to it, and to no other neighbor.
 //!
 //! Two real members on a local relay, with the transport list
-//! `udp,webrtc,multihop,relay`. While IP works between them the underlay needs no
-//! session of its own: it reaches the neighbor over IP. When both lose IP to each
+//! `udp,webrtc,multihop,relay`. While UDP works between them the underlay needs no
+//! session of its own: it reaches the neighbor over UDP. When both lose UDP to each
 //! other, their application pair rides `WebRTC`, and the underlay opens a session
 //! to the same neighbor, so that a cell can be forwarded over it.
 
@@ -102,10 +102,10 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -262,7 +262,7 @@ async fn rosters_hold(members: &[&Member], peers: usize, deadline: Duration) -> 
 }
 
 #[test]
-fn the_underlay_opens_a_webrtc_session_to_a_neighbor_that_has_no_ip_path() {
+fn the_underlay_opens_a_webrtc_session_to_a_neighbor_that_has_no_udp_path() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
@@ -273,20 +273,20 @@ fn the_underlay_opens_a_webrtc_session_to_a_neighbor_that_has_no_ip_path() {
             "the two members never formed a mesh"
         );
 
-        // IP works: the underlay reaches the neighbor over IP, so it holds no session.
-        alice.wait_for_rung("bob", "ip", "nothing blocked").await;
-        assert_eq!(alice.underlay_sessions().await, 0, "IP works, no session");
-        assert_eq!(bob.underlay_sessions().await, 0, "IP works, no session");
+        // UDP works: the underlay reaches the neighbor over UDP, so it holds no session.
+        alice.wait_for_rung("bob", "udp", "nothing blocked").await;
+        assert_eq!(alice.underlay_sessions().await, 0, "UDP works, no session");
+        assert_eq!(bob.underlay_sessions().await, 0, "UDP works, no session");
 
-        // Both ends lose IP to each other: the application pair rides WebRTC, and the
+        // Both ends lose UDP to each other: the application pair rides WebRTC, and the
         // underlay opens a session to the same neighbor.
-        alice.block_ip_to(bob.ports()).await;
-        bob.block_ip_to(alice.ports()).await;
-        alice.wait_for_rung("bob", "webrtc", "IP blocked").await;
+        alice.block_udp_to(bob.ports()).await;
+        bob.block_udp_to(alice.ports()).await;
+        alice.wait_for_rung("bob", "webrtc", "UDP blocked").await;
         alice
-            .wait_for_underlay_session("bob", "alice, IP blocked")
+            .wait_for_underlay_session("bob", "alice, UDP blocked")
             .await;
-        bob.wait_for_underlay_session("alice", "bob, IP blocked")
+        bob.wait_for_underlay_session("alice", "bob, UDP blocked")
             .await;
 
         for member in [alice, bob] {
@@ -298,8 +298,8 @@ fn the_underlay_opens_a_webrtc_session_to_a_neighbor_that_has_no_ip_path() {
 /// The proof of the leg of the underlay: a cell is forwarded over a `WebRTC` edge
 /// of the underlay, through a third member.
 ///
-/// Alice has `WebRTC` and no IP to carol, on the application endpoint and on the
-/// underlay. Carol and bob keep IP. Alice and bob are cut entirely: no IP, and no
+/// Alice has `WebRTC` and no UDP to carol, on the application endpoint and on the
+/// underlay. Carol and bob keep UDP. Alice and bob are cut entirely: no UDP, and no
 /// `WebRTC` to each other (one remote of each, so that the other pair keeps it).
 /// The list is `udp,webrtc,multihop`, with no relay for payload, so the relay
 /// gate keeps cells off the relay and the only way from alice to bob is carol. The
@@ -317,33 +317,33 @@ async fn three_members(relay: &RelayUrl) -> (Member, Member, Member) {
         rosters_hold(&[&alice, &bob, &carol], 2, Duration::from_mins(1)).await,
         "the three members never formed a mesh"
     );
-    alice.wait_for_rung("bob", "ip", "nothing blocked").await;
+    alice.wait_for_rung("bob", "udp", "nothing blocked").await;
     (alice, bob, carol)
 }
 
-/// IP: alice to carol and alice to bob, on the application endpoint of each
+/// UDP: alice to carol and alice to bob, on the application endpoint of each
 /// member. Carol and bob keep it.
-async fn cut_application_ip_from_alice(alice: &Member, bob: &Member, carol: &Member) {
+async fn cut_application_udp_from_alice(alice: &Member, bob: &Member, carol: &Member) {
     let mut blocked = bob.ports();
     blocked.extend(carol.ports());
-    alice.block_ip_to(blocked).await;
-    bob.block_ip_to(alice.ports()).await;
-    carol.block_ip_to(alice.ports()).await;
+    alice.block_udp_to(blocked).await;
+    bob.block_udp_to(alice.ports()).await;
+    carol.block_udp_to(alice.ports()).await;
 }
 
-/// IP: alice to bob, and with `with_carol` alice to carol too, on the underlay of
+/// UDP: alice to bob, and with `with_carol` alice to carol too, on the underlay of
 /// each member. Carol and bob keep it to each other.
-fn cut_underlay_ip_from_alice(alice: &Member, bob: &Member, carol: &Member, with_carol: bool) {
+fn cut_underlay_udp_from_alice(alice: &Member, bob: &Member, carol: &Member, with_carol: bool) {
     let mut from_alice = bob.underlay_ports();
     if with_carol {
         from_alice.extend(carol.underlay_ports());
-        habilis_network_iroh_webrtc_transport::block_ip_to(
+        habilis_network_iroh_webrtc_transport::block_udp_to(
             carol.underlay_id(),
             alice.underlay_ports(),
         );
     }
-    habilis_network_iroh_webrtc_transport::block_ip_to(alice.underlay_id(), from_alice);
-    habilis_network_iroh_webrtc_transport::block_ip_to(bob.underlay_id(), alice.underlay_ports());
+    habilis_network_iroh_webrtc_transport::block_udp_to(alice.underlay_id(), from_alice);
+    habilis_network_iroh_webrtc_transport::block_udp_to(bob.underlay_id(), alice.underlay_ports());
 }
 
 /// `WebRTC` between alice and bob, both ways, on the application endpoints and on
@@ -367,21 +367,21 @@ async fn cut_webrtc_between_alice_and_bob(alice: &Member, bob: &Member) {
     );
 }
 
-/// The same mesh of three, with IP cut on the application endpoints only: the
-/// underlays keep IP to each other. It tells a session that the cut of the
+/// The same mesh of three, with UDP cut on the application endpoints only: the
+/// underlays keep UDP to each other. It tells a session that the cut of the
 /// underlay stops from a session that three members stop.
 #[test]
-fn the_underlay_opens_a_session_to_carol_when_only_the_application_ip_is_cut() {
+fn the_underlay_opens_a_session_to_carol_when_only_the_application_udp_is_cut() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
         let (alice, bob, carol) = three_members(&relay).await;
-        cut_application_ip_from_alice(&alice, &bob, &carol).await;
+        cut_application_udp_from_alice(&alice, &bob, &carol).await;
         alice
             .wait_for_rung("carol", "webrtc", "alice to carol")
             .await;
         alice
-            .wait_for_underlay_session("carol", "application IP cut")
+            .wait_for_underlay_session("carol", "application UDP cut")
             .await;
         for member in [alice, bob, carol] {
             let _ = member.membership.node.leave().await;
@@ -404,15 +404,15 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
         let (alice, mut bob, carol) = three_members(&relay).await;
         let run_started = Instant::now();
 
-        // The direct link of alice and bob is impossible from the start: no IP between
+        // The direct link of alice and bob is impossible from the start: no UDP between
         // their application endpoints or their underlays, and no WebRTC between them
-        // on either. Alice and carol lose IP on the application endpoints only: their
-        // pair rides WebRTC, with the underlays still on IP, so that sessions open
+        // on either. Alice and carol lose UDP on the application endpoints only: their
+        // pair rides WebRTC, with the underlays still on UDP, so that sessions open
         // (on demand, from a send that a payload path carries; a pair with no such
         // path would never be offered one).
         cut_webrtc_between_alice_and_bob(&alice, &bob).await;
-        cut_underlay_ip_from_alice(&alice, &bob, &carol, false);
-        cut_application_ip_from_alice(&alice, &bob, &carol).await;
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, false);
+        cut_application_udp_from_alice(&alice, &bob, &carol).await;
         alice
             .wait_for_rung("carol", "webrtc", "alice to carol")
             .await;
@@ -421,18 +421,22 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
             run_started.elapsed()
         );
         alice
-            .wait_for_underlay_session("carol", "alice, IP blocked to carol")
+            .wait_for_underlay_session("carol", "alice, UDP blocked to carol")
             .await;
         eprintln!(
             "TIMING underlay session of alice after {:?}",
             run_started.elapsed()
         );
 
-        // Then the underlay of alice and carol loses IP too: the edge between them is
+        // Then the underlay of alice and carol loses UDP too: the edge between them is
         // the WebRTC session, and the only way from alice to bob is carol.
-        cut_underlay_ip_from_alice(&alice, &bob, &carol, true);
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, true);
         alice
-            .wait_for_rung("bob", "multihop", "IP and WebRTC cut between alice and bob")
+            .wait_for_rung(
+                "bob",
+                "multihop",
+                "UDP and WebRTC cut between alice and bob",
+            )
             .await;
         eprintln!(
             "TIMING alice to bob on multihop after {:?}",

@@ -26,7 +26,7 @@
 //! workflow runs this task.
 //!
 //! One test thread: the cells share the process-wide block tables, and a cell
-//! that takes IP away from a node must not meet another cell on the same host.
+//! that takes UDP away from a node must not meet another cell on the same host.
 //!
 //! `--no-fail-fast`: a red test binary does not skip the binaries after it, so one night shows
 //! every failure.

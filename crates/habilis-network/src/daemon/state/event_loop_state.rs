@@ -842,7 +842,7 @@ pub struct EventLoopState {
     pub(crate) rendezvous_release_links: usize,
     /// The wait between two rival probes started on the heal tick; see `ProbeBackoff`.
     pub(crate) probe_backoff: ProbeBackoff,
-    /// Whether this node runs IP transports (`TransportOpts::ip`, and never
+    /// Whether this node runs UDP transports (`TransportOpts::udp`, and never
     /// on wasm). The local half of every `WebRTC` lane decision — read from
     /// here, not from the endpoint address, which is empty whenever the relay
     /// link is down.

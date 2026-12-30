@@ -35,7 +35,7 @@ use iroh_gossip as net;
 use iroh_gossip as proto;
 /// A real endpoint with a `WebRTC` handle, a gossip sender and everything a [`HandlerCtx`] borrows,
 /// for a test that goes through the code that offers a session. The peer `bob` is a lane peer: it
-/// has a relay address and no IP, so no frame can be sent to it before its session.
+/// has a relay address and no UDP, so no frame can be sent to it before its session.
 ///
 /// [`HandlerCtx`]: crate::daemon::handler_ctx::HandlerCtx
 #[cfg(feature = "host")]

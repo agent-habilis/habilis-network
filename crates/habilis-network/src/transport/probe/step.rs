@@ -40,7 +40,7 @@ pub(crate) fn step(input: StepInput) -> Step {
     let action = path_action(kind, has_session);
     let route = match kind {
         None | Some(PathKind::Relay) => route,
-        Some(PathKind::Ip | PathKind::WebRtc | PathKind::Multihop) => None,
+        Some(PathKind::Udp | PathKind::WebRtc | PathKind::Multihop) => None,
     };
     let climbing = matches!(kind, None | Some(PathKind::Relay | PathKind::Multihop));
     let nudge = (climbing && (has_session || route.is_some())).then_some(NudgeAddrs {

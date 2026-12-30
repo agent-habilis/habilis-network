@@ -48,7 +48,7 @@ Statistics:
 
 ### What "gossip only" contains
 
-The gossip-only column is not free of unicast connections. For each IP peer, `ensure_direct` (`crates/habilis-network/src/transport/probe.rs`) proves the direct path with `pool.warm_or_dial`. Each gossip link therefore brings one pooled unicast connection, with or without traffic.
+The gossip-only column is not free of unicast connections. For each UDP peer, `ensure_direct` (`crates/habilis-network/src/transport/probe.rs`) proves the direct path with `pool.warm_or_dial`. Each gossip link therefore brings one pooled unicast connection, with or without traffic.
 
 As a result:
 
@@ -222,7 +222,7 @@ G bounds a count. It does not refuse a member. The iroh-gossip fork (`src/proto/
 
 ### Sessions of the multihop underlay
 
-The multihop underlay is an endpoint of its own, and it can hold WebRTC sessions too. A node opens one to a member only when the application path to that member is WebRTC, that is, when the pair has no IP path. A node without UDP opens one to every member that it holds a link vector from. Where IP works, the underlay reaches the member over IP, and the node opens no session. The members come from the roster, not from the live gossip links: the relay watcher closes a gossip link on purpose, and a route that other members use must not end with it. These sessions count in G, not in D. The underlay keeps its own table of sessions, with a cap of G. So a node holds at most D + G WebRTC sessions. In practice only members that have no IP path add to the count.
+The multihop underlay is an endpoint of its own, and it can hold WebRTC sessions too. A node opens one to a member only when the application path to that member is WebRTC, that is, when the pair has no UDP path. A node without UDP opens one to every member that it holds a link vector from. Where UDP works, the underlay reaches the member over UDP, and the node opens no session. The members come from the roster, not from the live gossip links: the relay watcher closes a gossip link on purpose, and a route that other members use must not end with it. These sessions count in G, not in D. The underlay keeps its own table of sessions, with a cap of G. So a node holds at most D + G WebRTC sessions. In practice only members that have no UDP path add to the count.
 
 #### Measured cost of one idle session
 
@@ -243,7 +243,7 @@ The line is `memory = 0.22 + 0.075 x K`, in MiB. The cost is sub-linear. In the 
 Read these limits with the figures:
 
 - The sessions are idle. No datagram crosses them. A session under traffic fills buffers, and that cost is not measured here.
-- Only the session object is measured. The QUIC connection that rides on it is not. An underlay already holds a QUIC connection to the neighbor on IP or on the relay, so a session adds this cost and a small entry to that connection. The size of that entry is not measured.
+- Only the session object is measured. The QUIC connection that rides on it is not. An underlay already holds a QUIC connection to the neighbor on UDP or on the relay, so a session adds this cost and a small entry to that connection. The size of that entry is not measured.
 - Memory is not given back when the sessions close. The reading after the close equals the reading after the open, within the error. Two offerer rows did return memory: K = 32 in round 1 (load 6.42), about 0.5 MiB, and K = 8 in round 3, -1.5 MiB during the hold.
 - One machine, and one process pair at a time. The resident memory steps by 16 KiB, which explains the spread of the K = 1 readings.
 - Native code, a release build, macOS (Apple silicon), host candidates only. A browser session and a session with STUN are not measured.
@@ -329,9 +329,9 @@ How far to trust each number:
 - **The N = 24, G = 32 run is the clean run.** The load stayed low. Every node held 23 links, which is a full mesh, so no view was full. Its churn, 0.6 per member per minute, is not a reading for a full view.
 - **The N = 24, G = 8 run has full views at a load of 20.** The churn is about 93 per member per minute. The load is not low, so this does not prove the churn at a full view. For comparison, the earlier N = 8, G = 4 run has 3.1 per member per minute. The churn at a full view seems to grow with N. A run below load 5 must confirm it.
 
-### IP blocked
+### UDP blocked
 
-The driver starts the creator with the transport list `udp,multihop` unless `MESH_TRANSPORT` or `MESH_TRANSPORTS` says otherwise. This list holds no `webrtc`. Two runs with IP blocked at 60 s show two different cases.
+The driver starts the creator with the transport list `udp,multihop` unless `MESH_TRANSPORT` or `MESH_TRANSPORTS` says otherwise. This list holds no `webrtc`. Two runs with UDP blocked at 60 s show two different cases.
 
 **With `webrtc` in the list** (`MESH_TRANSPORTS=udp,webrtc,multihop`, N = 6, G = 3, D = 8, 180 s): the sessions form. Each node holds 5 or 6 sessions, the mean links are 2.2 to 3.0, and the largest RSS is 70 MB.
 
@@ -347,7 +347,7 @@ The driver starts the creator with the transport list `udp,multihop` unless `MES
 
 The iroh fork queued a path open for a later attempt when a connection had no free path id. The timer (333 ms) takes the whole queue and opens every address on every connection of the remote again, and each connection that still had no free path id queued the address once more, with no check for a copy. With C such connections the queue grew by a factor of C at every attempt. The log of its length on one node reads 140, 268, 524, 1036, ... 262156 entries in 5 s, and it reached 3.5 million.
 
-The fix queues an address once (iroh PR #2, `51e891c`). The same run (N = 24, G = 8, IP blocked at 60 s) with only that change: the largest queue is 13 and the largest node uses 96 MB, where it was stopped at 2091 MB before. It also happened with IP open (N = 24, G = 8, `udp,webrtc,multihop`, traffic off): 5.2 GB and 7.9 GB on one node before the fix.
+The fix queues an address once (iroh PR #2, `51e891c`). The same run (N = 24, G = 8, UDP blocked at 60 s) with only that change: the largest queue is 13 and the largest node uses 96 MB, where it was stopped at 2091 MB before. It also happened with UDP open (N = 24, G = 8, `udp,webrtc,multihop`, traffic off): 5.2 GB and 7.9 GB on one node before the fix.
 
 On the pinned build `370e91a` (N = 24, G = 8, traffic off, 240 s, guards at 2 GB per node and 8 GB in total, no alert): the largest node uses 77 MB (median 50.5 MB), 1231 MB in total, and 24 of 24 rosters are full.
 

@@ -2123,7 +2123,7 @@ mod tests {
             "an unknown peer"
         );
         for (direct, kind, why) in [
-            (Some(DirectState::Direct), PathKind::Ip, "UDP still holds"),
+            (Some(DirectState::Direct), PathKind::Udp, "UDP still holds"),
             (
                 Some(DirectState::RelayOnly),
                 PathKind::Relay,
@@ -2243,8 +2243,8 @@ mod tests {
             "the relay reading belongs to the race"
         );
         assert!(
-            planned(&mut lost(PathKind::Ip), bob, now, Spread::new(0.0)),
-            "an IP path is grafted again"
+            planned(&mut lost(PathKind::Udp), bob, now, Spread::new(0.0)),
+            "a UDP path is grafted again"
         );
     }
 

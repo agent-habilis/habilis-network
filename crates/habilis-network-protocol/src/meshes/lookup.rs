@@ -1669,7 +1669,7 @@ mod lookup_tests {
     }
 
     /// `webrtc` is a direct path, so `webrtc,multihop` is a list that multihop can forward
-    /// over, with no `udp`: the case of a browser, and of a native member run without IP.
+    /// over, with no `udp`: the case of a browser, and of a native member run without UDP.
     #[test]
     fn multihop_with_webrtc_and_no_udp_resolves() {
         let _guard = ::habilis_network_test_tracing::init();

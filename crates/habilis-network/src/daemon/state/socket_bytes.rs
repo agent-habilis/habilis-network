@@ -25,10 +25,10 @@ pub(crate) fn socket_delta(mark: &mut SocketBytes, endpoint: &Endpoint) -> Socke
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct SocketBytes {
     /// Bytes sent over `IPv4` and `IPv6`.
-    pub(crate) send_ip: u64,
+    pub(crate) send_udp: u64,
     pub(crate) send_relay: u64,
     /// Data bytes received over `IPv4` and `IPv6`.
-    pub(crate) recv_ip: u64,
+    pub(crate) recv_udp: u64,
     /// Of those, the bytes received over `IPv6`.
     pub(crate) recv_ipv6: u64,
     pub(crate) recv_relay: u64,
@@ -38,8 +38,8 @@ pub(crate) struct SocketBytes {
     /// Paths opened and closed, by kind of transport, and the custom paths that were made. A
     /// custom path is a `WebRTC` or multihop path.
     pub(crate) paths_custom: u64,
-    pub(crate) ip_paths_added: u64,
-    pub(crate) ip_paths_removed: u64,
+    pub(crate) udp_paths_added: u64,
+    pub(crate) udp_paths_removed: u64,
     pub(crate) relay_paths_added: u64,
     pub(crate) relay_paths_removed: u64,
     pub(crate) custom_paths_added: u64,
@@ -58,19 +58,19 @@ impl SocketBytes {
             recv_relay: socket.recv_data_relay.get(),
             ..Self::default()
         };
-        now.send_ip = socket
+        now.send_udp = socket
             .send_ipv4
             .get()
             .saturating_add(socket.send_ipv6.get());
-        now.recv_ip = socket
+        now.recv_udp = socket
             .recv_data_ipv4
             .get()
             .saturating_add(socket.recv_data_ipv6.get());
         now.recv_custom = socket.recv_data_custom.get();
         now.recv_datagrams = socket.recv_datagrams.get();
         now.paths_custom = socket.paths_custom.get();
-        now.ip_paths_added = socket.transport_ip_paths_added.get();
-        now.ip_paths_removed = socket.transport_ip_paths_removed.get();
+        now.udp_paths_added = socket.transport_ip_paths_added.get();
+        now.udp_paths_removed = socket.transport_ip_paths_removed.get();
         now.relay_paths_added = socket.transport_relay_paths_added.get();
         now.relay_paths_removed = socket.transport_relay_paths_removed.get();
         now.custom_paths_added = socket.transport_custom_paths_added.get();
@@ -87,16 +87,19 @@ impl SocketBytes {
     /// The bytes since `earlier`, field by field. Zero, not a wrap, if a field went back.
     pub(crate) fn since(self, earlier: Self) -> Self {
         Self {
-            send_ip: u64::saturating_sub(self.send_ip, earlier.send_ip),
+            send_udp: u64::saturating_sub(self.send_udp, earlier.send_udp),
             send_relay: u64::saturating_sub(self.send_relay, earlier.send_relay),
-            recv_ip: u64::saturating_sub(self.recv_ip, earlier.recv_ip),
+            recv_udp: u64::saturating_sub(self.recv_udp, earlier.recv_udp),
             recv_ipv6: u64::saturating_sub(self.recv_ipv6, earlier.recv_ipv6),
             recv_relay: u64::saturating_sub(self.recv_relay, earlier.recv_relay),
             recv_custom: u64::saturating_sub(self.recv_custom, earlier.recv_custom),
             recv_datagrams: u64::saturating_sub(self.recv_datagrams, earlier.recv_datagrams),
             paths_custom: u64::saturating_sub(self.paths_custom, earlier.paths_custom),
-            ip_paths_added: u64::saturating_sub(self.ip_paths_added, earlier.ip_paths_added),
-            ip_paths_removed: u64::saturating_sub(self.ip_paths_removed, earlier.ip_paths_removed),
+            udp_paths_added: u64::saturating_sub(self.udp_paths_added, earlier.udp_paths_added),
+            udp_paths_removed: u64::saturating_sub(
+                self.udp_paths_removed,
+                earlier.udp_paths_removed,
+            ),
             relay_paths_added: u64::saturating_sub(
                 self.relay_paths_added,
                 earlier.relay_paths_added,
@@ -121,11 +124,11 @@ impl SocketBytes {
     /// family, so the share of `IPv6` datagrams is taken from the share of `IPv6` bytes, and the
     /// result is an estimate.
     pub(crate) fn header_bytes_in(self) -> u64 {
-        let ipv6_datagrams = if self.recv_ip == 0 {
+        let ipv6_datagrams = if self.recv_udp == 0 {
             0
         } else {
             let share = u128::from(self.recv_datagrams) * u128::from(self.recv_ipv6)
-                / u128::from(self.recv_ip);
+                / u128::from(self.recv_udp);
             u64::try_from(share)
                 .unwrap_or(u64::MAX)
                 .min(self.recv_datagrams)
@@ -150,26 +153,26 @@ mod tests {
     #[test]
     fn since_is_the_difference_and_saturates() {
         let earlier = SocketBytes {
-            send_ip: 10,
+            send_udp: 10,
             recv_datagrams: 7,
             ..SocketBytes::default()
         };
         let later = SocketBytes {
-            send_ip: 25,
+            send_udp: 25,
             recv_datagrams: 3,
             ..SocketBytes::default()
         };
         let delta = later.since(earlier);
-        assert_eq!(delta.send_ip, 15, "the delta is 25 less 10");
+        assert_eq!(delta.send_udp, 15, "the delta is 25 less 10");
         assert_eq!(delta.recv_datagrams, 0, "a field that went back reads zero");
     }
 
     /// The header of a datagram is 28 bytes over `IPv4` and 48 over `IPv6`.
     #[test]
     fn the_header_bytes_follow_the_share_of_ipv6() {
-        let received = |recv_ip, recv_ipv6| SocketBytes {
+        let received = |recv_udp, recv_ipv6| SocketBytes {
             recv_datagrams: 4,
-            recv_ip,
+            recv_udp,
             recv_ipv6,
             ..SocketBytes::default()
         };
@@ -244,14 +247,14 @@ mod tests {
                 let sent_by_client = SocketBytes::read(&client).since(client_before);
                 let received_by_server = SocketBytes::read(&server).since(server_before);
                 assert!(
-                    sent_by_client.send_ip >= sent as u64,
-                    "the client sent {} bytes over IP for {sent}",
-                    sent_by_client.send_ip
+                    sent_by_client.send_udp >= sent as u64,
+                    "the client sent {} bytes over UDP for {sent}",
+                    sent_by_client.send_udp
                 );
                 assert!(
-                    received_by_server.recv_ip >= sent as u64,
-                    "the server received {} bytes over IP for {sent}",
-                    received_by_server.recv_ip
+                    received_by_server.recv_udp >= sent as u64,
+                    "the server received {} bytes over UDP for {sent}",
+                    received_by_server.recv_udp
                 );
                 assert!(
                     received_by_server.recv_datagrams > 0,
@@ -260,8 +263,8 @@ mod tests {
                 assert_eq!(sent_by_client.send_relay, 0, "no relay on loopback");
                 let paths = SocketBytes::read(&client).since(client_before);
                 assert!(
-                    paths.ip_paths_added >= 1,
-                    "the client opened an IP path: {paths:?}"
+                    paths.udp_paths_added >= 1,
+                    "the client opened a UDP path: {paths:?}"
                 );
                 assert_eq!(paths.custom_paths_added, 0, "no custom path on loopback");
 
@@ -269,9 +272,9 @@ mod tests {
                 // the client is about to report.
                 let by_server = socket_delta(&mut server_mark, &server);
                 let by_client = socket_delta(&mut client_mark, &client);
-                assert!(by_server.recv_ip >= sent as u64, "{by_server:?}");
+                assert!(by_server.recv_udp >= sent as u64, "{by_server:?}");
                 assert!(
-                    by_client.send_ip >= sent as u64,
+                    by_client.send_udp >= sent as u64,
                     "the client keeps its own mark: {by_client:?}"
                 );
 

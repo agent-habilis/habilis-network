@@ -156,10 +156,10 @@ impl Member {
         self.membership.node.underlay_id().expect("multihop is on")
     }
 
-    async fn block_ip_to(&self, remote_ports: Vec<u16>) {
+    async fn block_udp_to(&self, remote_ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports,
                     reply,
                 })
@@ -473,7 +473,7 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
     });
 }
 
-/// Two members that cannot use IP or `WebRTC` to each other reach each other on the multihop rung,
+/// Two members that cannot use UDP or `WebRTC` to each other reach each other on the multihop rung,
 /// and the observer is the only hop there is.
 #[test]
 #[ignore = "run by cargo task matrix"]
@@ -494,7 +494,7 @@ fn the_observer_is_the_multihop_hop_between_two_members() {
 
         alice.deny_peer("bob").await;
         bob.deny_peer("alice").await;
-        cut_ip_between(&alice, &bob).await;
+        cut_udp_between(&alice, &bob).await;
 
         // Traffic makes the engine try a better path, so a send goes out each turn.
         until("bob never reached alice on the multihop rung", async || {
@@ -514,12 +514,15 @@ fn the_observer_is_the_multihop_hop_between_two_members() {
     });
 }
 
-/// IP between the two, on the application endpoints and on the underlays, both ways.
-async fn cut_ip_between(first: &Member, second: &Member) {
-    first.block_ip_to(second.ports()).await;
-    second.block_ip_to(first.ports()).await;
+/// UDP between the two, on the application endpoints and on the underlays, both ways.
+async fn cut_udp_between(first: &Member, second: &Member) {
+    first.block_udp_to(second.ports()).await;
+    second.block_udp_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
-        habilis_network_iroh_webrtc_transport::block_ip_to(from.underlay_id(), to.underlay_ports());
+        habilis_network_iroh_webrtc_transport::block_udp_to(
+            from.underlay_id(),
+            to.underlay_ports(),
+        );
     }
 }
 
@@ -527,7 +530,7 @@ async fn cut_ip_between(first: &Member, second: &Member) {
 /// broadcasts. The frames of that author come to the joiner through the observer, so a receiver that
 /// judged the sender and not the author would drop them. The list is UDP alone, so the relay carries
 /// no payload. Two things hold the premise from before the joiner starts: the creator has left and the
-/// observer holds the rendezvous, which would otherwise be a way from the author to the joiner; and IP
+/// observer holds the rendezvous, which would otherwise be a way from the author to the joiner; and UDP
 /// between the two is cut in both directions, because one end with a direct path is enough for a link
 /// that the other end dials.
 #[test]
@@ -569,17 +572,17 @@ fn a_joiner_that_reaches_only_the_observer_gets_state_meta_and_broadcasts() {
         let locked: LockedMesh = mesh_id.parse().expect("a mesh id");
         let mesh = locked.unlock(None).expect("no password");
         let author_ports = author.ports();
-        habilis_network_iroh_webrtc_transport::cut_ip_to(
+        habilis_network_iroh_webrtc_transport::cut_udp_to(
             &author_ports,
             [watch.membership.node.endpoint_id(), mesh.rendezvous_id()],
         );
-        // The other direction: the author takes IP away from every port but those of the observer,
+        // The other direction: the author takes UDP away from every port but those of the observer,
         // and so from the joiner, whatever ports it gets.
         let observer_ports = watch.ports();
         let others: Vec<u16> = (1..=u16::MAX)
             .filter(|port| !observer_ports.contains(port))
             .collect();
-        author.block_ip_to(others).await;
+        author.block_udp_to(others).await;
 
         let mut late = Member::join_id("late", mesh_id, MemberRole::Member).await;
         until(
@@ -613,7 +616,7 @@ fn a_joiner_that_reaches_only_the_observer_gets_state_meta_and_broadcasts() {
         for member in [late, author, watch] {
             let _ = member.membership.node.leave().await;
         }
-        habilis_network_iroh_webrtc_transport::restore_ip_to(&author_ports);
+        habilis_network_iroh_webrtc_transport::restore_udp_to(&author_ports);
         allow_handover_warn();
     });
 }

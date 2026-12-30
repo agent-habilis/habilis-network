@@ -4,10 +4,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum PathKind {
-    Ip,
+    Udp,
     WebRtc,
     /// A multihop route through other members. It is not on the relay, but a
-    /// pair on it has no lane of its own: an IP path or a `WebRTC` session ranks
+    /// pair on it has no lane of its own: a UDP path or a `WebRTC` session ranks
     /// above it.
     Multihop,
     Relay,

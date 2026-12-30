@@ -391,7 +391,7 @@ mod tests {
         let mut state = fresh_state();
         let dave = endpoint_id(3);
         state.link(dave);
-        state.path_kinds.insert(dave, PathKind::Ip);
+        state.path_kinds.insert(dave, PathKind::Udp);
 
         let snapshot = state.topology_snapshot();
 

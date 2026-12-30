@@ -354,9 +354,9 @@ fn log_wire_census(
         // What the iroh socket moved: the UDP payload of all of QUIC, and the IP and UDP headers of the
         // received datagrams, which only the host sees. The first census of a process covers the time
         // since its endpoint started.
-        idle_net_send_ip = socket.send_ip,
+        idle_net_send_udp = socket.send_udp,
         idle_net_send_relay = socket.send_relay,
-        idle_net_recv_ip = socket.recv_ip,
+        idle_net_recv_udp = socket.recv_udp,
         idle_net_recv_relay = socket.recv_relay,
         idle_net_recv_custom = socket.recv_custom,
         idle_net_recv_dgrams = socket.recv_datagrams,
@@ -364,8 +364,8 @@ fn log_wire_census(
         // Paths opened and closed by kind, and the custom paths made: a registered custom path can be
         // probed and kept alive, so these say whether the mesh has any.
         idle_net_paths_custom = socket.paths_custom,
-        idle_net_ip_added = socket.ip_paths_added,
-        idle_net_ip_removed = socket.ip_paths_removed,
+        idle_net_udp_added = socket.udp_paths_added,
+        idle_net_udp_removed = socket.udp_paths_removed,
         idle_net_relay_added = socket.relay_paths_added,
         idle_net_relay_removed = socket.relay_paths_removed,
         idle_net_custom_added = socket.custom_paths_added,

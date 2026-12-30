@@ -162,7 +162,7 @@ impl ChatPeer {
         self.nick.clone()
     }
 
-    /// Which transport is carrying the chat right now: `webrtc`, `relay`, `ip`
+    /// Which transport is carrying the chat right now: `webrtc`, `relay`, `udp`
     /// or `none`.
     ///
     /// The demo is this string. "It connected" proves nothing — a peer that

@@ -44,6 +44,8 @@ State: `linked_endpoints` in `daemon/state.rs`.
 
 The path of a connection is read from its open connections, never from a memory of one. A peer with an open connection has a path: the best selected one, while none is selected the last one read if it is still open, and else the best open one. A peer with no open connection has no path, and no word stands for that. `peer_path` and the topology snapshot read the same function.
 
+The direct connection is named `udp` everywhere, as the mesh transport option that allows it is: `PathLabel::Udp`, `PathKind::Udp`, `Rung::Udp` and `Transport::Udp`. "IP" means an address, a network header or iroh's own names, never this connection. QUIC runs over every path, so it names none.
+
 Code: `EventLoopState::peer_path`, `PathFacts::of`.
 
 ### peer

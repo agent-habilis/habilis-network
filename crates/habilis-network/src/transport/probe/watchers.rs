@@ -37,7 +37,7 @@ use n0_future::{task, time};
 /// found by the relay policy on the link, and the peer is probed again from the
 /// alive tick.
 ///
-/// Who races again a pair that loses IP: the lower id, through this watcher. When
+/// Who races again a pair that loses UDP: the lower id, through this watcher. When
 /// the higher id is the one that sends, there is no watcher at all, and the higher
 /// id offers by itself once the admission table reads the relay for a pair that it
 /// holds as proven (`negotiate_session`, `waits_for_the_offer`).
@@ -302,7 +302,7 @@ pub(crate) async fn on_path_change(
         None => state.path_kinds.remove(&peer),
     };
     forget_route_unless_climbing(&mut state.route_dialed, peer, kind);
-    // The pair may have just reached WebRTC, or IP: the underlay opens or drops its
+    // The pair may have just reached WebRTC, or UDP: the underlay opens or drops its
     // session now, not at the alive tick.
     #[cfg(feature = "multihop")]
     underlay_webrtc::tick_now(state);
@@ -367,7 +367,7 @@ pub(crate) fn nudge_known(peer: EndpointId, addrs: &NudgeAddrs) -> Vec<iroh::Tra
 }
 
 /// Pure: the peers that a multihop route proves, though no watcher reports them. A pair with an
-/// IP-less end has no path watcher (`ensure_watchers` skips it), and its session is its proof
+/// UDP-less end has no path watcher (`ensure_watchers` skips it), and its session is its proof
 /// (`ensure_direct`); when the session is refused or gone, the pair can still ride a multihop
 /// route, and nothing else reads that. A peer is returned when it is not proven, has no watcher,
 /// and its selected path is multihop. A peer that is watched is left to its watcher, which also

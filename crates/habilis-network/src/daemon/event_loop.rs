@@ -1089,7 +1089,7 @@ async fn advertise_links(
     }
     let handle = state.multihop.as_ref().expect("checked above");
     // A vector names the address of our underlay, and a neighbor dials that address. An
-    // underlay with no IP and no relay yet has none: wait for the next tick.
+    // underlay with no UDP and no relay yet has none: wait for the next tick.
     if handle.underlay_addr().addrs.is_empty() {
         return;
     }
@@ -1789,7 +1789,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // the life of the link. Observed exactly that, CLI↔browser.
         webrtc::retry::retry_sessions(&mut self.state, &context);
         // The same for the sessions of the multihop underlay, which open
-        // only to a neighbor that has no IP path to us.
+        // only to a neighbor that has no UDP path to us.
         #[cfg(feature = "multihop")]
         if let Some(underlay) = &self.state.underlay_webrtc {
             underlay_webrtc::tick(&self.state, underlay);
@@ -3784,7 +3784,7 @@ mod route_wake_tests {
     }
 
     /// A vector names the address of the underlay, and a neighbor dials that address. An
-    /// underlay with no IP and no relay yet has none: a vector that names it points nowhere, so
+    /// underlay with no UDP and no relay yet has none: a vector that names it points nowhere, so
     /// the tick says nothing until the underlay has one.
     #[test]
     fn the_link_state_arm_says_nothing_while_the_underlay_has_no_address() {
@@ -3792,7 +3792,7 @@ mod route_wake_tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // A browser underlay: no IP socket, and a relay that it has not reached yet, so it
+                // A browser underlay: no UDP socket, and a relay that it has not reached yet, so it
                 // binds and has no address. (An endpoint with neither does not bind at all.) The relay
                 // here is a listener that never answers.
                 let (_silent, relay) = testing::silent_relay_rung();

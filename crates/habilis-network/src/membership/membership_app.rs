@@ -449,7 +449,7 @@ pub enum Inspect {
     },
 }
 
-/// What the session policy reads of a pair. The kinds are the names of the path kinds, such as `Ip`.
+/// What the session policy reads of a pair. The kinds are the names of the path kinds, such as `Udp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -484,7 +484,7 @@ pub enum InspectTest {
         reply: oneshot::Sender<Vec<iroh::RelayUrl>>,
     },
     /// Tests only: the rung of the selected path on this node's pooled
-    /// connection to the member `peer`: `ip`, `webrtc`, `multihop` or `relay`.
+    /// connection to the member `peer`: `udp`, `webrtc`, `multihop` or `relay`.
     /// It opens the connection first if there is none. This is the connection
     /// the answer is about: the gossip link is not, because the relay policy
     /// closes a gossip link that stays on the relay.
@@ -728,14 +728,14 @@ pub enum Blocking {
     /// Unlike [`Blocking::BlockUdp`] it leaves every other node's paths alone,
     /// so a test can cut one group of nodes from another while each group
     /// keeps its own links.
-    BlockIpTo {
+    BlockUdpTo {
         /// The ports of the remote side.
         remote_ports: Vec<u16>,
         /// Gets `()` when the request is done.
         reply: oneshot::Sender<()>,
     },
     /// Tests only: take one rung of the path ladder away from this node alone
-    /// (or give it back), to every remote. With [`Blocking::BlockIpTo`] it takes
+    /// (or give it back), to every remote. With [`Blocking::BlockUdpTo`] it takes
     /// the node down the ladder one rung at a time.
     BlockRung {
         /// The rung of the path.
@@ -1528,11 +1528,11 @@ impl MembershipApp {
         context: &HandlerCtx<'_>,
     ) -> bool {
         match request {
-            Blocking::BlockIpTo {
+            Blocking::BlockUdpTo {
                 remote_ports,
                 reply,
             } => {
-                habilis_network_iroh_webrtc_transport::block_ip_to(
+                habilis_network_iroh_webrtc_transport::block_udp_to(
                     context.endpoint.id(),
                     remote_ports,
                 );
@@ -1622,7 +1622,7 @@ impl MembershipApp {
                 false
             }
             Blocking::BlockUdp { blocked, reply } => {
-                habilis_network_iroh_webrtc_transport::block_ip_paths(blocked);
+                habilis_network_iroh_webrtc_transport::block_udp_paths(blocked);
                 for address in &state.member_addresses() {
                     let endpoint = context.endpoint.clone();
                     let peer = address.id;

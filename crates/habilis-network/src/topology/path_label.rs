@@ -14,7 +14,7 @@ use crate::transport::probe::PathKind;
 #[non_exhaustive]
 pub enum PathLabel {
     /// A direct UDP path.
-    Ip,
+    Udp,
     /// A `WebRTC` session.
     Webrtc,
     /// A route through other members.
@@ -28,7 +28,7 @@ impl PathLabel {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ip => "ip",
+            Self::Udp => "udp",
             Self::Webrtc => "webrtc",
             Self::Multihop => "multihop",
             Self::Relay => "relay",
@@ -39,7 +39,7 @@ impl PathLabel {
 impl From<PathKind> for PathLabel {
     fn from(kind: PathKind) -> Self {
         match kind {
-            PathKind::Ip => Self::Ip,
+            PathKind::Udp => Self::Udp,
             PathKind::WebRtc => Self::Webrtc,
             PathKind::Multihop => Self::Multihop,
             PathKind::Relay => Self::Relay,

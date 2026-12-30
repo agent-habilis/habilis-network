@@ -29,7 +29,7 @@ use iroh::address_lookup;
 /// through the loop's `DirectOutcome` channel and the graft fires there,
 /// within the freshly proven window.
 ///
-/// An IP-capable node joins that rule once it falls back to offering: a
+/// A UDP-capable node joins that rule once it falls back to offering: a
 /// beacon it could not punch to in a whole heal interval is a tab, and a
 /// timer graft there is the same doomed dial.
 pub(crate) fn rendezvous_graftable(state: &state::EventLoopState) -> bool {
@@ -46,7 +46,7 @@ pub(crate) fn rendezvous_graftable(state: &state::EventLoopState) -> bool {
 ///
 /// On a mesh whose relay is lookup only, the rendezvous link — like every
 /// link — is admitted only on a non-relay path, and a browser-shaped peer
-/// (no IP transports) has exactly one way to produce one: the data channel.
+/// (no UDP transports) has exactly one way to produce one: the data channel.
 /// The beacon answers JSEP for precisely this case, so the tab offers.
 ///
 /// Unlike `negotiate_session`, the lower-id rule does not apply — the
@@ -89,12 +89,12 @@ pub(crate) fn negotiate_rendezvous_session(
             .rendezvous_flags
             .contains(&RendezvousFlag::OfferFallback)
     {
-        // An IP-capable peer normally reaches the rendezvous by punching
+        // A UDP-capable peer normally reaches the rendezvous by punching
         // inside the bootstrap connection — the data channel would be a
-        // worse path — so the punch gets the first heal tick. But IP
+        // worse path — so the punch gets the first heal tick. But UDP
         // capability says nothing about the *beacon*: a browser-held
         // rendezvous has no UDP to punch to, and without this fallback an
-        // IP-capable native could never join a tab's mesh (observed in the
+        // UDP-capable native could never join a tab's mesh (observed in the
         // browser-first matrix cells). Still linkless next tick: offer.
         // Never on a mesh whose rendezvous cannot answer: a private beacon is
         // native by construction, and the fallback would hold the grafts with
@@ -141,7 +141,7 @@ pub(crate) fn negotiate_rendezvous_session(
 /// The relay policy closes that link after [`PROBE_DEADLINE`](crate::transport::payload_path::PROBE_DEADLINE), and
 /// the offer of [`negotiate_rendezvous_session`] comes only after the close. This one comes at
 /// the edge, so a session that attaches inside the deadline gives the link a direct path and the
-/// link stays. No fallback grace: IP is lost, not unknown. A session that is held is left alone,
+/// link stays. No fallback grace: UDP is lost, not unknown. A session that is held is left alone,
 /// and the stale-session detach of the heal tick does not run here.
 pub(crate) fn offer_rendezvous_on_path_loss(
     state: &mut state::EventLoopState,
@@ -164,7 +164,7 @@ pub(crate) fn offer_rendezvous_on_path_loss(
 
 /// The address that an offer to the rendezvous dials: the id with every address the book holds for
 /// it. A dial by the bare id carries no ip address, so iroh opens only the custom path first and the
-/// connection waits for the first retransmit onto the ip path it learns meanwhile. The peers already
+/// connection waits for the first retransmit onto the udp path it learns meanwhile. The peers already
 /// dial with an explicit address; this was the one dial that did not.
 pub(crate) fn rendezvous_dial_target(book: &MemoryLookup, rendezvous: EndpointId) -> EndpointAddr {
     book.get_endpoint_info(rendezvous).map_or_else(
@@ -207,8 +207,8 @@ pub(crate) fn offer_to_rendezvous(
 /// interval away, and until it runs a browser-shaped node has no path onto a
 /// lookup-only mesh.
 ///
-/// Only a node that already offers: one that needs the lane, or an IP-capable
-/// node whose fallback is armed. An IP-capable node's first call arms the
+/// Only a node that already offers: one that needs the lane, or a UDP-capable
+/// node whose fallback is armed. A UDP-capable node's first call arms the
 /// fallback, which holds its timer grafts, so only the heal tick may make it:
 /// the punch must first have had a heal interval to land.
 pub(crate) fn offer_rendezvous_off_tick(

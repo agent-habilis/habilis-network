@@ -111,7 +111,7 @@ mod web_rtc_preferred;
 pub use habilis_network_iroh_transport_util::{Rung, expected_rung};
 #[cfg(feature = "test-hooks")]
 pub use web_rtc_preferred::{
-    block_ip_paths, block_ip_to, block_rung, block_rung_to, cut_ip_to, restore_ip_to,
+    block_rung, block_rung_to, block_udp_paths, block_udp_to, cut_udp_to, restore_udp_to,
 };
 mod signal_envelope;
 mod signal_error;

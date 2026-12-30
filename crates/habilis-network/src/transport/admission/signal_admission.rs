@@ -197,9 +197,9 @@ impl SignalAdmission {
             .collect()
     }
 
-    /// Whether any live connection of `peer` with a selected path reads below IP: the relay, a
-    /// session or a route (see [`any_not_ip`](probe::any_not_ip)).
-    pub(crate) fn any_connection_not_ip(&self, peer: EndpointId) -> bool {
+    /// Whether any live connection of `peer` with a selected path reads below UDP: the relay, a
+    /// session or a route (see [`any_not_udp`](probe::any_not_udp)).
+    pub(crate) fn any_connection_not_udp(&self, peer: EndpointId) -> bool {
         let handles: Vec<WeakConnectionHandle> = {
             let inner = self.lock();
             inner
@@ -211,7 +211,7 @@ impl SignalAdmission {
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
         let kinds = live.filter_map(|connection| probe::selected_kind(&connection));
-        probe::any_not_ip(kinds)
+        probe::any_not_udp(kinds)
     }
 
     /// The endpoint hook that reports every connection to this table. Install
