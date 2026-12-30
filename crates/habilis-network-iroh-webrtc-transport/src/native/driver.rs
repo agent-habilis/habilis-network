@@ -415,12 +415,13 @@ async fn end_after_dtls_error(rtc: &mut Rtc, socket: &UdpSocket, first: RtcError
                     .send_to(&transmit.contents, transmit.destination)
                     .await;
             }
-            Ok(Output::Event(Event::Closed)) => {
-                tracing::debug!(%first, "a send failed on the DTLS that the far side closed");
-                flush_transmits(rtc, socket).await;
-                return SessionEnd::Closed("closed by the far side");
+            Ok(Output::Event(event)) => {
+                if matches!(event, Event::Closed) {
+                    tracing::debug!(%first, "a send failed on the DTLS that the far side closed");
+                    flush_transmits(rtc, socket).await;
+                    return SessionEnd::Closed("closed by the far side");
+                }
             }
-            Ok(Output::Event(_)) => {}
             Ok(Output::Timeout(_)) | Err(_) => return SessionEnd::Failed(first.into()),
         }
     }
@@ -454,10 +455,12 @@ async fn pump_outputs(
     loop {
         let output = match rtc.poll_output() {
             Ok(output) => output,
-            Err(error @ RtcError::Dtls(_)) => {
-                return Err(end_after_dtls_error(rtc, socket, error).await);
+            Err(error) => {
+                if matches!(error, RtcError::Dtls(_)) {
+                    return Err(end_after_dtls_error(rtc, socket, error).await);
+                }
+                return Err(SessionEnd::Failed(error.into()));
             }
-            Err(error) => return Err(SessionEnd::Failed(error.into())),
         };
         match output {
             Output::Timeout(wake) => return Ok(wake),
