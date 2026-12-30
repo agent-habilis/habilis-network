@@ -1,6 +1,7 @@
 //! Kani proofs of the arithmetic of the ceiling, for every cap.
 
-use crate::transport::ceiling::{self, Entry, Quic, Session};
+use crate::transport::ceiling::standing::{Links, Place, Standing, Step};
+use crate::transport::ceiling::{self, Entry};
 
 /// The target of a batch is ninety percent of the cap rounded up, and it never passes the cap and never overflows. The
 /// round-up is stated without a division: the target is the least number whose ten times is at least nine times the
@@ -37,13 +38,10 @@ fn the_batch_target_is_ninety_percent_rounded_up_and_never_overflows() {
 
 /// A symbolic entry with no time: the rules under proof read only its flags.
 fn any_entry() -> Entry {
-    let quic: Quic = kani::any();
-    let session: Session = kani::any();
     Entry {
         opened_at: None,
         last_use: None,
-        quic,
-        session,
+        standing: kani::any(),
         neighbor: kani::any(),
         rendezvous: kani::any(),
         busy: kani::any(),
@@ -148,21 +146,112 @@ fn a_free_unit_keeps_units_and_reservations_within_the_cap() {
     );
 }
 
-/// A peer that is pinned to a multihop connection and holds no session unit and is no gossip neighbor takes no
-/// unit: the pin is a connection above the ceiling, so it never makes an admission evict a peer.
+/// A pinned peer that is no gossip neighbor takes no unit, with or without a session: the pin is a connection above
+/// the ceiling, so it never makes an admission evict a peer.
 #[kani::proof]
 fn a_pinned_connection_takes_no_unit() {
-    let mut entry = any_entry();
-    entry.quic = Quic::Pinned;
-    kani::assume(entry.session != Session::Unit && !entry.neighbor);
+    let entry = any_entry();
+    kani::assume(entry.standing.is_pinned() && !entry.neighbor);
 
     assert!(
         !entry.counted(),
-        "a pinned connection with no session unit and no neighbor is not a direct unit of the ceiling"
+        "a pinned peer that is no neighbor is not a direct unit of the ceiling"
     );
     kani::cover!(entry.rendezvous, "a pinned rendezvous");
     kani::cover!(
-        !entry.rendezvous && entry.session == Session::Extra,
-        "a pinned peer with an extra session"
+        !entry.rendezvous && entry.standing.has_session(),
+        "a pinned peer with a session"
+    );
+}
+
+/// The ends of both links leave nothing, in each order, so the ledger can drop the entry of the peer.
+#[kani::proof]
+fn the_ends_of_both_links_leave_nothing() {
+    let before: Standing = kani::any();
+
+    let quic_first = before.after(Step::QuicClosed).after(Step::SessionClosed);
+    let session_first = before.after(Step::SessionClosed).after(Step::QuicClosed);
+
+    assert_eq!(quic_first, Standing::Nothing, "the session ended last");
+    assert_eq!(
+        session_first,
+        Standing::Nothing,
+        "the connection ended last"
+    );
+    kani::cover!(before.is_pinned() && before.has_session(), "both, pinned");
+    kani::cover!(before.is_unit(), "a peer with a unit");
+}
+
+/// A peer is a unit and an extra at the same time only as a gossip neighbor, which is a unit whatever its links hold.
+/// So an extra that an admission may evict never holds a unit. This is the 1 place for that rule: a trim that can take
+/// a peer with a unit must name its exception here.
+#[kani::proof]
+fn an_extra_that_an_admission_may_evict_holds_no_unit() {
+    let entry = any_entry();
+
+    if entry.counted() && entry.extra() {
+        assert!(entry.neighbor, "a peer in both pools");
+    }
+    if entry.trimmable() {
+        assert!(!entry.counted(), "the trim of the extras takes a unit");
+    }
+    kani::cover!(
+        entry.counted() && entry.extra(),
+        "a neighbor with an extra link"
+    );
+    kani::cover!(entry.trimmable(), "an extra that an admission may evict");
+}
+
+/// The links after a step are the links before it and the one that the step names. A unit comes only from a step that
+/// gives one, and only an end of the last link, a demotion or a pin takes it.
+#[kani::proof]
+fn a_step_changes_the_link_that_it_names_and_keeps_a_unit() {
+    let before: Standing = kani::any();
+    let step: Step = kani::any();
+
+    let after = before.after(step);
+
+    let (quic, session) = match step {
+        Step::QuicOpened(_) | Step::PinnedOpened => (true, before.has_session()),
+        Step::SessionOpened(_) => (before.has_quic(), true),
+        Step::QuicClosed => (false, before.has_session()),
+        Step::SessionClosed => (before.has_quic(), false),
+        Step::Promoted | Step::Demoted | Step::Unpinned => {
+            (before.has_quic(), before.has_session())
+        }
+    };
+    assert_eq!(
+        (after.has_quic(), after.has_session()),
+        (quic, session),
+        "a step opened or closed another link"
+    );
+    let gives = matches!(
+        step,
+        Step::QuicOpened(Place::Unit) | Step::SessionOpened(Place::Unit) | Step::Promoted
+    );
+    if after.is_unit() {
+        assert!(before.is_unit() || gives, "a unit that no step gave");
+    }
+    if before.is_unit() && !after.is_unit() {
+        let takes = matches!(step, Step::Demoted | Step::PinnedOpened);
+        assert!(takes || after == Standing::Nothing, "a peer lost its unit");
+    }
+    kani::cover!(
+        !before.is_unit() && after.is_unit() && before != Standing::Nothing,
+        "an extra that takes a unit"
+    );
+    kani::cover!(
+        before.is_unit() && after.is_unit() && before != after,
+        "a unit whose links change"
+    );
+    kani::cover!(
+        matches!(
+            before,
+            Standing::Direct {
+                links: Links::Both,
+                ..
+            }
+        ) && after.is_pinned(),
+        "a pin on a peer with both links"
     );
 }

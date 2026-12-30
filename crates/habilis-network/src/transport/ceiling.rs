@@ -34,6 +34,8 @@
 //!    admissions do not each evict. Batches are rate limited to one per [`BATCH_EVERY`], and
 //!    take only peers that rule 3 puts first.
 
+mod standing;
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -41,6 +43,8 @@ use iroh::EndpointId;
 
 use crate::util::clock::Instant;
 use crate::util::jitter::{self, JitterFraction, Spread};
+
+use self::standing::{Place, Standing, Step};
 
 /// How long an extra (a pinned connection, or a connection or a session that took no unit) stays
 /// open with no use. It is shorter than the idle timeout of a direct connection: the node holds it
@@ -83,40 +87,11 @@ impl EvictionBackoff {
     }
 }
 
-/// The unicast QUIC connection of a peer.
-#[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
-enum Quic {
-    #[default]
-    Absent,
-    /// A direct unit of the ceiling.
-    Unit,
-    /// No direct unit: the peer connected to us above the ceiling, or no unit was free and no peer
-    /// could go.
-    Extra,
-    /// No direct unit: the connection was dialed through multihop alone, and the peer is pinned to
-    /// it. It ends with the connection, or when the peer becomes a gossip neighbor.
-    Pinned,
-}
-
-/// The `WebRTC` session of a peer.
-#[derive(Debug, Clone, Default, Copy, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
-enum Session {
-    #[default]
-    Absent,
-    /// A direct unit of the ceiling.
-    Unit,
-    /// No direct unit: no unit was free and no peer could go. It counts toward `2C` only.
-    Extra,
-}
-
 #[derive(Debug, Clone, Default, Copy)]
 struct Entry {
     opened_at: Option<Instant>,
     last_use: Option<Instant>,
-    quic: Quic,
-    session: Session,
+    standing: Standing,
     neighbor: bool,
     /// The peer is the rendezvous of the mesh: whatever it holds takes no unit.
     rendezvous: bool,
@@ -126,8 +101,7 @@ struct Entry {
 impl Entry {
     /// Whether the peer is one direct unit of the ceiling. The rendezvous never is.
     fn counted(&self) -> bool {
-        !self.rendezvous
-            && (self.quic == Quic::Unit || self.session == Session::Unit || self.neighbor)
+        !self.rendezvous && (self.standing.is_unit() || self.neighbor)
     }
 
     /// Whether an admission may evict the peer: a gossip neighbor, a busy peer and the rendezvous never go,
@@ -138,35 +112,24 @@ impl Entry {
 
     /// Whether the peer holds a connection or a session that took no unit.
     fn extra(&self) -> bool {
-        (self.rendezvous && self.held())
-            || self.quic == Quic::Extra
-            || self.quic == Quic::Pinned
-            || self.session == Session::Extra
+        (self.rendezvous && self.held()) || self.standing.is_extra()
     }
 
-    /// The extra connection and the extra session of the peer take a unit.
-    fn promote(&mut self) {
-        if self.quic == Quic::Extra {
-            self.quic = Quic::Unit;
-        }
-        if self.session == Session::Extra {
-            self.session = Session::Unit;
-        }
+    /// Whether an admission above `2C` may close what the peer holds. The trim and its proof read this 1 rule, so a
+    /// later kind of victim goes in here.
+    fn trimmable(&self) -> bool {
+        self.extra() && self.evictable()
     }
 
-    /// The connection and the session of the peer give up their unit: they count toward `2C` only.
-    fn demote(&mut self) {
-        if self.quic == Quic::Unit {
-            self.quic = Quic::Extra;
-        }
-        if self.session == Session::Unit {
-            self.session = Session::Extra;
-        }
+    /// Whether the peer holds a direct unicast connection above the ceiling, which an admission may close.
+    fn demoted_quic(&self) -> bool {
+        let above = self.standing.is_extra() && !self.standing.is_pinned();
+        above && self.standing.has_quic() && !self.neighbor && !self.rendezvous
     }
 
     /// Whether the peer holds a connection of any kind, which counts toward twice the ceiling.
     fn held(&self) -> bool {
-        self.quic != Quic::Absent || self.session != Session::Absent || self.neighbor
+        self.standing != Standing::Nothing || self.neighbor
     }
 }
 
@@ -213,7 +176,7 @@ enum Dial {
     /// becomes an extra and evicts nobody; `unit` is whether it still holds a reserved unit.
     Unprompted { unit: bool },
     /// A dial through multihop: the peer is pinned before it has a connection. When the connection
-    /// opens, the entry of the peer is [`Quic::Pinned`] and the dial goes. An inbound connection
+    /// opens, the peer holds [`Standing::Pinned`] and the dial goes. An inbound connection
     /// of such a peer that closes does not take the pin, because the dial still needs it.
     Pinned,
 }
@@ -350,20 +313,16 @@ impl Ceiling {
 
     /// The peers that hold a unicast connection, in no order.
     pub(crate) fn quic_peers(&self) -> Vec<EndpointId> {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| entry.quic != Quic::Absent)
-            .map(|(peer, _)| *peer)
-            .collect()
+        let entries = self.entries.iter();
+        let open = entries.filter(|(_, entry)| entry.standing.has_quic());
+        open.map(|(peer, _)| *peer).collect()
     }
 
     /// The peers that hold a session, in no order.
     pub(crate) fn session_peers(&self) -> Vec<EndpointId> {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| entry.session != Session::Absent)
-            .map(|(peer, _)| *peer)
-            .collect()
+        let entries = self.entries.iter();
+        let open = entries.filter(|(_, entry)| entry.standing.has_session());
+        open.map(|(peer, _)| *peer).collect()
     }
 
     /// Whether `peer` holds an extra: a connection or a session that took no unit.
@@ -374,9 +333,7 @@ impl Ceiling {
     /// Whether `peer` holds a demoted direct unicast connection above the ceiling (not a unit, not
     /// pinned, not a gossip neighbor, and not the rendezvous).
     pub(crate) fn is_demoted_quic(&self, peer: EndpointId) -> bool {
-        self.entries
-            .get(&peer)
-            .is_some_and(|entry| entry.quic == Quic::Extra && !entry.neighbor && !entry.rendezvous)
+        self.entries.get(&peer).is_some_and(Entry::demoted_quic)
     }
 
     /// The units that count against the ceiling now.
@@ -414,19 +371,21 @@ impl Ceiling {
                 // The connection of our dial rides multihop alone and the sends of the node use it,
                 // so it decides the entry, whatever the peer opened before: the unit of an inbound
                 // connection goes back, and an extra can take it.
-                let admission = self.register_with(peer, now, |entry| entry.quic = Quic::Pinned);
+                let admission = self.register_with(peer, now, Step::PinnedOpened);
                 self.promote_extras();
                 admission
             }
             Some(Dial::Unprompted { .. }) => {
-                let quic = if self.takes_extra(peer) {
-                    Quic::Extra
+                let place = if self.takes_extra(peer) {
+                    Place::Extra
                 } else {
-                    Quic::Unit
+                    Place::Unit
                 };
-                self.register_quic_as(peer, now, quic)
+                self.register_with(peer, now, Step::QuicOpened(place))
             }
-            Some(Dial::Demand { .. }) | None => self.register_quic_as(peer, now, Quic::Unit),
+            Some(Dial::Demand { .. }) | None => {
+                self.register_with(peer, now, Step::QuicOpened(Place::Unit))
+            }
         }
     }
 
@@ -440,7 +399,7 @@ impl Ceiling {
 
     /// A session to `peer` is open.
     pub(crate) fn register_session(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        self.register_session_as(peer, now, Session::Unit)
+        self.register_with(peer, now, Step::SessionOpened(Place::Unit))
     }
 
     /// A session to `peer` from an unprompted offer is open. Below the ceiling it takes a unit; at
@@ -450,25 +409,12 @@ impl Ceiling {
         peer: EndpointId,
         now: Instant,
     ) -> Admission {
-        let session = if self.takes_extra(peer) {
-            Session::Extra
+        let place = if self.takes_extra(peer) {
+            Place::Extra
         } else {
-            Session::Unit
+            Place::Unit
         };
-        self.register_session_as(peer, now, session)
-    }
-
-    fn register_session_as(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-        session: Session,
-    ) -> Admission {
-        self.register_with(peer, now, |entry| {
-            if entry.session == Session::Absent {
-                entry.session = session;
-            }
-        })
+        self.register_with(peer, now, Step::SessionOpened(place))
     }
 
     /// What a new dial to `peer` does to the ledger, decided under one lock so that parallel dials
@@ -490,7 +436,7 @@ impl Ceiling {
         if self
             .entries
             .get(&peer)
-            .is_some_and(|entry| entry.quic == Quic::Pinned)
+            .is_some_and(|entry| entry.standing.is_pinned())
         {
             return DialPlan::Multihop;
         }
@@ -566,11 +512,7 @@ impl Ceiling {
 
     /// Every pinned peer, planned or connected, in no order.
     pub(crate) fn pins(&self) -> Vec<EndpointId> {
-        let open = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.quic == Quic::Pinned)
-            .map(|(peer, _)| *peer);
+        let open = self.pinned_connected();
         let planned = self
             .dials
             .iter()
@@ -583,9 +525,7 @@ impl Ceiling {
     pub(crate) fn clear_pins(&mut self) {
         self.dials.retain(|_, dial| !matches!(dial, Dial::Pinned));
         for entry in self.entries.values_mut() {
-            if entry.quic == Quic::Pinned {
-                entry.quic = Quic::Extra;
-            }
+            entry.standing = entry.standing.after(Step::Unpinned);
         }
     }
 
@@ -596,7 +536,7 @@ impl Ceiling {
             || self
                 .entries
                 .get(&peer)
-                .is_some_and(|entry| entry.quic == Quic::Pinned)
+                .is_some_and(|entry| entry.standing.is_pinned())
     }
 
     /// Whether a newcomer that must not evict takes an extra instead of a unit for `peer`.
@@ -614,20 +554,18 @@ impl Ceiling {
     /// A unicast connection that `peer` opened to us. Below the ceiling it is a unit. At the
     /// ceiling it is accepted and takes no unit, and nobody is evicted for it before `2C`.
     pub(crate) fn register_inbound(&mut self, peer: EndpointId, now: Instant) -> Admission {
-        let quic = if self.takes_extra(peer) {
-            Quic::Extra
+        let place = if self.takes_extra(peer) {
+            Place::Extra
         } else {
-            Quic::Unit
+            Place::Unit
         };
-        self.register_quic_as(peer, now, quic)
+        self.register_with(peer, now, Step::QuicOpened(place))
     }
 
     /// The pinned peers that hold their connection now, in no order.
     pub(crate) fn pinned_connected(&self) -> Vec<EndpointId> {
-        let pinned = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.quic == Quic::Pinned);
+        let entries = self.entries.iter();
+        let pinned = entries.filter(|(_, entry)| entry.standing.is_pinned());
         pinned.map(|(peer, _)| *peer).collect()
     }
 
@@ -691,7 +629,7 @@ impl Ceiling {
         }
         let held = self.connections().saturating_sub(evicted.len());
         let need = held.saturating_sub(self.total_cap());
-        let mut candidates = self.candidates(now, newcomer, Entry::extra);
+        let mut candidates = self.candidates(now, newcomer, Entry::trimmable);
         candidates.retain(|candidate| !evicted.contains(&candidate.peer));
         candidates
             .iter()
@@ -700,24 +638,11 @@ impl Ceiling {
             .collect()
     }
 
-    /// A unicast connection of `peer`, as a unit or as an extra.
-    fn register_quic_as(&mut self, peer: EndpointId, now: Instant, quic: Quic) -> Admission {
-        self.register_with(peer, now, |entry| {
-            if entry.quic == Quic::Absent {
-                entry.quic = quic;
-            }
-        })
-    }
-
     /// Record a connection, and return the victims of the two limits.
-    fn register_with(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-        set: impl FnOnce(&mut Entry),
-    ) -> Admission {
+    fn register_with(&mut self, peer: EndpointId, now: Instant, step: Step) -> Admission {
         let was_counted = self.entries.get(&peer).is_some_and(Entry::counted);
-        set(self.entry(peer, now));
+        let entry = self.entry(peer, now);
+        entry.standing = entry.standing.after(step);
         self.give_back_unit(peer);
         if !was_counted && self.entries[&peer].counted() {
             self.demote_without_room(peer, now);
@@ -744,22 +669,21 @@ impl Ceiling {
         if room >= need {
             return;
         }
-        self.entry(peer, now).demote();
+        let entry = self.entry(peer, now);
+        entry.standing = entry.standing.after(Step::Demoted);
     }
 
     pub(crate) fn unregister_quic(&mut self, peer: EndpointId) {
-        self.unregister(peer, |entry| entry.quic = Quic::Absent);
+        self.unregister(peer, Step::QuicClosed);
     }
 
     pub(crate) fn unregister_session(&mut self, peer: EndpointId) {
-        self.unregister(peer, |entry| {
-            entry.session = Session::Absent;
-        });
+        self.unregister(peer, Step::SessionClosed);
     }
 
-    fn unregister(&mut self, peer: EndpointId, clear: impl FnOnce(&mut Entry)) {
+    fn unregister(&mut self, peer: EndpointId, step: Step) {
         if let Some(entry) = self.entries.get_mut(&peer) {
-            clear(entry);
+            entry.standing = entry.standing.after(step);
             if !entry.held() {
                 self.entries.remove(&peer);
             }
@@ -768,19 +692,18 @@ impl Ceiling {
     }
 
     /// While a unit is free, the most recently used extra takes it. A pinned peer rides multihop
-    /// only, so it never becomes a unit.
+    /// only, so it never becomes a unit. A gossip neighbor is 1 unit whatever its place says, so its rise changes no
+    /// count.
     fn promote_extras(&mut self) {
         if !self.evicts {
             return;
         }
         while self.units() + self.reserved_units() < self.cap {
             let entries = self.entries.iter();
-            let extras = entries.filter(|(peer, entry)| {
-                entry.extra()
-                    && !entry.rendezvous
-                    && entry.quic != Quic::Pinned
-                    && !self.awaited(**peer)
-            });
+            let can_rise = |peer: &EndpointId, entry: &Entry| {
+                !entry.rendezvous && !entry.standing.is_pinned() && !self.awaited(*peer)
+            };
+            let extras = entries.filter(|(peer, entry)| entry.extra() && can_rise(peer, entry));
             let hottest: Option<(&EndpointId, &Entry)> =
                 extras.max_by_key(|(_, entry)| entry.last_use);
             let Some((peer, _)) = hottest else {
@@ -788,7 +711,7 @@ impl Ceiling {
             };
             let peer = *peer;
             if let Some(entry) = self.entries.get_mut(&peer) {
-                entry.promote();
+                entry.standing = entry.standing.after(Step::Promoted);
             }
         }
     }
@@ -839,10 +762,8 @@ impl Ceiling {
         self.promote_extras();
         for peer in neighbors {
             self.drop_pin(*peer);
-            if let Some(entry) = self.entries.get_mut(peer)
-                && entry.quic == Quic::Pinned
-            {
-                entry.quic = Quic::Extra;
+            if let Some(entry) = self.entries.get_mut(peer) {
+                entry.standing = entry.standing.after(Step::Unpinned);
             }
         }
         // One admission for all the new neighbors: the neighbors are no candidates, and one pass names
@@ -886,7 +807,7 @@ impl Ceiling {
         let demoted = holders.into_iter().take(over);
         for (_, peer) in demoted {
             if let Some(entry) = self.entries.get_mut(&peer) {
-                entry.demote();
+                entry.standing = entry.standing.after(Step::Demoted);
             }
         }
     }
@@ -1427,6 +1348,42 @@ mod tests {
         );
     }
 
+    /// **A peer that holds a unit is never trimmed as an extra.** The peer connected to us at a full ceiling, which is
+    /// an extra, and then this node needed it and took a unit for it. Above `2C` an extra goes, and not this peer.
+    /// The other order is the same: an answered session first, and then the connection that this node dialed.
+    #[test]
+    fn a_peer_that_got_a_unit_after_its_extra_stays_above_twice_the_ceiling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        for session_first in [false, true] {
+            let start = Instant::now();
+            let mut ceiling = full(2, start);
+            let mixed = testing::endpoint_id(9);
+            let taken: Admission = if session_first {
+                ceiling.register_unprompted_session(mixed, at(start, 1));
+                ceiling.register_quic(mixed, at(start, 2))
+            } else {
+                ceiling.register_inbound(mixed, at(start, 1));
+                ceiling.register_session(mixed, at(start, 2))
+            };
+            assert_eq!(taken.evict.len(), 1, "the unit costs 1 other peer");
+            ceiling.unregister_quic(taken.evict[0]);
+
+            let oldest = testing::endpoint_id(10);
+            for (extra, secs) in [(oldest, 3), (testing::endpoint_id(11), 4)] {
+                let admission = ceiling.register_inbound(extra, at(start, secs));
+                assert!(admission.evict.is_empty(), "within 2C nobody goes");
+            }
+            let beyond = ceiling.register_inbound(testing::endpoint_id(12), at(start, 5));
+
+            assert_eq!(
+                beyond.evict,
+                [oldest],
+                "the oldest extra goes, and the peer with a unit stays (session first: {session_first})"
+            );
+            assert!(!ceiling.is_extra(mixed), "a peer with a unit is no extra");
+        }
+    }
+
     #[test]
     fn a_busy_peer_that_new_neighbors_push_over_the_ceiling_becomes_an_extra() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -1591,6 +1548,83 @@ mod tests {
     /// The same replan with no route. The connection is still the pin: the watcher closes a pinned
     /// connection that has no route (`close_pinned_without_route`, which reads
     /// `pinned_connected`), and it cannot if the plan has dropped the pin.
+    /// **A session that outlives its pinned connection is an extra like any other.** With the pin left on it, each dial
+    /// of the peer would ride multihop with no connection there, and no free unit would ever go to it.
+    #[test]
+    fn a_session_that_outlives_its_pinned_connection_loses_the_pin_and_takes_a_free_unit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(1);
+        let unit = testing::endpoint_id(1);
+        ceiling.register_quic(unit, start);
+        let peer = testing::endpoint_id(2);
+        ceiling.register_unprompted_session(peer, at(start, 1));
+        assert_eq!(
+            ceiling.plan_dial(peer, true, DialReason::Demand),
+            DialPlan::Multihop,
+            "the node is at its ceiling, so the dial rides multihop"
+        );
+        ceiling.register_quic(peer, at(start, 2));
+        assert!(ceiling.pinned(peer), "the connection of the dial pins it");
+
+        ceiling.unregister_quic(peer);
+
+        assert!(!ceiling.pinned(peer), "the pin outlived its connection");
+        assert!(ceiling.is_extra(peer), "the session took no unit");
+        ceiling.unregister_quic(unit);
+        assert!(!ceiling.is_extra(peer), "a free unit passed it over");
+        assert_eq!(ceiling.units(), 1, "the session holds the unit");
+    }
+
+    /// The connection of a pinned dial takes the peer of a session off its unit, and the most recently used extra gets it.
+    #[test]
+    fn a_pin_on_a_peer_with_a_session_unit_gives_the_unit_to_the_hottest_extra() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let peer = testing::endpoint_id(2);
+        let other = testing::endpoint_id(1);
+        ceiling.register_quic(other, start);
+        ceiling.register_quic(testing::endpoint_id(5), start);
+        assert_eq!(
+            ceiling.plan_dial(peer, true, DialReason::Demand),
+            DialPlan::Multihop,
+            "the node is at its ceiling, so the dial rides multihop"
+        );
+        ceiling.unregister_quic(other);
+        ceiling.register_session(peer, at(start, 1));
+        assert!(!ceiling.is_extra(peer), "the session holds the unit");
+        let (cold, hot) = (testing::endpoint_id(3), testing::endpoint_id(4));
+        ceiling.register_inbound(cold, at(start, 2));
+        ceiling.register_inbound(hot, at(start, 3));
+
+        ceiling.register_quic(peer, at(start, 4));
+
+        assert!(ceiling.pinned(peer), "the connection of the dial pins it");
+        assert!(ceiling.is_extra(peer), "a pinned peer kept its unit");
+        assert!(!ceiling.is_extra(hot), "the hottest extra got no unit");
+        assert!(ceiling.is_extra(cold), "2 extras got 1 unit");
+        assert_eq!(ceiling.units(), 2, "the pin changed the count of the units");
+    }
+
+    /// Only this node decides that it needs a peer. A peer that sends much stays the most recently used extra, and no
+    /// other peer goes for it.
+    #[test]
+    fn a_frame_of_the_peer_never_makes_an_extra_a_unit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = full(2, start);
+        let chatty = testing::endpoint_id(9);
+        ceiling.register_inbound(chatty, at(start, 1));
+
+        for secs in 2..1002 {
+            ceiling.touch(chatty, at(start, secs));
+        }
+
+        assert!(ceiling.is_extra(chatty), "its frames took a unit");
+        assert_eq!(ceiling.units(), 2, "a peer with a unit went for it");
+    }
+
     #[test]
     fn a_replan_with_no_route_leaves_the_pinned_connection_for_the_watcher_to_close() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -2232,9 +2266,9 @@ mod tests {
         );
         assert!(
             ceiling.is_extra(extra_peer),
-            "extra_peer holds Session::Extra"
+            "the session of extra_peer is an extra"
         );
-        // Now neighbor_b leaves gossip (still holds a Quic::Unit, so it is evictable).
+        // Now neighbor_b leaves gossip (its connection still holds a unit, so it is evictable).
         ceiling.set_neighbors(&HashSet::from([neighbor_a]), at(start, 101));
         // An inbound QUIC connection from `extra_peer` must stay Extra and not promote + evict.
         let inbound_admission = ceiling.register_inbound(extra_peer, at(start, 102));
