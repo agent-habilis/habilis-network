@@ -19,7 +19,7 @@ host = ["habilis-network-util/host"]
 # Exposes the `Message` builders and `From<&str>` conveniences that are
 # otherwise `#[cfg(test)]`, so other crates' test suites can construct wire
 # values. Enabled through dev-dependencies, never in a release build.
-test-fixtures = []
+test-fixtures = ["dep:arbitrary", "dep:habilis-network-property"]
 # Crafted-message constructors the engine's adversarial suite injects with.
 adversarial = ["test-fixtures"]
 
@@ -37,6 +37,9 @@ path = "src/lib.rs"
 # engine converts at the gossip boundary.
 [dependencies]
 habilis-network-util = { path = "../habilis-network-util", default-features = false }
+# Only `test-fixtures` turns these 2 on: no release build has them.
+arbitrary = { workspace = true, optional = true }
+habilis-network-property = { path = "../habilis-network-property", optional = true }
 # `relay` is an iroh-base default that the workspace entry turns off for the
 # transports' sake; the wire vocabulary needs it for `RelayUrl`.
 iroh-base = { workspace = true, features = ["relay"] }
@@ -61,7 +64,8 @@ zeroize = "1"
 
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
-proptest.workspace = true
+arbitrary.workspace = true
+habilis-network-property = { path = "../habilis-network-property" }
 
 # The browser needs every generation of `getrandom` in the graph told which
 # backend to use — they arrive through `rand`, `uuid` and `iroh-base`, and each

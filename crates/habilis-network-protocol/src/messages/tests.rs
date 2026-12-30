@@ -624,104 +624,211 @@ mod signing {
 }
 
 mod prop {
-    use proptest::collection::vec as arb_vec;
-    use proptest::strategy::Strategy;
-    use proptest::{prop_assert, prop_assert_eq, proptest};
+    use arbitrary::{Result, Unstructured};
+    use habilis_network_property::{Paths, Property, bytes, mutated, text};
 
     use super::super::{
-        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageKind, Nickname,
-        VERSION,
+        AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageError, MessageId,
+        MessageKind, Nickname, VERSION,
     };
+    use crate::generate::{message_body, nickname};
+    use crate::identity::Identity;
+    use habilis_network_util::unix_secs::UnixSecs;
 
-    use crate::proptest_support;
-    fn arb_ascii_body() -> impl Strategy<Value = String> {
-        arb_vec(0x20u8..0x7eu8, 0..200)
-            .prop_map(|bytes| String::from_utf8(bytes).expect("a serialized message is UTF-8 JSON"))
+    /// The controls that a body refuses: each C0 one but tab, newline and carriage return, then DEL
+    /// and each C1 one.
+    const CONTROLS: &str = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\
+        \x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f\
+        \u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8a}\u{8b}\u{8c}\u{8d}\u{8e}\u{8f}\
+        \u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9a}\u{9b}\u{9c}\u{9d}\u{9e}\u{9f}";
+
+    fn app_message(author: &Nickname, body: MessageBody) -> Message {
+        let tag = AppTag::try_new("app_msg").expect("a valid app tag");
+        let params = AppFrameParams {
+            tag,
+            to: None,
+            corr: None,
+            body,
+        };
+        Message::new_app(&super::sid(), author, params)
     }
 
-    fn arb_nickname() -> impl Strategy<Value = Nickname> {
-        "[a-z]{3,8}-[a-z]{3,8}".prop_map(|raw| {
-            Nickname::try_new(&raw).expect("the raw fixture nickname is a valid nickname")
-        })
+    fn sent_and_parsed(message: &Message) -> Message {
+        let bytes = message
+            .serialize()
+            .expect("the fixture message is well formed, so it serializes");
+        Message::parse(&bytes).expect("the bytes just serialized are a valid message")
     }
 
-    proptest! {
-        #![proptest_config(proptest_support::config())]
-        #[test]
-        fn prop_message_round_trip(
-            body in arb_ascii_body(),
-            author in arb_nickname(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let body = MessageBody::try_new(&body).expect("the fixture body is within the body size limit");
-            let message = Message::new_app(&super::sid(), &author, AppFrameParams { tag: AppTag::try_new("app_msg").expect("a valid app tag"), to: None, corr: None, body });
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(&parsed.body, &message.body);
-            prop_assert_eq!(&parsed.author, &message.author);
-            prop_assert_eq!(&parsed.version, VERSION);
-            prop_assert_eq!(parsed.kind, MessageKind::app_broadcast("app_msg"));
-                }
+    /// The constructor takes the id and the time of a message from the system. Both come from the
+    /// input here, so that `PROPERTY_REPLAY` gives the same frame.
+    fn pinned(input: &mut Unstructured<'_>, mut message: Message) -> Result<Message> {
+        let sequence: u32 = input.arbitrary()?;
+        let id = format!("00000000-0000-4000-8000-{sequence:012x}");
+        message.id = MessageId::from(id.as_str());
+        message.timestamp = UnixSecs::from(i64::from(sequence));
+        Ok(message)
+    }
 
-        #[test]
-        fn prop_presence_round_trip(is_join: bool) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let test_nick = Nickname::from("test-nick");
-            let message = if is_join {
-                Message::new_joined(&super::sid(), &test_nick)
-            } else {
-                Message::new_left(&super::sid(), &test_nick)
-            };
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(parsed.kind, message.kind);
-                }
+    fn round_trip(input: &mut Unstructured<'_>, max_chars: usize) -> Result<()> {
+        let author = nickname(input)?;
+        let message = app_message(&author, message_body(input, max_chars)?);
+        let message = pinned(input, message)?;
+        let parsed = sent_and_parsed(&message);
+        assert_eq!(parsed.body, message.body, "the body after the parse");
+        assert_eq!(parsed.author, message.author, "the author after the parse");
+        assert_eq!(parsed.version, VERSION, "the version after the parse");
+        assert_eq!(
+            parsed.kind,
+            MessageKind::app_broadcast("app_msg"),
+            "the kind after the parse"
+        );
+        Ok(())
+    }
 
-        #[test]
-        fn prop_control_chars_rejected(
-            // C0 controls excluding the allowed tab/newline/cr.
-            body in "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]{1,10}",
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            prop_assert!(MessageBody::try_new(&body).is_err());
-                }
+    #[test]
+    fn prop_message_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(1024).check(|input| round_trip(input, 200));
+    }
 
-        #[test]
-        fn prop_unicode_body_round_trip(
-            // `\P{C}` excludes every category-C scalar (all
-            // controls included), so `new` can't reject here and the
-            // `.unwrap()` is safe. This fuzzes the multibyte round-trip.
-            body in "\\P{C}{0,50}",
-            author in arb_nickname(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let body = MessageBody::try_new(&body).expect("the fixture body is within the body size limit");
-            let expected = body.clone();
-            let message = Message::new_app(&super::sid(), &author, AppFrameParams { tag: AppTag::try_new("app_msg").expect("a valid app tag"), to: None, corr: None, body });
-            let bytes = message.serialize().expect("the fixture message is well formed, so it serializes");
-            let parsed = Message::parse(&bytes).expect("the bytes just serialized are a valid message");
-            prop_assert_eq!(&parsed.body, &expected);
-                }
-
-        #[test]
-        fn prop_serialized_size_within_limit(
-            body in arb_ascii_body(),
-        ) {
-            let _guard = ::habilis_network_test_tracing::init();
-            let message = Message::new_app(
-                &super::sid(),
-                &Nickname::from("nick-name"),
-                AppFrameParams {
-                    tag: AppTag::try_new("app_msg").expect("a valid app tag"),
-                    to: None,
-                    corr: None,
-                    body: MessageBody::try_new(&body).expect("the fixture body is within the body size limit"),
-                },
+    /// Every printable ASCII character, so that a quote and a backslash, which JSON escapes, are
+    /// in most bodies.
+    #[test]
+    fn prop_ascii_body_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let printable: String = (' '..='~').collect();
+        Property::new(512).check(|input| {
+            let body = text(input, 0..=200, &printable)?;
+            let body = MessageBody::try_new(&body).expect("printable ASCII is a body");
+            let author = nickname(input)?;
+            let message = pinned(input, app_message(&author, body))?;
+            assert_eq!(
+                sent_and_parsed(&message).body,
+                message.body,
+                "the body after the parse"
             );
-            if let Ok(bytes) = message.serialize() {
-                prop_assert!(bytes.len() <= MAX_MESSAGE_SIZE);
-            }
+            Ok(())
+        });
+    }
+
+    /// A frame that parses is a message that the writer gives back as it is. Only a frame near the
+    /// size cap can grow past it when it is written again.
+    fn assert_stable(data: &[u8]) -> bool {
+        let Ok(parsed) = Message::parse(data) else {
+            return false;
+        };
+        let written = match parsed.serialize() {
+            Ok(written) => written,
+            Err(other) => panic!("a parsed message does not serialize: {other}"),
+        };
+        let again = Message::parse(&written).expect("what the writer wrote parses");
+        assert_eq!(
+            again.canonical_bytes(),
+            parsed.canonical_bytes(),
+            "the signed fields after a second trip"
+        );
+        assert_eq!(
+            again.serialize().expect("it serialized before"),
+            written,
+            "one spelling"
+        );
+        true
+    }
+
+    #[test]
+    fn prop_a_parse_of_a_frame_is_stable() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(512).check(|input| {
+            let author = nickname(input)?;
+            let seed: [u8; 32] = input.arbitrary()?;
+            let message = app_message(&author, message_body(input, 20)?);
+            let message = pinned(input, message)?.sign(&Identity::from_seed(&seed));
+            let frame = message.serialize().expect("a small message serializes");
+            let valid = frame.as_bytes().to_vec();
+            let parsed = Message::parse(&valid).expect("a written frame parses");
+            assert_eq!(
+                parsed.serialize().expect("it serialized before"),
+                valid,
+                "the frame that was written"
+            );
+            paths.record(assert_stable(&mutated(input, &valid)?));
+            // Another value in 1 field of the JSON keeps the form of the frame.
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&valid).expect("a frame is JSON");
+            let object = json.as_object().expect("a frame is an object");
+            let fields: Vec<String> = object.keys().cloned().collect();
+            let field = input.choose(&fields)?.clone();
+            json[field] = match input.int_in_range(0..=2_u8)? {
+                0 => serde_json::Value::from(text(input, 0..=40, "abc019 -_")?),
+                1 => {
+                    let number: u32 = input.arbitrary()?;
+                    serde_json::Value::from(number)
                 }
+                _ => serde_json::Value::Null,
+            };
+            let other = serde_json::to_vec(&json).expect("a value serializes");
+            paths.record(assert_stable(&other));
+            paths.record(assert_stable(&bytes(input, 0..=200)?));
+
+            Ok(())
+        });
+        paths.assert_both("Message::parse");
+    }
+
+    #[test]
+    fn prop_presence_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(16).check(|input| {
+            let author = Nickname::from("test-nick");
+            let message = if input.arbitrary()? {
+                Message::new_joined(&super::sid(), &author)
+            } else {
+                Message::new_left(&super::sid(), &author)
+            };
+            let message = pinned(input, message)?;
+            assert_eq!(
+                sent_and_parsed(&message).kind,
+                message.kind,
+                "the presence after the parse"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_control_chars_rejected() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(64).check(|input| {
+            let body = text(input, 1..=10, CONTROLS)?;
+            assert!(MessageBody::try_new(&body).is_err(), "{body:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prop_unicode_body_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(512).check(|input| round_trip(input, 50));
+    }
+
+    /// A body as large as the frame limit, so that both sides of the limit occur.
+    #[test]
+    fn prop_serialized_size_within_limit() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(16 * 1024).check(|input| {
+            let body = message_body(input, MAX_MESSAGE_SIZE)?;
+            let message = app_message(&Nickname::from("nick-name"), body);
+            match pinned(input, message)?.serialize() {
+                Ok(bytes) => assert!(bytes.len() <= MAX_MESSAGE_SIZE, "{}", bytes.len()),
+                Err(MessageError::Oversize { bytes }) => {
+                    assert!(bytes > MAX_MESSAGE_SIZE, "refused at {bytes} bytes");
+                }
+                Err(error) => panic!("a body does not fail for {error}"),
+            }
+            Ok(())
+        });
     }
 }
 

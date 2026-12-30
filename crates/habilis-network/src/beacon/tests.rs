@@ -241,7 +241,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -257,7 +260,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -270,7 +276,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -328,7 +337,10 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -351,7 +363,10 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -696,7 +711,10 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -714,7 +732,10 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -774,7 +795,10 @@ fn a_walk_that_reads_every_rung_as_taken_says_so() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -815,7 +839,10 @@ fn the_walk_of_a_claim_tick_returns_at_once_on_a_rung_that_says_nothing() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -2457,6 +2484,111 @@ fn a_rung_that_was_released_is_not_read_as_ours_from_its_cache() {
     });
 }
 
+/// Puts an ask for `port` in flight with no probe task, and returns its generation.
+fn put_ask_out(rungs: &mut super::RungWatch, port: u16) -> u64 {
+    let generation = rungs.next_generation;
+    rungs.next_generation += 1;
+    let since = Instant::now();
+    rungs
+        .in_flight
+        .insert(port, super::rung_watch::InFlight { generation, since });
+    generation
+}
+
+/// The report of `answer` to the ask `generation` of `port` arrives now.
+fn answer_ask(
+    rungs: &mut super::RungWatch,
+    port: u16,
+    generation: u64,
+    answer: lookup::ProbeAnswer,
+) {
+    let report = super::RungReport {
+        port,
+        answer,
+        generation,
+    };
+    rungs.note(report, Instant::now());
+}
+
+/// A probe that was out when the rung was released read the beacon that this member then shed. Its
+/// late report must not bring the rung back as ours.
+#[test]
+fn a_late_report_of_an_ask_from_before_the_release_does_not_count() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungRead;
+        use crate::lookup::ProbeAnswer;
+
+        let rung = 40_006;
+        let mut rungs = super::RungWatch::detached();
+        rungs.clear_foreign(rung);
+        let asked = put_ask_out(&mut rungs, rung);
+
+        rungs.release_rung(rung);
+        answer_ask(&mut rungs, rung, asked, ProbeAnswer::Ours);
+
+        assert_eq!(
+            rungs.reading(rung, Instant::now()),
+            RungRead::Unknown,
+            "the released rung has a reading again"
+        );
+        let none: [u16; 0] = [];
+        assert_eq!(rungs.offered_rungs(), none, "the released rung is offered");
+    });
+}
+
+/// A release voids the asks of its own rung only: the ask of another rung and a new ask of the
+/// released rung count.
+#[test]
+fn a_release_voids_no_other_ask() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungRead;
+        use crate::lookup::ProbeAnswer;
+
+        let (released, other) = (40_007, 40_008);
+        let mut rungs = super::RungWatch::detached();
+        let before = put_ask_out(&mut rungs, other);
+
+        rungs.release_rung(released);
+        answer_ask(&mut rungs, other, before, ProbeAnswer::Ours);
+        let after = put_ask_out(&mut rungs, released);
+        answer_ask(&mut rungs, released, after, ProbeAnswer::Ours);
+
+        let now = Instant::now();
+        assert_eq!(
+            rungs.reading(other, now),
+            RungRead::Ours,
+            "the ask of another rung"
+        );
+        assert_eq!(
+            rungs.reading(released, now),
+            RungRead::Ours,
+            "a new ask of the released rung"
+        );
+    });
+}
+
+/// A rung whose probe answered as foreign is not offered, also before a walk reads that answer.
+#[test]
+fn a_rung_that_answers_as_foreign_is_not_offered() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use crate::lookup::ProbeAnswer;
+
+        let rung = 40_009;
+        let mut rungs = super::RungWatch::detached();
+        rungs.clear_foreign(rung);
+        let asked = put_ask_out(&mut rungs, rung);
+
+        answer_ask(&mut rungs, rung, asked, ProbeAnswer::Foreign);
+
+        let none: [u16; 0] = [];
+        assert_eq!(
+            rungs.offered_rungs(),
+            none,
+            "a rung that answered as foreign is offered"
+        );
+    });
+}
+
 /// The holder of the beacon asks for a reading of its own rung every heal tick, and the answer
 /// comes after the tick that asked. While the check is out, the rung is still the one that the
 /// holder bound, so it stays offered: without a reading to stamp it, the rung left the offered
@@ -2844,6 +2976,51 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
         assert!(old_closed, "the old endpoint closed");
         assert!(new_live, "the new endpoint is live");
         assert!(moved, "the new beacon is another endpoint");
+    });
+}
+
+/// A claim again runs in the event loop. It must not wait there for the close of an older beacon:
+/// it keeps that close beside its own.
+#[test]
+fn a_claim_again_does_not_wait_for_a_pending_close() {
+    use super::{Held, RungWatch};
+    use crate::lookup::test_relay;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
+        params.bootstrap_relay = Some(relay);
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        assert!(
+            claim::claim(&params, &peer, &book, &mut beacon).await,
+            "the beacon stands up"
+        );
+        let (reports, _arrivals) = mpsc::unbounded_channel();
+        let mut rungs = RungWatch::new(reports);
+        let (done, pending) = oneshot::channel();
+        let mut closing = Some(pending);
+
+        let claimed = time::timeout(
+            std_Duration::from_secs(20),
+            claim::claim_again(&params, &peer, &book, &mut beacon, &mut rungs, &mut closing),
+        )
+        .await;
+
+        let result = claimed.expect("the claim again was blocked until the pending close ended");
+        assert_eq!(result, Held::Claimed, "the claim again binds");
+        done.send(()).expect("the pending close is awaited");
+        closing
+            .take()
+            .expect("a close to wait for")
+            .await
+            .expect("both closes end");
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
+        peer.close().await;
     });
 }
 
@@ -3299,10 +3476,13 @@ fn shedding_a_beacon_closes_its_endpoint() {
         let endpoint = loopback_endpoint().await;
         let beacon = dead_beacon(endpoint.clone()).await;
 
-        beacon.shed();
+        drop(beacon.shed_then());
 
         settle(&endpoint).await;
-        assert!(endpoint.is_closed(), "`shed` must close, not just abort");
+        assert!(
+            endpoint.is_closed(),
+            "`shed_then` must close, not just abort"
+        );
     });
 }
 
@@ -3397,7 +3577,13 @@ fn clearing_a_dead_beacon_closes_its_endpoint() {
         let endpoint = loopback_endpoint().await;
         let mut slot = Some(dead_beacon(endpoint.clone()).await);
 
-        assert!(releasable(&mut slot), "a dead beacon frees the slot");
+        assert!(
+            releasable(&mut super::Seat {
+                current: &mut slot,
+                closing: &mut None,
+            }),
+            "a dead beacon frees the slot"
+        );
         assert!(slot.is_none(), "and is cleared out of it");
 
         settle(&endpoint).await;
@@ -3423,7 +3609,13 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             doors: None,
         });
 
-        assert!(!releasable(&mut slot), "a live beacon is not releasable");
+        assert!(
+            !releasable(&mut super::Seat {
+                current: &mut slot,
+                closing: &mut None,
+            }),
+            "a live beacon is not releasable"
+        );
         assert!(slot.is_some(), "and is left alone");
         assert!(!endpoint.is_closed(), "its endpoint stays open");
         endpoint.close().await;

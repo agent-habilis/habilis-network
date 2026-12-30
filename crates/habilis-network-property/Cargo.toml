@@ -1,0 +1,18 @@
+[package]
+name = "habilis-network-property"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors = ["Caio Gondim <me@caiogondim.com>"]
+license = "MIT"
+publish = false
+description = "A runner for properties over `arbitrary` values, for tests only."
+
+[dependencies]
+arbitrary.workspace = true
+
+[dev-dependencies]
+habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
+
+[lints]
+workspace = true

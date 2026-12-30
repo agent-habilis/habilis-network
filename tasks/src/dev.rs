@@ -70,9 +70,18 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
     let checks = gate::select(Kind::Check, scope.packages());
     let checks = checks.into_iter().filter(|step| !step.skipped_in_ci());
     run_steps(sh, Kind::Check, scope, checks.collect())?;
+    scripts(sh)?;
     wasm::run(sh, scope)?;
     test(sh, scope)?;
     output::status("Finished", "the gate is green");
+    Ok(())
+}
+
+fn scripts(sh: &Shell) -> TaskOutcome {
+    for &script in gate::SCRIPTS {
+        output::status("Running", script);
+        cmd!(sh, "bun {script}").quiet().run()?;
+    }
     Ok(())
 }
 

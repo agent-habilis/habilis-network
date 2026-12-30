@@ -792,3 +792,69 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod parser_properties {
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
+
+    use super::InviteTicket;
+    use crate::{JoinTarget, base58check};
+    use habilis_network_util::unix_secs::UnixSecs;
+
+    /// A ticket that decodes has one spelling, and a join takes it as an invite.
+    fn assert_one_spelling(token: &str) -> bool {
+        let target: Result<JoinTarget, _> = token.parse();
+        let Ok(ticket) = InviteTicket::decode(token) else {
+            return false;
+        };
+        assert_eq!(ticket.encode(), token.trim(), "one spelling of {token:?}");
+        assert_eq!(
+            target.ok(),
+            Some(JoinTarget::Invite(ticket)),
+            "the join target of {token:?}"
+        );
+        true
+    }
+
+    #[test]
+    fn prop_an_invite_has_one_spelling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // A mint takes its root and its issuer key from the system, so the ticket is built here.
+        let mesh_hash = include_str!("../../wire-vectors/mesh-id-v2-invite-only.txt").trim_end();
+        let mut paths = Paths::default();
+        Property::new(512).check(|input| {
+            let signature: [u8; 64] = input.arbitrary()?;
+            let root: [u8; 32] = input.arbitrary()?;
+            let ticket = InviteTicket {
+                mesh_hash: mesh_hash.to_owned(),
+                expiry: UnixSecs::ZERO,
+                password: false,
+                signature,
+                root_field: root.to_vec(),
+            };
+            let token = ticket.encode();
+            let framed = base58check::decode(&token, "invite ticket").expect("a written ticket");
+            assert!(
+                assert_one_spelling(&token),
+                "a written invite decodes: {token:?}"
+            );
+            // The checksum is made again, so the edit reaches the fields.
+            let edited = mutated(input, &framed)?;
+            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            let other = overwritten(input, &framed)?;
+            paths.record(assert_one_spelling(&base58check::encode(&other)));
+            let space = text(input, 1..=4, " \t\r\n")?;
+            let padded = format!("{space}{token}{space}");
+            assert!(
+                assert_one_spelling(&padded),
+                "a padded invite decodes: {padded:?}"
+            );
+            let raw = bytes(input, 0..=200)?;
+            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
+
+            Ok(())
+        });
+        paths.assert_both("InviteTicket::decode");
+    }
+}

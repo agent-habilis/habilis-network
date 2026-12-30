@@ -43,6 +43,15 @@ pub(crate) struct MutantCrate {
 /// in the commit that brings its baseline.
 pub(crate) const MUTANT_CRATES: &[MutantCrate] = &[
     MutantCrate {
+        // Its tests are in `tests/`, so no `--lib`.
+        name: "habilis-network-property",
+        features: None,
+        test_args: &[],
+        timeout: Duration::from_mins(2),
+        seconds_per_mutant: 5,
+        stage: Stage::Report,
+    },
+    MutantCrate {
         name: "habilis-network-protocol",
         features: None,
         test_args: &["--lib"],

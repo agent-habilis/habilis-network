@@ -140,6 +140,7 @@ fn parse_binding_response(
         return Err(Rejected::OtherTransaction);
     }
 
+    // RFC 5389 lets a reader ignore the bytes after the body that the header declares.
     let body_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
     let body = message
         .get(HEADER_LEN..HEADER_LEN + body_len)
@@ -469,6 +470,7 @@ mod tests {
         HEADER_LEN, IceConfig, MAGIC_COOKIE, Rejected, TRANSACTION_ID_LEN, binding_request,
         gather_reflexive, parse_binding_response,
     };
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
     use tokio::net::UdpSocket;
@@ -507,6 +509,109 @@ mod tests {
         value.extend_from_slice(&port.to_be_bytes());
         value.extend(address.iter().zip(mask).map(|(byte, mask)| byte ^ mask));
         value
+    }
+
+    #[test]
+    fn prop_a_parse_of_any_datagram_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(1024).check(|input| {
+            let datagram = bytes(input, 0..=80)?;
+            let _ = parse_binding_response(&datagram, &TXID);
+            // The header of a reply to this request, so that the attributes are read.
+            let _ = parse_binding_response(&response(ATTR_MAPPED_ADDRESS, &datagram, TXID), &TXID);
+            Ok(())
+        });
+    }
+
+    /// An edit of a reply is refused, or gives an address. A reply of another request is refused.
+    #[test]
+    fn prop_a_mutated_reply_of_another_request_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let valid = response(ATTR_XOR_MAPPED_ADDRESS, &xor_ipv4_value(), TXID);
+        assert!(
+            parse_binding_response(&valid, &TXID).is_ok(),
+            "the reply parses"
+        );
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            // RFC 5389: the bytes after the declared body are not part of the message.
+            let mut padded = valid.clone();
+            padded.extend(bytes(input, 1..=40)?);
+            assert_eq!(
+                parse_binding_response(&padded, &TXID),
+                parse_binding_response(&valid, &TXID),
+                "the address of the reply: {padded:?}"
+            );
+            // The header stays, so that the edit gets to the attributes.
+            let mut body_edited = valid[..HEADER_LEN].to_vec();
+            body_edited.extend(overwritten(input, &valid[HEADER_LEN..])?);
+            let edits = [
+                mutated(input, &valid)?,
+                overwritten(input, &valid)?,
+                body_edited,
+            ];
+            for edited in edits {
+                let accepted = parse_binding_response(&edited, &TXID).is_ok();
+                if accepted {
+                    // RFC 5389: the success type, the length of the body, the cookie, then the id.
+                    assert_eq!(edited[..2], [0x01, 0x01], "a success response");
+                    let declared = usize::from(u16::from_be_bytes([edited[2], edited[3]]));
+                    assert!(HEADER_LEN + declared <= edited.len(), "the declared body");
+                    assert_eq!(edited[4..8], [0x21, 0x12, 0xa4, 0x42], "the cookie");
+                    assert_eq!(edited[8..HEADER_LEN], TXID, "the reply of this request");
+                }
+                paths.record(accepted);
+            }
+            Ok(())
+        });
+        paths.assert_both("parse_binding_response");
+    }
+
+    /// The address of a reply is the bytes of its attribute: XOR with the cookie and the request
+    /// id for `XOR-MAPPED-ADDRESS`, as they are for `MAPPED-ADDRESS`, which counts when it is
+    /// alone.
+    #[test]
+    fn prop_the_address_of_a_reply_is_the_bytes_of_its_attribute() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut mask = [0u8; 16];
+        mask[..4].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        mask[4..].copy_from_slice(&TXID);
+        Property::new(256).check(|input| {
+            let port: u16 = input.arbitrary()?;
+            let address: [u8; 16] = input.arbitrary()?;
+            let xored: bool = input.arbitrary()?;
+            let (attribute, family, width) = (
+                if xored {
+                    ATTR_XOR_MAPPED_ADDRESS
+                } else {
+                    ATTR_MAPPED_ADDRESS
+                },
+                *input.choose(&[FAMILY_IPV4, FAMILY_IPV6])?,
+                4,
+            );
+            let width = if family == FAMILY_IPV6 { 16 } else { width };
+            let mut value = vec![0, family];
+            value.extend_from_slice(&port.to_be_bytes());
+            value.extend_from_slice(&address[..width]);
+            let parsed = parse_binding_response(&response(attribute, &value, TXID), &TXID)
+                .expect("a reply with 1 address parses");
+
+            let port_mask = if xored { 0x2112 } else { 0 };
+            let plain: Vec<u8> = address
+                .iter()
+                .zip(mask)
+                .take(width)
+                .map(|(byte, key)| if xored { byte ^ key } else { *byte })
+                .collect();
+            let ip = match <[u8; 4]>::try_from(plain.as_slice()) {
+                Ok(octets) => net::IpAddr::from(octets),
+                Err(_) => net::IpAddr::from(
+                    <[u8; 16]>::try_from(plain.as_slice()).expect("4 or 16 bytes"),
+                ),
+            };
+            assert_eq!(parsed, SocketAddr::new(ip, port ^ port_mask), "the address");
+            Ok(())
+        });
     }
 
     #[test]

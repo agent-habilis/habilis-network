@@ -84,6 +84,7 @@ pub(crate) fn build_wasm_cdylib(
 ) -> Result<PathBuf, String> {
     let stem = package.replace('-', "_");
     let wasm_name = format!("{stem}.wasm");
+    // scripts/release-graph lists `habilis-network-wasm`: change both together.
     let built = Command::new("cargo")
         .current_dir(repo_root())
         .args([

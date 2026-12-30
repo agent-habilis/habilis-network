@@ -235,6 +235,10 @@ pub struct HandleConfig {
     /// queue of its writer) before the hop is stuck: no candidate for a next hop, and not advertised as a link.
     /// A hop is stuck on the first look after the deadline, so at most one tick of the writer (1 s) later.
     pub relay_stuck_after: Duration,
+    /// How long each cell of an accepted connection is refused before this node closes the connection, so that
+    /// the neighbor dials again. A receiver can read no direct path on a connection that its writer sends on,
+    /// and nothing else tells the writer.
+    pub refused_close_after: Duration,
     /// The floor of the cost that this node advertises for each link that leaves it: the
     /// measured part of the link is added to it (see [`MultihopHandle::link_costs`]). The routing
     /// graph is directed: the links that leave a node carry the cost that the node advertises,
@@ -251,6 +255,7 @@ impl Default for HandleConfig {
             relay_payload: false,
             vector_max_age: topology::DEFAULT_VECTOR_MAX_AGE,
             relay_stuck_after: Duration::from_secs(20),
+            refused_close_after: underlay::DEFAULT_REFUSED_CLOSE_AFTER,
             link_cost: NATIVE_LINK_FLOOR,
         }
     }
@@ -272,6 +277,13 @@ impl HandleConfig {
     #[must_use]
     pub fn vector_max_age(mut self, vector_max_age: Duration) -> Self {
         self.vector_max_age = vector_max_age;
+        self
+    }
+
+    /// Set how long the cells of a connection are all refused before it is closed.
+    #[must_use]
+    pub fn refused_close_after(mut self, refused_close_after: Duration) -> Self {
+        self.refused_close_after = refused_close_after;
         self
     }
 
@@ -402,14 +414,16 @@ impl MultihopHandle {
         // shared with the forwarder and the lookup, which read the vectors
         let topology = Arc::new(RwLock::new(Topology::with_max_age(config.vector_max_age)));
         // shared with the handle accept loop that forwards for it
-        let forwarder = Arc::new(Forwarder::new(
+        let forwarder = Forwarder::new(
             underlay.clone(),
             app_id,
             inbound_tx,
             config.relay_payload,
             config.relay_stuck_after,
             Arc::clone(&topology),
-        ));
+        );
+        // shared with the handle accept loop that forwards for it
+        let forwarder = Arc::new(forwarder.refused_close_after(config.refused_close_after));
 
         let self_addr = Destination::new(app_id).encode();
         // shared by the transport and its receive task
