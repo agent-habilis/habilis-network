@@ -191,8 +191,16 @@ fn a_joiner_after_a_crash_still_gets_the_full_roster() {
         // abort with no close, so the survivors drop them when ICE consent times
         // out. Dropping the member instead leaves its sessions answering consent,
         // and each survivor keeps one of its direct-peer slots for it.
-        tracing::info!(target: "habilis_network::test", "member crashed");
-        members.pop().expect("a member to crash").node.crash().await;
+        let crashed = members.pop().expect("a member to crash");
+        // A node can dial the crashed member again for as long as it holds its id, and a node
+        // with no neighbor left, as in the teardown, warns when that dial times out.
+        let dial_of_the_dead = format!(
+            "dial failed: timed out peer={}",
+            crashed.node.endpoint_id().fmt_short()
+        );
+        habilis_network_test_tracing::allow_warn("iroh_gossip::net::actor", &dial_of_the_dead);
+        tracing::info!(target: "habilis_network::test", "member crashed: {dial_of_the_dead}");
+        crashed.node.crash().await;
         let swept = rosters_until(&members, MEMBERS - 2, Duration::from_mins(4)).await;
         assert!(
             swept.iter().all(|len| *len == MEMBERS - 2),
