@@ -3009,7 +3009,7 @@ fn a_claim_again_does_not_wait_for_a_pending_close() {
         )
         .await;
 
-        let result = claimed.expect("the claim again waits for the pending close");
+        let result = claimed.expect("the claim again was blocked until the pending close ended");
         assert_eq!(result, Held::Claimed, "the claim again binds");
         done.send(()).expect("the pending close is awaited");
         closing
