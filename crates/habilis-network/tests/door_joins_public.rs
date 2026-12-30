@@ -462,21 +462,47 @@ fn two_joiners_at_once_both_link() {
 #[test]
 fn a_join_just_after_the_holder_left_ends_in_1_group() {
     run(async {
-        habilis_network_test_tracing::expect_warn(
-            "iroh::socket::transports::relay::actor",
-            "Another endpoint connected with the same endpoint id",
-        );
         let relays = relays().await;
         let (creator, early) = formed(&relays.ladder).await;
         let mesh = creator.mesh();
+        // The close of a beacon at a leave logs nothing, so only the claims from here on are counted.
+        habilis_network_test_tracing::clear_captured_logs();
         creator.leave().await;
 
         let late = Member::open(joining("late", &mesh)).await;
         let linked = one_roster(&[&early, &late], 2, HELD_DEADLINE).await;
 
         assert!(linked, "no roster of 2");
+        // Both can claim before either sees the claim of the other, and both hold until a holder
+        // probe reads the rival. That probe runs on the heal tick of 15 s, so the roster can come
+        // first, and a count of 1 can be the moment between the 2 claims. So the count has to stay
+        // 1 for the quiet time, and the bound holds some ticks.
+        let claimed_by = Instant::now() + ORPHAN_DEADLINE;
+        let mut alone_since: Option<Instant> = None;
+        while alone_since.is_none_or(|since| since.elapsed() < QUIET) {
+            assert!(
+                Instant::now() < claimed_by,
+                "no 1 holder for {QUIET:?} within {ORPHAN_DEADLINE:?}:\n{}",
+                beacon_lines(&habilis_network_test_tracing::captured_logs())
+            );
+            time::sleep(Duration::from_millis(100)).await;
+            alone_since = if beacons_up() == 1 {
+                alone_since.or_else(|| Some(Instant::now()))
+            } else {
+                None
+            };
+        }
         late.leave().await;
         early.leave().await;
+        // Whether `early` and `late` both claim the rendezvous before either sees the claim of
+        // the other decides it: the relay warns only when both are on it at once.
+        let same_id = (
+            "iroh::socket::transports::relay::actor",
+            "Another endpoint connected with the same endpoint id",
+        );
+        if habilis_network_test_tracing::saw_warn(same_id.0, same_id.1) {
+            habilis_network_test_tracing::expect_warn(same_id.0, same_id.1);
+        }
     });
 }
 
