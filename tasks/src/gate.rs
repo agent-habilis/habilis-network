@@ -349,11 +349,12 @@ pub(crate) fn select(kind: Kind, packages: &[String]) -> Vec<&'static Step> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::process::Command;
 
     use xshell::Shell;
 
-    use super::{Kind, STEPS, Scope};
+    use super::{Kind, STEPS, Scope, Step};
     use crate::util::{metadata, repo_root};
 
     /// Workspace members that never build for wasm32, each with its reason. Every other member
@@ -408,21 +409,22 @@ mod tests {
     }
 
     /// The blob test rows run `blob::`, `lookup::relay::tests::blob_tickets::` and the test file
-    /// `blob_constructors`. A test behind `blob` in another place would run in no row.
+    /// `blob_constructors`. A test behind `blob` in another place would run in no row, and so
+    /// would a second gate in a listed file.
     #[test]
-    fn each_file_with_code_behind_blob_is_one_that_the_blob_rows_cover() {
+    fn each_gate_of_blob_is_one_that_the_blob_rows_cover() {
         let _guard = ::habilis_network_test_tracing::init();
         let grep = Command::new("git")
             .current_dir(repo_root())
-            .args(["grep", "--untracked", "-l", r#"feature = "blob""#, "--"])
+            .args(["grep", "--untracked", "-c", r#"feature = "blob""#, "--"])
             .args(["crates/habilis-network/src", "crates/habilis-network/tests"])
             .output()
             .expect("git runs");
-        let files = String::from_utf8_lossy(&grep.stdout);
-        let outside: Vec<&str> = files
+        let counts = String::from_utf8_lossy(&grep.stdout);
+        let outside: Vec<&str> = counts
             .lines()
-            .filter_map(|file| file.strip_prefix("crates/habilis-network/"))
-            .filter(|file| !file.starts_with("src/blob/"))
+            .filter_map(|line| line.strip_prefix("crates/habilis-network/"))
+            .filter(|line| !line.starts_with("src/blob/"))
             .collect();
         let test_files = include_str!("../../crates/habilis-network/Cargo.toml")
             .lines()
@@ -432,17 +434,87 @@ mod tests {
         assert_eq!(
             outside,
             [
-                "src/lib.rs",
-                "src/lookup/relay.rs",
-                "src/ops.rs",
-                "src/transport/mod.rs",
-                "src/transport/payload_path.rs",
+                "src/lib.rs:1",
+                "src/lookup/relay.rs:1",
+                "src/ops.rs:1",
+                "src/transport/mod.rs:1",
+                "src/transport/payload_path.rs:1",
             ],
-            "if the new file holds a test, add it to a blob test row in `STEPS` and in `ci.yml`"
+            "if the new gate holds a test, add it to a blob test row in `STEPS` and in `ci.yml`"
         );
         assert_eq!(
             test_files, 1,
             "a second test file that needs `blob` runs in no row until a row names it"
+        );
+    }
+
+    fn blob_test_rows() -> impl Iterator<Item = &'static Step> {
+        STEPS.iter().filter(|step| {
+            matches!(step.kind, Kind::Test) && step.args.starts_with(&["--features", "blob"])
+        })
+    }
+
+    /// Whether `path`, as in `lookup::relay::tests`, names a module of the engine library.
+    fn names_a_module(path: &str) -> bool {
+        let mut folder = repo_root().join("crates/habilis-network/src");
+        let mut source = fs::read_to_string(folder.join("lib.rs")).expect("the library root");
+        for segment in path.split("::").filter(|segment| !segment.is_empty()) {
+            let declared = format!("mod {segment}");
+            let Some(at) = source.lines().position(|line| {
+                line.trim_start()
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub ")
+                    .strip_prefix(&declared)
+                    .is_some_and(|rest| rest == ";" || rest == " {")
+            }) else {
+                return false;
+            };
+            let rest: Vec<&str> = source.lines().skip(at).collect();
+            folder.push(segment);
+            source = if rest[0].ends_with(';') {
+                fs::read_to_string(folder.with_extension("rs"))
+                    .or_else(|_| fs::read_to_string(folder.join("mod.rs")))
+                    .expect("a declared module has a file")
+            } else {
+                rest.join("\n")
+            };
+        }
+        true
+    }
+
+    /// Cargo runs 0 tests and exits 0 when a filter matches no name, as after a rename.
+    #[test]
+    fn each_filter_of_a_blob_row_names_a_module() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let filters: Vec<&str> = blob_test_rows()
+            .flat_map(|step| step.args.iter().skip_while(|arg| **arg != "--").skip(1))
+            .copied()
+            .collect();
+
+        assert!(!filters.is_empty(), "no blob row has a filter");
+        let lost: Vec<&str> = filters
+            .into_iter()
+            .filter(|filter| !names_a_module(filter))
+            .collect();
+        assert!(lost.is_empty(), "these filters match no test: {lost:?}");
+    }
+
+    #[test]
+    fn the_blob_job_of_ci_runs_the_blob_rows() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let in_ci: Vec<&str> = workflow
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("cargo test") && line.contains("--features blob "))
+            .collect();
+        let in_gate: Vec<String> = blob_test_rows()
+            .map(|step| format!("cargo {}", step.command(&[]).join(" ")))
+            .collect();
+
+        assert_eq!(
+            in_ci, in_gate,
+            "`ci.yml` and `STEPS` must run the same blob tests"
         );
     }
 
