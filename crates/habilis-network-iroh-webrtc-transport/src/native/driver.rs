@@ -402,10 +402,11 @@ pub(crate) async fn drive_session(
 
 /// The end of a session whose poll failed in DTLS with `first`.
 ///
-/// str0m 0.26 reads the `close_notify` of the far side and, in the same pass, can hand a waiting
-/// send of SCTP to the DTLS that has just closed. That send fails before str0m reports
-/// [`Event::Closed`], so the poll goes on: with `Closed` the far side ended the session, and
-/// without it `first` did.
+/// In str0m 0.26.0, `poll_output` of dtls.rs turns a packet into `Timeout`, and the DTLS loop of
+/// `do_poll_output` in lib.rs ends at it. The answer to the `close_notify` of the far side is such a
+/// packet, so the loop ends before it reads `CloseNotify`. A send of SCTP that waits then goes to
+/// the DTLS that has just closed, and fails before str0m reports [`Event::Closed`]. So the poll goes
+/// on: with `Closed` the far side ended the session, and without it `first` did.
 async fn end_after_dtls_error(rtc: &mut Rtc, socket: &UdpSocket, first: RtcError) -> SessionEnd {
     loop {
         match rtc.poll_output() {
@@ -415,6 +416,7 @@ async fn end_after_dtls_error(rtc: &mut Rtc, socket: &UdpSocket, first: RtcError
                     .await;
             }
             Ok(Output::Event(Event::Closed)) => {
+                tracing::debug!(%first, "a send failed on the DTLS that the far side closed");
                 flush_transmits(rtc, socket).await;
                 return SessionEnd::Closed("closed by the far side");
             }
@@ -649,7 +651,10 @@ mod tests {
 
             far.rtc.close().expect("close the far side");
             flush_transmits(&mut far.rtc, &far.socket).await;
-            time::sleep(Duration::from_millis(100)).await;
+            time::timeout(Duration::from_secs(10), near.socket.readable())
+                .await
+                .expect("the close of the far side arrives")
+                .expect("the socket is readable");
             let mut channel = near
                 .rtc
                 .channel(near.channel_id)
