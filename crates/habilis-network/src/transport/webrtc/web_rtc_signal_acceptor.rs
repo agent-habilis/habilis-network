@@ -1,15 +1,19 @@
 //! The signal acceptor of the `WebRTC` plane: answers an inbound offer.
 
 use std::future::{self, Future};
+#[cfg(test)]
+use std::time::Duration;
 
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
 use super::signal_deadlines::SignalDeadlines;
 
 use anyhow::{Context, Result};
-use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, SignalEnvelope, WebRtcHandle};
+use habilis_network_iroh_webrtc_transport::{
+    HeldSessions, MAX_ENVELOPE_BYTES, SignalEnvelope, WebRtcHandle,
+};
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Accepting, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 
@@ -176,6 +180,9 @@ pub struct WebRtcSignalAcceptor {
     deadlines: SignalDeadlines,
     /// How far ICE may reach — host-only on a loopback mesh.
     ice: IceProfile,
+    /// Tests only: how long an offer that arrived waits before it is handled, as on a loaded host.
+    #[cfg(test)]
+    handling_delay: Duration,
 }
 
 impl WebRtcSignalAcceptor {
@@ -197,6 +204,8 @@ impl WebRtcSignalAcceptor {
             admission,
             deadlines: SignalDeadlines::DEFAULT,
             ice,
+            #[cfg(test)]
+            handling_delay: Duration::ZERO,
         }
     }
 
@@ -206,9 +215,53 @@ impl WebRtcSignalAcceptor {
         self.deadlines = deadlines;
         self
     }
+
+    /// Handle each offer `delay` after it arrived.
+    #[cfg(test)]
+    pub(crate) fn handling_delay(mut self, delay: Duration) -> Self {
+        self.handling_delay = delay;
+        self
+    }
+
+    /// End the session with the peer of `connection` if its offer proves that the session is dead on its side. `held`
+    /// has the sessions of the moment when the offer arrived, so only a session that was live before the handshake of
+    /// that offer can end.
+    ///
+    /// A peer with a working session never offers again (admission's `HaveSession` refuses its dialer). Without this,
+    /// the recovery from a half-attached session cost the offerer two stale ticks plus our session's idle-out per
+    /// round: observed as about 2 minutes of refused offers to a browser-held rendezvous. The identity is TLS-proven,
+    /// so only the peer itself can end the session.
+    ///
+    /// The offer proves nothing about a session that is newer than the offer. Two offers that cross make one: the
+    /// peer gave its own up for ours, and we can handle it after our round is over. In doubt the session stays: a dead
+    /// one ends at its idle limit, and a live one that ends takes its frames with it.
+    ///
+    /// Not when our own offer to the peer is in flight: the two offers cross, both halves are alive, and the glare rule
+    /// of [`Self::accept`] decides which offer is answered.
+    fn end_dead_session(&self, connection: &Connection, held: &HeldSessions) {
+        let remote = connection.remote_id();
+        let is_given_up = connection.close_reason().is_some();
+        if is_given_up || self.admission.is_offering_to(remote) {
+            return;
+        }
+        if self.handle.detach_held(&remote, held) {
+            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session that is older than a fresh offer");
+        }
+    }
 }
 
 impl ProtocolHandler for WebRtcSignalAcceptor {
+    async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
+        // Before the handshake: the peer is not known yet, so this is every session that is older than the offer.
+        // One copy of an id and a count for each session, so the ceiling on the sessions bounds it.
+        let held = self.handle.held_sessions();
+        let connection = accepting.await?;
+        #[cfg(test)]
+        time::sleep(self.handling_delay).await;
+        self.end_dead_session(&connection, &held);
+        Ok(connection)
+    }
+
     fn accept(
         &self,
         connection: Connection,
@@ -221,19 +274,9 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // a wasted negotiation.
         let remote = connection.remote_id();
 
-        // An offer from a peer we already hold a session with is itself the
-        // proof that *their* half is gone: a peer with a working session
-        // never re-offers (admission's `HaveSession` refuses its dialer).
-        // Without this, the recovery from a half-attached session cost the
-        // offerer two stale ticks plus our session's idle-out per round —
-        // observed as ~2 minutes of "InFlight"/refused re-offers to a
-        // browser-held rendezvous. The identity is TLS-proven, so only the
-        // peer itself can trigger the detach.
-        // Not when our own offer to the peer is in flight: the two offers cross, both halves are
-        // alive, and the glare rule below decides which offer is answered.
-        let crossing = self.admission.is_offering_to(remote);
-        if !crossing && self.handle.has_session(&remote) && self.handle.detach(&remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session on a fresh offer");
+        // The peer gave this offer up before we handled it: nobody waits for an answer.
+        if connection.close_reason().is_some() {
+            return future::ready(Ok(()));
         }
 
         // Admit *before* spawning, in the synchronous prefix of `accept`. Two

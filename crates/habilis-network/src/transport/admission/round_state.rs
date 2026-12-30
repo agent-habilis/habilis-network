@@ -4,7 +4,8 @@ use n0_future::task::AbortHandle;
 
 use super::Round;
 
-/// The role of this node in a round: it offered, or it answers an offer of the peer.
+/// The role of this node in a round: it offered, or it answers an offer of the peer. A paced offer of the underlay counts
+/// as an answer: no offer of the peer takes its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum Side {

@@ -4918,6 +4918,78 @@ mod tests {
         );
     }
 
+    /// The signal acceptor of `endpoint`, with the deadlines of the product and host candidates only.
+    fn acceptor_of(
+        endpoint: &Endpoint,
+        hub: &WebRtcHandle,
+        admission: &SignalAdmission,
+    ) -> WebRtcSignalAcceptor {
+        let book = lookup::address_book(endpoint);
+        let local = endpoint.id();
+        let ice = IceProfile { host_only: true };
+        let (hub, admission) = (hub.clone(), admission.clone());
+        WebRtcSignalAcceptor::new(hub, endpoint.clone(), book, local, admission, ice)
+    }
+
+    /// **An offer ends no session that is newer than the offer.** The offer of the higher id arrives, the lower id is slow
+    /// to handle it, and in the meantime the offer of the lower id makes the session of both. The higher id gives its
+    /// offer up; the news of that can be lost.
+    #[test]
+    fn an_offer_that_was_given_up_and_is_handled_late_ends_no_session() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                for closes in [true, false] {
+                    let (first, second) = (endpoint().await, endpoint().await);
+                    let ((lower, lower_hub), (higher, higher_hub)) = if first.0.id() < second.0.id()
+                    {
+                        (first, second)
+                    } else {
+                        (second, first)
+                    };
+                    let lower_table = SignalAdmission::new(MAX_CONNECTIONS);
+                    let higher_table = SignalAdmission::new(MAX_CONNECTIONS);
+                    let slow = acceptor_of(&lower, &lower_hub, &lower_table)
+                        .handling_delay(Duration::from_secs(3));
+                    let lower_router: Router = Router::builder(lower.clone())
+                        .accept(NUDGE_ALPN, NudgeAcceptor)
+                        .accept(MESH_WEBRTC_SIGNAL_ALPN, slow)
+                        .spawn();
+                    let higher_router = serve(&higher, &higher_hub, &higher_table);
+                    let offer = higher
+                        .connect(lower.addr(), MESH_WEBRTC_SIGNAL_ALPN)
+                        .await
+                        .expect("the offer of the higher id arrives");
+
+                    Box::pin(open_session(
+                        &lower,
+                        &lookup::address_book(&lower),
+                        higher.addr(),
+                        &lower_hub,
+                        &lower_table,
+                        IceProfile { host_only: true },
+                    ))
+                    .await
+                    .expect("the open of the lower id");
+                    if closes {
+                        offer.close(0u32.into(), b"");
+                    }
+
+                    time::sleep(Duration::from_secs(4)).await;
+                    let at_lower = lower_hub.has_session(&higher.id());
+                    let at_higher = higher_hub.has_session(&lower.id());
+                    assert!(
+                        at_lower && at_higher,
+                        "the late offer ended the session (closes: {closes}): lower {at_lower}, higher {at_higher}"
+                    );
+                    lower_router.shutdown().await.expect("shutdown");
+                    higher_router.shutdown().await.expect("shutdown");
+                }
+            },
+        );
+    }
+
     /// An answerer that closes the first `refusals` offers with `code`, and gives each later one to `acceptor`.
     #[derive(Debug, Clone)]
     struct RefusesFirst {
@@ -4953,17 +5025,10 @@ mod tests {
             code,
             // Arc: the router and the test read one count.
             offers: Arc::new(AtomicUsize::new(0)),
-            acceptor: WebRtcSignalAcceptor::new(
-                server_hub.clone(),
-                server.clone(),
-                lookup::address_book(&server),
-                server.id(),
-                SignalAdmission::new(MAX_CONNECTIONS),
-                ice,
-            ),
+            acceptor: acceptor_of(&server, &server_hub, &SignalAdmission::new(MAX_CONNECTIONS)),
         };
         let offers = Arc::clone(&handler.offers);
-        let router = Router::builder(server.clone())
+        let router: Router = Router::builder(server.clone())
             .accept(NUDGE_ALPN, NudgeAcceptor)
             .accept(MESH_WEBRTC_SIGNAL_ALPN, handler)
             .spawn();
@@ -5089,11 +5154,11 @@ mod tests {
                     one.expect("the first dial");
                     two.expect("the second dial");
                     time::sleep(Duration::from_secs(1)).await;
+                    let at_first = first_hub.has_session(&second.id());
+                    let at_second = second_hub.has_session(&first.id());
                     assert!(
-                        first_hub.has_session(&second.id()) && second_hub.has_session(&first.id()),
-                        "round {round}: first {}, second {}",
-                        first_hub.has_session(&second.id()),
-                        second_hub.has_session(&first.id()),
+                        at_first && at_second,
+                        "round {round}: first {at_first}, second {at_second}"
                     );
                     let _ = first_hub.detach(&second.id());
                     let _ = second_hub.detach(&first.id());

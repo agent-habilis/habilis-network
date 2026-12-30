@@ -165,6 +165,9 @@ mod bench_error;
 #[cfg(all(feature = "bench", any(feature = "native", feature = "web")))]
 pub use bench_error::BenchError;
 
+mod held_sessions;
+pub use held_sessions::HeldSessions;
+
 #[cfg(any(feature = "native", feature = "web"))]
 mod attach_error;
 #[cfg(any(feature = "native", feature = "web"))]

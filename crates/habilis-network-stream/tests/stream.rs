@@ -510,7 +510,7 @@ fn two_nodes_that_open_a_stream_of_each_other_once_both_read() {
 
 /// Each node offers the other a data channel, and a pair has one: the node that gives its offer up reads over the
 /// channel of the other offer. A second open of that node waits for the same channel, because an offer that lost to the
-/// one of the peer is not a round that failed.
+/// one of the peer is no failure for the caller that waits for the session.
 #[test]
 fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
     let guard = habilis_network_test_tracing::init();

@@ -17,7 +17,7 @@ use super::session_handle::SessionHandle;
 use super::session_registry::SessionRegistry;
 use super::web_rtc_endpoint::WebRtcEndpoint;
 use crate::attach_error::AttachError;
-use crate::{IN_QUEUE, OUT_QUEUE, custom_addr};
+use crate::{HeldSessions, IN_QUEUE, OUT_QUEUE, custom_addr};
 
 use std::fmt;
 /// Factory for the `WebRTC` datagram lane of one iroh endpoint.
@@ -118,6 +118,19 @@ impl WebRtcTransport {
     /// existed. A later [`Self::attach`] may replace it.
     pub fn detach(&self, remote: &EndpointId) -> bool {
         self.registry.remove(remote)
+    }
+
+    /// The live sessions of this moment, for a later [`detach_held`](Self::detach_held).
+    #[must_use]
+    pub fn held_sessions(&self) -> HeldSessions {
+        self.registry.held()
+    }
+
+    /// Tears down the session for `remote` if it is the one that `held` names. A session that came up later stays.
+    /// Returns whether it was torn down.
+    #[must_use]
+    pub fn detach_held(&self, remote: &EndpointId, held: &HeldSessions) -> bool {
+        self.registry.remove_held(remote, held)
     }
 
     /// Tests only: drop every session at once, which aborts their driver tasks
