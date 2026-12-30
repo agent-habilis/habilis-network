@@ -633,8 +633,12 @@ mod prop {
     };
     use crate::generate::{message_body, nickname};
 
-    /// The C0 controls that a body refuses: each one but tab, newline and carriage return.
-    const CONTROLS: &str = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+    /// The controls that a body refuses: each C0 one but tab, newline and carriage return, then DEL
+    /// and each C1 one.
+    const CONTROLS: &str = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\
+        \x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f\
+        \u{80}\u{81}\u{82}\u{83}\u{84}\u{85}\u{86}\u{87}\u{88}\u{89}\u{8a}\u{8b}\u{8c}\u{8d}\u{8e}\u{8f}\
+        \u{90}\u{91}\u{92}\u{93}\u{94}\u{95}\u{96}\u{97}\u{98}\u{99}\u{9a}\u{9b}\u{9c}\u{9d}\u{9e}\u{9f}";
 
     fn app_message(author: &Nickname, body: MessageBody) -> Message {
         let tag = AppTag::try_new("app_msg").expect("a valid app tag");
@@ -658,10 +662,14 @@ mod prop {
         let author = nickname(input)?;
         let message = app_message(&author, message_body(input, max_chars)?);
         let parsed = sent_and_parsed(&message);
-        assert_eq!(parsed.body, message.body);
-        assert_eq!(parsed.author, message.author);
-        assert_eq!(parsed.version, VERSION);
-        assert_eq!(parsed.kind, MessageKind::app_broadcast("app_msg"));
+        assert_eq!(parsed.body, message.body, "the body after the parse");
+        assert_eq!(parsed.author, message.author, "the author after the parse");
+        assert_eq!(parsed.version, VERSION, "the version after the parse");
+        assert_eq!(
+            parsed.kind,
+            MessageKind::app_broadcast("app_msg"),
+            "the kind after the parse"
+        );
         Ok(())
     }
 
@@ -669,6 +677,26 @@ mod prop {
     fn prop_message_round_trip() {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(1024).check(|input| round_trip(input, 200));
+    }
+
+    /// Every printable ASCII character, so that a quote and a backslash, which JSON escapes, are
+    /// in most bodies.
+    #[test]
+    fn prop_ascii_body_round_trip() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let printable: String = (' '..='~').collect();
+        Property::new(512).check(|input| {
+            let body = text(input, 0..=200, &printable)?;
+            let body = MessageBody::try_new(&body).expect("printable ASCII is a body");
+            let author = nickname(input)?;
+            let message = app_message(&author, body);
+            assert_eq!(
+                sent_and_parsed(&message).body,
+                message.body,
+                "the body after the parse"
+            );
+            Ok(())
+        });
     }
 
     #[test]
@@ -681,7 +709,11 @@ mod prop {
             } else {
                 Message::new_left(&super::sid(), &author)
             };
-            assert_eq!(sent_and_parsed(&message).kind, message.kind);
+            assert_eq!(
+                sent_and_parsed(&message).kind,
+                message.kind,
+                "the presence after the parse"
+            );
             Ok(())
         });
     }
@@ -710,7 +742,9 @@ mod prop {
             let body = message_body(input, MAX_MESSAGE_SIZE)?;
             match app_message(&Nickname::from("nick-name"), body).serialize() {
                 Ok(bytes) => assert!(bytes.len() <= MAX_MESSAGE_SIZE, "{}", bytes.len()),
-                Err(MessageError::Oversize { bytes }) => assert!(bytes > MAX_MESSAGE_SIZE),
+                Err(MessageError::Oversize { bytes }) => {
+                    assert!(bytes > MAX_MESSAGE_SIZE, "refused at {bytes} bytes");
+                }
                 Err(error) => panic!("a body does not fail for {error}"),
             }
             Ok(())
