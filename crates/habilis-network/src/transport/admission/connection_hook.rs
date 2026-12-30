@@ -11,7 +11,7 @@ use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks};
 
 use super::SignalAdmission;
 
-use iroh_gossip::net;
+use iroh_gossip as net;
 /// Reports every connection of the endpoint it is installed on, in or out and
 /// on any protocol, to its [`SignalAdmission`], which keeps them under their
 /// peer so that it can close and prune them. On a mesh that lets no payload ride
@@ -29,7 +29,7 @@ impl EndpointHooks for ConnectionHook {
     ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
         self.admission.note_connection(connection);
         #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-        if connection.alpn() == net::GOSSIP_ALPN {
+        if connection.alpn() == net::ALPN {
             payload_path::track_gossip_conn(connection);
         }
         let watch_paths = self.admission.watch_paths.load(Ordering::Relaxed);
@@ -39,7 +39,7 @@ impl EndpointHooks for ConnectionHook {
         // The accept side watches the gossip connections it holds
         // (`DirectOnlyGossip::accept`). iroh-gossip dials its own, so the
         // watch for those starts here, with the same rule.
-        if connection.side().is_client() && watch_paths && connection.alpn() == net::GOSSIP_ALPN {
+        if connection.side().is_client() && watch_paths && connection.alpn() == net::ALPN {
             direct_only_gossip::watch_relay_policy_and_refusal(
                 connection,
                 self.admission.path_sink(),

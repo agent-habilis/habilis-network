@@ -64,6 +64,10 @@ pub struct InjectedEndpoint {
     /// enforces its direct-peer cap on this table, so a table made elsewhere would
     /// get no report from the hook.
     pub(super) admission: transport::SignalAdmission,
+    /// The handle of the mDNS address lookup of the endpoint, when `bind` wired one.
+    /// The mesh hears the other members of its mesh on the LAN through it, and marks
+    /// the endpoint as a member in the record it announces.
+    pub(super) mdns: Option<lookup::MdnsHandle>,
     /// Whether the endpoint chooses its home from 2 relays or more.
     pub(super) chooses_home: bool,
     /// Whether the endpoint was bound with UDP. A mesh set up on one that was not runs as a
@@ -78,9 +82,6 @@ impl InjectedEndpoint {
     /// The keys of the handles are checked before anything is bound, so a
     /// refused handle is not spent on an endpoint. `max_connections` is the ceiling of
     /// direct connections, as in [`SetupParams::max_connections`](super::SetupParams::max_connections).
-    ///
-    /// The mDNS switch of `lookups` has no effect here. Each mesh that the endpoint joins has its own mDNS service, and
-    /// the lookups of that mesh decide if its member speaks on the LAN.
     ///
     /// # Errors
     /// `max_connections` is below the minimum, `0` too. `transports` has no `WebRTC` handle, or it already has an admission table
@@ -126,19 +127,53 @@ impl InjectedEndpoint {
         transports.admission = Some(admission.clone());
         #[cfg(all(feature = "multihop", feature = "host"))]
         let multihop = transports.multihop.clone();
-        // Each mesh of the endpoint opens its own LAN service on it.
-        transports.lan_service = lookup::LanService::OfTheMember;
-        let endpoint =
-            lookup::build_endpoint(lookups, Some(secret), None, alpns, transports).await?;
+        let (endpoint, mdns) =
+            lookup::build_endpoint_keeping_mdns(lookups, Some(secret), None, alpns, transports)
+                .await?;
         Ok(Self {
             endpoint,
             webrtc,
             #[cfg(all(feature = "multihop", feature = "host"))]
             multihop,
             admission,
+            mdns,
             chooses_home,
             udp,
         })
+    }
+
+    /// The bound endpoint, for the caller's own protocol.
+    ///
+    /// An application that shares its identity with a mesh dials and accepts on
+    /// this endpoint before the mesh is set up: agent-share fetches the manifest
+    /// of a share on it while the mesh join runs. The getter does not weaken the
+    /// rule of [`InjectedEndpoint::bind`]: the transports and the connection hook
+    /// are installed before the bind, and a bound `Endpoint` takes neither.
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The `WebRTC` handle that the endpoint was bound with, for the caller's own
+    /// signaling path (the JSEP offer and answer of a data channel).
+    #[must_use]
+    pub fn webrtc(&self) -> &habilis_network_iroh_webrtc_transport::WebRtcHandle {
+        &self.webrtc
+    }
+}
+
+impl InjectedEndpoint {
+    /// A copy of the mDNS handle. Where mDNS is compiled in the handle is a clonable lookup, and
+    /// where it is not the handle is `Infallible`, which is `Copy`: one `clone` call cannot suit
+    /// both builds.
+    #[cfg(all(feature = "host", feature = "mdns"))]
+    pub(super) fn mdns_handle(&self) -> Option<lookup::MdnsHandle> {
+        self.mdns.clone()
+    }
+
+    #[cfg(all(feature = "host", not(feature = "mdns")))]
+    pub(super) fn mdns_handle(&self) -> Option<lookup::MdnsHandle> {
+        self.mdns
     }
 }
 

@@ -1,5 +1,7 @@
 use crate::{beacon, transport};
-use iroh_gossip::{api, net, proto};
+use iroh_gossip as api;
+use iroh_gossip as net;
+use iroh_gossip as proto;
 #[cfg(all(unix, feature = "host"))]
 use std::fs::{File, OpenOptions};
 #[cfg(all(unix, feature = "host"))]
@@ -300,7 +302,6 @@ type UnderlaySlot = Option<()>;
 #[cfg(feature = "host")]
 async fn build_member_endpoint(
     build: &SetupBuild<'_>,
-    topic: proto::TopicId,
     injected: Option<InjectedEndpoint>,
 ) -> Result<(
     Endpoint,
@@ -308,6 +309,7 @@ async fn build_member_endpoint(
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
     transport::SignalAdmission,
     Option<underlay_webrtc::UnderlayWebRtc>,
+    Option<lookup::MdnsHandle>,
 )> {
     if let Some(injected) = injected {
         // Shared endpoint: no key to mint, nothing to bind. `InjectedEndpoint::bind`
@@ -315,6 +317,7 @@ async fn build_member_endpoint(
         // decides multi-hop, as it does for an endpoint the engine builds: a handle
         // on a mesh whose list has no `multihop` (or on a node with no UDP) is
         // dropped, so no vector is advertised or taken in and no route resolves.
+        let mdns = injected.mdns_handle();
         let had_multihop = injected.multihop.is_some();
         let multihop = injected.multihop.filter(|_| build.multihop);
         if had_multihop && multihop.is_none() {
@@ -340,6 +343,7 @@ async fn build_member_endpoint(
             injected.webrtc,
             injected.admission,
             None,
+            mdns,
         ));
     }
     // Made before the endpoint, because the endpoint reports its connections
@@ -347,28 +351,33 @@ async fn build_member_endpoint(
     let admission = build.admission.clone();
     if build.multihop {
         // The cap also bounds the sessions of the underlay: it holds one to each known member that needs one.
-        let (endpoint, handle, webrtc, underlay_webrtc) = lookup::build_peer_multihop_with(
+        let (endpoint, handle, webrtc, underlay_webrtc, mdns) = lookup::build_peer_multihop_with(
             build.lookups,
             build.transports,
             Some(&admission),
             lookup::multihop_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
-            Some(topic),
             // The mesh tells its members a new address.
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc))
+        Ok((
+            endpoint,
+            Some(handle),
+            webrtc,
+            admission,
+            underlay_webrtc,
+            mdns,
+        ))
     } else {
-        let (endpoint, webrtc) = lookup::build_peer_webrtc_with(
+        let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
             build.lookups,
             build.transports,
             Some(&admission),
-            lookup::LanService::OfTheMember,
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        Ok((endpoint, None, webrtc, admission, None))
+        Ok((endpoint, None, webrtc, admission, None, mdns))
     }
 }
 
@@ -379,7 +388,6 @@ async fn build_member_endpoint(
 #[cfg(not(feature = "host"))]
 async fn build_member_endpoint(
     build: &SetupBuild<'_>,
-    topic: proto::TopicId,
     injected: Option<InjectedEndpoint>,
 ) -> Result<(
     Endpoint,
@@ -387,6 +395,7 @@ async fn build_member_endpoint(
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
     transport::SignalAdmission,
     UnderlaySlot,
+    Option<lookup::MdnsHandle>,
 )> {
     if let Some(injected) = injected {
         // A browser has no multi-hop underlay, so a multihop handle that the caller
@@ -404,35 +413,39 @@ async fn build_member_endpoint(
             injected.webrtc,
             injected.admission,
             None,
+            injected.mdns,
         ));
     }
-    #[cfg(not(feature = "multihop"))]
-    let _ = topic;
     let admission = build.admission.clone();
     #[cfg(feature = "multihop")]
     if build.multihop {
-        let (endpoint, handle, webrtc, underlay_webrtc) = lookup::build_peer_multihop_with(
+        let (endpoint, handle, webrtc, underlay_webrtc, mdns) = lookup::build_peer_multihop_with(
             build.lookups,
             build.transports,
             Some(&admission),
             lookup::browser_handle_config(build.relay_transport),
             lookup::underlay_cap(build.max_connections),
-            Some(topic),
             // The mesh tells its members a new address.
             lookup::HomePolicy::FollowFastest,
         )
         .await?;
-        return Ok((endpoint, Some(handle), webrtc, admission, underlay_webrtc));
+        return Ok((
+            endpoint,
+            Some(handle),
+            webrtc,
+            admission,
+            underlay_webrtc,
+            mdns,
+        ));
     }
-    let (endpoint, webrtc) = lookup::build_peer_webrtc_with(
+    let (endpoint, webrtc, mdns) = lookup::build_peer_webrtc_with(
         build.lookups,
         build.transports,
         Some(&admission),
-        lookup::LanService::OfTheMember,
         lookup::HomePolicy::FollowFastest,
     )
     .await?;
-    Ok((endpoint, None, webrtc, admission, None))
+    Ok((endpoint, None, webrtc, admission, None, mdns))
 }
 
 /// The endpoint and its `WebRTC` transport must share one key: the transport
@@ -614,7 +627,7 @@ struct Assembled {
     endpoint: Endpoint,
     router: iroh_Router,
     gossip: net::Gossip,
-    topic: api::GossipTopic,
+    topic: (api::GossipSender, api::GossipReceiver),
     rdv: RendezvousParams,
     cohost: CoHostPolicy,
     /// The raw mesh password (passworded mesh) — retained so the daemon can
@@ -2451,6 +2464,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             #[cfg(feature = "host")]
             owner: None,
             #[cfg(feature = "host")]
+            exit_when_owner_lost: false,
+            #[cfg(feature = "host")]
             daemon_lock,
         },
     })
@@ -2587,6 +2602,16 @@ async fn setup_create(
     let mut seed = [0u8; 32];
     rand::rng().fill_bytes(&mut seed);
 
+    #[cfg_attr(
+        not(feature = "multihop"),
+        expect(
+            unused_variables,
+            reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
+        )
+    )]
+    let (endpoint, multihop, webrtc, admission, underlay_webrtc, mdns) =
+        build_member_endpoint(build, injected).await?;
+
     let mut mesh = Mesh::try_new(Seed::new(seed), name.clone(), config)?;
     // Invite-only: mint the invite root + issuer keypair and bake the issuer
     // pubkey into the id BEFORE it is rendered. Cheap (random keys, no Argon2).
@@ -2626,21 +2651,6 @@ async fn setup_create(
     let id_str = mesh.to_string();
     let mesh_id = MeshId::try_new(&id_str).expect("Mesh::to_string always produces a valid MeshId");
 
-    // The one place the protocol's byte-shaped TopicId becomes iroh-gossip's.
-    // Keeping the conversion here is what lets habilis-network-protocol build
-    // without iroh-gossip at all (see habilis_network_protocol::topic).
-    let topic_id = proto::TopicId::from_bytes(mesh.topic_id().to_bytes());
-
-    #[cfg_attr(
-        not(feature = "multihop"),
-        expect(
-            unused_variables,
-            reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
-        )
-    )]
-    let (endpoint, multihop, webrtc, admission, underlay_webrtc) =
-        build_member_endpoint(build, topic_id, injected).await?;
-
     sink.emit(NodeEvent::Info(format!(
         "created #{name} and joined as <{author}>"
     )));
@@ -2658,7 +2668,11 @@ async fn setup_create(
         sink.emit(NodeEvent::Info(format!("advertising on #{directory}")));
     }
     // `ready` is emitted by `run`, once the IPC socket accepts — not here.
-    let lan_contacts = lookup::lan_contacts(&endpoint, build.lookups, topic_id).await?;
+    // The one place the protocol's byte-shaped TopicId becomes iroh-gossip's.
+    // Keeping the conversion here is what lets habilis-network-protocol build
+    // without iroh-gossip at all (see habilis_network_protocol::topic).
+    let topic_id = proto::TopicId::from_bytes(mesh.topic_id().to_bytes());
+    let lan_contacts = lookup::lan_contacts(&endpoint, mdns, &topic_id).await?;
     lifecycle::log_ready(
         topic_id,
         name.as_str(),
@@ -2747,10 +2761,10 @@ async fn setup_join(
             reason = "no multihop handle without the `multihop` feature — see `build_member_endpoint`"
         )
     )]
-    let (endpoint, multihop, webrtc, admission, underlay_webrtc) =
-        build_member_endpoint(build, topic_id, injected).await?;
+    let (endpoint, multihop, webrtc, admission, underlay_webrtc, mdns) =
+        build_member_endpoint(build, injected).await?;
 
-    let lan_contacts = lookup::lan_contacts(&endpoint, build.lookups, topic_id).await?;
+    let lan_contacts = lookup::lan_contacts(&endpoint, mdns, &topic_id).await?;
     let rdv = rendezvous_params(
         &mesh,
         topic_id,
@@ -4478,7 +4492,9 @@ mod tests {
             // The child says that it runs: before its exec it still holds a copy of every descriptor of this
             // process, the lock file too, and a holder that is dropped in that gap leaves the lock held for it.
             let mut child: process::Child = process::Command::new("sh")
-                .args(["-c", "echo ready; sleep 30"])
+                // `exec`: the shell becomes the sleep, so the kill below stops the child itself. A sleep that stays
+                // as a grandchild keeps the output pipes of the test open, and nextest reports the test as leaky.
+                .args(["-c", "echo ready; exec sleep 30"])
                 .stdout(process::Stdio::piped())
                 .spawn()
                 .expect("a child that outlives the holder");
@@ -5663,7 +5679,6 @@ mod tests {
                 home: lookup::HomePolicy::default(),
                 options: lookup::TransportOpts::default(),
                 mesh_relays: None,
-                lan_service: lookup::LanService::default(),
             },
             tuning::MAX_CONNECTIONS,
         )
@@ -5692,7 +5707,6 @@ mod tests {
                         home: lookup::HomePolicy::default(),
                         options: lookup::TransportOpts::default(),
                         mesh_relays: None,
-                        lan_service: lookup::LanService::default(),
                     },
                     tuning::MAX_CONNECTIONS,
                 )

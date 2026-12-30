@@ -1,6 +1,5 @@
 //! The offer round: sends one offer and waits for its answer.
 
-use super::signal_deadlines::SignalDeadlines;
 use super::{dial_signal, nudge_acceptor};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::AdmissionGuard;
@@ -63,9 +62,8 @@ pub(crate) struct Admitted {
 fn note_error(guard: &AdmissionGuard, error: &EndpointError) {
     if matches!(error, EndpointError::CapRefused { .. }) {
         guard.note_refused();
-    } else {
-        guard.note_failed();
     }
+    guard.note_failed();
 }
 
 /// The shared tail of every offer: hold the admission slot in a spawned
@@ -101,15 +99,9 @@ pub(crate) fn spawn_offer_round(
     let task = task::spawn(async move {
         let started = Instant::now();
         tracing::debug!(target: LOG_TARGET, node = %node.fmt_short(), %peer, book = ?book.info_of(peer), "offer round started");
-        let dialed = dial_signal::dial_signal(
-            &endpoint,
-            &book,
-            address,
-            &handle,
-            SignalDeadlines::DEFAULT,
-            ice,
-            &guard,
-        );
+        let dialed = dial_signal::offer_session(&endpoint, &book, address, &handle, ice, || {
+            guard.note_reached();
+        });
         if let Err(error) = Box::pin(dialed).await {
             note_error(&guard, &error);
             tracing::debug!(target: LOG_TARGET, %peer, %error, age_ms = started.elapsed().as_millis(), "webrtc offer failed");
@@ -143,6 +135,11 @@ pub(crate) fn spawn_offer_round(
         }
         if matches!(offer, Offer::AfterLoss | Offer::RendezvousLinked) {
             nudge_acceptor::nudge_session(&endpoint, peer).await;
+        } else {
+            // iroh opens the session's path on a connection only from its client side, when a
+            // dial names the address. Spawned: the graft must not wait for this dial.
+            let nudging = endpoint.clone();
+            task::spawn(async move { nudge_acceptor::nudge_session(&nudging, peer).await });
         }
         if offer == Offer::RendezvousLinked {
             tracing::info!(target: LOG_TARGET, %peer, "webrtc session attached to the linked rendezvous");
@@ -172,47 +169,35 @@ fn registers(guard: &AdmissionGuard, origin: Origin, reason: DialReason) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, registers};
+    use std::io;
+
+    use super::{Origin, note_error, registers};
     use crate::lookup::EndpointError;
     use crate::testing::{self, FakeHub};
     use crate::transport::Sessions;
     use crate::transport::admission::SignalAdmission;
     use crate::transport::ceiling::DialReason;
 
-    use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
-    use std::io;
-    use std::sync::Arc;
-    use tokio::time;
-
-    /// **Each error of a lane round but a refusal at the cap makes the peer rest.** An error that starts no rest lets
-    /// the next round start at once.
+    /// A refusal at the cap in a lane round waits on its own clock, and it is a failed round too: the peer was tried.
     #[test]
-    fn a_lane_round_that_is_turned_away_counts_as_a_failed_round() {
-        // The end of a rest is a task of the runtime.
+    fn a_refusal_of_a_lane_round_is_a_failed_round_too() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            time::pause();
-            let remote = testing::endpoint_id(1);
-            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(2)));
-            // the error keeps its cause shared
-            let source = || Arc::new(io::Error::other("the exchange ended"));
-            let turned_away = EndpointError::NotANeighbor {
-                remote,
-                source: source(),
+            let admission = SignalAdmission::new(2);
+            let hub = FakeHub::default();
+            let peer = testing::endpoint_id(1);
+            let round = admission.try_admit_offer(peer, &hub).expect("a round");
+            let refused = EndpointError::CapRefused {
+                remote: peer,
+                source: Box::new(io::Error::other("the exchange ended")),
             };
-            let at_cap = EndpointError::CapRefused {
-                remote,
-                source: source(),
-            };
-            for (error, rests) in [
-                (turned_away, true),
-                (EndpointError::Internal(source()), true),
-                (at_cap, false),
-            ] {
-                let admission = SignalAdmission::new(8);
-                let round = admission.try_admit_offer(remote, &hub).expect("a round");
-                super::note_error(&round, &error);
-                assert_eq!(admission.is_resting(&remote), rests, "{error}");
-            }
+
+            note_error(&round, &refused);
+
+            assert!(
+                admission.has_failed_round(&peer),
+                "the peer counts as untried"
+            );
+            assert!(admission.on_refusal_cooldown(&peer), "no wait runs");
         });
     }
 

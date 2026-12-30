@@ -265,7 +265,7 @@ async fn open_door(
     relay: &RelayUrl,
     bind: TransportOpts,
 ) -> Result<Endpoint, lookup::EndpointError> {
-    let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+    let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let mut options = bind;
     options.udp = false;
     options.webrtc = false;

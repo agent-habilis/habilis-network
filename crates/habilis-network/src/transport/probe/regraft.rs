@@ -298,12 +298,19 @@ pub(crate) fn offer_candidates(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use futures_util::StreamExt as _;
     use iroh::EndpointId;
-    use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto::TopicId;
+    use iroh::address_lookup::MemoryLookup;
+    use iroh::endpoint::{Connection, presets};
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use iroh_gossip::{
+        ALPN, Event, Gossip, GossipReceiver, GossipSender, MembershipConfig, TopicId,
+    };
+    use tokio::sync::mpsc;
+    use tokio::time;
 
     use super::{
         graft_one, isolated_tick, join_pick, next_fill, offer_candidates, retry_candidates_at,
@@ -312,11 +319,13 @@ mod tests {
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState, JoinAsk};
     use crate::gossip::event::CountingSink;
+    use crate::lookup;
     use crate::protocol::identity::Identity;
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{endpoint_id, fresh_state, nick, test_key};
     use crate::transport::probe::candidacy::Pass;
     use crate::transport::probe::graft_request::{GraftRequest, GraftTarget, graft_request};
+    use crate::transport::probe::grafts;
     use crate::transport::{MeshSender, PayloadPath, UdpTransport};
     use crate::util::clock::Instant;
     use crate::util::tuning::{GRAFT_REFUSED_AFTER, RELINK_COOLDOWN, STARVED};
@@ -592,6 +601,242 @@ mod tests {
         }
     }
 
+    /// The topic of the nodes of the alive tick tests, the one that [`Node::spawn`] joins.
+    fn tick_topic() -> TopicId {
+        TopicId::from_bytes([4u8; 32])
+    }
+
+    /// A connection that a [`Peer`] accepted, with the control messages that its gossip had
+    /// received and sent by then.
+    struct Dial {
+        from: EndpointId,
+        received: u64,
+        sent: u64,
+    }
+
+    /// The gossip of a [`Peer`] behind the router, which reports each connection.
+    #[derive(Debug)]
+    struct Watched {
+        gossip: Gossip,
+        dials: mpsc::UnboundedSender<Dial>,
+    }
+
+    impl ProtocolHandler for Watched {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let counters = self.gossip.metrics();
+            let dial = Dial {
+                from: connection.remote_id(),
+                received: counters.msgs_ctrl_recv.get(),
+                sent: counters.msgs_ctrl_sent.get(),
+            };
+            // The receiver is a field of the `Peer`, which reads it only in `answered`: the send
+            // fails only when the peer is gone.
+            let _unwatched = self.dials.send(dial);
+            ProtocolHandler::accept(&self.gossip, connection).await
+        }
+    }
+
+    /// A gossip node on the topic, with a view of `view` neighbors.
+    struct Peer {
+        endpoint: iroh::Endpoint,
+        gossip: Gossip,
+        dials: mpsc::UnboundedReceiver<Dial>,
+        _router: Router,
+        _sender: GossipSender,
+        events: GossipReceiver,
+    }
+
+    impl Peer {
+        async fn spawn(view: usize, bootstrap: Vec<EndpointId>, known: Option<&Peer>) -> Self {
+            let book = MemoryLookup::new();
+            if let Some(peer) = known {
+                book.add_endpoint_info(peer.endpoint.addr());
+            }
+            let builder = iroh::Endpoint::builder(presets::Minimal).address_lookup(book);
+            let endpoint = builder.bind().await.expect("bind a local endpoint");
+            let mut membership = MembershipConfig::default();
+            membership.active_view_capacity = view;
+            let configured = Gossip::builder().membership_config(membership);
+            let gossip = configured.spawn(endpoint.clone());
+            let (dialed, dials) = mpsc::unbounded_channel();
+            let watched = Watched {
+                gossip: gossip.clone(),
+                dials: dialed,
+            };
+            let accepting = Router::builder(endpoint.clone()).accept(ALPN, watched);
+            let router = accepting.spawn();
+            let topic = gossip
+                .subscribe(tick_topic(), bootstrap)
+                .await
+                .expect("join the topic");
+            let (sender, events) = topic.split();
+            Self {
+                endpoint,
+                gossip,
+                dials,
+                _router: router,
+                _sender: sender,
+                events,
+            }
+        }
+
+        fn id(&self) -> EndpointId {
+            self.endpoint.id()
+        }
+
+        /// Wait for the link to `neighbor`.
+        async fn linked(&mut self, neighbor: EndpointId) {
+            let up = async {
+                while let Some(event) = self.events.next().await {
+                    if event.expect("an event") == Event::NeighborUp(neighbor) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let linked = time::timeout(SECOND * 10, up).await;
+            assert_eq!(linked, Ok(true), "no link to the neighbor within 10 s");
+        }
+
+        /// Wait for the connection of `from`, then until this member has received a control
+        /// message and sent one since: the request of `from` and the answer to it. The counters
+        /// are of the whole member, not of 1 peer. They are enough here: they are read when the
+        /// connection is accepted, before gossip has it, and the only other traffic is with the 1
+        /// neighbor (shuffles, and a retry of its join). Should that end the wait early, the 3 s of
+        /// [`Self::changes`] that follow still cover the request.
+        async fn answered(&mut self, from: EndpointId) {
+            let counters = Arc::clone(self.gossip.metrics());
+            let dials = &mut self.dials;
+            let exchange = async {
+                while let Some(dial) = dials.recv().await {
+                    if dial.from != from {
+                        continue;
+                    }
+                    while counters.msgs_ctrl_recv.get() <= dial.received
+                        || counters.msgs_ctrl_sent.get() <= dial.sent
+                    {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                    return true;
+                }
+                false
+            };
+            let answered = time::timeout(SECOND * 10, exchange).await;
+            assert_eq!(answered, Ok(true), "the request got no answer within 10 s");
+        }
+
+        /// The changes of the neighbors in the next 3 s.
+        async fn changes(&mut self) -> Vec<Event> {
+            let mut seen = Vec::new();
+            let window = async {
+                while let Some(event) = self.events.next().await {
+                    let event = event.expect("an event");
+                    if matches!(event, Event::NeighborUp(_) | Event::NeighborDown(_)) {
+                        seen.push(event);
+                    }
+                }
+            };
+            let _elapsed = time::timeout(SECOND * 3, window).await;
+            seen
+        }
+    }
+
+    /// A node that may use the relay, 1 link of `MAX_CONNECTIONS`, and a member it is not linked to
+    /// whose view holds 1 neighbor and has it already.
+    struct Short {
+        node: Node,
+        state: EventLoopState,
+        full: Peer,
+        others: [Peer; 2],
+    }
+
+    impl Short {
+        async fn spawn() -> Self {
+            let mut full = Peer::spawn(1, Vec::new(), None).await;
+            let third = Peer::spawn(5, vec![full.id()], Some(&full)).await;
+            full.linked(third.id()).await;
+            // The node is short and not alone: it has 1 real neighbor.
+            let mut neighbor = Peer::spawn(5, Vec::new(), None).await;
+            let node = Node::spawn().await;
+            let mut state = fresh_state();
+            state.address_book = lookup::address_book(&node.endpoint);
+            lookup::add_peer_addr(&state.address_book, neighbor.endpoint.addr());
+            node.sender
+                .join_peers(vec![neighbor.id()])
+                .await
+                .expect("join the neighbor");
+            neighbor.linked(node.endpoint.id()).await;
+            state.linked_endpoints.insert(neighbor.id());
+            state.relay_transport = PayloadPath::RelayAllowed;
+            state.names.insert(test_key("full"), nick("full"));
+            state.bind_peer_endpoint(test_key("full"), nick("full"), full.endpoint.addr());
+            Self {
+                node,
+                state,
+                full,
+                others: [third, neighbor],
+            }
+        }
+
+        async fn close(self) {
+            let [third, neighbor] = self.others;
+            for endpoint in [
+                self.node.endpoint,
+                self.full.endpoint,
+                third.endpoint,
+                neighbor.endpoint,
+            ] {
+                endpoint.close().await;
+            }
+        }
+    }
+
+    /// The alive tick is the only paced graft of a node that may use the relay, so it is what sends
+    /// the `Join` of a starved node. A `Join` is not refused: the full member takes the node.
+    #[test]
+    fn the_alive_tick_of_a_starved_node_sends_its_join_while_the_relay_may_carry_payload() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut short = Box::pin(Short::spawn()).await;
+            let context = short.node.context();
+            short.state.below_target_since = Instant::now().checked_sub(STARVED + SECOND);
+
+            grafts::retry_direct(&mut short.state, &context, false).await;
+
+            assert!(
+                short.state.join_ask != JoinAsk::Never,
+                "the tick of a starved node sent no Join"
+            );
+            short.full.linked(short.node.endpoint.id()).await;
+            Box::pin(short.close()).await;
+        });
+    }
+
+    /// A node that is not starved asks with a low priority request, which a full member refuses:
+    /// no `Join` goes out and the member keeps its neighbors.
+    #[test]
+    fn the_alive_tick_at_a_full_member_sends_no_join_and_evicts_nobody() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let mut short = Box::pin(Short::spawn()).await;
+            let context = short.node.context();
+
+            grafts::retry_direct(&mut short.state, &context, false).await;
+
+            assert_eq!(
+                short.state.graft_backoff.len(),
+                1,
+                "the tick sent no request, so the test shows nothing"
+            );
+            short.full.answered(short.node.endpoint.id()).await;
+            assert_eq!(
+                short.full.changes().await,
+                Vec::new(),
+                "the full member changed"
+            );
+            assert!(short.state.join_ask == JoinAsk::Never, "a Join went out");
+            Box::pin(short.close()).await;
+        });
+    }
+
     /// The fill tick grafts a peer whose path is already known, and that is no new proof of the
     /// path. A node 1 peer short whose only candidate refused it lately, and whose fallback is
     /// due, asks that candidate with a `Join`: the graft must not drop the refusal, as a new
@@ -599,8 +844,7 @@ mod tests {
     #[test]
     fn the_fill_tick_keeps_the_refusal_of_a_peer_whose_path_it_did_not_prove_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // The `Join` dials a peer that does not exist: the dial fails, and says so.
-            ::habilis_network_test_tracing::expect_warn("iroh_gossip::net", "dial failed");
+            // The `Join` dials a peer that does not exist. The close of the node ends that dial.
             let node = Node::spawn().await;
             let context = node.context();
             let now = Instant::now();

@@ -551,10 +551,6 @@ An answer of `ours` writes the DEBUG line `holder probe: ours` and no other.
 The 16 words of `cause` are `dial_or_alpn_refused`, `dial_failed`, `no_connection`, `no_frame`, `frame_wrong_length`, `frame_not_an_id`, `no_stream`, `frame_not_read`, `prober_not_bound`, `probe_task_ended`, `cancelled`, `no_busy_rung`, `rung_answered_as_id`, `no_rung_answered`, `nothing_to_dial` and `no_record`.
 A claim writes `rendezvous read free twice: claiming` at its start. It ends with `beacon assumed`, or with `rendezvous claim ended with no beacon` and a `cause` of `slot_taken` or `no_bind`.
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
-Each mesh has its own mDNS service: `hn1` and 12 characters that follow from its topic (`lookup/lan_service.rs`).
-The nodes of an mDNS service answer for each other.
-The endpoints that belong to no mesh, as a blob server and a stream node, share the service `hn1-no-mesh`.
-An injected endpoint speaks in the service of each of its meshes, and in none while it has no mesh.
 On a LAN, a member that sees a member of its mesh asks it to be a neighbor, at most 8 times a minute (`MAX_LAN_GRAFTS_PER_MINUTE` in `gossip/lan.rs`).
 The mDNS record does not change again, so no event comes for a request that was refused or lost.
 A member that was asked and is still not a neighbor is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s).

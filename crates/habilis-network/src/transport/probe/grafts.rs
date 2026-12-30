@@ -15,7 +15,7 @@ use crate::transport::{RoundEpoch, webrtc};
 use crate::util::clock::Instant;
 
 use crate::transport;
-use iroh_gossip::api;
+use iroh_gossip as api;
 use n0_future::task;
 /// Pure: may a peer be grafted, from what is known right now? A `WebRTC`
 /// pair needs its session attached; an IP pair needs a proven direct path.
@@ -280,7 +280,7 @@ pub(crate) async fn request_graft(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
     paced: bool,
-) -> Result<(), api::ApiError> {
+) -> Result<(), api::Error> {
     let request = graft_request(
         state,
         GraftTarget {
@@ -342,7 +342,8 @@ pub(crate) async fn graft_proven(
 /// The alive-tick retry: every known peer that is neither linked nor mid-probe
 /// gets another `ensure_direct`, subject to the relink cooldown. While the relay
 /// may carry payload there is no probe to hold a graft, so the tick fills the
-/// active view instead, one member per tick (see `fill_active_view`). The
+/// active view instead, one member per tick (see `fill_active_view`): a low
+/// priority request, which a full member refuses, or a `Join` where `graft_request` says so. The
 /// rendezvous is skipped: it accepts no unicast, so it cannot be probed; its
 /// link is gated on the beacon's side.
 ///

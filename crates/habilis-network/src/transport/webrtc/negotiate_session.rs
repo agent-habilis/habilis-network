@@ -15,8 +15,6 @@ use crate::daemon::state;
 use crate::daemon::state::DirectState;
 use crate::util::clock;
 
-use n0_future::task;
-
 /// What this node reads of the pair with the peer at `address` now. `None` with no transport registered: the
 /// beacon, or a multihop peer.
 pub(crate) fn facts_of(
@@ -135,8 +133,9 @@ pub(crate) fn negotiate_session_from(
     // the relay until a path event moves it), so the connection that reads as relay is nudged onto the
     // session, and the proof stands.
     if nudge {
-        let endpoint = context.endpoint.clone();
-        task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, peer).await });
+        state
+            .nudges
+            .nudge(context.endpoint, nudge_acceptor::session_address(peer));
     }
     if demote {
         take_proof_back(state, peer);

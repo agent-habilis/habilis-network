@@ -8,6 +8,7 @@ pub use crate::daemon::config::{
     CoHostPolicy, DIRECTORY_ADVERTISER_COHOST, DriverMode, EventLoopConfig,
 };
 pub use crate::daemon::event_loop::{EventLoopError, run};
+pub use crate::daemon::goodbye_handle::{GoodbyeHandle, GoodbyeOutcome};
 pub use crate::daemon::node::Node;
 pub use crate::daemon::params::{
     CreateParams, JoinParams, Resolved, TopicParams, derive_topic_mesh, derive_topic_mesh_config,
@@ -25,6 +26,7 @@ pub use crate::daemon::setup::{
 pub use crate::daemon::{DaemonHolder, ForeignFile, SetupError};
 #[cfg(feature = "host")]
 pub use crate::daemon::{OwnerPidError, validate_owner_pid};
+pub use crate::lookup::MdnsHandle;
 pub use crate::transport::SendError;
 pub use habilis_network_doc::SliceError;
 

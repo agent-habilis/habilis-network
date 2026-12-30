@@ -153,8 +153,8 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
 #[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
+    use std::net;
     use std::time::Duration;
-    use std::{net, slice};
 
     use habilis_network_iroh_webrtc_transport::{WebRtcHandle, WebRtcTransport};
     use tokio::time;
@@ -164,7 +164,6 @@ mod tests {
     use crate::testing;
     use crate::transport::SignalAdmission;
     use crate::transport::admission::AdmissionGuard;
-    use crate::transport::ceiling::DialReason;
     use crate::util::clock::Instant;
     use crate::util::tuning::{self, LANE_OFFERS_IN_FLIGHT};
 
@@ -221,6 +220,47 @@ mod tests {
         );
     }
 
+    /// **The wait after an offer and the turn of a member run at the same time, not one after the other.** A member
+    /// that waits takes no place. When its wait is over, its last round says its turn: the first one here.
+    #[test]
+    fn a_member_that_waits_takes_no_place_and_keeps_its_turn() {
+        // The end of a wait is a task of the runtime.
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+            let member = |seed: u8| {
+                let id = testing::endpoint_id(seed);
+                iroh::EndpointAddr::new(id).with_relay_url(relay.clone())
+            };
+            let lane: Vec<iroh::EndpointAddr> = (1..=6).map(member).collect();
+            let first = lane[0].id;
+            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
+            let long_ago = Instant::now()
+                .checked_sub(Duration::from_mins(1))
+                .expect("a clock that ran for 1 minute");
+            // The round of the first member ends before each other one. `offered_at` says whether its wait runs.
+            let plan_after = |offered_at: Instant| {
+                let admission = SignalAdmission::new(64);
+                let numbered = lane.iter().enumerate();
+                for (number, address) in numbered {
+                    let at = if number == 0 { offered_at } else { long_ago };
+                    let round = admission.try_admit_offer_at(address.id, &hub, at);
+                    AdmissionGuard::note_failed(&round.expect("a round starts"));
+                }
+                lanes::plan_lane_offers(&admission, lane.clone())
+            };
+
+            let waits = plan_after(Instant::now());
+            let over = plan_after(long_ago);
+
+            assert_eq!(waits.len(), LANE_OFFERS_IN_FLIGHT, "{waits:?}");
+            assert!(
+                waits.iter().all(|address| address.id != first),
+                "a member that waits takes no place: {waits:?}"
+            );
+            assert_eq!(over[0].id, first, "the first turn: {over:?}");
+        });
+    }
+
     /// **Each member gets 1 round in each turn.** 32 natives and 1 browser, and no round makes a session: the browser has
     /// its turn as each native has.
     #[test]
@@ -266,22 +306,22 @@ mod tests {
     /// What happens to the node.
     type Event = fn(&mut EventLoopState);
 
-    /// **An event that ends the waits gives no member another place.** An outage and another IP address of the node end
-    /// what the rounds said. They are no round, so the order stays.
+    /// **An event that ends the waits gives no member another place.** An outage of the node ends what the rounds said.
+    /// It is no round, so the order stays.
     #[test]
-    fn an_outage_and_another_address_leave_the_order_as_it_is() {
+    fn an_outage_leaves_the_order_as_it_is() {
         // The end of a rest is a task of the runtime.
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let mut state = testing::fresh_state();
-            let failed = [7, 3, 5].map(testing::endpoint_id);
+            // The reverse of the id order: members with no record come by id from a random start, so they cannot show it.
+            let mut failed = [7, 3, 5].map(testing::endpoint_id);
+            failed.sort_unstable();
+            failed.reverse();
             for member in failed {
                 state.webrtc_admission.note_round_failed(member);
             }
-            let events: [(&str, Event); 3] = [
+            let events: [(&str, Event); 2] = [
                 ("no event", |_| {}),
-                ("another address", |node| {
-                    node.webrtc_admission.note_network_changed();
-                }),
                 ("an outage", EventLoopState::note_outage),
             ];
             for (what, event) in events {
@@ -383,95 +423,6 @@ mod tests {
             rounds <= most,
             "rounds in 10 minutes: {rounds}, at most {most}"
         );
-    }
-
-    /// **A change of the network ends each wait after a failed round.** A pair whose fault lasted for minutes is offered
-    /// at once when this node finds an outage or gets another IP address, and not after the rest of a long wait.
-    #[test]
-    fn a_change_of_the_network_ends_the_wait_after_a_failed_round() {
-        for seconds in [5, 40, 70, 300] {
-            let (_, waited) = run_fault(Fault {
-                members: 1,
-                round: Duration::from_millis(300),
-                ends_after: Duration::from_secs(seconds),
-                end: SignalAdmission::note_network_changed,
-            });
-            assert!(
-                waited <= Duration::from_millis(300),
-                "the fault of {seconds} s ended, and the next round started {waited:?} later"
-            );
-        }
-    }
-
-    fn relayed_member() -> iroh::EndpointAddr {
-        let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
-        iroh::EndpointAddr::new(testing::endpoint_id(1)).with_relay_url(relay)
-    }
-
-    /// The seconds of the offers in `window` to a member whose sessions end at once, each time.
-    async fn offers_of_short_sessions(window: Duration) -> Vec<u64> {
-        time::pause();
-        let member = relayed_member();
-        let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
-        let admission = SignalAdmission::new(128);
-        let round_ended = admission.slot_freed();
-        let started = time::Instant::now();
-        let mut offers = Vec::new();
-        // A node with no wait offers with no end in no time.
-        while started.elapsed() < window && offers.len() < 100 {
-            admission.note_ended_sessions(Instant::now());
-            if admission.is_resting(&member.id) {
-                let _ = time::timeout(window, round_ended.notified()).await;
-                continue;
-            }
-            for address in lanes::plan_lane_offers(&admission, vec![member.clone()]) {
-                offers.push(started.elapsed().as_secs());
-                let round = admission.try_admit_offer(address.id, &hub);
-                let round = round.expect("the planner picks a member that a round can start with");
-                assert!(round.note_session_for(DialReason::Unprompted), "it is ours");
-            }
-        }
-        offers
-    }
-
-    /// **A session that ends at once each time is offered as rarely as a round that fails.** The attach alone says
-    /// nothing, so the wait grows with each short session in a row.
-    #[test]
-    fn a_member_whose_sessions_end_at_once_is_offered_fewer_and_fewer() {
-        let offers = ::habilis_network_test_tracing::run(
-            ::habilis_network_test_tracing::init(),
-            offers_of_short_sessions(Duration::from_secs(60)),
-        );
-        assert_eq!(
-            offers,
-            [0, 1, 3, 7, 15, 30, 45],
-            "the seconds of the offers in 1 minute"
-        );
-    }
-
-    /// **A session that lived is offered again at once.** Its end says nothing about the paths of the pair.
-    #[test]
-    fn a_member_whose_session_lived_is_offered_at_once_after_each_end() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let member = relayed_member();
-            let hub = WebRtcHandle::new(WebRtcTransport::new(testing::endpoint_id(0)));
-            let admission = SignalAdmission::new(128);
-            for sessions in 0..4 {
-                assert!(
-                    !admission.is_resting(&member.id),
-                    "the member rests after {sessions} sessions that lived"
-                );
-                assert_eq!(
-                    lanes::plan_lane_offers(&admission, vec![member.clone()]),
-                    slice::from_ref(&member),
-                    "the offers after {sessions} sessions that lived"
-                );
-                let round = admission.try_admit_offer(member.id, &hub);
-                let round = round.expect("the round starts");
-                assert!(round.note_session_for(DialReason::Unprompted), "it is ours");
-                admission.note_ended_sessions(Instant::now() + tuning::SESSION_LIVED_AFTER);
-            }
-        });
     }
 
     /// A member of a test lane: its id and whether it is in the last group.

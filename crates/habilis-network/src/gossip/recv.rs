@@ -7,10 +7,11 @@
 //! `lifecycle::observe` and dispatches by kind.
 
 use crate::daemon::state::{Arrival, FrameShape, Overlay, RendezvousFlag, Standing};
+use std::mem;
 use std::ops::ControlFlow;
 
 use bytes::Bytes;
-use iroh_gossip::api::{ApiError, Event};
+use iroh_gossip::{Error as ApiError, Event};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{ChannelDocs, DirectState, EventLoopState, RivalFlag, card_addresses};
@@ -28,9 +29,11 @@ use crate::protocol::{
 };
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
+use crate::util::tuning::MESH_TOPIC_EVENTS_CAP;
 use crate::{chunk_fetch, lifecycle};
 use habilis_network_doc::SliceIngest;
 use habilis_network_util::js_number::JsUint;
+use n0_future::task as n0future_task;
 // The timer-driver clock the ping round's deadlines are kept in — distinct from
 // `clock::Instant` off wasm32. See `daemon::state`.
 use n0_future::time::Instant as TokioInstant;
@@ -54,8 +57,7 @@ use crate::transport::{probe, proven_endpoints, webrtc};
 
 use crate::transport;
 use crate::transport::Delivered;
-use iroh_gossip::api;
-use n0_future::task as n0future_task;
+use iroh_gossip as api;
 use std::ops;
 /// The first link to a real peer: user content can be delivered now, so flush what was
 /// buffered while unmeshed, in order, and ask again for state and chat.
@@ -85,6 +87,10 @@ pub(crate) async fn handle_gossip_event(
     match event {
         Some(Ok(Event::Received(received))) => {
             ingest(received.content, state, app, context).await;
+        }
+        // A link that a new subscription names again is not a new link.
+        Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
+            tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
             let (connection, relay) = net::conn_path(context.endpoint, node_id).await;
@@ -190,34 +196,15 @@ pub(crate) async fn handle_gossip_event(
             }
         }
         Some(Ok(Event::NeighborDown(node_id))) => {
-            let is_rendezvous = node_id == context.rendezvous_id;
-            tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
-            if is_rendezvous {
-                rendezvous_neighbor_down(state, context, node_id);
-            } else {
-                peer_neighbor_down(state, context, node_id).await;
-            }
-            if let Some(reason) = reclaim_reason(
-                is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
-                state.linked_endpoints.len(),
-                !state.rendezvous_flags.contains(&RendezvousFlag::Linked)
-                    && state.rendezvous_wanted(),
-            ) {
-                state.arm_reclaim(Instant::now());
-                tracing::info!(target: "habilis_network::gossip",
-                    reason = match reason {
-                        ReclaimReason::RendezvousLoss => "rendezvous-loss",
-                        ReclaimReason::LastPeer => "last-peer",
-                        ReclaimReason::Beaconless => "beaconless",
-                    },
-                    "armed fast reclaim window"
-                );
-            }
+            state.unconfirmed_links.remove(&node_id);
+            neighbor_down(state, context, node_id).await;
         }
         Some(Ok(Event::Lagged)) => {
             // Upstream reports the lag and keeps the subscription open (it
             // does not close it, whatever its docs say): the split counts it
-            // on the transport handle, and this arm only tells the user. A
+            // on the transport handle, and this arm only tells the user. The
+            // messages of the gap can be lost. The links are not: gossip then
+            // gives this subscription each neighbor change that it missed. A
             // terminal `None` is another event, handled below.
             context.sink.emit(NodeEvent::Info(
                 "Event stream lagged, some messages may have been missed".to_owned(),
@@ -231,8 +218,7 @@ pub(crate) async fn handle_gossip_event(
             tracing::warn!(target: "habilis_network::gossip", %error, "gossip error");
         }
         None => {
-            // Terminal: the actor closed this subscription (lag
-            // eviction) or died. The heal arm re-subscribes; meanwhile
+            // Terminal: the actor closed this subscription or died. The heal arm re-subscribes; meanwhile
             // IPC msg/poll keep serving the local buffer.
             //
             // `warn`, not `error`: this is recovered automatically, and the
@@ -247,6 +233,44 @@ pub(crate) async fn handle_gossip_event(
             ));
             tracing::warn!(target: "habilis_network::gossip", "gossip stream ended; heal arm will resubscribe");
         }
+        Some(Ok(_)) => {}
+    }
+}
+
+async fn neighbor_down(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    node_id: iroh::EndpointId,
+) {
+    let is_rendezvous = node_id == context.rendezvous_id;
+    tracing::info!(target: "habilis_network::gossip", local = %context.endpoint.id().fmt_short(), endpoint_id = %node_id, is_rendezvous, "gossip neighbor down");
+    if is_rendezvous {
+        rendezvous_neighbor_down(state, context, node_id);
+    } else {
+        peer_neighbor_down(state, context, node_id).await;
+    }
+    if let Some(reason) = reclaim_reason(
+        is_rendezvous && !state.rendezvous_flags.contains(&RendezvousFlag::Released),
+        state.linked_endpoints.len(),
+        !state.rendezvous_flags.contains(&RendezvousFlag::Linked) && state.rendezvous_wanted(),
+    ) {
+        state.arm_reclaim(Instant::now());
+        tracing::info!(target: "habilis_network::gossip",
+            reason = match reason {
+                ReclaimReason::RendezvousLoss => "rendezvous-loss",
+                ReclaimReason::LastPeer => "last-peer",
+                ReclaimReason::Beaconless => "beaconless",
+            },
+            "armed fast reclaim window"
+        );
+    }
+}
+
+/// Take down the links that the new subscription did not name. A `NeighborUp` that comes later
+/// links the peer again, so a slow one costs work and changes no result.
+pub(crate) async fn drop_unconfirmed_links(state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+    for node_id in mem::take(&mut state.unconfirmed_links) {
+        neighbor_down(state, context, node_id).await;
     }
 }
 
@@ -338,7 +362,9 @@ pub(crate) async fn drain_dead_receiver(
             }
             // Skip stale membership events / errors; stop on a terminal
             // `None` (the stream's actual end) or an empty buffer.
-            Some(Some(_)) => {}
+            Some(Some(
+                Ok(Event::NeighborUp(_) | Event::NeighborDown(_) | Event::Lagged | _) | Err(_),
+            )) => {}
             Some(None) | None => break,
         }
     }
@@ -361,7 +387,11 @@ pub(crate) async fn drain_queued<S>(
 ) {
     use futures_util::FutureExt as _;
     let mut recovered = 0usize;
-    while let Some(Some(item)) = receiver.next().now_or_never() {
+    // Bounded: after a lag the old subscription is still open, and can stay ready for ever.
+    for _ in 0..MESH_TOPIC_EVENTS_CAP {
+        let Some(Some(item)) = receiver.next().now_or_never() else {
+            break;
+        };
         if let Ok(Event::Received(incoming)) = item {
             ingest(incoming.content, state, app, context).await;
             recovered += 1;
@@ -1832,7 +1862,9 @@ async fn greet_new_peer(message: &Verified, state: &mut EventLoopState, context:
 ///
 /// The rule was made for a graft that was a `Join`: a full peer accepts a `Join` by
 /// evicting a random neighbor, so a graft moved two links. A graft is a low priority
-/// request now, and a full peer refuses it, so that reason is gone. The rule stays
+/// request now, and a full peer refuses it, so that reason is gone (a starved node
+/// still sends a `Join`, paced by `STARVED`, but from the paced grafts and not from
+/// this `PeerInfo` graft). The rule stays
 /// because the measurements of the churn (0.8 link-ups per member per minute at
 /// N = 24 and G = 8) were made with it. Whether to drop it is open: it would let
 /// a `PeerInfo` fill the last slot too, and it needs a new run to show the effect.
@@ -2258,8 +2290,7 @@ mod first_contact_tests {
     use iroh::EndpointId;
     use iroh::address_lookup::EndpointInfo;
     use iroh::endpoint::presets;
-    use iroh_gossip::api::Event;
-    use iroh_gossip::net::Gossip;
+    use iroh_gossip::{Event, Gossip};
 
     use super::{
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
@@ -2269,7 +2300,9 @@ mod first_contact_tests {
     use crate::daemon::state::{EventLoopState, PingRound};
     use crate::gossip::app::{AppClass, AppFrameError, InboundApp, NodeApp};
     use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
+    use crate::gossip::lan;
     use crate::lifecycle::membership_update::MembershipUpdate;
+    use crate::lookup::LanEvent;
     use crate::ops;
     use crate::protocol::identity::Identity;
     use crate::protocol::messages::{Authored, MessageBody, Verified};
@@ -2280,13 +2313,14 @@ mod first_contact_tests {
         self, address_json_with_seal, endpoint_id, endpoint_key, fresh_state, nick, peer_info_json,
         test_key,
     };
-    use crate::transport::MeshSender;
+    use crate::transport::{MeshSender, probe};
     use bytes::Bytes;
     use habilis_network_protocol::digest::{DigestEntry, DigestPage, DigestRoot};
     use habilis_network_util::tuning::{
         DIGEST_PULL_TTL, DIGEST_PULLS_OPEN, DIGEST_SERVES_PER_WINDOW, DIGEST_SETTLE,
         DIGEST_SETTLE_JITTER,
     };
+    use iroh::endpoint::Builder;
 
     use crate::daemon::state::DirectState;
     /// Gives the state a channel for the messages of the directed sends, as the loop does.
@@ -2317,7 +2351,7 @@ mod first_contact_tests {
     use crate::transport::{PayloadPath, webrtc};
     use crate::util::{clock, consts, tuning};
     use crate::{lookup, protocol, transport};
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use n0_future::task;
     use n0_future::time::Instant as TokioInstant;
     use std::collections::HashSet;
@@ -2386,11 +2420,11 @@ mod first_contact_tests {
         }
 
         async fn spawn_with(key: iroh::SecretKey) -> Self {
-            let endpoint = iroh::Endpoint::builder(presets::Minimal)
-                .secret_key(key)
-                .bind()
-                .await
-                .expect("bind a local endpoint");
+            Self::spawn_on(iroh::Endpoint::builder(presets::Minimal).secret_key(key)).await
+        }
+
+        async fn spawn_on(builder: Builder) -> Self {
+            let endpoint = builder.bind().await.expect("bind a local endpoint");
             let gossip = Gossip::builder().spawn(endpoint.clone());
             let topic = gossip
                 .subscribe(proto::TopicId::from_bytes([4u8; 32]), vec![])
@@ -2801,6 +2835,70 @@ mod first_contact_tests {
         });
     }
 
+    /// Which of the two grafts of an unlinked peer a test calls.
+    #[derive(Debug, Clone, Copy)]
+    enum GraftSite {
+        Probe,
+        Lan,
+    }
+
+    /// Whether a graft at `site` makes gossip dial the peer. The dial is what a join does that the
+    /// test can see: the endpoint reads the address from the book and holds the peer from then on.
+    async fn graft_dials(site: GraftSite, has_link: bool) -> bool {
+        let mut state = fresh_state();
+        let node = Node::spawn_on(
+            iroh::Endpoint::builder(presets::Minimal).address_lookup(state.address_book.clone()),
+        )
+        .await;
+        let other = Node::spawn().await;
+        let context = node.context();
+        if has_link {
+            state.link(endpoint_id(7));
+        }
+        let peer = other.endpoint.id();
+        let address = other.endpoint.addr();
+        match site {
+            GraftSite::Probe => {
+                lookup::add_peer_addr(&state.address_book, address);
+                probe::request_graft(&mut state, &context, peer, false)
+                    .await
+                    .expect("the topic is open");
+            }
+            GraftSite::Lan => {
+                let seen = LanEvent::Seen(address);
+                lan::on_lan_event(seen, &mut state, &context).await;
+            }
+        }
+        let deadline = std_Instant::now() + Duration::from_secs(3);
+        let mut dialed = false;
+        while !dialed && std_Instant::now() < deadline {
+            dialed = node.endpoint.remote_info(peer).await.is_some();
+            tokio_time::sleep(Duration::from_millis(20)).await;
+        }
+        node.endpoint.close().await;
+        other.endpoint.close().await;
+        dialed
+    }
+
+    /// The gossip fork has a low priority ask, which evicts nobody: a peer with a full view refuses
+    /// it and keeps its neighbors. So a graft asks from any node, linked or not. A `Join`, which
+    /// evicts a neighbor of a full peer, only comes from a starved node or goes to the rendezvous.
+    #[test]
+    fn a_graft_asks_from_a_linked_node_with_a_low_priority_neighbor() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for site in [GraftSite::Probe, GraftSite::Lan] {
+                assert!(
+                    Box::pin(graft_dials(site, false)).await,
+                    "{site:?}: a lone node asks"
+                );
+                assert!(
+                    Box::pin(graft_dials(site, true)).await,
+                    "{site:?}: a linked node asks with a low priority Neighbor, which evicts nobody"
+                );
+            }
+        });
+    }
+
     /// The frame of an app frame test: tag `tag`, to `to`, with the body `text`.
     fn frame_params(tag: &str, to: Option<AuthorKey>, text: &str) -> AppFrameParams {
         AppFrameParams::new(
@@ -3168,9 +3266,7 @@ mod first_contact_tests {
             let (bob, eid) = (test_key("bob"), endpoint_id(7));
             state.retain_refused_endpoint(bob, iroh::EndpointAddr::new(eid));
             state.direct.insert(eid, DirectState::RelayOnly);
-            state
-                .path_watches
-                .assume_kind(eid, transport::probe::PathKind::Relay);
+            state.path_watches.assume_kind(eid, probe::PathKind::Relay);
             let frame = Message::new_pong(
                 &node.mesh,
                 &node.author,
@@ -3293,7 +3389,7 @@ mod first_contact_tests {
                 state.direct.insert(eid, DirectState::RelayOnly);
                 state
                     .path_watches
-                    .assume_kind(eid, transport::probe::PathKind::Multihop);
+                    .assume_kind(eid, probe::PathKind::Multihop);
                 let frame = Message::new_pong(
                     &node.mesh,
                     &node.author,
@@ -6180,8 +6276,8 @@ mod first_contact_tests {
     fn the_messages_the_old_subscription_queued_reach_the_app_at_the_swap() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use futures_util::stream::{self, StreamExt as _};
-            use iroh_gossip::api::Message as GossipMessage;
-            use iroh_gossip::proto::DeliveryScope;
+
+            use iroh_gossip::DeliveryScope;
 
             let node = Node::spawn().await;
             let context = node.context();
@@ -6199,11 +6295,8 @@ mod first_contact_tests {
             let mut receiver = split::spawn_split(events);
             for message in &frames {
                 let wire = message.serialize().expect("serialize").into_bytes();
-                let delivered = GossipMessage {
-                    content: wire,
-                    scope: DeliveryScope::Neighbors,
-                    delivered_from: endpoint_id(9),
-                };
+                let delivered =
+                    testing::gossip_message(wire, DeliveryScope::Neighbors, endpoint_id(9));
                 feed_topic
                     .send(Ok(Event::Received(delivered)))
                     .expect("the splitter reads the topic");
@@ -6575,7 +6668,6 @@ mod first_contact_tests {
     fn a_signer_that_a_sweep_removed_has_its_seal_key_when_it_is_alive_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use crate::protocol::messages::MessageBody;
-            use iroh_gossip::api::Message as GossipMessage;
 
             let node = Node::spawn().await;
             let context = node.context();
@@ -6593,11 +6685,11 @@ mod first_contact_tests {
                 line.into_bytes().to_vec()
             };
             let deliver = |bytes: Vec<u8>| {
-                Event::Received(GossipMessage {
-                    content: bytes.into(),
-                    scope: proto::DeliveryScope::Neighbors,
-                    delivered_from: endpoint_id(9),
-                })
+                Event::Received(testing::gossip_message(
+                    bytes.into(),
+                    proto::DeliveryScope::Neighbors,
+                    endpoint_id(9),
+                ))
             };
 
             let mut state = fresh_state();
@@ -7248,6 +7340,71 @@ mod first_contact_tests {
             tokio_time::sleep(Duration::from_millis(10)).await;
         }
         check().await
+    }
+
+    /// A dial of a peer reads the book, so the address in its first `PeerInfo` must be there.
+    #[test]
+    fn the_address_of_a_first_peer_info_reaches_the_book() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, first) = new_endpoint();
+            let card = peer_info_signed_by(&node, &key, &first, &Identity::generate());
+
+            super::handle_peer_info(&card, &mut state, &context).await;
+
+            let known = state.address_book.info_of(first.id);
+            assert!(
+                known.is_some_and(|info| info.ip_addrs().any(|address| *address == test_ip())),
+                "the first address reaches the book"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A peer that is linked is not asked for its address again, so a change of it (a home
+    /// relay that came late) reaches us only through its `PeerInfo`. The next dial reads it
+    /// from the book. The live connection gets it from iroh, not from here.
+    #[test]
+    fn a_linked_peers_changed_address_reaches_the_book() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let (key, first) = new_endpoint();
+            let peer = first.id;
+            state.link(peer);
+            let relay: iroh::RelayUrl = "https://relay.example".parse().expect("a relay url");
+            let knows_relay = |held: &EventLoopState| {
+                let known = held.address_book.info_of(peer);
+                known.is_some_and(|info| info.relay_urls().any(|url| *url == relay))
+            };
+            let holder = Identity::generate();
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &key, &first, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+            state.names.insert(holder.author_key(), nick("bob"));
+            state.peers.insert(holder.author_key());
+            assert!(!knows_relay(&state), "no relay yet");
+
+            let later = first.with_relay_url(relay.clone());
+            super::handle_peer_info(
+                &peer_info_signed_by(&node, &key, &later, &holder),
+                &mut state,
+                &context,
+            )
+            .await;
+
+            assert!(
+                knows_relay(&state),
+                "the relay that a linked peer gained reaches the book"
+            );
+            node.endpoint.close().await;
+        });
     }
 
     /// An address from a documentation range (RFC 5737): no interface carries it.
@@ -7984,7 +8141,7 @@ mod first_contact_tests {
         let woken = state.webrtc_admission.slot_freed();
         let wait = tuning::FAILED_ROUND_RETRY * 2;
         if tokio_time::timeout(wait, woken.notified()).await.is_ok() {
-            transport::probe::top_up_lane_offers(state, &node.context()).await;
+            probe::top_up_lane_offers(state, &node.context()).await;
         }
     }
 
@@ -9606,7 +9763,7 @@ mod link_state_tests {
 #[cfg(all(test, feature = "host"))]
 mod left_tests {
     use iroh::EndpointAddr;
-    use iroh_gossip::net::Gossip;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
@@ -9624,7 +9781,7 @@ mod left_tests {
 
     use crate::transport::PayloadPath;
     use iroh::endpoint::presets;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
     use tokio::time;
     /// A `Left` never reaches the app's frame hook, so it only has to exist.
     struct Inert;
@@ -10280,8 +10437,8 @@ mod repeat_tests {
     use std::sync::{Arc, Mutex};
 
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::EventLoopState;
@@ -10436,8 +10593,8 @@ mod repeat_tests {
 mod dedup_counter_tests {
     use habilis_network_util::js_number::JsUint;
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use super::first_contact_tests::SeenRefusals;
     use crate::daemon::handler_ctx::HandlerCtx;

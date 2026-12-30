@@ -25,6 +25,7 @@ pub(crate) mod config;
 /// The lock of the one live daemon of a nickname, which unlocks when it drops.
 #[cfg(feature = "host")]
 pub(crate) mod daemon_lock;
+pub(crate) mod goodbye_handle;
 pub(crate) mod handler_ctx;
 #[cfg(feature = "host")]
 pub(crate) mod keep_fresh;

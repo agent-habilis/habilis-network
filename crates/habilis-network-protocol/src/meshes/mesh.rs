@@ -256,7 +256,8 @@ impl Mesh {
     /// compute, 1 for each relay.
     #[must_use]
     pub fn door_secret(&self, relay: &RelayUrl) -> SecretKey {
-        crypto::door_secret(self.effective_seed(), relay)
+        let carried = self.config.lookups.relay_lookup.carried(relay);
+        crypto::door_secret(self.effective_seed(), carried)
     }
 
     /// The lookups that find the mesh.

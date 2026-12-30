@@ -15,7 +15,8 @@ use crate::lookup::{self, ProbeAnswer};
 use crate::util::tuning::{HEAL_PROBE, HOLDER_ANSWER};
 
 /// ALPN of the question. Wire-load-bearing: both ends must agree, so it moves only with a
-/// deliberate protocol break.
+/// deliberate protocol break. A longer frame is not such a break: a refusal by ALPN counts toward
+/// `RefusedLongEnough`, so a node of an older release would claim a second beacon.
 pub(crate) const BEACON_WHO_ALPN: &[u8] = b"habilis-mesh/beacon-who/1";
 
 /// The bytes of the id of the member in the frame.

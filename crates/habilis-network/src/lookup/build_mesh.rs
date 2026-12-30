@@ -6,8 +6,7 @@ use crate::transport::webrtc;
 use crate::lookup::AddressBook;
 use iroh::Endpoint;
 use iroh::protocol::Router;
-use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
-use iroh_gossip::proto::HyparviewConfig;
+use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip, MembershipConfig as HyparviewConfig};
 
 use crate::transport::PayloadPath;
 
@@ -92,11 +91,9 @@ pub(crate) fn build_mesh(
     // with nothing to shuffle — no membership churn, hence none of the
     // churn-driven per-connection leak. Set it small to reproduce the churn. The
     // passive (healing/shuffle) pool is kept at 2× the active view.
-    let membership = HyparviewConfig {
-        active_view_capacity: active_view_capacity.max(1),
-        passive_view_capacity: (active_view_capacity * 2).max(1),
-        ..Default::default()
-    };
+    let mut membership = HyparviewConfig::default();
+    membership.active_view_capacity = active_view_capacity.max(1);
+    membership.passive_view_capacity = (active_view_capacity * 2).max(1);
     let gossip_builder = Gossip::builder()
         .membership_config(membership)
         // The address of a peer comes from its signed `PeerInfo`, so the membership messages carry none.

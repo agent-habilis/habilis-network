@@ -1,7 +1,6 @@
 //! The signal acceptor of the `WebRTC` plane: answers an inbound offer.
 
-use std::future::{self, Future};
-use std::time::Duration;
+use std::future;
 
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
@@ -23,10 +22,10 @@ use crate::lookup::EndpointError;
 
 #[cfg(any(feature = "multihop", test))]
 use super::close_code;
-use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED};
+use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_FAILED};
 
 use crate::lookup;
-use iroh::endpoint::{ConnectionError, StoppedError, VarInt};
+use iroh::endpoint::ConnectionError;
 use n0_future::{task, time};
 /// Register `remote`'s `WebRTC` transport address after a session attach.
 ///
@@ -132,20 +131,14 @@ pub(crate) fn with_refusal(
     if refused_at_cap(connection) {
         return EndpointError::CapRefused {
             remote,
-            source: EndpointError::shared(error),
-        };
-    }
-    if closed_with(connection, SIGNAL_CROSSED) {
-        return EndpointError::Crossed {
-            remote,
-            source: EndpointError::shared(error),
+            source: error.into(),
         };
     }
     #[cfg(any(feature = "multihop", test))]
     if closed_with(connection, close_code::NOT_A_NEIGHBOR) {
         return EndpointError::NotANeighbor {
             remote,
-            source: EndpointError::shared(error),
+            source: error.into(),
         };
     }
     EndpointError::internal(error)
@@ -230,6 +223,21 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // a wasted negotiation.
         let remote = connection.remote_id();
 
+        // An offer from a peer we already hold a session with is itself the
+        // proof that *their* half is gone: a peer with a working session
+        // never re-offers (admission's `HaveSession` refuses its dialer).
+        // Without this, the recovery from a half-attached session cost the
+        // offerer two stale ticks plus our session's idle-out per round —
+        // observed as ~2 minutes of "InFlight"/refused re-offers to a
+        // browser-held rendezvous. The identity is TLS-proven, so only the
+        // peer itself can trigger the detach.
+        // Not when our own offer to the peer is in flight: the two offers cross, both halves are
+        // alive, and the glare rule below decides which offer is answered.
+        let crossing = self.admission.is_offering_to(remote);
+        if !crossing && self.handle.has_session(&remote) && self.handle.detach(&remote) {
+            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session on a fresh offer");
+        }
+
         // Admit *before* spawning, in the synchronous prefix of `accept`. Two
         // things fall out of that ordering:
         //
@@ -241,14 +249,19 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         //   task of the one before it, and drops its `Connection`. Before this, a peer
         //   that connected and never opened a stream left a detached task
         //   parked on `accept_bi` forever, one per connection.
-        // The newest offer of a peer is its round, so it takes the place of an answer to an older one: that peer went on,
-        // or it restarted and said no goodbye. Glare: when the lower id offers while our own offer to it runs, ours
-        // is given up and the offer of the lower id is answered. The lower id always wins; it refuses a crossed
-        // offer of the higher id, which then waits for the offer that won.
-        let guard = match self
-            .admission
-            .try_admit_answer(remote, &self.handle, self.local)
+        // Glare: when the lower id offers while our own offer to it runs, ours is given up and the
+        // offer of the lower id is answered. The lower id always wins; it refuses a crossed offer
+        // of the higher id, as the lower id has always done.
+        // Not when we hold a session with it: our round has attached and only has to register, and
+        // the admission below refuses the offer.
+        if remote < self.local
+            && !self.handle.has_session(&remote)
+            && self.admission.preempt_offer(remote)
         {
+            tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
+        }
+        self.admission.note_offer_of(remote);
+        let guard = match self.admission.try_admit(remote, &self.handle) {
             Ok(guard) => guard,
             Err(reason) => {
                 let (code, why): (u32, &[u8]) = match reason {
@@ -257,8 +270,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     Refusal::Denied => (SIGNAL_ABORTED, b"denied"),
                     Refusal::AtCapacity => (CAP_REFUSED, b"at capacity"),
                     Refusal::Pinned => (CAP_REFUSED, b"pinned to multihop"),
-                    Refusal::InFlight => (SIGNAL_CROSSED, b"our offer runs"),
-                    Refusal::HaveSession | Refusal::Cooling => {
+                    Refusal::InFlight | Refusal::HaveSession | Refusal::Cooling => {
                         (SIGNAL_FAILED, b"already negotiating")
                     }
                 };
@@ -322,7 +334,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     guard.note_failed();
                     signal.close(SIGNAL_FAILED.into(), b"answer failed");
                     tracing::debug!(target: LOG_TARGET, %remote, %error, "webrtc answer failed");
-                    guard.share_failure(&EndpointError::internal(error));
                 }
                 Err(_elapsed) => {
                     guard.note_failed();
@@ -333,10 +344,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                         deadline = ?deadlines.round,
                         "webrtc answer timed out"
                     );
-                    guard.share_failure(&EndpointError::internal(anyhow::anyhow!(
-                        "the answer to {remote} exceeded {:?}",
-                        deadlines.round
-                    )));
                 }
             }
         });
@@ -357,20 +364,6 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
     async fn shutdown(&self) {
         self.admission.close();
     }
-}
-
-/// Wait until the peer took the whole answer. `end` is the end of the stream of the answer: `None` says that the peer
-/// acknowledged each byte, and a code says that it stopped the stream.
-async fn peer_took_the_answer(
-    end: impl Future<Output = Result<Option<VarInt>, StoppedError>>,
-    limit: Duration,
-) -> Result<()> {
-    let stopped = time::timeout(limit, end)
-        .await
-        .context("timed out waiting for the peer to take the answer")?
-        .context("the peer took no answer")?;
-    anyhow::ensure!(stopped.is_none(), "the peer stopped the answer");
-    Ok(())
 }
 
 /// Read the offer off `conn`, answer it, and attach the session.
@@ -404,17 +397,8 @@ pub(crate) async fn answer_one(
         .await
         .context("send signal answer")?;
     send.finish().context("finish signal stream")?;
-    // A peer that runs a round has no session of its own (`Refusal::HaveSession`), so the one that this node still holds
-    // with it is half-dead, and it would keep the new one out. Only the acknowledgment of the answer says that the round
-    // still runs: the offer can be one that its sender gave up before the session came.
-    if handle.has_session(&remote) {
-        peer_took_the_answer(send.stopped(), deadlines.exchange).await?;
-        if handle.detach(&remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session for a new offer");
-        }
-    }
     tokio::select! {
-        attached = answer.complete(remote, handle) => attached,
+        attached = Box::pin(answer.complete(remote, handle)) => attached,
         () = round_connection::given_up(connection) => anyhow::bail!("the peer gave its offer up"),
     }
 }
@@ -427,11 +411,7 @@ mod tests {
     use crate::transport::admission::SignalAdmission;
     use crate::transport::probe;
 
-    use iroh::endpoint::{ConnectionError, StoppedError};
-    use std::future;
-    use std::time::Duration;
     use tokio::sync::mpsc;
-    use tokio::time;
 
     /// **The session of an answer that was given up is no news.** The loop hears nothing, and the book gets no address
     /// that no session serves.
@@ -467,38 +447,5 @@ mod tests {
                 "given up {given_up}: the address of the session"
             );
         }
-    }
-
-    /// **A stop of the stream is no acknowledgment.** The peer took the answer only when it acknowledged each byte.
-    #[test]
-    fn only_an_acknowledged_answer_is_taken() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            time::pause();
-            let limit = Duration::from_secs(1);
-            let took = async |end| {
-                let taken =
-                    web_rtc_signal_acceptor::peer_took_the_answer(future::ready(end), limit);
-                taken.await.map_err(|error| error.to_string())
-            };
-            let lost = StoppedError::ConnectionLost(ConnectionError::TimedOut);
-            assert_eq!(took(Ok(None)).await, Ok(()), "each byte is acknowledged");
-            assert_eq!(
-                took(Ok(Some(0_u32.into()))).await,
-                Err("the peer stopped the answer".to_owned()),
-                "a stop fails the round"
-            );
-            assert_eq!(
-                took(Err(lost)).await,
-                Err("the peer took no answer".to_owned()),
-                "a lost connection fails the round"
-            );
-
-            let silent = web_rtc_signal_acceptor::peer_took_the_answer(future::pending(), limit);
-            assert_eq!(
-                silent.await.map_err(|error| error.to_string()),
-                Err("timed out waiting for the peer to take the answer".to_owned()),
-                "a silent peer fails the round at the limit"
-            );
-        });
     }
 }

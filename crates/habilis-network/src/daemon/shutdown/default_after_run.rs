@@ -41,12 +41,12 @@ impl DefaultAfterRun {
         let runs = RUNS_OVER.get_or_init(|| {
             // Shared with the signal handlers below, which read it.
             let over = Arc::new(AtomicBool::new(true));
-            // Read before the first registration below, and before the quit handlers of the run.
-            let ignored = process::ignored_at_start();
-            let restored = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
-                .into_iter()
-                .filter(|signal| !ignored.contains(signal));
-            for signal in restored {
+            for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+                // A signal that the process ignores at start stays ignored, so `nohup` keeps its
+                // meaning: a handler with the default action would end that process.
+                if process::ignores_signal(signal) {
+                    continue;
+                }
                 // Fails only for a signal that the library does not know, not for these 4.
                 if let Err(error) = flag::register_conditional_default(signal, Arc::clone(&over)) {
                     tracing::warn!(

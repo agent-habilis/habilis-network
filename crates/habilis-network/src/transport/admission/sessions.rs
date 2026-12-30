@@ -13,6 +13,27 @@ pub(crate) trait Sessions: Send + Sync + 'static {
     fn detach(&self, peer: &EndpointId) -> bool;
 }
 
+/// A hub that holds no session: the stand-in that lets a test open an offer round on a node
+/// whose real hub already holds a session of the peer, the state of a crossed pair.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct NoSessions;
+
+#[cfg(test)]
+impl Sessions for NoSessions {
+    fn has_session(&self, _peer: &EndpointId) -> bool {
+        false
+    }
+
+    fn live_peers(&self) -> Vec<EndpointId> {
+        Vec::new()
+    }
+
+    fn detach(&self, _peer: &EndpointId) -> bool {
+        false
+    }
+}
+
 impl Sessions for WebRtcHandle {
     fn has_session(&self, peer: &EndpointId) -> bool {
         WebRtcHandle::has_session(self, peer)

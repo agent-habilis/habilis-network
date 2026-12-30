@@ -596,6 +596,9 @@ pub struct EventLoopState {
     /// Distinct from `peers` — links are asymmetric and node-id
     /// keyed; the roster is symmetric and nickname keyed.
     pub(crate) linked_endpoints: HashSet<EndpointId>,
+    /// Links, the rendezvous among them, that a new gossip subscription has not named yet. They
+    /// still count as linked. The next heal tick takes down those that stay.
+    pub(crate) unconfirmed_links: HashSet<EndpointId>,
     /// Endpoints whose dial hint the sweep pruned while they still had a link. The state of such
     /// an endpoint stays for the regraft that follows the link loss. A later sweep drops it once
     /// the link is gone and no nickname binds the endpoint. Bounded by `linked_endpoints`: an entry
@@ -923,6 +926,8 @@ pub struct EventLoopState {
     /// so the direct-peer ceiling is one number for this node rather than one
     /// per role. See [`crate::transport::SignalAdmission`].
     pub(crate) webrtc_admission: transport::SignalAdmission,
+    /// The nudge dials of the offer pass that run now.
+    pub(crate) nudges: transport::webrtc::nudge_gate::NudgeGate,
     /// The address book of the member endpoint (`lookup::address_book`): what a dial by id reads.
     /// [`Self::register_addresses`] writes the entry of a member.
     pub(crate) address_book: AddressBook,
@@ -1197,6 +1202,7 @@ impl EventLoopState {
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
+            unconfirmed_links: HashSet::new(),
             zero_links_since: None,
             direct: HashMap::new(),
             last_probe: ProbeId::default(),
@@ -1280,6 +1286,7 @@ impl EventLoopState {
             lan_grafts: lan::LanGrafts::default(),
             webrtc: None,
             webrtc_admission: init.webrtc_admission,
+            nudges: transport::webrtc::nudge_gate::NudgeGate::default(),
             address_book: init.address_book,
             card_addresses: HashMap::new(),
             webrtc_ice: init.webrtc_ice,
@@ -1512,7 +1519,9 @@ impl EventLoopState {
         if webrtc_active || self.webrtc_admission.negotiating(eid) {
             return false;
         }
-        let untried_webrtc = self.webrtc.is_some() && !self.webrtc_admission.has_failed_round(&eid);
+        let untried_webrtc = self.webrtc.is_some()
+            && !self.webrtc_admission.has_failed_round(&eid)
+            && !self.webrtc_admission.on_refusal_cooldown(&eid);
         if untried_webrtc {
             return false;
         }
@@ -1848,15 +1857,10 @@ impl EventLoopState {
         self.address_flood_due(current)
     }
 
-    /// The network of this node changed: no wait after a failed round holds, of a lane or of the underlay.
-    /// No failed dial of before holds either, and no dial that runs now speaks for the peers of later.
+    /// The network of this node changed: no failed dial of before holds, and no dial that runs now speaks for the
+    /// peers of later.
     fn note_network_changed(&self) {
         self.unicast_pool.note_network_changed();
-        self.webrtc_admission.note_network_changed();
-        #[cfg(feature = "multihop")]
-        if let Some(underlay) = self.underlay_webrtc.as_ref() {
-            underlay.admission.note_network_changed();
-        }
     }
 
     /// Whether our `PeerInfo` is due for a refresh at `now`. It is due for a meshed node that has
@@ -2122,6 +2126,8 @@ impl EventLoopState {
     /// cooldown stays: it limits how often an endpoint that comes and goes is dialed, so a release must not end it.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.clear_reconnect_state(endpoint);
+        self.webrtc_admission.forget_pace(endpoint);
+        self.nudges.forget(&endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
@@ -2438,6 +2444,15 @@ impl EventLoopState {
             .collect();
         for key in &strangers {
             self.docs.release(key);
+        }
+    }
+
+    /// A new gossip subscription replaced the old one, which can have dropped a `NeighborDown`.
+    /// The new one names each present neighbor with a `NeighborUp`.
+    pub(crate) fn await_link_confirmation(&mut self, rendezvous: EndpointId) {
+        self.unconfirmed_links.clone_from(&self.linked_endpoints);
+        if self.rendezvous_flags.contains(&RendezvousFlag::Linked) {
+            self.unconfirmed_links.insert(rendezvous);
         }
     }
 
@@ -3396,10 +3411,6 @@ impl EventLoopState {
         endpoint: EndpointAddr,
     ) {
         let bound_id = endpoint.id;
-        let held = self.peer_endpoints.get(&nickname);
-        if held.is_some_and(|held| held.id == bound_id && *held != endpoint) {
-            self.webrtc_admission.note_peer_moved(bound_id);
-        }
         match owner {
             Some(key) => self.hint_owner.insert(nickname.clone(), key),
             None => self.hint_owner.remove(&nickname),

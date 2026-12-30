@@ -1,6 +1,7 @@
 // Only the `host` loopback bind names a socket address; a browser has no IP
 // stack to bind one on.
 
+use anyhow::Result;
 use iroh::{Endpoint, SecretKey};
 
 use crate::protocol::meshes::LookupOpts;
@@ -123,7 +124,21 @@ pub async fn build_endpoint(
     alpns: Vec<Vec<u8>>,
     transports: super::TransportHandles,
 ) -> Result<Endpoint, super::EndpointError> {
-    super::lan::build_endpoint_checked(lookups, secret_key, bind_port, alpns, transports)
+    build_endpoint_checked(lookups, secret_key, bind_port, alpns, transports)
         .await
         .map_err(super::EndpointError::internal)
+}
+
+async fn build_endpoint_checked(
+    lookups: &LookupOpts,
+    secret_key: Option<SecretKey>,
+    bind_port: Option<u16>,
+    alpns: Vec<Vec<u8>>,
+    transports: super::TransportHandles,
+) -> Result<Endpoint> {
+    Ok(
+        super::build_endpoint_keeping_mdns(lookups, secret_key, bind_port, alpns, transports)
+            .await?
+            .0,
+    )
 }

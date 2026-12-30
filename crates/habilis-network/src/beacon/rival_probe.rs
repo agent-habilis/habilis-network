@@ -9,8 +9,8 @@ use n0_future::task::JoinHandle;
 use tokio::sync::{oneshot, watch};
 
 use crate::lookup::{
-    self, EndpointError, EndpointRole, LanService, ProbeAnswer, TransportHandles, TransportOpts,
-    await_close, build_endpoint, probe_answer,
+    self, EndpointError, EndpointRole, ProbeAnswer, TransportHandles, TransportOpts, await_close,
+    build_endpoint, probe_answer,
 };
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::util::clock::Instant;
@@ -529,7 +529,6 @@ struct ProberSpec {
     options: TransportOpts,
     role: EndpointRole,
     mesh_relays: RelayChoice,
-    lan_service: LanService,
     /// Whether the ask can find a holder with no relay ([`finds_with_no_relay`]).
     finds_with_no_relay: bool,
 }
@@ -548,7 +547,6 @@ impl ProberSpec {
             options,
             role: prober_role(purpose),
             mesh_relays: params.lookups.relay_lookup.clone(),
-            lan_service: LanService::Mesh(params.topic_id),
             finds_with_no_relay: finds_with_no_relay(params, purpose),
         }
     }
@@ -566,7 +564,6 @@ impl ProberSpec {
             options: self.options,
             role: self.role,
             mesh_relays: Some(self.mesh_relays.clone()),
-            lan_service: self.lan_service,
             ..TransportHandles::default()
         };
         build_endpoint(&self.lookups, None, None, Vec::new(), handles).await
@@ -895,10 +892,7 @@ async fn spawn_ladder_probe(
             None,
             None,
             Vec::new(),
-            TransportHandles {
-                lan_service: LanService::Mesh(params.topic_id),
-                ..TransportHandles::default()
-            },
+            TransportHandles::default(),
         )
         .await
         {

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use iroh::EndpointId;
 use str0m::channel::ChannelId;
 use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -385,9 +385,6 @@ pub(crate) async fn drive_session(
         SessionEnd::Closed(reason) => {
             tracing::debug!(%remote, reason, "webrtc session closed");
         }
-        SessionEnd::Failed(error) if closed_by_peer(&error) => {
-            tracing::debug!(%remote, "webrtc session closed by the peer: {error:#}");
-        }
         SessionEnd::Failed(error) => {
             tracing::warn!(%remote, "webrtc session failed: {error:#}");
         }
@@ -401,13 +398,31 @@ pub(crate) async fn drive_session(
     }
 }
 
-/// Whether a session "failure" is the far side closing DTLS, which is how a
-/// detach there reaches us. str0m surfaces it as an error from its DTLS crate
-/// (dimpl's `ConnectionClosed`, rendered "connection closed"), which is not a
-/// dependency of ours to match on, hence the text. A str0m or dimpl bump that
-/// changes the text only turns this debug line back into a warning.
-fn closed_by_peer(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("connection closed")
+/// The end of a session whose poll failed in DTLS with `first`.
+///
+/// In str0m 0.26.0, `poll_output` of dtls.rs turns a packet into `Timeout`, and the DTLS loop of
+/// `do_poll_output` in lib.rs ends at it. The answer to the `close_notify` of the far side is such a
+/// packet, so the loop ends before it reads `CloseNotify`. A send of SCTP that waits then goes to
+/// the DTLS that has just closed, and fails before str0m reports [`Event::Closed`]. So the poll goes
+/// on: with `Closed` the far side ended the session, and without it `first` did.
+async fn end_after_dtls_error(rtc: &mut Rtc, socket: &UdpSocket, first: RtcError) -> SessionEnd {
+    loop {
+        match rtc.poll_output() {
+            Ok(Output::Transmit(transmit)) => {
+                let _ = socket
+                    .send_to(&transmit.contents, transmit.destination)
+                    .await;
+            }
+            Ok(Output::Event(event)) => {
+                if matches!(event, Event::Closed) {
+                    tracing::debug!(%first, "a send failed on the DTLS that the far side closed");
+                    flush_transmits(rtc, socket).await;
+                    return SessionEnd::Closed("closed by the far side");
+                }
+            }
+            Ok(Output::Timeout(_)) | Err(_) => return SessionEnd::Failed(first.into()),
+        }
+    }
 }
 
 /// Ends a negotiated session that no driver took.
@@ -448,9 +463,15 @@ async fn pump_outputs(
     disconnected_at: &mut Option<Instant>,
 ) -> Result<Instant, SessionEnd> {
     loop {
-        let output = rtc
-            .poll_output()
-            .map_err(|error| SessionEnd::Failed(error.into()))?;
+        let output = match rtc.poll_output() {
+            Ok(output) => output,
+            Err(error) => {
+                if matches!(error, RtcError::Dtls(_)) {
+                    return Err(end_after_dtls_error(rtc, socket, error).await);
+                }
+                return Err(SessionEnd::Failed(error.into()));
+            }
+        };
         match output {
             Output::Timeout(wake) => return Ok(wake),
             Output::Transmit(transmit) => {
@@ -470,7 +491,9 @@ async fn pump_outputs(
                 return Err(SessionEnd::Closed("data channel closed"));
             }
             Output::Event(Event::Closed) => {
-                return Err(SessionEnd::Closed("the far side closed it"));
+                // The far side closed DTLS or SCTP: answer its close_notify, then end the session.
+                flush_transmits(rtc, socket).await;
+                return Err(SessionEnd::Closed("closed by the far side"));
             }
             Output::Event(Event::IceConnectionStateChange(state)) => {
                 // Each event moves the time that the disconnect began: a recovery and a second disconnect inside one pump are two
@@ -512,12 +535,20 @@ async fn pump_outputs(
 #[cfg(test)]
 mod tests {
     use super::{
-        ChannelReadyTarget, HandshakeNoise, bind_ephemeral_udp, build_rtc,
-        drive_until_channel_ready,
+        ChannelReadyTarget, HandshakeNoise, SessionEnd, add_host_candidate, bind_ephemeral_udp,
+        build_rtc, drive_until_channel_ready, flush_transmits, pump_outputs,
     };
+    use crate::native::ice_config::IceConfig;
+    use crate::native::negotiated_session::NegotiatedSession;
+    use crate::native::{pending_answer, pending_offer};
+    use iroh::SecretKey;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::{Duration, Instant};
+    use str0m::channel::ChannelId;
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Input, Rtc, RtcError};
     use tokio::net::UdpSocket;
+    use tokio::sync::mpsc;
 
     use tokio::time;
     #[test]
@@ -566,6 +597,162 @@ mod tests {
                 advertised.port(),
                 local.port(),
                 "the candidate names another port"
+            );
+        });
+    }
+
+    /// The end that [`pump_outputs`] reports for `side`, or `None` while the session goes on.
+    async fn pump(rtc: &mut Rtc, socket: &UdpSocket, channel_id: ChannelId) -> Option<SessionEnd> {
+        let (in_tx, _in_rx) = mpsc::channel(8);
+        let remote = SecretKey::generate().public();
+        pump_outputs(rtc, socket, channel_id, remote, &in_tx, &mut None)
+            .await
+            .err()
+    }
+
+    /// Hand `rtc` each datagram that is on `socket` now, with no poll between 2 of them.
+    fn deliver(rtc: &mut Rtc, socket: &UdpSocket, advertised: SocketAddr) -> usize {
+        let mut buffer = vec![0u8; 2000];
+        let mut delivered = 0;
+        while let Ok((len, source)) = socket.try_recv_from(&mut buffer) {
+            let receive = Receive::new(Protocol::Udp, source, advertised, &buffer[..len])
+                .expect("a datagram of the other side");
+            rtc.handle_input(Input::Receive(Instant::now(), receive))
+                .expect("a datagram of the other side is accepted");
+            delivered += 1;
+        }
+        delivered
+    }
+
+    /// Run both sides until neither has a datagram for the other.
+    async fn settle(left: &mut NegotiatedSession, right: &mut NegotiatedSession) {
+        let mut quiet = 0;
+        while quiet < 10 {
+            let mut delivered = 0;
+            for side in [&mut *left, &mut *right] {
+                delivered += deliver(&mut side.rtc, &side.socket, side.advertised);
+                let end = pump(&mut side.rtc, &side.socket, side.channel_id).await;
+                assert!(end.is_none(), "a session ended while both sides ran");
+            }
+            quiet = if delivered == 0 { quiet + 1 } else { 0 };
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The `close_notify` of the far side and a waiting send of SCTP meet in 1 pass of str0m.
+    #[test]
+    fn a_close_of_the_far_side_with_a_datagram_waiting_is_not_a_failure() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ice = IceConfig::host_only();
+            let near_id = SecretKey::generate().public();
+            let far_id = SecretKey::generate().public();
+            let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+                .await
+                .expect("offer");
+            let (answer, answer_envelope) =
+                pending_answer::answer_with(far_id, &offer_envelope, &ice)
+                    .await
+                    .expect("answer");
+            let deadline = Duration::from_secs(30);
+            let (near, far) = tokio::join!(
+                offer.complete(&answer_envelope, deadline),
+                answer.complete(deadline),
+            );
+            let mut near = near.expect("the offerer connects");
+            let mut far = far.expect("the answerer connects");
+            settle(&mut near, &mut far).await;
+
+            far.rtc.close().expect("close the far side");
+            flush_transmits(&mut far.rtc, &far.socket).await;
+            time::timeout(Duration::from_secs(10), near.socket.readable())
+                .await
+                .expect("the close of the far side arrives")
+                .expect("the socket is readable");
+            let mut channel = near
+                .rtc
+                .channel(near.channel_id)
+                .expect("the channel is open");
+            channel
+                .write(true, b"waiting")
+                .expect("the channel takes a datagram");
+            let delivered = deliver(&mut near.rtc, &near.socket, near.advertised);
+            assert!(delivered > 0, "the close of the far side arrived");
+
+            match pump(&mut near.rtc, &near.socket, near.channel_id).await {
+                Some(SessionEnd::Closed(reason)) => {
+                    assert_eq!(
+                        reason, "closed by the far side",
+                        "the end names the far side"
+                    );
+                }
+                Some(SessionEnd::Failed(error)) => panic!("the session failed: {error:#}"),
+                None => panic!("the session goes on after the close of the far side"),
+            }
+        });
+    }
+
+    /// A handshake that no datagram of DTLS gets through runs out of time: a fault of DTLS, and no
+    /// close of the far side.
+    #[test]
+    fn a_fault_of_dtls_ends_the_session_as_failed() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let (near_socket, near_address) = bind_ephemeral_udp(loopback)
+                .await
+                .expect("bind the offerer");
+            let (far_socket, far_address) = bind_ephemeral_udp(loopback)
+                .await
+                .expect("bind the answerer");
+            let mut near = build_rtc(Instant::now());
+            let mut far = build_rtc(Instant::now());
+            add_host_candidate(&mut near, near_address).expect("candidate of the offerer");
+            add_host_candidate(&mut far, far_address).expect("candidate of the answerer");
+            let mut change = near.sdp_api();
+            let channel_id = change.add_channel("probe".into());
+            let (offer, pending) = change.apply().expect("an offer");
+            let answer = far.sdp_api().accept_offer(offer).expect("an answer");
+            near.sdp_api()
+                .accept_answer(pending, answer)
+                .expect("the offerer takes the answer");
+
+            // The clock of str0m runs ahead of the real one, so the wait of DTLS takes no time here.
+            let mut now = Instant::now();
+            let give_up = now + Duration::from_secs(300);
+            let mut buffer = vec![0u8; 2000];
+            let end = loop {
+                assert!(now < give_up, "DTLS did not give up");
+                now += Duration::from_millis(100);
+                for (rtc, socket, address) in [
+                    (&mut near, &near_socket, near_address),
+                    (&mut far, &far_socket, far_address),
+                ] {
+                    while let Ok((len, source)) = socket.try_recv_from(&mut buffer) {
+                        // RFC 7983: a first byte of 20 to 63 is a datagram of DTLS.
+                        if (20..=63).contains(&buffer[0]) {
+                            continue;
+                        }
+                        let receive = Receive::new(Protocol::Udp, source, address, &buffer[..len])
+                            .expect("a datagram of the other side");
+                        rtc.handle_input(Input::Receive(now, receive))
+                            .expect("a datagram of ICE is accepted");
+                    }
+                    rtc.handle_input(Input::Timeout(now))
+                        .expect("the clock moves");
+                }
+                if let Some(end) = pump(&mut near, &near_socket, channel_id).await {
+                    break end;
+                }
+                if let Some(end) = pump(&mut far, &far_socket, channel_id).await {
+                    break end;
+                }
+                time::sleep(Duration::from_millis(2)).await;
+            };
+            let SessionEnd::Failed(error) = end else {
+                panic!("a fault of DTLS is a failure");
+            };
+            assert!(
+                matches!(error.downcast_ref(), Some(RtcError::Dtls(_))),
+                "the first error is the one of DTLS: {error:#}"
             );
         });
     }

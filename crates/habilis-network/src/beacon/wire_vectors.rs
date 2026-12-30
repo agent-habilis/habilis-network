@@ -180,7 +180,7 @@ fn a_frame_is_written_as_its_fixture_and_read_back_from_it() {
     }
 }
 
-/// A frame of another length names nobody, whatever it holds. 32 bytes are the frame of a release up to 0.9.6.
+/// A frame of another length names nobody, whatever it holds. 32 bytes are the frame of a release up to 0.12.0.
 #[test]
 fn a_who_frame_of_another_length_names_nobody() {
     for length in [0, 32, FRAME_BYTES - 1, FRAME_BYTES + 1] {

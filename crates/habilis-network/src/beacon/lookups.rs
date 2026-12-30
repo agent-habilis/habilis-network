@@ -19,7 +19,7 @@ pub(crate) fn beacon_lookups(params: &RendezvousParams) -> LookupOpts {
             .bootstrap_relay
             .clone()
             .map_or(RelayChoice::Disabled, |rung| {
-                RelayChoice::Custom(vec![rung])
+                RelayChoice::Custom(vec![rung.into()])
             }),
     )
     .mdns(params.lookups.mdns)

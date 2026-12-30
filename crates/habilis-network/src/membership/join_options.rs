@@ -96,6 +96,11 @@ pub struct JoinOptions {
     #[cfg(feature = "iroh-test-utils")]
     #[serde(skip)]
     pub bind: Bind,
+    /// The lookups of a mesh from a `topic`. Tests only: empty, as in the product, is all three. A
+    /// test sets the relay alone, so that no member reaches the public DHT or the local network.
+    #[cfg(feature = "iroh-test-utils")]
+    #[serde(skip)]
+    pub topic_lookups: Vec<Lookup>,
 }
 
 impl Default for JoinOptions {
@@ -112,6 +117,8 @@ impl Default for JoinOptions {
             max_connections: JsUint::saturating_usize(tuning::MAX_CONNECTIONS),
             #[cfg(feature = "iroh-test-utils")]
             bind: Bind::default(),
+            #[cfg(feature = "iroh-test-utils")]
+            topic_lookups: Vec::new(),
         }
     }
 }
@@ -134,6 +141,30 @@ impl JoinOptions {
     #[must_use]
     pub fn bind(mut self, bind: Bind) -> Self {
         self.bind = bind;
+        self
+    }
+
+    /// The lookups of a mesh from a `topic`. Tests only.
+    ///
+    /// # Examples
+    ///
+    /// A topic mesh that uses no lookup but the relay.
+    ///
+    /// ```
+    /// use habilis_network::membership::JoinOptions;
+    /// use habilis_network::protocol::Lookup;
+    ///
+    /// let options = JoinOptions::default().topic_lookups([Lookup::Relay]);
+    /// assert_eq!(options.topic_lookups, [Lookup::Relay]);
+    /// ```
+    #[cfg(feature = "iroh-test-utils")]
+    #[must_use]
+    pub fn topic_lookups(
+        mut self,
+        // empty is all three, as in the product
+        lookups: impl IntoIterator<Item = Lookup>,
+    ) -> Self {
+        self.topic_lookups = lookups.into_iter().collect();
         self
     }
 
@@ -435,8 +466,16 @@ pub fn resolve_kind(
             // different meshes. `relay_urls` and `transport` are the two
             // choices that *do* change the id, and every member must pass the
             // same values.
+            let lookups: &[Lookup] = &[Lookup::Mdns, Lookup::Dht, Lookup::Relay];
+            // The one exception, in a build for tests only.
+            #[cfg(feature = "iroh-test-utils")]
+            let lookups = if options.topic_lookups.is_empty() {
+                lookups
+            } else {
+                &options.topic_lookups
+            };
             let config = MeshConfig::resolve(
-                &[Lookup::Mdns, Lookup::Dht, Lookup::Relay],
+                lookups,
                 relay_list(&options.relay_urls).map_err(SetupError::internal)?,
                 &options.transport,
             )
@@ -614,6 +653,24 @@ mod tests {
                 panic!("a topic string must resolve to SetupKind::Topic")
             }
         }
+    }
+
+    /// The choice of a test is another mesh, and a topic without it stays the public preset.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn the_topic_lookups_of_a_test_derive_another_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let topic = options().topic(Some("standup".to_owned()));
+        let relay_only = topic.clone().topic_lookups([Lookup::Relay]);
+        let topic_id = |chosen: &JoinOptions| match resolve_kind(chosen, None) {
+            Ok((SetupKind::Topic { mesh, .. }, _)) => mesh.topic_id(),
+            _ => panic!("a topic string must resolve to SetupKind::Topic"),
+        };
+        let public = runtime::derive_topic_mesh_with("standup", LookupOpts::public_preset())
+            .expect("the same string derives");
+
+        assert_eq!(topic_id(&topic), public.topic_id(), "the public preset");
+        assert_ne!(topic_id(&relay_only), public.topic_id(), "another mesh");
     }
 
     #[test]

@@ -107,10 +107,11 @@ async fn spawn(
     // each member's sink is shared with the node that writes to it, and the test reads it
     sink: Arc<Joined>,
 ) -> Node<Probe> {
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let mesh = derive_topic_mesh_config(
         topic,
         MeshConfig::new(
-            LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+            lookups,
             None,
             None,
             TransportPolicy::default().relay_transport(relay_transport),
@@ -137,6 +138,28 @@ async fn spawn(
     Node::spawn(config, Probe, None)
 }
 
+/// Whether `logs` hold the line that says that the node `id` serves the rendezvous.
+fn claims_beacon(logs: &str, id: &str) -> bool {
+    let node = format!("node={id}");
+    logs.lines().any(|line| {
+        line.contains("beacon role active") && line.split_whitespace().any(|word| word == node)
+    })
+}
+
+#[test]
+fn the_wait_takes_no_beacon_line_of_another_node() {
+    let foreign = "INFO beacon role active: serving the rendezvous node=aaaaaaaaaa";
+    let own = "INFO beacon role active: serving the rendezvous node=bbbbbbbbbb";
+    assert!(
+        !claims_beacon(foreign, "bbbbbbbbbb"),
+        "the line of another node"
+    );
+    assert!(
+        claims_beacon(&format!("{foreign}\n{own}"), "bbbbbbbbbb"),
+        "the line of this node"
+    );
+}
+
 /// Whether two relay-only nodes see each other join within `deadline`.
 async fn pair_links(relay: &RelayUrl, relay_transport: bool, deadline: Duration) -> bool {
     let nonce: u64 = rand::random();
@@ -145,6 +168,7 @@ async fn pair_links(relay: &RelayUrl, relay_transport: bool, deadline: Duration)
     let alice_saw = Arc::new(Joined::default());
     // each member's sink is shared with the node that writes to it, and the test reads it
     let bob_saw = Arc::new(Joined::default());
+    habilis_network_test_tracing::clear_captured_logs();
     let alice = spawn(
         &topic,
         "alice",
@@ -156,7 +180,20 @@ async fn pair_links(relay: &RelayUrl, relay_transport: bool, deadline: Duration)
     // Let alice's probe-before-claim finish and the beacon come up before
     // bob joins, as a creator does in practice; two simultaneous starts
     // both claim the beacon and spend the run shedding the rival copy.
-    time::sleep(Duration::from_secs(12)).await;
+    // The line of this alice: a member of an earlier pair can write its own late.
+    let alice_id = alice.endpoint_id().fmt_short().to_string();
+    let beacon_up = async {
+        while !claims_beacon(&habilis_network_test_tracing::captured_logs(), &alice_id) {
+            time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    assert!(
+        time::timeout(Duration::from_mins(1), beacon_up)
+            .await
+            .is_ok(),
+        "node {alice_id} never claimed the beacon: {}",
+        habilis_network_test_tracing::captured_logs()
+    );
     let bob = spawn(&topic, "bob", relay, relay_transport, Arc::clone(&bob_saw)).await;
 
     let bob_nick = Nickname::try_new("bob").expect("valid");
@@ -171,7 +208,7 @@ async fn pair_links(relay: &RelayUrl, relay_transport: bool, deadline: Duration)
 
 #[test]
 fn relay_only_pair_links_only_when_the_relay_may_carry_payload() {
-    let guard = habilis_network_test_tracing::init();
+    let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         // Plain HTTP, the same relay flavour the browser matrix uses.
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay server");
@@ -179,7 +216,8 @@ fn relay_only_pair_links_only_when_the_relay_may_carry_payload() {
         // The control first: the pair *can* meet through this relay.
         assert!(
             pair_links(&relay, true, Duration::from_mins(1)).await,
-            "with the relay as a transport the pair must link through it"
+            "with the relay as a transport the pair must link through it: {}",
+            habilis_network_test_tracing::captured_logs()
         );
 
         // The gate holds each inbound gossip connection for `PROBE_DEADLINE`
@@ -187,7 +225,8 @@ fn relay_only_pair_links_only_when_the_relay_may_carry_payload() {
         // heal-tick retry, so a link would have had every chance to form.
         assert!(
             !pair_links(&relay, false, Duration::from_secs(40)).await,
-            "with the relay lookup only a relay-only pair must never link"
+            "with the relay lookup only a relay-only pair must never link: {}",
+            habilis_network_test_tracing::captured_logs()
         );
     });
 }

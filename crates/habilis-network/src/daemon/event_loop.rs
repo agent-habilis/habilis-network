@@ -16,7 +16,7 @@ use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
 use crate::{chunk_fetch, lookup, transport};
-use iroh_gossip::net;
+use iroh_gossip as net;
 use n0_future::boxed::BoxStream;
 use n0_future::{stream, time};
 #[cfg(feature = "host")]
@@ -40,7 +40,7 @@ use anyhow::Result;
 use iroh::RelayUrl;
 use iroh::endpoint::RelayStatus;
 use iroh::{Endpoint, EndpointAddr, Watcher as _};
-use iroh_gossip::api::{ApiError, Event, GossipReceiver, GossipTopic};
+use iroh_gossip::{Error as ApiError, Event, GossipReceiver, GossipSender};
 use tokio::sync::{broadcast, mpsc, oneshot};
 #[cfg(feature = "host")]
 use tokio::task;
@@ -51,7 +51,7 @@ use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
 use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
-use crate::protocol::{MeshId, Nickname, UnixSecs};
+use crate::protocol::{Mesh, MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, SystemTime, millis_saturating};
 use crate::util::jitter::Spread;
@@ -95,14 +95,12 @@ use super::kept_socket::{KeptSocket, ServeSpawner};
 use super::locks_folder::LocksFolder;
 #[cfg(feature = "host")]
 use super::registry::Departure;
-#[cfg(feature = "host")]
-use super::shutdown;
 use super::shutdown::{
-    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, never_quit, say_goodbye,
+    OwnedEndpoints, OwnedFiles, QuitParams, announce_departure, ending, never_quit, say_goodbye,
 };
 use super::state::{EventLoopState, FrameOverheads, HealAnchor, MeshChunks, MeshSecrets};
 use super::takeover::{self, Due, Ended};
-use super::timers;
+use super::{shutdown, timers};
 use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
 use ctx_parts::CtxParts;
@@ -191,6 +189,7 @@ async fn run_checked<Driver: NodeDriver>(
     else {
         return Ok(());
     };
+    let _run_guard = entry.run_guard;
     #[cfg(feature = "host")]
     let state_file = host_state_file(&app, &mesh, &mut runtime, exit_on_quit, entry.claim.named);
     #[cfg(not(feature = "host"))]
@@ -213,20 +212,19 @@ async fn run_checked<Driver: NodeDriver>(
     {
         state.keep_fresh = entry.claim.kept;
     }
-    let (ipc_rx, owned_files) = control_socket(
+    let (ipc_rx, owned_files) = open_run_control_socket(
         entry.ipc_disabled,
-        runtime.runtime_base.as_deref(),
-        &mesh.mesh,
-        &mesh.author,
-        &runtime.sink,
+        &runtime,
+        (&mesh.mesh, &mesh.author),
+        &entry.owned,
         &mut state,
-    );
+        &mut rendezvous,
+    )
+    .await?;
     // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
     #[cfg(feature = "host")]
     drop(entry.claim.hold);
-    state.mint_mesh = mesh.mint_mesh.take(); // creator-only: backs the `invite` command
-    let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
-    state.fetches = chunk_fetch::Fetches::new(fetch_tx);
+    let fetch_rx = wire_fetches(&mut state, mesh.mint_mesh.take());
     let (direct_rx, path_rx, send_started_rx) = wire_transports(
         &mut state,
         &endpoints.endpoint,
@@ -257,8 +255,8 @@ async fn run_checked<Driver: NodeDriver>(
     // "Serving" means: in CLI mode the IPC socket is bound — `spawn_ipc_rx`
     // binds *synchronously*, so a `Some` receiver proves an accepting socket
     // exists and a gate that observes the flag is guaranteed a subsequent
-    // `poll`/`msg` connect succeeds; a `None` here is a bind failure, and we
-    // must NOT advertise readiness (the daemon still gossips, but has no IPC).
+    // `poll`/`msg` connect succeeds. A bind failure never gets here: it ends the run above.
+    // A `None` is a CLI run with no runtime base, which has no socket and is not ready.
     // In-process mode (in-process) has no socket by design (`req_rx` drives it)
     // and no `--state-file`, so it is always considered serving.
     //
@@ -341,6 +339,8 @@ struct RunEntry {
     external_quit_rx: Option<mpsc::Receiver<()>>,
     external_msg_tx: Option<broadcast::Sender<Authored>>,
     ipc_disabled: bool,
+    // Held for the run: the signal handlers end with it.
+    run_guard: shutdown::RunGuard,
     #[cfg(feature = "host")]
     claim: HostClaim,
 }
@@ -355,7 +355,8 @@ async fn enter_run(
     rendezvous: &mut RendezvousConfig,
     exit_on_quit: bool,
 ) -> Result<Option<RunEntry>> {
-    let (mut quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (mut quit_rx, run_guard, owned) =
+        take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
     let (mut external_quit_rx, external_msg_tx, ipc_disabled) =
         driver_channels(&mut runtime.driver);
     let quits = (&mut quit_rx, &mut external_quit_rx);
@@ -368,6 +369,7 @@ async fn enter_run(
         external_quit_rx,
         external_msg_tx,
         ipc_disabled,
+        run_guard,
         claim,
     }))
 }
@@ -381,7 +383,8 @@ async fn enter_run(
     rendezvous: &mut RendezvousConfig,
     exit_on_quit: bool,
 ) -> Result<Option<RunEntry>> {
-    let (quit_rx, owned) = take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
+    let (quit_rx, run_guard, owned) =
+        take_quit_channel(runtime, exit_on_quit, owned, rendezvous).await?;
     let (external_quit_rx, external_msg_tx, ipc_disabled) = driver_channels(&mut runtime.driver);
     Ok(Some(RunEntry {
         owned,
@@ -389,7 +392,20 @@ async fn enter_run(
         external_quit_rx,
         external_msg_tx,
         ipc_disabled,
+        run_guard,
     }))
+}
+
+/// Gives the state the mint of the creator, which backs the `invite` command, and the fetches of the run: they report
+/// on a channel that the loop reads.
+fn wire_fetches(
+    state: &mut EventLoopState,
+    mint_mesh: Option<Mesh>,
+) -> mpsc::UnboundedReceiver<chunk_fetch::FetchDone> {
+    state.mint_mesh = mint_mesh;
+    let (fetch_tx, fetch_rx) = mpsc::unbounded_channel();
+    state.fetches = chunk_fetch::Fetches::new(fetch_tx);
+    fetch_rx
 }
 
 /// What the driver hands the loop: its quit and message channels, and whether the loop binds the
@@ -419,9 +435,20 @@ const fn owns_signals(driver: &DriverMode) -> bool {
     matches!(driver, DriverMode::Cli)
 }
 
+/// The receiver of the IPC commands, and the files that the run owns.
+type ControlSocket<Ipc> = (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles);
+
+/// The receiver of the IPC commands, and the socket that the run keeps.
+#[cfg(feature = "host")]
+type BoundSocket<Cmd> = (Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>);
+
 /// The control socket of the daemon, bound here, before the caller marks the session ready, and the
 /// files that the run owns under the runtime base. No socket (`None`) when the driver has none:
 /// in-process drivers take requests on their own channel.
+///
+/// # Errors
+/// The bind of the socket failed. A CLI daemon with no control socket cannot be told anything, so
+/// the run ends instead of serving without it.
 #[cfg(feature = "host")]
 fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
@@ -431,26 +458,51 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     // The IPC task keeps a handle to the sink after this call returns.
     sink: &Arc<dyn NodeSink>,
     state: &mut EventLoopState,
-) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink);
+) -> Result<ControlSocket<Ipc>> {
+    let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink)?;
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
     state.keep_fresh.keep_socket(kept);
-    (ipc_rx, owned)
+    Ok((ipc_rx, owned))
+}
+
+/// [`control_socket`] for the run, which ends at once when the socket cannot bind, before the node joins the gossip:
+/// a node with no control socket never serves. The endpoints and the probes of setup close first, as a refused start
+/// does, so that nothing is dropped without a close.
+#[cfg(feature = "host")]
+async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
+    disabled: bool,
+    runtime: &RuntimeConfig,
+    (mesh_id, author): (&MeshId, &Nickname),
+    owned: &OwnedEndpoints,
+    state: &mut EventLoopState,
+    rendezvous: &mut RendezvousConfig,
+) -> Result<ControlSocket<Ipc>> {
+    let base = runtime.runtime_base.as_deref();
+    match control_socket(disabled, base, mesh_id, author, &runtime.sink, state) {
+        Ok(socket) => Ok(socket),
+        Err(error) => {
+            tokio::join!(owned.clone().close(), release_setup_probes(rendezvous));
+            Err(error)
+        }
+    }
 }
 
 /// A browser binds no control socket. The loop keeps its IPC `select!` arm — `IpcMessage` is
 /// portable — and the arm simply never fires.
 #[cfg(not(feature = "host"))]
-fn control_socket<Ipc>(
+#[expect(
+    clippy::unused_async,
+    reason = "the same signature as the version for a target with a socket, so the caller is one call"
+)]
+async fn open_run_control_socket<Ipc>(
     _disabled: bool,
-    _runtime_base: Option<&path::Path>,
-    _mesh_id: &MeshId,
-    _author: &Nickname,
-    // Same shape as the host variant, which shares this sink with the IPC task.
-    _sink: &Arc<dyn NodeSink>,
+    _runtime: &RuntimeConfig,
+    _identity: (&MeshId, &Nickname),
+    _owned: &OwnedEndpoints,
     _state: &mut EventLoopState,
-) -> (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles) {
-    (None, OwnedFiles::default())
+    _rendezvous: &mut RendezvousConfig,
+) -> Result<ControlSocket<Ipc>> {
+    Ok((None, OwnedFiles::default()))
 }
 
 /// The loop's quit channel. Only the CLI driver registers the process-wide signal handlers. A
@@ -462,13 +514,16 @@ fn control_socket<Ipc>(
 /// The run takes its quit channel before it writes the state file: a signal that came before the
 /// handlers would end the process with the default action and leave the file.
 #[cfg(feature = "host")]
-fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     use anyhow::Context as _;
     if owns_signals(&runtime.driver) {
-        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner)
+        shutdown::spawn_quit_signal_tasks(exit_on_quit, runtime.owner, runtime.exit_when_owner_lost)
             .context("the termination signal handlers could not be registered")
     } else {
-        Ok(never_quit())
+        Ok((never_quit(), None))
     }
 }
 
@@ -477,9 +532,12 @@ fn quit_channel(runtime: &RuntimeConfig, exit_on_quit: bool) -> Result<mpsc::Rec
     clippy::unnecessary_wraps,
     reason = "the same signature as the version for a target with signals, so the caller is one call"
 )]
-fn quit_channel(runtime: &RuntimeConfig, _exit_on_quit: bool) -> Result<mpsc::Receiver<()>> {
+fn quit_channel(
+    runtime: &RuntimeConfig,
+    _exit_on_quit: bool,
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard)> {
     let _ = owns_signals(&runtime.driver);
-    Ok(never_quit())
+    Ok((never_quit(), None))
 }
 
 /// The quit channel of the run and the endpoints that it owns. A failed registration closes those
@@ -489,9 +547,9 @@ async fn take_quit_channel(
     exit_on_quit: bool,
     owned: OwnedEndpoints,
     rendezvous: &mut RendezvousConfig,
-) -> Result<(mpsc::Receiver<()>, OwnedEndpoints)> {
+) -> Result<(mpsc::Receiver<()>, shutdown::RunGuard, OwnedEndpoints)> {
     match quit_channel(runtime, exit_on_quit) {
-        Ok(quit_rx) => Ok((quit_rx, owned)),
+        Ok((quit_rx, run_guard)) => Ok((quit_rx, run_guard, owned)),
         Err(error) => {
             tokio::join!(owned.close(), release_setup_probes(rendezvous));
             Err(error)
@@ -597,6 +655,10 @@ fn host_state_file<Driver: NodeDriver>(
             exit_on_quit.then(|| setup::default_state_path(base, &mesh.mesh, &mesh.author))
         })
         .map(|path| {
+            if exit_on_quit {
+                // A process runs 1 CLI daemon, so there is no second path to keep.
+                let _ = shutdown::STATE_FILE_OF_PROCESS.set(path.clone());
+            }
             let owner_pid = runtime.owner.map(shutdown::Owner::pid);
             let pubkey = mesh.keys.session.author_key();
             let file = StateFile::new(path, &mesh.mesh, &mesh.author, &mesh.name, &pubkey)
@@ -911,9 +973,9 @@ async fn start_rendezvous(
 /// the gossip actor.
 fn join_gossip(
     state: &mut EventLoopState,
-    topic: GossipTopic,
+    topic: (GossipSender, GossipReceiver),
 ) -> (MeshSender, gossip::split::MeshReceiver<GossipReceiver>) {
-    let (gossip_sender, receiver) = topic.split();
+    let (gossip_sender, receiver) = topic;
     let receiver = gossip::split::spawn_split(receiver);
 
     let sender: MeshSender = MeshSender::new(gossip_sender)
@@ -1207,8 +1269,7 @@ struct EventLoop<Driver: NodeDriver> {
     receiver: gossip::split::MeshReceiver<GossipReceiver>,
     /// The gossip frontend, kept so the loop can re-subscribe the topic
     /// after the stream terminally ends (see the heal arm) — without it
-    /// a closed subscription (e.g. lag-evicted by the actor) would
-    /// leave the daemon permanently deaf.
+    /// a closed subscription would leave the daemon permanently deaf.
     gossip: net::Gossip,
     endpoint: Endpoint,
     mesh: MeshId,
@@ -1369,6 +1430,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         let Some(owned) = self.owned.take() else {
             return;
         };
+        ending("the beacon and the endpoints");
         release_rendezvous(
             &mut self.rendezvous,
             &mut self.rival_probe,
@@ -1379,7 +1441,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             owned,
         )
         .await;
+        ending("a shed beacon");
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
+        ending("the probe endpoints");
         super::cohost_arm::wait_for_prober_closes(mem::take(&mut self.prober_closes)).await;
     }
 
@@ -1623,6 +1687,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn wake(&mut self, wake: Wake) {
         match wake {
             Wake::Offers => self.top_up_lanes().await,
+            Wake::Due => self.retry_offers(),
             Wake::Underlay => {
                 self.state.idle.ext.other += 1;
                 #[cfg(feature = "multihop")]
@@ -1643,6 +1708,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         self.state.idle.ext.other += 1;
         let context = self.parts.handler_ctx(&self.sender);
         probe::top_up_lane_offers(&mut self.state, &context).await;
+    }
+
+    /// The wait after a failed round ended.
+    fn retry_offers(&mut self) {
+        self.state.idle.ext.other += 1;
+        let context = self.parts.handler_ctx(&self.sender);
+        webrtc::retry::retry_sessions(&mut self.state, &context);
+        #[cfg(feature = "multihop")]
+        underlay_webrtc::tick_now(&self.state);
     }
 
     /// A round of the multihop underlay ended, offered or answered, or a session of the underlay
@@ -2425,7 +2499,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// A CLI quit. The result says whether the process exits once the beacon is released.
     async fn quit(&mut self) -> bool {
         let context = self.parts.handler_ctx(&self.sender);
-        announce_departure(
+        let exits = announce_departure(
             &mut self.state,
             &mut self.app,
             &context,
@@ -2435,7 +2509,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 exit_on_quit: self.exit_on_quit,
             },
         )
-        .await
+        .await;
+        #[cfg(feature = "host")]
+        if exits {
+            shutdown::limit_exit();
+        }
+        exits
     }
 }
 
@@ -2582,6 +2661,8 @@ pub(crate) struct Wakes {
     session_ended: Arc<Notify>,
     /// See [`underlay_slot_freed_of`].
     underlay_slot_freed: Arc<Notify>,
+    /// See [`offers_due_of`].
+    offers_due: [Arc<Notify>; 2],
     /// See [`underlay_session_ended_of`].
     underlay_session_ended: Arc<Notify>,
     /// See [`route_wake_of`].
@@ -2593,6 +2674,8 @@ pub(crate) struct Wakes {
 pub(crate) enum Wake {
     /// An offer of a session that waited can start now.
     Offers,
+    /// The wait after a failed round ended.
+    Due,
     /// A round or a session of the multihop underlay ended.
     Underlay,
     /// The best first hop to a pair can be another now.
@@ -2605,6 +2688,7 @@ impl Wakes {
             slot_freed: state.webrtc_admission.slot_freed(),
             session_ended: session_ended_of(state),
             underlay_slot_freed: underlay_slot_freed_of(state),
+            offers_due: offers_due_of(state),
             underlay_session_ended: underlay_session_ended_of(state),
             route: route_wake_of(state),
         }
@@ -2614,12 +2698,16 @@ impl Wakes {
     pub(crate) async fn next(&self) -> Wake {
         let (slot_freed, session_ended) =
             (self.slot_freed.notified(), self.session_ended.notified());
+        let [lane_due, underlay_due] = &self.offers_due;
+        let (lane_due, underlay_due) = (lane_due.notified(), underlay_due.notified());
         tokio::select! {
             () = slot_freed => Wake::Offers,
             () = session_ended => Wake::Offers,
             () = self.underlay_slot_freed.notified() => Wake::Underlay,
             () = self.underlay_session_ended.notified() => Wake::Underlay,
             () = self.route.notified() => Wake::Route,
+            () = lane_due => Wake::Due,
+            () = underlay_due => Wake::Due,
         }
     }
 }
@@ -2766,6 +2854,9 @@ async fn run_superseded<Driver: NodeDriver>(lp: &mut Loop<'_, Driver>) -> bool {
 ///
 /// `disabled` is set by the in-process drivers (library API / MCP), which use
 /// the typed `session_rx` and bind no socket.
+///
+/// # Errors
+/// The bind of the socket failed.
 #[cfg(feature = "host")]
 fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     disabled: bool,
@@ -2774,25 +2865,23 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
     author: &Nickname,
     // the IPC server takes its own clone of the shared sink
     sink: &Arc<dyn NodeSink>,
-) -> (Option<mpsc::Receiver<IpcMessage<Cmd>>>, Option<KeptSocket>) {
+) -> Result<BoundSocket<Cmd>> {
     // In-process mode (in-process: library API or MCP): no socket. Returning `None` leaves
     // the loop's IPC `select!` arm inert (it pends forever), so the
     // unix-socket listener is never bound — those drivers use the typed
     // `session_rx` instead.
     if disabled {
-        return (None, None);
+        return Ok((None, None));
     }
     // No base, no socket: an embedder that configured no runtime root has
     // nowhere to put one. Same inert `select!` arm as the in-process drivers.
     let Some(base) = runtime_base else {
-        return (None, None);
+        return Ok((None, None));
     };
     // Bind synchronously here, *before* the caller marks the session ready,
     // so an accepting socket always exists by the time the readiness flag
     // flips. Only the (always-running) accept loop is spawned. A bind
-    // failure is non-fatal — the daemon still gossips; it just can't take
-    // IPC — matching the prior best-effort behavior, only now observed
-    // before readiness rather than racing it.
+    // failure is fatal: a node that gossips and takes no IPC command cannot be told to leave or to send.
     let (ipc_tx, rx): (
         mpsc::Sender<IpcMessage<Cmd>>,
         mpsc::Receiver<IpcMessage<Cmd>>,
@@ -2806,14 +2895,8 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
             Arc::clone(&serve_sink),
         ))
     });
-    match KeptSocket::bind(base, mesh, author, spawn_serve) {
-        Ok(kept) => (Some(rx), Some(kept)),
-        Err(error) => {
-            sink.emit(NodeEvent::Error(format!("IPC: {error}")));
-            tracing::warn!(%error, "IPC: failed to bind socket");
-            (None, None)
-        }
-    }
+    let kept = KeptSocket::bind(base, mesh, author, spawn_serve)?;
+    Ok((Some(rx), Some(kept)))
 }
 
 /// When something of the takeover is due, on the clock of the loop's timers.
@@ -2883,6 +2966,23 @@ fn route_wake_of(state: &EventLoopState) -> Arc<Notify> {
 fn route_wake_of(_state: &EventLoopState) -> Arc<Notify> {
     // without the feature, a fresh wake that nothing rings
     Arc::new(Notify::new())
+}
+
+/// The wake of each admission table when a wait ends.
+#[cfg(feature = "multihop")]
+// the handles are shared with the admission tables that ring them
+fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
+    let lane = state.webrtc_admission.retry_due();
+    let underlay = state.underlay_webrtc.as_ref();
+    let underlay = underlay.map_or_else(Arc::default, |underlay| underlay.admission.retry_due());
+    [lane, underlay]
+}
+
+/// Without the `multihop` feature there is no underlay: its wake never rings.
+#[cfg(not(feature = "multihop"))]
+// the handles are shared with the admission tables that ring them
+fn offers_due_of(state: &EventLoopState) -> [Arc<Notify>; 2] {
+    [state.webrtc_admission.retry_due(), Arc::default()]
 }
 
 /// The wake of the admission table of the multihop underlay, which rings when a round of the
@@ -4239,9 +4339,8 @@ mod alive_clock_tests {
 
     use iroh::endpoint::presets;
     use iroh::{Endpoint, EndpointAddr, SecretKey};
-    use iroh_gossip::api::{Event, Message as GossipMessage};
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::{Event, Gossip};
     use n0_future::time::{self, Instant as TokioInstant};
     use tokio::sync::{mpsc, oneshot};
     use tokio::time as tokio_time;
@@ -4388,11 +4487,11 @@ mod alive_clock_tests {
         let name = nick(&format!("peer-{index}"));
         let verified = Message::new_peer_info(mesh, &name, body).sign(&signer);
         let frame = verified.serialize().expect("serialize peerinfo");
-        Event::Received(GossipMessage {
-            content: frame.into_bytes(),
-            scope: proto::DeliveryScope::Neighbors,
-            delivered_from: endpoint_id(9),
-        })
+        Event::Received(testing::gossip_message(
+            frame.into_bytes(),
+            proto::DeliveryScope::Neighbors,
+            endpoint_id(9),
+        ))
     }
 
     /// A node below the graft cap that hears a new member's `PeerInfo` every 20 s sends none of them

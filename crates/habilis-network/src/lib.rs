@@ -119,13 +119,15 @@ pub mod util {
     };
     // What the IPC client reads of the runtime base before it connects.
     #[cfg(all(unix, feature = "host"))]
-    pub use habilis_network_util::{RuntimeBaseCheck, check_runtime_base};
+    pub use habilis_network_util::{RuntimeBaseCheck, SOCKET_PATH_CAPACITY, check_runtime_base};
     // `line_read` is gated on `habilis-network-util`'s `async-io`, which this crate
     // turns on unconditionally in its manifest — so it is always here, and a
     // `#[cfg(feature = "async-io")]` would be checking a feature *this* crate
     // does not have and silently never fire. It is not in a browser, where the
     // IPC that reads through it does not exist. `process` is gated on `host`,
     // which both crates do have, and this one forwards.
+    #[cfg(all(unix, feature = "host"))]
+    pub use habilis_network_util::end_signals;
     #[cfg(not(target_arch = "wasm32"))]
     pub use habilis_network_util::line_read;
     #[cfg(feature = "host")]

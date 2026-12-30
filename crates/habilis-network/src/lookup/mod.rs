@@ -18,7 +18,9 @@ mod probe_answer;
 
 mod lan;
 mod lan_event;
-mod lan_service;
+#[cfg(all(test, feature = "host", feature = "mdns"))]
+mod lan_feed_tests;
+mod mdns_handle;
 mod nic;
 mod prefix;
 mod subnet_binds;
@@ -113,9 +115,9 @@ pub use underlay_leg::set_underlay_leg_off;
 pub(crate) use underlay_leg::underlay_cap;
 
 pub(crate) use endpoint::install_transports;
-pub(crate) use lan::lan_contacts;
+pub(crate) use lan::{build_endpoint_keeping_mdns, lan_contacts};
 pub(crate) use lan_event::LanEvent;
-pub(crate) use lan_service::LanService;
+pub use mdns_handle::MdnsHandle;
 
 #[cfg(test)]
 mod tests;

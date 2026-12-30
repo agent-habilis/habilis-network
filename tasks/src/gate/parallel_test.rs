@@ -44,6 +44,8 @@ struct Executable {
     path: PathBuf,
     /// The directory of the owning package, where `cargo test` runs the binary.
     package_dir: PathBuf,
+    /// Built from a file below `tests/`.
+    test_file: bool,
 }
 
 impl Executable {
@@ -68,6 +70,8 @@ struct Finished {
     elapsed: Duration,
     tests: usize,
     output: String,
+    /// A file below `tests/` that has no test in this build.
+    empty_file: bool,
 }
 
 /// The packages of the workspace, from `cargo metadata --no-deps`: the members only, and only the
@@ -80,6 +84,7 @@ struct Metadata {
 #[derive(serde::Deserialize)]
 struct Package {
     name: String,
+    manifest_path: PathBuf,
     targets: Vec<Target>,
 }
 
@@ -159,6 +164,30 @@ fn selects_a_library(arguments: &[String], packages: &[Package]) -> bool {
     })
 }
 
+/// The folder of each named package. A name with no package is an error, so that no run drops
+/// its tests in silence.
+fn package_dirs(names: &[String], packages: &[Package]) -> Result<Vec<PathBuf>, String> {
+    names
+        .iter()
+        .map(|name| {
+            packages
+                .iter()
+                .find(|package| package.name == *name)
+                .and_then(|package| package.manifest_path.parent())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("no workspace package {name}"))
+        })
+        .collect()
+}
+
+/// The test programs of the packages in `dirs`. The others are built and do not start.
+fn in_dirs(executables: Vec<Executable>, dirs: &[PathBuf]) -> Vec<Executable> {
+    executables
+        .into_iter()
+        .filter(|executable| dirs.contains(&executable.package_dir))
+        .collect()
+}
+
 /// The members of the workspace. `None` when cargo cannot say, in which case the doctests run and
 /// every failure of them counts.
 fn workspace_packages() -> Option<Vec<Package>> {
@@ -181,6 +210,7 @@ struct Message {
     profile: Option<Profile>,
     executable: Option<PathBuf>,
     manifest_path: Option<PathBuf>,
+    target: Option<Target>,
 }
 
 #[derive(serde::Deserialize)]
@@ -192,11 +222,19 @@ struct Profile {
 pub(crate) struct ParallelTest {
     /// The arguments after `cargo`, as [`super::Step::command`] builds them.
     arguments: Vec<String>,
+    /// The crates whose test programs run. `None`: each program that the row builds.
+    only: Option<Vec<String>>,
+    /// The row builds less than the whole workspace, so a test file can compile empty.
+    narrowed: bool,
 }
 
 impl ParallelTest {
-    pub(crate) fn new(arguments: Vec<String>) -> Self {
-        Self { arguments }
+    pub(crate) fn new(arguments: Vec<String>, only: Option<&[String]>, narrowed: bool) -> Self {
+        Self {
+            arguments,
+            only: only.map(<[String]>::to_vec),
+            narrowed,
+        }
     }
 
     /// Whether the row can be split by binary: it must not name libtest arguments (after `--`) or
@@ -235,16 +273,30 @@ impl ParallelTest {
             finished.push(report(run_binary(&executable)));
         }
         output::status("Finished", &summary(&finished, started.elapsed()));
+        let empty = empty_files(&finished);
+        if self.narrowed && !empty.is_empty() {
+            output::caution(
+                "Empty",
+                &format!(
+                    "{} test files ran 0 tests, the full run decides: {}",
+                    empty.len(),
+                    empty.join(", ")
+                ),
+            );
+        }
 
         let failed: Vec<&str> = finished
             .iter()
             .filter(|binary| !binary.passed)
             .map(|binary| binary.name.as_str())
             .collect();
-        if failed.is_empty() {
-            return Ok(());
+        if !failed.is_empty() {
+            return Err(format!("test binaries failed: {}", failed.join(", ")).into());
         }
-        Err(format!("test binaries failed: {}", failed.join(", ")).into())
+        if ran_no_test(&finished) {
+            return Err("the row ran 0 tests".into());
+        }
+        Ok(())
     }
 
     /// `cargo test <row> --no-run`, and the executables it names.
@@ -274,8 +326,19 @@ impl ParallelTest {
                 continue;
             };
             if is_test && !executables.iter().any(|known| known.path == path) {
-                executables.push(Executable { path, package_dir });
+                let test_file = message
+                    .target
+                    .is_some_and(|target| target.kind.iter().any(|kind| kind == "test"));
+                executables.push(Executable {
+                    path,
+                    package_dir,
+                    test_file,
+                });
             }
+        }
+        if let Some(only) = &self.only {
+            let packages = workspace_packages().ok_or("cargo metadata failed")?;
+            executables = in_dirs(executables, &package_dirs(only, &packages)?);
         }
         if executables.is_empty() {
             return Err("cargo built no test binaries".into());
@@ -336,7 +399,9 @@ fn run_binary(executable: &Executable) -> Finished {
         .current_dir(&executable.package_dir)
         .env("CARGO_MANIFEST_DIR", &executable.package_dir)
         .output();
-    finish(executable.name(), started, result)
+    let mut finished = finish(executable.name(), started, result);
+    finished.empty_file = executable.test_file && has_no_test(&finished.output);
+    finished
 }
 
 /// `cargo test <row> --doc`: the doctests, which cargo compiles as it runs them. Every failure
@@ -362,6 +427,7 @@ fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finishe
                 elapsed,
                 tests: count_tests(&text),
                 output: text,
+                empty_file: false,
             }
         }
         Err(error) => Finished {
@@ -370,8 +436,22 @@ fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finishe
             elapsed,
             tests: 0,
             output: format!("could not start: {error}"),
+            empty_file: false,
         },
     }
+}
+
+/// Whether a test binary has no test at all. An ignored test is one that it has.
+fn has_no_test(text: &str) -> bool {
+    text.lines().any(|line| line == "running 0 tests")
+}
+
+fn empty_files(finished: &[Finished]) -> Vec<&str> {
+    finished
+        .iter()
+        .filter(|binary| binary.passed && binary.empty_file)
+        .map(|binary| binary.name.as_str())
+        .collect()
 }
 
 /// The tests a binary ran, from its `test result:` lines. A binary with doctests prints more than
@@ -405,6 +485,11 @@ fn report(finished: Finished) -> Finished {
     finished
 }
 
+/// Whether the row ran no test at all: a binary that exits 0 does not show that it ran one.
+fn ran_no_test(finished: &[Finished]) -> bool {
+    finished.iter().all(|binary| binary.tests == 0)
+}
+
 fn summary(finished: &[Finished], wall: Duration) -> String {
     let tests: usize = finished.iter().map(|binary| binary.tests).sum();
     let busy: f64 = finished
@@ -422,12 +507,17 @@ fn summary(finished: &[Finished], wall: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
-    use super::{Executable, Package, ParallelTest, Target, count_tests, selects_a_library};
+    use super::{
+        Executable, Finished, Package, ParallelTest, Target, count_tests, empty_files, has_no_test,
+        in_dirs, package_dirs, ran_no_test, selects_a_library,
+    };
 
     fn package(name: &str, kinds: &[&str]) -> Package {
         Package {
             name: name.to_owned(),
+            manifest_path: PathBuf::from(format!("/crates/{name}/Cargo.toml")),
             targets: kinds
                 .iter()
                 .map(|kind| Target {
@@ -439,6 +529,30 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_passed_test_file_with_no_test_is_named() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let binary = |name: &str, passed, empty_file| Finished {
+            name: name.to_owned(),
+            passed,
+            elapsed: Duration::ZERO,
+            tests: 0,
+            output: String::new(),
+            empty_file,
+        };
+        let finished = [
+            binary("gated", true, true),
+            binary("full", true, false),
+            binary("broken", false, true),
+        ];
+
+        assert_eq!(empty_files(&finished), ["gated"]);
+        assert!(has_no_test("\nrunning 0 tests\n"));
+        assert!(!has_no_test(
+            "running 2 tests\ntest result: ok. 0 passed; 2 ignored"
+        ));
     }
 
     #[test]
@@ -459,12 +573,39 @@ mod tests {
         assert_eq!(count_tests(text), 4);
     }
 
+    fn finished(tests: usize) -> Finished {
+        Finished {
+            name: "binary".to_owned(),
+            passed: true,
+            elapsed: Duration::ZERO,
+            tests,
+            output: String::new(),
+            empty_file: false,
+        }
+    }
+
+    #[test]
+    fn a_row_whose_binaries_ran_no_test_is_void() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(ran_no_test(&[finished(0), finished(0)]));
+        assert!(ran_no_test(&[]));
+    }
+
+    #[test]
+    fn a_row_with_one_test_run_is_not_void() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(!ran_no_test(&[finished(0), finished(1)]));
+    }
+
     #[test]
     fn the_name_of_a_binary_drops_the_hash_cargo_appends() {
         let _guard = ::habilis_network_test_tracing::init();
         let executable = Executable {
             path: PathBuf::from("/target/debug/deps/mesh_transport_lists-2bd6acf0153be7d3"),
             package_dir: PathBuf::from("/crates/habilis-network"),
+            test_file: false,
         };
 
         assert_eq!(executable.name(), "mesh_transport_lists");
@@ -485,6 +626,39 @@ mod tests {
             "test", "-p", "x", "--no-run"
         ])));
         assert!(!ParallelTest::applies_to(&arguments(&["clippy"])));
+    }
+
+    #[test]
+    fn the_selected_packages_name_the_folders_of_their_test_programs() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![package("one", &["lib"]), package("two", &["lib"])];
+
+        assert_eq!(
+            package_dirs(&arguments(&["two"]), &packages),
+            Ok(vec![PathBuf::from("/crates/two")])
+        );
+        assert!(
+            package_dirs(&arguments(&["absent"]), &packages).is_err(),
+            "a lost name must not drop tests in silence"
+        );
+    }
+
+    #[test]
+    fn no_test_program_of_an_unselected_package_starts() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![package("one", &["lib"]), package("two", &["lib"])];
+        let built = ["one", "two"]
+            .map(|name| Executable {
+                path: PathBuf::from(format!("/target/{name}_suite-0123")),
+                package_dir: PathBuf::from(format!("/crates/{name}")),
+                test_file: false,
+            })
+            .into();
+        let dirs = package_dirs(&arguments(&["two"]), &packages).expect("a workspace package");
+
+        let started: Vec<String> = in_dirs(built, &dirs).iter().map(Executable::name).collect();
+
+        assert_eq!(started, ["two_suite"], "the other package is not selected");
     }
 
     #[test]

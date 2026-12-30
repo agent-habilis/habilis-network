@@ -4,7 +4,7 @@ use super::consts::MESH_WEBRTC_SIGNAL_ALPN;
 use super::ice_profile::IceProfile;
 use super::round_connection::{self, RoundConnection};
 use super::signal_deadlines::SignalDeadlines;
-use super::web_rtc_signal_acceptor;
+use super::{nudge_acceptor, web_rtc_signal_acceptor};
 
 use crate::lookup::AddressBook;
 use anyhow::Result;
@@ -12,32 +12,105 @@ use habilis_network_iroh_webrtc_transport::{SignalEnvelope, WebRtcHandle};
 use iroh::{Endpoint, EndpointAddr};
 
 use crate::transport::LOG_TARGET;
-use crate::transport::admission::AdmissionGuard;
-#[cfg(test)]
-use crate::transport::admission::SignalAdmission;
-#[cfg(test)]
-use crate::util::tuning;
 
 use crate::lookup::EndpointError;
 
-use n0_future::time;
-/// Offer a session to `peer` and attach it, in the round that `guard` holds: a node runs 1 round with a peer at a time,
-/// so nobody dials without one. The dial ends with its round: when the slot is given up, the offer is too, because an
-/// offer that arrives late ends the session that the pair has by then. The caller decides *whether* to dial (see the
-/// role rule in `lifecycle`); this only performs the exchange, and tells the guard when the signal connection to the
-/// peer is up and why the round failed.
+use n0_future::{task, time};
+/// Offer a session to `peer` and attach it. The caller decides *whether* to
+/// dial (see the role rule in `lifecycle`); this only performs the exchange.
+///
+/// After the attach it nudges the peer, so that a connection that the endpoint
+/// holds moves onto the session. The nudge runs in the background.
 ///
 /// # Errors
-/// The signalling dial fails, the peer refuses, the round is given up, or the negotiation does not
+/// The signalling dial fails, the peer refuses, or the negotiation does not
 /// complete before the deadline.
-pub(crate) async fn dial_signal(
+///
+/// # Examples
+///
+/// It dials a peer over the signal to open a `WebRTC` session with it. The doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use habilis_network::iroh::{Endpoint, EndpointAddr};
+/// use habilis_network::net::{EndpointError, address_book};
+/// use habilis_network::net::direct::{IceProfile, dial_signal};
+/// use habilis_network::net::direct::WebRtcHandle;
+///
+/// # async fn demo(endpoint: &Endpoint, peer: EndpointAddr, handle: &WebRtcHandle, ice: IceProfile) -> Result<(), EndpointError> {
+/// let book = address_book(endpoint);
+/// dial_signal(endpoint, &book, peer, handle, ice).await
+/// # }
+/// ```
+pub async fn dial_signal(
+    endpoint: &Endpoint,
+    book: &AddressBook,
+    peer: EndpointAddr,
+    handle: &WebRtcHandle,
+    ice: IceProfile,
+) -> Result<(), EndpointError> {
+    let remote = peer.id;
+    Box::pin(offer_session(endpoint, book, peer, handle, ice, || ())).await?;
+    let endpoint = endpoint.clone();
+    task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, remote).await });
+    Ok(())
+}
+
+/// [`dial_signal`] without the nudge, for the mesh and the underlay: they nudge
+/// at their own point, after the graft. `reached` runs when the signal connection
+/// to the peer is up.
+pub(crate) async fn offer_session(
+    endpoint: &Endpoint,
+    book: &AddressBook,
+    peer: EndpointAddr,
+    handle: &WebRtcHandle,
+    ice: IceProfile,
+    reached: impl FnOnce(),
+) -> Result<(), EndpointError> {
+    Box::pin(bounded_round(
+        endpoint,
+        book,
+        peer,
+        handle,
+        SignalDeadlines::DEFAULT,
+        ice,
+        reached,
+    ))
+    .await
+}
+
+/// [`dial_signal`] with the deadlines spelled out, so tests need not wait them.
+///
+/// # Errors
+/// As [`dial_signal`].
+#[cfg(test)]
+pub(crate) async fn dial_signal_with(
     endpoint: &Endpoint,
     book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
     ice: IceProfile,
-    guard: &AdmissionGuard,
+) -> Result<(), EndpointError> {
+    Box::pin(bounded_round(
+        endpoint,
+        book,
+        peer,
+        handle,
+        deadlines,
+        ice,
+        || (),
+    ))
+    .await
+}
+
+async fn bounded_round(
+    endpoint: &Endpoint,
+    book: &AddressBook,
+    peer: EndpointAddr,
+    handle: &WebRtcHandle,
+    deadlines: SignalDeadlines,
+    ice: IceProfile,
+    reached: impl FnOnce(),
 ) -> Result<(), EndpointError> {
     // Bounded as a whole, because every step below can hang and only some of
     // them have a budget of their own. Nothing here was bounded before: the old
@@ -46,44 +119,32 @@ pub(crate) async fn dial_signal(
     // writing kept this future alive for the life of the process, and its QUIC
     // keep-alives meant the connection never idled out either.
     let remote = peer.id;
-    // Boxed for the same reason `answer_one` is: the pending session state
-    // is large, and this future is held across a spawn.
-    let round = Box::pin(dial_signal_round(
-        endpoint, book, peer, handle, deadlines, ice, guard,
-    ));
-    let in_time = tokio::select! {
-        biased;
-        in_time = time::timeout(deadlines.round, round) => in_time,
-        () = guard.given_up() => {
-            return Err(EndpointError::internal(anyhow::anyhow!(
-                "our offer to {remote} was given up"
-            )));
-        }
-    };
-    let ended = match in_time {
+    match time::timeout(
+        deadlines.round,
+        // Boxed for the same reason `answer_one` is: the pending session state
+        // is large, and this future is held across a spawn.
+        Box::pin(dial_signal_round(
+            endpoint, book, peer, handle, deadlines, ice, reached,
+        )),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_elapsed) => Err(EndpointError::internal(anyhow::anyhow!(
             "webrtc signalling with {remote} exceeded {:?}",
             deadlines.round
         ))),
-    };
-    // The offer of the peer won over a crossed one, so the pair still has a round.
-    if let Err(error) = &ended
-        && !matches!(error, EndpointError::Crossed { .. })
-    {
-        guard.share_failure(error);
     }
-    ended
 }
 
-pub(crate) async fn dial_signal_round(
+async fn dial_signal_round(
     endpoint: &Endpoint,
     book: &AddressBook,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     deadlines: SignalDeadlines,
     ice: IceProfile,
-    guard: &AdmissionGuard,
+    reached: impl FnOnce(),
 ) -> Result<(), EndpointError> {
     let remote = peer.id;
     let local = endpoint.id();
@@ -117,7 +178,7 @@ pub(crate) async fn dial_signal_round(
         }
     };
 
-    guard.note_reached();
+    reached();
     let held = RoundConnection(dialed);
     let connection = &held.0;
 
@@ -149,7 +210,7 @@ pub(crate) async fn dial_signal_round(
 
     // The answer is here, but its side can still give the round up. Then no session comes, and only the close says so.
     let attached = tokio::select! {
-        attached = offer.answer(answer).complete(remote, handle) => attached,
+        attached = Box::pin(offer.answer(answer).complete(remote, handle)) => attached,
         () = round_connection::given_up(connection) => Err(anyhow::anyhow!("{remote} gave its answer up")),
     };
     attached.map_err(EndpointError::internal)?;
@@ -159,23 +220,4 @@ pub(crate) async fn dial_signal_round(
     connection.close(0u32.into(), b"jsep done");
     tracing::debug!(target: LOG_TARGET, %remote, "webrtc session attached (offerer)");
     Ok(())
-}
-
-/// Tests only: [`dial_signal`] for a node that runs no other round: its table is new.
-///
-/// # Errors
-/// As [`dial_signal`].
-#[cfg(test)]
-pub(crate) async fn dial_signal_with(
-    endpoint: &Endpoint,
-    book: &AddressBook,
-    peer: EndpointAddr,
-    handle: &WebRtcHandle,
-    deadlines: SignalDeadlines,
-    ice: IceProfile,
-) -> Result<(), EndpointError> {
-    let guard = SignalAdmission::new(tuning::MAX_CONNECTIONS)
-        .try_admit_offer(peer.id, handle)
-        .expect("a new table admits the first round, and the node holds no session with the peer");
-    dial_signal(endpoint, book, peer, handle, deadlines, ice, &guard).await
 }

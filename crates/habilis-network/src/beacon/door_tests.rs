@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
-use iroh_gossip::proto::TopicId;
+use iroh_gossip::TopicId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, RelayConfig, Server, ServerConfig};
 use tokio::sync::{mpsc, oneshot};
 use tokio::{runtime, time};
@@ -52,7 +52,9 @@ pub(crate) async fn relays(count: usize) -> (Vec<RelayUrl>, Vec<Server>) {
 }
 
 pub(crate) fn mesh_with(relays: &[RelayUrl]) -> Mesh {
-    let lookups = LookupOpts::new(RelayChoice::Custom(relays.to_vec()));
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(
+        relays.iter().cloned().map(Into::into).collect(),
+    ));
     let transport = MeshConfig::default_transport(&lookups);
     let config = MeshConfig::new(lookups, None, None, transport);
     let name = MeshName::try_new("doors").expect("a literal mesh name");
@@ -67,16 +69,17 @@ pub(crate) async fn client(relay: &RelayUrl, list: &[RelayUrl]) -> Endpoint {
 
 /// An endpoint with `role`, no IP transport and 1 relay, in a mesh with the relays `list`.
 async fn endpoint_on(relay: &RelayUrl, list: &[RelayUrl], role: EndpointRole) -> Endpoint {
-    let lookups = LookupOpts::new(RelayChoice::Custom(vec![relay.clone()]));
+    let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let options = TransportOpts {
         udp: false,
         webrtc: false,
         ..TransportOpts::default()
     };
+    let mesh_relays: Vec<_> = list.iter().cloned().map(Into::into).collect();
     let transports = TransportHandles {
         role,
         options,
-        mesh_relays: Some(RelayChoice::Custom(list.to_vec())),
+        mesh_relays: Some(RelayChoice::Custom(mesh_relays)),
         ..TransportHandles::default()
     };
     lookup::build_endpoint(&lookups, None, None, Vec::new(), transports)
@@ -472,7 +475,6 @@ async fn knock_until_up(
 #[test]
 fn a_door_whose_relay_is_down_comes_up_when_the_relay_does() {
     run(async {
-        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
         let port = {
             let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             reserved.local_addr().expect("the bound address").port()
@@ -501,10 +503,6 @@ fn a_door_whose_relay_is_down_comes_up_when_the_relay_does() {
 #[test]
 fn a_door_that_a_full_relay_refuses_comes_up_when_it_has_room() {
     run(async {
-        habilis_network_test_tracing::expect_warn(
-            "iroh::socket::transports::relay::actor",
-            "Failed to connect to relay server",
-        );
         habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
         // The relay reads the flag that the test clears.
         let full = Arc::new(AtomicBool::new(true));

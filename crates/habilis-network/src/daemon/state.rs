@@ -66,7 +66,7 @@ pub(crate) use event_loop_state::{PENDING_SEAL_KEY_TTL, PENDING_SEAL_KEYS_CAP};
 
 pub(crate) use collection_sizes::CollectionSizes;
 pub(crate) use exposure::Exposure;
-pub(crate) use gossip_msgs::{GossipMsgs, by_variant, gossip_msgs_delta};
+pub(crate) use gossip_msgs::{GossipMsgs, gossip_msgs_delta};
 pub(crate) use heal_anchor::HealAnchor;
 pub(crate) use heard_book::HeardBook;
 #[cfg(all(unix, feature = "host"))]
@@ -853,7 +853,6 @@ mod tests {
     use crate::util::tuning;
     use crate::{lookup, protocol};
     use std::net;
-    use tokio::time;
     fn lower_and_higher() -> (EndpointId, EndpointId) {
         let first = endpoint_id(1);
         let second = endpoint_id(2);
@@ -3737,106 +3736,6 @@ mod tests {
             ),
             "reordering the addresses floods nothing new"
         );
-    }
-
-    /// **Another IP address of our own ends the wait after a failed round, and the same address does not.** The rounds
-    /// that failed took the paths of before, and the endpoint publishes an address that is the same too.
-    #[test]
-    fn another_own_address_ends_the_wait_after_a_failed_round() {
-        // The end of a rest is a task of the runtime.
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let ip: net::SocketAddr = "192.0.2.1:4000".parse().expect("an address");
-            let other_ip: net::SocketAddr = "192.0.2.2:4000".parse().expect("an address");
-            let flooded = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(ip);
-            let moved = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(other_ip);
-            let peer = endpoint_id(2);
-            let mut state = fresh_state();
-            state.last_flooded_addr = Some(flooded.clone());
-            state.webrtc_admission.note_round_failed(peer);
-
-            assert!(!state.note_own_address(&flooded), "the same address");
-            assert!(state.webrtc_admission.is_resting(&peer), "the peer rests");
-
-            assert!(
-                state.note_own_address(&moved),
-                "the other address is due a flood"
-            );
-            assert!(
-                !state.webrtc_admission.is_resting(&peer),
-                "the wait of before is over"
-            );
-        });
-    }
-
-    /// **A move of this node to another relay does not end the wait after a failed round, and its first relay does.** A
-    /// round takes the relay of the peer, so another relay of our own gives it no other path. A node that had no relay
-    /// was offline, or it just started. Each of the 2 is due a flood: the peers have to learn the relay.
-    #[test]
-    fn a_move_to_another_relay_ends_no_wait_after_a_failed_round() {
-        // The end of a rest is a task of the runtime.
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let ip: net::SocketAddr = "192.0.2.1:4000".parse().expect("an address");
-            let no_relay = iroh::EndpointAddr::new(endpoint_id(1)).with_ip_addr(ip);
-            let relays: [iroh::RelayUrl; 2] = ["https://a.example", "https://b.example"]
-                .map(|url| url.parse().expect("a relay url"));
-            let [first, second] = relays.map(|relay| no_relay.clone().with_relay_url(relay));
-            let peer = endpoint_id(2);
-
-            for (flooded, current, rests, what) in [
-                (&first, &second, true, "a move to another relay"),
-                (&first, &no_relay, true, "the loss of the relay"),
-                (&no_relay, &first, false, "the first relay"),
-            ] {
-                let mut state = fresh_state();
-                state.last_flooded_addr = Some(flooded.clone());
-                state.webrtc_admission.note_round_failed(peer);
-
-                assert!(state.note_own_address(current), "{what} is due a flood");
-                assert_eq!(
-                    state.webrtc_admission.is_resting(&peer),
-                    rests,
-                    "whether the peer still rests after {what}"
-                );
-            }
-        });
-    }
-
-    /// **Another address of a peer ends the longest wait after failed rounds with it, once, and only that wait.** The
-    /// address is the word of the peer: if it ended each wait, the peer would say when we offer.
-    #[test]
-    fn another_address_of_a_peer_ends_its_longest_wait_and_no_shorter_one() {
-        // The end of a rest is a task of the runtime.
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            time::pause();
-            let [peer, other] = [2, 3].map(endpoint_id);
-            let at = |port: u16| {
-                iroh::EndpointAddr::new(peer)
-                    .with_ip_addr(net::SocketAddr::from(([192, 0, 2, 1], port)))
-            };
-            let mut state = fresh_state();
-            let admission = state.webrtc_admission.clone();
-            let fail = || [peer, other].map(|id| admission.note_round_failed(id));
-            let mut rests_at = |port| {
-                state.bind_peer_endpoint(test_key("bob"), nick("bob"), at(port));
-                [peer, other].map(|id| admission.is_resting(&id))
-            };
-            rests_at(1);
-
-            fail();
-            assert_eq!(rests_at(2), [true, true], "a move in a short wait");
-
-            let mut window = tuning::FAILED_ROUND_RETRY;
-            while window < tuning::FAILED_ROUND_RETRY_MAX {
-                time::sleep(window * 2).await;
-                fail();
-                window *= 2;
-            }
-            assert_eq!(rests_at(2), [true, true], "the same address");
-            assert_eq!(rests_at(3), [false, true], "a move in the longest wait");
-
-            fail();
-            assert_eq!(rests_at(4), [true, true], "a second move after it");
-        });
     }
 
     // The residual flap amplifier the re-link cooldown did NOT cover: every

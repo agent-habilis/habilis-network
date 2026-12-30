@@ -8,53 +8,29 @@ use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(unix)]
-use std::mem;
+use std::{mem, ptr};
+/// Whether this process ignores the signal `number`, as one that `nohup` or a shell script in the
+/// background started does. It reads the action and changes nothing.
 #[cfg(unix)]
-use std::ptr;
-#[cfg(unix)]
-use std::sync::OnceLock;
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "libc::sigaction FFI; neither std nor rustix reads a signal action"
+)]
+pub fn ignores_signal(number: i32) -> bool {
+    // SAFETY: `sigaction` is a plain C struct of integers and a signal set, so all-zero bytes are
+    // a valid value.
+    let mut action: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: a null new action changes nothing, and `action` is a live, unique local of the type
+    // that the call writes. The call checks `number`.
+    let read = unsafe { libc::sigaction(number, ptr::null(), &raw mut action) };
+    read == 0 && action.sa_sigaction == libc::SIG_IGN
+}
+
 /// Bound on the parent-walk in [`ancestry_contains`]: real process trees are
 /// far shallower, and the bound keeps a pathological ppid cycle (pid reuse
 /// mid-walk) from looping forever.
 const MAX_ANCESTRY_DEPTH: usize = 64;
-
-/// The termination signals that this process started with as ignored: `nohup` starts a process with SIGHUP ignored,
-/// and the `&` job of a shell with no job control starts with SIGINT and SIGQUIT ignored. A handler replaces the
-/// ignore, so a later read of the action says nothing about the start. Hence 1 read, at the first call, which is
-/// kept: each caller that registers a handler asks first. A program that registers a handler of its own before the
-/// first call is read as one that does not ignore that signal: this function cannot see further back.
-#[cfg(unix)]
-#[must_use]
-pub fn ignored_at_start() -> &'static [i32] {
-    static IGNORED: OnceLock<Vec<i32>> = OnceLock::new();
-    IGNORED.get_or_init(|| {
-        [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM]
-            .into_iter()
-            .filter(|&signal| ignored_now(signal))
-            .collect()
-    })
-}
-
-/// Whether this process started with SIGHUP ignored, as under `nohup`. Then a closed terminal must not stop it, so
-/// such a process installs no handler for the signal.
-#[cfg(unix)]
-#[must_use]
-pub fn hangup_ignored() -> bool {
-    ignored_at_start().contains(&libc::SIGHUP)
-}
-
-#[cfg(unix)]
-#[expect(
-    unsafe_code,
-    reason = "libc::sigaction read; std has no way to query a signal's disposition"
-)]
-fn ignored_now(signal: i32) -> bool {
-    // SAFETY: `sigaction` is plain data, and all-zero is a valid value of it.
-    let mut old: libc::sigaction = unsafe { mem::zeroed() };
-    // SAFETY: a null new action only reads the current one into `old`.
-    let read = unsafe { libc::sigaction(signal, ptr::null(), &raw mut old) } == 0;
-    read && old.sa_sigaction == libc::SIG_IGN
-}
 
 #[cfg(target_os = "macos")]
 #[expect(unsafe_code, reason = "libc::proc_pidinfo FFI; no safe wrapper exists")]

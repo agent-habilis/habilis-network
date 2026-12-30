@@ -34,6 +34,8 @@ export interface MeshPeerHandle {
   /** Applies an RFC 7386 merge document; resolves with the resulting state. */
   stateMerge(patchJson: string): Promise<string>
   close(): Promise<void>
+  /** Leaves at once, with no grace and no wait, for a `pagehide` handler. */
+  goodbye(): void
 }
 
 export interface StreamNodeHandle {

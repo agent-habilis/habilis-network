@@ -56,7 +56,7 @@ pub(super) fn note_error(guard: &AdmissionGuard, error: &EndpointError) -> bool 
     match error {
         EndpointError::CapRefused { .. } => guard.note_refused(),
         EndpointError::NotANeighbor { .. } => return guard.note_not_a_neighbor(),
-        EndpointError::Crossed { .. } | EndpointError::Internal(_) => guard.note_failed(),
+        EndpointError::Internal(_) => guard.note_failed(),
     }
     false
 }
@@ -143,7 +143,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let Some(address) = wanted_addrs.iter().find(|address| address.id == peer) else {
             continue;
         };
-        let guard = match underlay.admission.try_admit_offer(peer, &underlay.handle) {
+        let guard = match underlay.admission.try_admit_paced(peer, &underlay.handle) {
             Ok(guard) => guard,
             Err(reason) => {
                 tracing::debug!(target: LOG_TARGET, %peer, ?reason, "not offering an underlay session");
@@ -159,14 +159,13 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
         let ice = state.webrtc_ice;
         let epoch = guard.epoch();
         let task = task::spawn(async move {
-            match Box::pin(webrtc::dial_signal::dial_signal(
+            match Box::pin(webrtc::dial_signal::offer_session(
                 &endpoint,
                 &book,
                 address,
                 &handle,
-                webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
                 ice,
-                &guard,
+                || (),
             ))
             .await
             {

@@ -12,12 +12,20 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, Refusal, RefusalBackoff, RoundEpoch, Sessions, Side, Slot, Victims};
+use super::{BeaconBegun, Refusal, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
-use iroh_gossip::net;
+use iroh_gossip as net;
 use std::fmt;
+
+/// What a table keeps of a round that ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndedRounds {
+    Kept,
+    /// For the table of the beacon: it offers to nobody and strangers reach it, so it keeps nothing.
+    Forgotten,
+}
 
 #[derive(Clone)]
 pub(crate) struct Inner {
@@ -30,6 +38,13 @@ pub(crate) struct Inner {
     pub(crate) given_up: BoundedFifoSet<(EndpointId, RoundEpoch)>,
     /// What the ended rounds with each peer said, and how long our next offer to it waits.
     pub(crate) refused: RefusalBackoff,
+    pub(crate) pace: super::OfferPace,
+    /// Peers whose `WebRTC` negotiation round failed (ICE, signaling, or timeout); cleared on
+    /// session success or refusal reset.
+    pub(crate) failed_rounds: HashSet<EndpointId>,
+    /// When the last round with each peer ended, whatever its end: the order of the offers.
+    pub(crate) last_ends: HashMap<EndpointId, Instant>,
+    pub(crate) ended_rounds: EndedRounds,
     /// When a remote endpoint last completed a handshake with this one, our own beacon apart.
     pub(crate) answered_at: Option<Instant>,
     /// The rendezvous identity of the mesh, and whether this run has begun to bind it.
@@ -168,12 +183,37 @@ impl Inner {
         reason: ceiling::DialReason,
     ) -> Victims {
         let now = Instant::now();
-        self.refused.note_session(peer, now);
+        self.refused.forget(&peer);
+        self.failed_rounds.remove(&peer);
+        self.pace.attach(peer, now);
+        self.note_round_end(peer, now);
         let evictions = match reason {
             ceiling::DialReason::Demand => self.ceiling.register_session(peer, now),
             ceiling::DialReason::Unprompted => self.ceiling.register_unprompted_session(peer, now),
         };
         self.take_victims(&evictions, "a session")
+    }
+
+    /// A round with `peer` ended at `now`, see [`Self::last_ends`].
+    pub(crate) fn note_round_end(&mut self, peer: EndpointId, now: Instant) {
+        if self.ended_rounds == EndedRounds::Kept {
+            self.last_ends.insert(peer, now);
+        }
+    }
+
+    /// A round with `peer` failed at `now`.
+    pub(crate) fn note_failure(&mut self, peer: EndpointId, now: Instant) {
+        if self.ended_rounds == EndedRounds::Kept {
+            self.failed_rounds.insert(peer);
+        }
+        self.note_round_end(peer, now);
+    }
+
+    /// Forget what the ended rounds with `peer` said.
+    pub(crate) fn forget_rounds(&mut self, peer: &EndpointId) {
+        self.refused.forget(peer);
+        self.failed_rounds.remove(peer);
+        self.last_ends.remove(peer);
     }
 
     /// Remember the last round that was admitted to the slot of `peer` as given up.
@@ -190,19 +230,21 @@ impl Inner {
             .is_some_and(|slot| slot.state.is_held())
     }
 
-    /// Why no round with `peer` can start now, for what the table knows of the peer alone. Only our own offer waits
-    /// after a refusal: a peer that offers is not refusing us now.
+    /// Why no round with `peer` can start now, offered or answered, for what the table knows of the peer alone, and
+    /// for `has_session` when the caller asked the transport.
     pub(crate) fn round_refusal(
         &self,
         peer: EndpointId,
-        side: Side,
+        has_session: bool,
         now: Instant,
     ) -> Option<Refusal> {
         if self.denied.contains(&peer) {
             Some(Refusal::Denied)
         } else if self.negotiating(peer) {
             Some(Refusal::InFlight)
-        } else if side == Side::Offering && self.refused.on_cooldown(&peer, now) {
+        } else if has_session {
+            Some(Refusal::HaveSession)
+        } else if self.refused.on_cooldown(&peer, now) {
             Some(Refusal::Cooling)
         } else {
             None
@@ -239,7 +281,7 @@ impl Inner {
         for peer in self.ceiling.session_peers() {
             let held: bool = self.slots.get(&peer).is_some_and(|slot| {
                 let mut gossip = slot.conns.iter().filter_map(WeakConnectionHandle::upgrade);
-                let on_gossip = gossip.any(|connection| connection.alpn() == net::GOSSIP_ALPN);
+                let on_gossip = gossip.any(|connection| connection.alpn() == net::ALPN);
                 slot.state.is_held() || on_gossip
             });
             if held || !hub.has_session(&peer) {
@@ -287,6 +329,7 @@ impl Inner {
             self.ceiling.unregister_quic(*peer);
             self.sync_pin(*peer, "eviction");
             self.ceiling.unregister_session(*peer);
+            self.pace.lose(peer, Instant::now());
             let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
             if let Some(we_evicted) = &mut self.we_evicted {
                 we_evicted.note(*peer, Instant::now(), spread);
@@ -330,6 +373,11 @@ impl Inner {
 
     /// Drop the connections that are gone, and the slots nothing holds.
     pub(crate) fn sample(&mut self) {
+        self.sample_at(Instant::now());
+    }
+
+    /// [`Self::sample`] with the time that a lost session is read at.
+    pub(crate) fn sample_at(&mut self, now: Instant) {
         for slot in self.slots.values_mut() {
             slot.conns.retain(|handle| {
                 handle
@@ -346,6 +394,7 @@ impl Inner {
             for peer in self.ceiling.session_peers() {
                 if !live.contains(&peer) {
                     self.ceiling.unregister_session(peer);
+                    self.pace.lose(&peer, now);
                 }
             }
         }

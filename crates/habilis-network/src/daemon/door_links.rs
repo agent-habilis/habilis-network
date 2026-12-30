@@ -434,8 +434,7 @@ mod tests {
     use std::time::Duration;
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::{Gossip, TopicId};
     use tokio::sync::mpsc;
     use tokio::time;
 
@@ -652,7 +651,7 @@ mod tests {
                 id: secret.public(),
                 secret,
                 bind_ports: Vec::new(),
-                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()])),
                 bind_options: lookup::TransportOpts::default(),
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,
@@ -761,7 +760,7 @@ mod tests {
                 id: secret.public(),
                 secret,
                 bind_ports: Vec::new(),
-                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone()])),
+                lookups: LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()])),
                 bind_options: lookup::TransportOpts::default(),
                 relay_transport: PayloadPath::RelayAllowed,
                 bootstrap_relay: None,

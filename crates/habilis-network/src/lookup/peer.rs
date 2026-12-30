@@ -9,8 +9,6 @@ use crate::util::tuning;
 
 use anyhow::Result;
 use iroh::{Endpoint, SecretKey};
-#[cfg(feature = "multihop")]
-use iroh_gossip::proto::TopicId;
 
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 #[cfg(feature = "multihop")]
@@ -191,15 +189,11 @@ pub async fn build_peer_webrtc(
     ),
     super::EndpointError,
 > {
-    build_peer_webrtc_with(
-        lookups,
-        options,
-        None,
-        super::LanService::NoMesh,
-        super::HomePolicy::default(),
-    )
-    .await
-    .map_err(super::EndpointError::internal)
+    let (endpoint, handle, _mdns) =
+        build_peer_webrtc_with(lookups, options, None, super::HomePolicy::default())
+            .await
+            .map_err(super::EndpointError::internal)?;
+    Ok((endpoint, handle))
 }
 
 /// [`build_peer_webrtc`], reporting the endpoint's connections to `admission`,
@@ -211,15 +205,15 @@ pub(crate) async fn build_peer_webrtc_with(
     lookups: &LookupOpts,
     options: super::TransportOpts,
     admission: Option<&transport::SignalAdmission>,
-    lan_service: super::LanService,
     home: super::HomePolicy,
 ) -> Result<(
     Endpoint,
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
+    Option<super::MdnsHandle>,
 )> {
     let secret = mint_secret();
     let handle = build_webrtc_handle(secret.public());
-    let endpoint = super::build_endpoint(
+    let (endpoint, mdns) = super::build_endpoint_keeping_mdns(
         lookups,
         Some(secret),
         None,
@@ -233,7 +227,6 @@ pub(crate) async fn build_peer_webrtc_with(
             home,
             options,
             mesh_relays: None,
-            lan_service,
         },
     )
     .await?;
@@ -242,7 +235,7 @@ pub(crate) async fn build_peer_webrtc_with(
         handle.transport().local_id(),
         "the WebRTC transport must advertise this endpoint's identity"
     );
-    Ok((endpoint, handle))
+    Ok((endpoint, handle, mdns))
 }
 
 /// Build the target's `WebRtcHandle`. The constructors differ — str0m natively,
@@ -319,12 +312,11 @@ pub(crate) async fn build_peer_multihop(
     habilis_network_iroh_multihop_transport::MultihopHandle,
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
 )> {
-    let (endpoint, handle, webrtc, _underlay_webrtc) = build_peer_multihop_with(
+    let (endpoint, handle, webrtc, _underlay_webrtc, _mdns) = build_peer_multihop_with(
         lookups,
         options,
         admission,
         multihop_handle_config(relay_payload),
-        None,
         None,
         super::HomePolicy::default(),
     )
@@ -338,7 +330,6 @@ fn underlay_handles(
     options: super::TransportOpts,
     webrtc: Option<habilis_network_iroh_webrtc_transport::WebRtcHandle>,
     admission: Option<transport::SignalAdmission>,
-    lan_service: super::LanService,
 ) -> super::TransportHandles {
     super::TransportHandles {
         role: super::EndpointRole::Underlay,
@@ -349,7 +340,6 @@ fn underlay_handles(
         // The underlay has IP sockets only when the node does: a node run without `udp`
         // has no IP on any of its endpoints, and its underlay rides WebRTC and the relay.
         options: underlay_options(options),
-        lan_service,
         ..super::TransportHandles::default()
     }
 }
@@ -360,9 +350,6 @@ fn underlay_handles(
 /// See [`crate::transport::underlay_webrtc`]. `None`, or an instance with
 /// `WebRTC` off, leaves the underlay on IP and the relay.
 ///
-/// `topic` is the one of the mesh. The underlay speaks in the LAN service of the mesh from its bind on, and the mesh
-/// opens that service on the member endpoint.
-///
 /// # Errors
 /// Returns an error if either endpoint fails to bind.
 #[cfg(feature = "multihop")]
@@ -372,20 +359,14 @@ pub(crate) async fn build_peer_multihop_with(
     admission: Option<&transport::SignalAdmission>,
     handle_config: habilis_network_iroh_multihop_transport::HandleConfig,
     underlay_cap: Option<usize>,
-    topic: Option<TopicId>,
     home: super::HomePolicy,
 ) -> Result<(
     Endpoint,
     habilis_network_iroh_multihop_transport::MultihopHandle,
     habilis_network_iroh_webrtc_transport::WebRtcHandle,
     Option<underlay_webrtc::UnderlayWebRtc>,
+    Option<super::MdnsHandle>,
 )> {
-    let [of_the_underlay, lan_service] = topic.map_or_else(Default::default, |topic| {
-        [
-            super::LanService::Mesh(topic),
-            super::LanService::OfTheMember,
-        ]
-    });
     let secret = mint_secret();
     let webrtc = build_webrtc_handle(secret.public());
     let underlay_secret = habilis_network_iroh_multihop_transport::underlay_secret(&secret);
@@ -405,7 +386,7 @@ pub(crate) async fn build_peer_multihop_with(
         Some(underlay_secret),
         None,
         Vec::new(),
-        underlay_handles(options, webrtc_leg, admission_leg, of_the_underlay),
+        underlay_handles(options, webrtc_leg, admission_leg),
     )
     .await?;
     let mut protocols = habilis_network_iroh_transport_util::ProtocolSet::default();
@@ -449,7 +430,7 @@ pub(crate) async fn build_peer_multihop_with(
         handle_config,
         protocols,
     )?;
-    let endpoint = super::build_endpoint(
+    let (endpoint, mdns) = super::build_endpoint_keeping_mdns(
         lookups,
         Some(secret),
         None,
@@ -462,24 +443,22 @@ pub(crate) async fn build_peer_multihop_with(
             home,
             options,
             mesh_relays: None,
-            lan_service,
         },
     )
     .await?;
-    Ok((endpoint, handle, webrtc, underlay_webrtc))
+    Ok((endpoint, handle, webrtc, underlay_webrtc, mdns))
 }
 
 #[cfg(all(test, feature = "multihop"))]
 mod underlay_tests {
-    use crate::lookup::{HomePolicy, LanService, TransportOpts, peer};
+    use crate::lookup::{HomePolicy, TransportOpts, peer};
 
     /// Nobody tells the peers of a node that the relay of its underlay moved, so the underlay
     /// keeps its home, although the endpoint of the member moves to a faster one.
     #[test]
     fn the_underlay_keeps_its_home_until_it_fails() {
         let _guard = ::habilis_network_test_tracing::init();
-        let handles =
-            peer::underlay_handles(TransportOpts::default(), None, None, LanService::default());
+        let handles = peer::underlay_handles(TransportOpts::default(), None, None);
 
         assert_eq!(
             handles.home,

@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use iroh_gossip::net::Gossip;
-use iroh_gossip::proto;
+use iroh_gossip as proto;
+use iroh_gossip::Gossip;
 use tokio::time as tokio_time;
 
 use crate::daemon::handler_ctx::HandlerCtx;

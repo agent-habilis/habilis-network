@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::util::clock::Instant;
 use crate::util::tuning::RENDEZVOUS_CLOSE;
 
-use crate::lookup::{EndpointRole, LanService, TransportHandles, await_close, build_endpoint};
+use crate::lookup::{EndpointRole, TransportHandles, await_close, build_endpoint};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 
 use super::{
@@ -62,7 +62,6 @@ pub(crate) async fn build_public_rendezvous_endpoint(
     let admission = transport::SignalAdmission::of_the_beacon(node);
     let transport_handles = TransportHandles {
         options: params.bind_options,
-        lan_service: LanService::Mesh(params.topic_id),
         ..public_beacon_handles(&params.lookups, &webrtc, &admission)
     };
     let endpoint = build_endpoint(
@@ -119,7 +118,6 @@ pub(crate) async fn build_rendezvous_endpoint(
             TransportHandles {
                 role: beacon_role(&params.lookups),
                 options: params.bind_options,
-                lan_service: LanService::Mesh(params.topic_id),
                 ..TransportHandles::default()
             },
         )
@@ -321,7 +319,7 @@ mod tests {
     use crate::lookup::AddressBook;
     use iroh::SecretKey;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
 
@@ -435,7 +433,7 @@ mod tests {
         let url: iroh::RelayUrl = "https://relay.example/".parse().expect("a relay URL");
         let configured = [
             (RelayChoice::Pinned, EndpointRole::Beacon),
-            (RelayChoice::Custom(vec![url]), EndpointRole::Beacon),
+            (RelayChoice::Custom(vec![url.into()]), EndpointRole::Beacon),
             (RelayChoice::Disabled, EndpointRole::BeaconWithoutRelay),
         ];
 

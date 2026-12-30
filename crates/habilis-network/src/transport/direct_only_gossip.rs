@@ -10,7 +10,7 @@
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh_gossip::net::Gossip;
+use iroh_gossip::Gossip;
 use n0_future::time::Instant;
 
 use super::PayloadPath;

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 
 use iroh::EndpointId;
-use iroh_gossip::api::{ApiError, GossipSender};
+use iroh_gossip::{Error as ApiError, GossipSender};
 
 use crate::daemon::state::WireOutTally;
 use crate::lifecycle::AliveClock;
@@ -147,8 +147,8 @@ impl MeshSender {
 #[cfg(test)]
 mod tests {
     use iroh::endpoint::presets;
-    use iroh_gossip::net::Gossip;
-    use iroh_gossip::proto;
+    use iroh_gossip as proto;
+    use iroh_gossip::Gossip;
 
     use super::MeshSender;
     use crate::daemon::state::{WireOutTally, app_frame_with_tag};
