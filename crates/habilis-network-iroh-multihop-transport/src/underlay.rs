@@ -43,6 +43,7 @@ mod forward_acceptor;
 mod forwarder;
 mod gate_reading;
 mod hop_state;
+mod inbound_guard;
 mod open_path;
 mod turn;
 
@@ -69,6 +70,9 @@ const MAX_WRITERS: usize = 64;
 /// Total bytes queued across every writer. Without it the per-hop queue depth is
 /// the only bound, and it multiplies by the writer count instead of capping it.
 const FORWARD_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The default of `HandleConfig::refused_close_after`.
+pub(crate) const DEFAULT_REFUSED_CLOSE_AFTER: Duration = Duration::from_secs(5);
 
 /// Dial attempts before a writer task gives up on an unreachable next hop.
 const DIAL_ATTEMPTS: usize = 4;
@@ -175,6 +179,10 @@ struct RelayRule {
     allow_relay: bool,
     /// How long a hop may stay refused before it is no longer a link.
     stuck_after: Duration,
+    /// How long each cell of an accepted connection is refused before it is closed.
+    close_after: Duration,
+    /// The longest gap between 2 refused cells that does not start that time again.
+    close_gap_limit: Duration,
 }
 
 /// Keeps cells off a connection unless it sends on a selected path that is not
@@ -724,7 +732,9 @@ async fn dial_with_retry(underlay: &Endpoint, dst: &EndpointAddr) -> Option<Conn
 mod tests {
     use habilis_network_util::js_number::JsUint;
 
-    use super::{Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr};
+    use super::{
+        Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr, forward_acceptor,
+    };
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
     use crate::destination::Destination;
@@ -735,14 +745,16 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::endpoint::transports::{PathSelection, PathSelectionContext, PathSelector};
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+    use std::io;
     use std::net::SocketAddr;
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
     use tokio::sync::mpsc;
 
     use crate::topology;
     use iroh::protocol;
     use std::time::Instant as std_Instant;
     use tokio::{sync, time, time as tokio_time};
+    use tracing::subscriber;
 
     /// The two ids that name a node: the application id that cells name, and the underlay id of its connection.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1377,7 +1389,7 @@ mod tests {
         let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(8);
         // the forwarder is shared with the accept loop the test runs
-        let forwarder = Arc::new(Forwarder::new(
+        let forwarder = Forwarder::new(
             underlay.clone(),
             app_id,
             inbound,
@@ -1385,7 +1397,12 @@ mod tests {
             Duration::from_millis(300),
             // the topology is shared with the forwarder
             Arc::new(RwLock::new(Topology::default())),
-        ));
+        );
+        // shared with the accept loop the test runs
+        let mut forwarder = forwarder.refused_close_after(Duration::from_millis(300));
+        forwarder.rule.close_gap_limit = GUARD_GAP_LIMIT;
+        // shared with the accept loop the test runs
+        let forwarder = Arc::new(forwarder);
         let router = protocol::Router::builder(underlay.clone())
             .accept(
                 super::FORWARD_ALPN,
@@ -1505,6 +1522,233 @@ mod tests {
                 "the stuck hop is the one that stayed on the relay"
             );
         });
+    }
+
+    /// The sender of the writer of `from` toward `to`, while it has one.
+    fn writer_of(from: &RelayNode, to: &RelayNode) -> Option<mpsc::Sender<super::Charged>> {
+        let writers = from
+            .forwarder
+            .pool
+            .writers
+            .lock()
+            .expect("writers mutex poisoned");
+        writers.get(&to.hop.underlay_id).cloned()
+    }
+
+    /// Far above the close time of a test node: a stall of a slow machine does not start the time of the guard again.
+    const GUARD_GAP_LIMIT: Duration = Duration::from_secs(5);
+
+    /// A node with a relay path and a direct path on loopback.
+    async fn both_paths_node(seed: u8, url: &iroh::RelayUrl) -> RelayNode {
+        let loopback: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::from_bytes(&[seed; 32]))
+            .relay_mode(RelayMode::custom([url.clone()]));
+        let underlay: Endpoint = builder
+            .bind_addr(loopback)
+            .expect("valid bind addr")
+            .bind()
+            .await
+            .expect("bind an underlay");
+        close_at_end(&underlay);
+        tokio_time::timeout(Duration::from_secs(10), underlay.online())
+            .await
+            .expect("the underlay reaches the relay");
+        let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
+        let app_id = AppId::new(app_secret.public());
+        let (inbound, received) = mpsc::channel(128);
+        let forwarder = Forwarder::new(
+            underlay.clone(),
+            app_id,
+            inbound,
+            false,
+            Duration::from_millis(300),
+            // the topology is shared with the forwarder
+            Arc::new(RwLock::new(Topology::default())),
+        );
+        let mut forwarder = forwarder.refused_close_after(Duration::from_millis(500));
+        forwarder.rule.close_gap_limit = GUARD_GAP_LIMIT;
+        // shared with the accept loop the test runs
+        let forwarder = Arc::new(forwarder);
+        let router = protocol::Router::builder(underlay.clone())
+            .accept(
+                super::FORWARD_ALPN,
+                super::ForwardAcceptor::new(Arc::clone(&forwarder)),
+            )
+            .spawn();
+        let hop = Hop {
+            app_id,
+            underlay_id: UnderlayId::new(underlay.id()),
+        };
+        RelayNode {
+            forwarder,
+            hop,
+            app_secret,
+            underlay_addr: underlay.addr(),
+            received,
+            _router: router,
+        }
+    }
+
+    /// The receiver reads no direct path while the writer has one, and nothing tells the writer.
+    #[test]
+    fn a_connection_whose_cells_are_all_refused_is_closed_and_the_writer_dials_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (url, _server) = test_support::relay_server().await;
+            let from = both_paths_node(171, &url).await;
+            let mut to = both_paths_node(172, &url).await;
+            assert!(cell_arrives(&from, &mut to).await, "the hop admits first");
+            let receiver = to.forwarder.underlay.id();
+            let first = writer_of(&from, &to).expect("a writer");
+            habilis_network_iroh_transport_util::block_ip_to(receiver, [ip_port_of(&from)]);
+            let mut replaced = false;
+            for _ in 0..100 {
+                from.forwarder.enqueue(
+                    to.hop.app_id,
+                    cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
+                );
+                tokio_time::sleep(Duration::from_millis(100)).await;
+                replaced = writer_of(&from, &to).is_none_or(|now| !now.same_channel(&first));
+                if replaced {
+                    break;
+                }
+            }
+            assert!(
+                replaced,
+                "only refused cells: the writer kept its connection"
+            );
+            habilis_network_iroh_transport_util::block_ip_to(receiver, []);
+            while to.received.try_recv().is_ok() {}
+            assert!(
+                cell_arrives(&from, &mut to).await,
+                "the path is back: a cell crosses the new connection"
+            );
+        });
+    }
+
+    #[test]
+    fn a_receiver_that_takes_relay_cells_keeps_the_connection() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (url, _server) = test_support::relay_server().await;
+            let from = relay_node(173, &url, true).await;
+            let mut to = relay_node(174, &url, true).await;
+            assert!(
+                cell_arrives(&from, &mut to).await,
+                "relay payload is allowed"
+            );
+            let first = writer_of(&from, &to).expect("a writer");
+            for _ in 0..10 {
+                assert!(cell_arrives(&from, &mut to).await, "each cell arrives");
+                tokio_time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                writer_of(&from, &to).is_some_and(|now| now.same_channel(&first)),
+                "the same connection"
+            );
+        });
+    }
+
+    /// A writer that does not obey the rule sends on the relay for ever.
+    #[test]
+    fn a_writer_that_keeps_sending_is_closed_at_most_once_in_each_time() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (url, _server) = test_support::relay_server().await;
+            let from = relay_node(175, &url, true).await;
+            let to = relay_node(176, &url, false).await;
+            from.learns(&to);
+            let started = std_Instant::now();
+            let mut last: Option<mpsc::Sender<super::Charged>> = None;
+            let mut writers = 0_u128;
+            // The test watches for 3 s at least, and it waits for the second writer for 10 s at most.
+            while started.elapsed() < Duration::from_secs(3)
+                || writers < 2 && started.elapsed() < Duration::from_secs(10)
+            {
+                from.forwarder.enqueue(
+                    to.hop.app_id,
+                    cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
+                );
+                tokio_time::sleep(Duration::from_millis(50)).await;
+                if let Some(now) = writer_of(&from, &to)
+                    && last.as_ref().is_none_or(|seen| !seen.same_channel(&now))
+                {
+                    writers += 1;
+                    last = Some(now);
+                }
+            }
+            let times = started.elapsed().as_millis() / 300;
+            assert!(writers > 1, "the connection is closed: {writers} writers");
+            assert!(
+                writers <= times + 1,
+                "at most 1 close in each 300 ms: {writers} writers in {times} times"
+            );
+        });
+    }
+
+    /// The writer logs why its connection closed, so the close carries a code and a reason of its own.
+    #[test]
+    fn a_close_for_refused_cells_says_why() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use iroh::endpoint::{ConnectionError, VarInt};
+
+            let (url, _server) = test_support::relay_server().await;
+            let from = relay_node(177, &url, true).await;
+            let to = relay_node(178, &url, false).await;
+            let connection = from
+                .forwarder
+                .underlay
+                .connect(to.underlay_addr.clone(), super::FORWARD_ALPN)
+                .await
+                .expect("dial the receiver");
+            let mut send = connection.open_uni().await.expect("open a stream");
+            let refused = cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS);
+            let closed = tokio_time::timeout(Duration::from_secs(10), async {
+                while super::write_cell(&mut send, &refused).await.is_ok() {
+                    tokio_time::sleep(Duration::from_millis(50)).await;
+                }
+                connection.closed().await
+            })
+            .await;
+            let Ok(ConnectionError::ApplicationClosed(close)) = closed else {
+                panic!("the receiver did not close the connection: {closed:?}");
+            };
+            assert_eq!(
+                (close.error_code, &close.reason[..]),
+                (VarInt::from_u32(1), &b"multihop: cells refused"[..]),
+                "the code and reason of this close"
+            );
+        });
+    }
+
+    /// The writer of a log line into a buffer.
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_close_is_logged_at_info_under_the_lookup_subsystem() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // shared with the writer of the subscriber
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let builder = tracing_subscriber::fmt().with_ansi(false);
+        let subscriber = builder
+            .with_writer(move || Lines(Arc::clone(&sink)))
+            .finish();
+        let upstream = UnderlayId::new(SecretKey::from_bytes(&[179; 32]).public());
+        subscriber::with_default(subscriber, || {
+            forward_acceptor::log_close(upstream, 3, Duration::from_secs(5));
+        });
+        let text: String = String::from_utf8(lines.lock().expect("lines").clone()).expect("UTF-8");
+        assert!(text.contains("INFO habilis_network::lookup:"), "{text}");
     }
 
     /// The port of the IP address that `node` advertises, which a test blocks to cut the direct path to it.
@@ -2148,7 +2392,7 @@ mod tests {
         let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(8);
         // the forwarder is shared with the accept loop the test runs
-        let forwarder = Arc::new(Forwarder::new(
+        let forwarder = Forwarder::new(
             underlay.clone(),
             app_id,
             inbound,
@@ -2156,7 +2400,9 @@ mod tests {
             stuck_after,
             // the topology is shared with the forwarder
             Arc::new(RwLock::new(Topology::default())),
-        ));
+        );
+        // shared with the accept loop the test runs
+        let forwarder = Arc::new(forwarder.refused_close_after(stuck_after));
         let router = protocol::Router::builder(underlay.clone())
             .accept(
                 super::FORWARD_ALPN,

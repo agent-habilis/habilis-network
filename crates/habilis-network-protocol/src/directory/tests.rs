@@ -1,7 +1,9 @@
 //! Tests of the directory.
 
+use habilis_network_property::{Property, collection};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::js_number::JsUint;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{Ad, ListingChange, Listings, directory_mesh};
@@ -158,7 +160,7 @@ fn note_found_then_updated_then_expire_lost() {
     let start = Instant::now();
 
     // First sighting ⇒ Found.
-    let first_event = dir.note(body.as_str(), start);
+    let first_event = dir.note(body.as_str(), start).next();
     assert!(
         matches!(first_event, Some(ListingChange::Found(_))),
         "the first note of a listing is a found change"
@@ -182,7 +184,9 @@ fn note_found_then_updated_then_expire_lost() {
         peers: JsUint::from(5),
     }
     .to_body();
-    let second_event = dir.note(refreshed.as_str(), start + Duration::from_secs(20));
+    let second_event = dir
+        .note(refreshed.as_str(), start + Duration::from_secs(20))
+        .next();
     assert!(
         matches!(second_event, Some(ListingChange::Updated(_))),
         "a second note of the listing is an updated change"
@@ -217,7 +221,7 @@ fn unchanged_re_ad_refreshes_liveness_without_an_event() {
 
     assert!(
         matches!(
-            dir.note(body.as_str(), start),
+            dir.note(body.as_str(), start).next(),
             Some(ListingChange::Found(_))
         ),
         "the first note of a listing is reported as a change"
@@ -226,7 +230,7 @@ fn unchanged_re_ad_refreshes_liveness_without_an_event() {
     // entry survives an expiry sweep past the original timestamp.
     let later = start + Duration::from_secs(50);
     assert!(
-        dir.note(body.as_str(), later).is_none(),
+        dir.note(body.as_str(), later).next().is_none(),
         "a re-ad after the first refresh is not a change"
     );
     assert!(
@@ -247,11 +251,11 @@ fn junk_directory_traffic_is_ignored() {
     let _guard = ::habilis_network_test_tracing::init();
     let mut dir = Listings::new();
     assert!(
-        dir.note("", Instant::now()).is_none(),
+        dir.note("", Instant::now()).next().is_none(),
         "an empty directory body is ignored"
     );
     assert!(
-        dir.note("hello peers", Instant::now()).is_none(),
+        dir.note("hello peers", Instant::now()).next().is_none(),
         "a plain text directory body is ignored"
     );
     assert!(
@@ -262,6 +266,11 @@ fn junk_directory_traffic_is_ignored() {
 
 /// The ad of the mesh number `number`, as a directory message body.
 fn ad_body(number: u16) -> String {
+    ad_body_of(number, 1)
+}
+
+/// Like [`ad_body`], with `peers` members.
+fn ad_body_of(number: u16, peers: u8) -> String {
     use crate::crypto::Seed;
     use crate::meshes::{Mesh, MeshConfig};
 
@@ -269,7 +278,7 @@ fn ad_body(number: u16) -> String {
     seed[..2].copy_from_slice(&number.to_be_bytes());
     let mesh = Mesh::try_new(Seed::new(seed), directory("chat"), MeshConfig::loopback())
         .expect("a loopback mesh");
-    format!(r#"{{"id":"{mesh}","peers":1}}"#)
+    format!(r#"{{"id":"{mesh}","peers":{peers}}}"#)
 }
 
 /// Which listing goes when the set is full is the one that arrived first among equal last-seen
@@ -292,4 +301,111 @@ fn the_listing_that_goes_when_the_set_is_full_is_the_first_to_arrive() {
         assert!(listings.get(&first).is_none(), "the first to arrive went");
         assert!(listings.get(&last).is_some(), "the 257th ad is kept");
     }
+}
+
+/// What a reader of the changes holds.
+fn apply(listed: &mut BTreeSet<String>, change: ListingChange) {
+    match change {
+        ListingChange::Found(mesh) => {
+            assert!(listed.insert(mesh.to_string()), "a mesh is found once");
+        }
+        ListingChange::Updated(mesh) => {
+            assert!(listed.contains(mesh.as_str()), "only a found mesh changes");
+        }
+        ListingChange::Lost(mesh) => {
+            assert!(listed.remove(mesh.as_str()), "only a found mesh is lost");
+        }
+    }
+}
+
+fn held(listings: &Listings) -> BTreeSet<String> {
+    let snapshot = listings.snapshot();
+    snapshot.map(|listing| listing.mesh.to_string()).collect()
+}
+
+#[test]
+fn the_changes_past_the_cap_replay_to_the_listings() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut listings = Listings::new();
+    let mut listed = BTreeSet::new();
+    let start = Instant::now();
+    for number in 0..260_u16 {
+        let at = start + Duration::from_secs(u64::from(number));
+        for change in listings.note(&ad_body(number), at) {
+            apply(&mut listed, change);
+        }
+    }
+    assert_eq!(held(&listings).len(), 256, "the set holds its cap");
+    assert_eq!(listed, held(&listings), "a reader holds what the set holds");
+}
+
+/// A reader that adds on `Found` and removes on `Lost` or on an expiry holds what the set holds,
+/// for any order of ads and expiries around the cap of 256 listings.
+#[test]
+fn prop_the_changes_replay_to_the_listings() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let start = Instant::now();
+    let bodies: Vec<[String; 2]> = (0..264_u16)
+        .map(|number| [ad_body_of(number, 1), ad_body_of(number, 2)])
+        .collect();
+    // 2 places below the cap, so a few new meshes fill the set.
+    let mut full = Listings::new();
+    let mut found = BTreeSet::new();
+    for body in &bodies[..254] {
+        for change in full.note(&body[0], start) {
+            apply(&mut found, change);
+        }
+    }
+    Property::new(256).check(|input| {
+        let steps = collection(input, 1..=24, |input| {
+            let mesh = input.int_in_range(248..=263_usize)?;
+            let peers = input.int_in_range(0..=1_usize)?;
+            let expires = input.ratio(1, 8)?;
+            Ok((mesh, peers, expires))
+        })?;
+        let steps: Vec<(usize, usize, bool)> = steps;
+        let mut listings = full.clone();
+        let mut listed = found.clone();
+        let mut now = start;
+        for (mesh, peers, expires) in steps {
+            now += Duration::from_secs(1);
+            if expires {
+                for gone in listings.expire(Duration::from_secs(8), now) {
+                    assert!(listed.remove(gone.as_str()), "only a found mesh expires");
+                }
+            }
+            for change in listings.note(&bodies[mesh][peers], now) {
+                apply(&mut listed, change);
+            }
+            assert_eq!(listed, held(&listings), "a reader holds what the set holds");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_note_whose_changes_are_dropped_still_changes_the_set() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut listings = Listings::new();
+    let _ = listings.note(&ad_body(1), Instant::now());
+    assert_eq!(held(&listings).len(), 1, "the ad is in the set");
+}
+
+/// A reader with a cap of its own makes room before it adds.
+#[test]
+fn the_lost_listing_comes_before_the_found_one() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut listings = Listings::new();
+    let now = Instant::now();
+    for number in 0..256 {
+        let _ = listings.note(&ad_body(number), now);
+    }
+    let changes: Vec<ListingChange> = listings.note(&ad_body(256), now).collect();
+    let first = Ad::parse(&ad_body(0)).expect("the ad parses").id;
+    let new = Ad::parse(&ad_body(256)).expect("the ad parses").id;
+    assert_eq!(
+        changes,
+        [ListingChange::Lost(first), ListingChange::Found(new)],
+        "the changes of the 257th ad"
+    );
 }

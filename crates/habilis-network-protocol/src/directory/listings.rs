@@ -80,14 +80,26 @@ impl Listings {
     }
 
     /// Process one directory message body. A valid [`Ad`] whose id
-    /// decodes to a [`crate::meshes::Mesh`] refreshes the listing's liveness; the
-    /// returned event is `Found` for a new mesh, `Updated` only when a
-    /// visible field (the peer count) changed, and `None` for an
-    /// unchanged re-ad or an unparseable body. Suppressing the no-op
+    /// decodes to a [`crate::meshes::Mesh`] refreshes the listing's liveness. The
+    /// changes are `Lost` for the listing that a new mesh pushes out of a full
+    /// set, then `Found` for the new mesh, or `Updated` when a visible field
+    /// (the peer count) changed. There is none for an unchanged re-ad or an
+    /// unparseable body. The set changes even when the caller drops them. Suppressing the no-op
     /// `Updated` matters because every advertiser re-ads on a fixed
     /// interval — surfacing each would spam the JSON stream every tick
     /// with identical data.
-    pub fn note(&mut self, body: &str, now: Instant) -> Option<ListingChange> {
+    #[must_use = "a dropped change is a listing that the caller never hears of"]
+    pub fn note(
+        &mut self,
+        body: &str,
+        now: Instant,
+    ) -> impl Iterator<Item = ListingChange> + use<> {
+        let changes = self.admit(body, now).unwrap_or_default();
+        changes.into_iter().flatten()
+    }
+
+    /// The changes of [`Self::note`]: the listing that went, then the one that came or changed.
+    fn admit(&mut self, body: &str, now: Instant) -> Option<[Option<ListingChange>; 2]> {
         let ad = Ad::parse(body)?;
         // `ad.id` is a `MeshId` (shallow charset check only); the
         // structural `LockedMesh` decode below is the real validity gate, so
@@ -102,10 +114,11 @@ impl Listings {
                 return None;
             }
             listing.peers = ad.peers;
-            return Some(ListingChange::Updated(mesh_id));
+            return Some([None, Some(ListingChange::Updated(mesh_id))]);
         }
 
         // New mesh. Bound the map by evicting the stalest entry.
+        let mut lost = None;
         if self.entries.len() >= MAX_LISTINGS {
             let stalest = stalest(
                 self.entries
@@ -115,6 +128,7 @@ impl Listings {
             .cloned();
             if let Some(stalest) = stalest {
                 self.entries.remove(&stalest);
+                lost = Some(ListingChange::Lost(stalest));
             }
         }
         let public = !mesh.is_loopback();
@@ -137,7 +151,7 @@ impl Listings {
                 arrived: self.arrivals,
             },
         );
-        Some(ListingChange::Found(mesh_id))
+        Some([lost, Some(ListingChange::Found(mesh_id))])
     }
 
     /// Drop every listing whose last ad is older than `ttl`, returning

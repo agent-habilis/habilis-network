@@ -20,6 +20,7 @@ const HEADER: &str = "crates/habilis-network-ffi/include/habilis_network.h";
 
 pub(crate) fn run(sh: &Shell) -> TaskOutcome {
     output::status("Building", "habilis-network-ffi (release staticlib)");
+    // scripts/release-graph lists this package and its features: change both together.
     cmd!(sh, "cargo build --release -p habilis-network-ffi")
         .quiet()
         .run()?;

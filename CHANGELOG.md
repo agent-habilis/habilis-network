@@ -1,3 +1,35 @@
+## 0.13.0 (2026-12-30)
+
+### Breaking Changes
+
+#### A directory reports the listing that its cap removes
+
+A directory holds at most 256 listings. When a new mesh pushed out the stalest one, no change said so, and the list of a reader grew past the cap. `Listings::note` now returns an iterator of changes in place of an `Option`, and `ListingChange` has a `Lost` variant for the listing that went.
+
+A caller changes 2 things. Loop over the result of `note` (`for change in listings.note(body, now)`), where it matched on `Some(change)` before. Handle `ListingChange::Lost(mesh)` as a listing that ended, the same as an id that `expire` returns.
+
+### Fixes
+
+#### A multihop cell with bytes after it is refused
+
+A node took a multihop frame that held more bytes than its cell, and ignored the rest. The frame of a cell now holds the cell and nothing else: after a frame that holds other bytes, the node stops the stream of that neighbor, and the neighbor opens a new connection for its next cell. No released writer adds bytes, so members of different releases still understand each other.
+
+#### Messages through a third member arrive again after a path fault
+
+A node could stop taking the cells of a neighbor while the neighbor saw a direct path and kept sending. Messages through a third member were then lost for the life of that connection. After at least 5 s of refused cells the node now closes such a connection, and the neighbor opens a new one, which gives the messages another chance to arrive. There is no new wire, so members of different releases still understand each other. The repair is on the side that receives.
+
+#### The early probe after a close waits for every old beacon
+
+A node probes the rendezvous early, right after it closed a beacon. When it closed 2 in a row, that probe started after the second close only, and could read the id as held by the first. A quit did not wait for each close either. The early probe and a quit now wait for all of them, also for a beacon that a re-home closed, a dead one, and one that was bound too late. A probe on a timer can still start while a close is pending. The node also no longer stops its event loop for a close when it claims the rendezvous again.
+
+#### A token with a relay URL in another spelling is refused
+
+A blob ticket or a stream hash with a custom relay had more than 1 text: `https://relay.example` and `https://relay.example/` decoded to the same ticket. Such a token is now refused: only the text that a writer makes decodes, as for a mesh id. No released writer makes another text.
+
+#### A node no longer offers a rung that it released or that answered as another mesh
+
+A node of a mesh with no relay could offer a port of the ladder as its own for some seconds after it released that port, when a check from before the release answered late. It could also offer a port that had just answered as another mesh. A joiner that dialed such a port met the wrong beacon. Both readings now take the port out of the offer at once.
+
 ## 0.12.0 (2026-12-30)
 
 ### Breaking Changes

@@ -386,7 +386,7 @@ pub(crate) fn apply_rung_change(
         params.bootstrap_relay = new;
         register_the_rung(state, params);
         // Release the beacon so `maybe_cohost` → `beacon::ensure` rebuilds it
-        // homed on the new rung at the next heal/reclaim tick — `shed`, not a
+        // homed on the new rung at the next heal/reclaim tick — `shed_then`, not a
         // plain drop. The old endpoint is still open and still homed on the
         // rung we are abandoning; dropping it leaves iroh to tear the socket
         // down ungracefully and leaves peers linked to a corpse until the QUIC
@@ -395,7 +395,7 @@ pub(crate) fn apply_rung_change(
         if let Some(mut old) = rendezvous.take() {
             // The end of the run waits for this close too.
             cohost_arm::close_the_doors(state, &mut old);
-            old.shed();
+            beacon::keep_close(&mut state.beacon_closing, old.shed_then());
         }
         state.end_later_rung_asks();
         // A rehome starts a fresh arbitration epoch, so the re-check backoff

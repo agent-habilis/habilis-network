@@ -137,6 +137,7 @@ web-sys = { workspace = true, optional = true, features = [
 # The id of the transport is written here and in the util crate; a test ties them.
 habilis-network-iroh-transport-util = { path = "../habilis-network-iroh-transport-util" }
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
+habilis-network-property = { path = "../habilis-network-property" }
 # Native only: `process` turns on `mio/net`, and `rt-multi-thread` and `io-std` are not on tokio's wasm list.
 # `process` and `io-std` drive the `session_cost` example's peer process over pipes.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
