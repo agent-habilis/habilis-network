@@ -186,4 +186,23 @@ mod tests {
             hold_until_the_runtime_drops(WarnsAtDrop).await;
         });
     }
+
+    /// A warning with a parent span that only the capture knows.
+    struct WarnsInASpanAtDrop(Span);
+
+    impl Drop for WarnsInASpanAtDrop {
+        fn drop(&mut self) {
+            tracing::warn!(parent: &self.0, "a warning in a span of the capture");
+        }
+    }
+
+    /// The span of the event lives in the registry of the capture, and the subscriber below has never seen it.
+    #[test]
+    #[should_panic(expected = "a warning in a span of the capture")]
+    fn a_shutdown_warning_with_a_span_of_the_capture_fails_the_test_with_its_text() {
+        LogCapture::run(Level::DEBUG, |_logs| async {
+            let span = tracing::info_span!("only the capture knows it");
+            hold_until_the_runtime_drops(WarnsInASpanAtDrop(span)).await;
+        });
+    }
 }
