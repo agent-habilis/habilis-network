@@ -27,8 +27,8 @@ async fn open(nick: &str, options: membership::JoinOptions) -> Member {
     }
 }
 
-/// Gossip sends a broadcast to the neighbors of that moment only. The sender holds it until its
-/// first link, so the members that link after that one heard nothing.
+/// The sender holds the broadcast until its first link. A member that links after that one gets it
+/// too: gossip offers the messages that it still holds to each new neighbor.
 #[test]
 fn a_broadcast_right_after_the_joins_reaches_every_member() {
     let guard = habilis_network_test_tracing::init();
