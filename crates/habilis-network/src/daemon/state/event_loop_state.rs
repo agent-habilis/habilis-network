@@ -2705,6 +2705,13 @@ impl EventLoopState {
             .is_some_and(|probe| probe.strong_count() > 0)
     }
 
+    /// Whether something runs that can prove or refute the direct path to `peer`: a probe, or a round for a session. A
+    /// `Pending` mark counts only while this holds. A round that fails leaves no verdict, so its mark stays and
+    /// waits for nothing.
+    pub(crate) fn proof_is_awaited(&self, peer: EndpointId) -> bool {
+        self.probe_in_flight(peer) || self.webrtc_admission.holds_round(peer)
+    }
+
     /// Whether a remote endpoint that is not our own beacon proved itself lately, or we hold
     /// a link to the beacon of another holder. The path verdicts in `direct` are no evidence:
     /// `Pending` is set before any dial, and a dial that nobody answers ends `RelayOnly`.

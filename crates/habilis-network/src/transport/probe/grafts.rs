@@ -146,7 +146,10 @@ pub(crate) fn ensure_direct_from(
         Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
         Some(_) => LaneSession::Absent,
     };
-    let known = state.direct.get(&peer).copied();
+    // A `Pending` that waits for nothing is no record: the peer is as one that nobody asked yet.
+    let recorded = state.direct.get(&peer).copied();
+    let known =
+        recorded.filter(|known| *known != DirectState::Pending || state.proof_is_awaited(peer));
     // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
     // run is none. The alive tick asks again when a unit is free.
     let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);

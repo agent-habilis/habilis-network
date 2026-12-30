@@ -723,21 +723,11 @@ fn address_on_every_relay(holder: EndpointId, ladder: &[RelayUrl]) -> EndpointAd
 /// over UDP. When that found no direct path, the peer can be a browser, so the next ask hands over
 /// the relays, and the plan offers a session. With no `WebRTC` handle there is no session to offer,
 /// so the next ask probes again.
-///
-/// A session round that fails, or ends while an answer is applied, leaves no verdict, so the peer
-/// still reads `Pending`, and the plan would wait for it for ever. A `Pending` with no probe and no
-/// round in flight waits for nothing, and is taken back.
 pub(super) fn address_to_try(
     state: &mut EventLoopState,
     peer: EndpointId,
     relayed: EndpointAddr,
 ) -> EndpointAddr {
-    if state.direct.get(&peer) == Some(&DirectState::Pending)
-        && !state.probe_in_flight(peer)
-        && !state.webrtc_admission.negotiating(peer)
-    {
-        state.direct.remove(&peer);
-    }
     let probed_in_vain = state.direct.get(&peer) == Some(&DirectState::RelayOnly);
     if probed_in_vain {
         state.direct.remove(&peer);

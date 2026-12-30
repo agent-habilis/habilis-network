@@ -351,7 +351,7 @@ pub(super) async fn answer_knock(
         && !state.relay_transport.relay_allowed()
     {
         // A dial of it runs: the knock adds none, and leaves its deadline as it is.
-        if state.probe_in_flight(joiner) || state.webrtc_admission.holds_round(joiner) {
+        if state.proof_is_awaited(joiner) {
             return;
         }
         // With neither, the mark waits for nothing: the joiner is as a new one.
@@ -448,15 +448,18 @@ mod tests {
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{DirectState, EventLoopState};
     use crate::gossip::event::SilentSink;
+    use crate::gossip::heal;
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
     use crate::transport::webrtc::offer::Origin;
+    use crate::transport::webrtc::retry;
     use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
     use crate::transport::webrtc::web_rtc_signal_acceptor;
     use crate::transport::{
-        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
+        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport,
+        UnicastPool, probe,
     };
     use crate::util::clock::Instant;
     use crate::util::tuning::{
@@ -1888,5 +1891,134 @@ mod tests {
             state.webrtc_admission.on_refusal_cooldown(&peer),
             "the wait after a refusal ended with the departure"
         );
+    }
+
+    /// A node on a relay that is lookup only, and a member that only the lane reaches. The round
+    /// of the member ended with no verdict, and nobody wants its session any more.
+    fn lane_wait_with_no_round(holder: &Holder, marked: bool) -> (EventLoopState, EndpointAddr) {
+        let mut state = testing::fresh_state();
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc.clone());
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.local_udp_transport = UdpTransport::Present;
+        state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+        let address =
+            EndpointAddr::new(SecretKey::generate().public()).with_relay_url(holder.relay.clone());
+        state
+            .peer_endpoints
+            .insert(testing::nick("member"), address.clone());
+        let started = probe::ensure_direct(&mut state, &holder.context(8), address.id, &address);
+        let probe::Ensured::Dialing(Some(round)) = started else {
+            panic!("the lane member got no round: {started:?}");
+        };
+        state
+            .webrtc_admission
+            .take_back_round(address.id, round, &webrtc);
+        state.webrtc_admission.forget_pace(address.id);
+        assert_eq!(state.webrtc_admission.in_flight(), 0, "a round still runs");
+        let past_the_want = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .expect("the clock runs for more than 61 s");
+        state.want_lane_session(address.id, past_the_want);
+        assert_eq!(
+            state.direct.get(&address.id),
+            Some(&DirectState::Pending),
+            "the first pass marks the member"
+        );
+        if !marked {
+            state.direct.remove(&address.id);
+        }
+        (state, address)
+    }
+
+    /// The rounds that the 2 retry passes of a tick start.
+    async fn rounds_of_a_tick(marked: bool) -> usize {
+        let holder = Holder::new().await;
+        let (mut state, _address) = lane_wait_with_no_round(&holder, marked);
+        let context = holder.context(8);
+        retry::retry_sessions(&mut state, &context);
+        probe::retry_direct(&mut state, &context, false).await;
+        let rounds = state.webrtc_admission.in_flight();
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        rounds
+    }
+
+    #[test]
+    fn control_an_unmarked_lane_member_is_offered_again() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_tick(false)).await,
+                1,
+                "the tick offers nothing"
+            );
+        });
+    }
+
+    #[test]
+    fn a_lane_member_whose_round_failed_is_offered_again_after_the_want_ends() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_tick(true)).await,
+                1,
+                "the member waits for ever"
+            );
+        });
+    }
+
+    async fn rounds_of_a_rebridge(marked: bool) -> usize {
+        let holder = Holder::new().await;
+        let (mut state, _address) = lane_wait_with_no_round(&holder, marked);
+        heal::rebridge_known(&mut state, &holder.context(8)).await;
+        let rounds = state.webrtc_admission.in_flight();
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        rounds
+    }
+
+    #[test]
+    fn control_a_rebridge_offers_to_an_unmarked_lane_member() {
+        run(async {
+            assert_eq!(Box::pin(rounds_of_a_rebridge(false)).await, 1, "no offer");
+        });
+    }
+
+    #[test]
+    fn a_rebridge_offers_to_a_lane_member_whose_round_failed() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_rebridge(true)).await,
+                1,
+                "the mark holds it back"
+            );
+        });
+    }
+
+    async fn probed_at_an_ip_address(marked: bool) -> bool {
+        let holder = Holder::new().await;
+        let (mut state, address) = lane_wait_with_no_round(&holder, marked);
+        let with_ip = address.with_ip_addr("127.0.0.1:9".parse().expect("a literal address"));
+        let _ = probe::ensure_direct(&mut state, &holder.context(8), with_ip.id, &with_ip);
+        let probed = state
+            .direct_probes
+            .get(&with_ip.id)
+            .is_some_and(|mark| mark.strong_count() > 0);
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        probed
+    }
+
+    #[test]
+    fn control_an_unmarked_member_is_probed_at_its_ip_address() {
+        run(async {
+            assert!(probed_at_an_ip_address(false).await, "no probe");
+        });
+    }
+
+    #[test]
+    fn a_member_that_waited_for_the_lane_is_probed_at_its_new_ip_address() {
+        run(async {
+            assert!(probed_at_an_ip_address(true).await, "it waits for no probe");
+        });
     }
 }

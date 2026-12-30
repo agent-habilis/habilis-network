@@ -9,7 +9,8 @@ pub(crate) enum Hold {
     Rendezvous,
     /// A gossip link to the member is up.
     Linked,
-    /// A direct path to the member is being proved, with no session that carries the proof.
+    /// A direct path to the member is being proved by a probe or a round that runs, with no session that carries the
+    /// proof.
     Pending,
     /// The member is on its relink cooldown.
     Cooldown,
