@@ -290,10 +290,13 @@ impl ParallelTest {
             .filter(|binary| !binary.passed)
             .map(|binary| binary.name.as_str())
             .collect();
-        if failed.is_empty() {
-            return Ok(());
+        if !failed.is_empty() {
+            return Err(format!("test binaries failed: {}", failed.join(", ")).into());
         }
-        Err(format!("test binaries failed: {}", failed.join(", ")).into())
+        if ran_no_test(&finished) {
+            return Err("the row ran 0 tests".into());
+        }
+        Ok(())
     }
 
     /// `cargo test <row> --no-run`, and the executables it names.
@@ -482,6 +485,11 @@ fn report(finished: Finished) -> Finished {
     finished
 }
 
+/// Whether the row ran no test at all: a binary that exits 0 does not show that it ran one.
+fn ran_no_test(finished: &[Finished]) -> bool {
+    finished.iter().all(|binary| binary.tests == 0)
+}
+
 fn summary(finished: &[Finished], wall: Duration) -> String {
     let tests: usize = finished.iter().map(|binary| binary.tests).sum();
     let busy: f64 = finished
@@ -563,6 +571,31 @@ mod tests {
         let text = "test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
 
         assert_eq!(count_tests(text), 4);
+    }
+
+    fn finished(tests: usize) -> Finished {
+        Finished {
+            name: "binary".to_owned(),
+            passed: true,
+            elapsed: Duration::ZERO,
+            tests,
+            output: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_row_whose_binaries_ran_no_test_is_void() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(ran_no_test(&[finished(0), finished(0)]));
+        assert!(ran_no_test(&[]));
+    }
+
+    #[test]
+    fn a_row_with_one_test_run_is_not_void() {
+        let _guard = ::habilis_network_test_tracing::init();
+
+        assert!(!ran_no_test(&[finished(0), finished(1)]));
     }
 
     #[test]

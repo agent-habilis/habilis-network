@@ -6,7 +6,7 @@ use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use iroh_gossip::api::{ApiError, Event};
+use iroh_gossip::{Error as ApiError, Event};
 
 use super::gossip_msgs::GossipMsgs;
 use super::socket_bytes::SocketBytes;
@@ -121,6 +121,7 @@ impl ExternalArms {
             Some(Ok(Event::NeighborDown(_))) => &mut self.neighbor_down,
             Some(Ok(Event::Lagged)) => &mut self.lagged,
             Some(Err(_)) | None => &mut self.gossip_end,
+            Some(Ok(_)) => return,
         };
         *slot += 1;
     }
@@ -193,7 +194,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use iroh_gossip::api::Event;
+    use iroh_gossip::Event;
 
     use super::{IdleCounters, note_ppid_wake, note_sampler_wake};
 

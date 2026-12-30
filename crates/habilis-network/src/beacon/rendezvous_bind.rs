@@ -318,7 +318,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use iroh::address_lookup::memory::MemoryLookup;
     #[cfg(feature = "iroh-test-utils")]
-    use iroh_gossip::proto::TopicId;
+    use iroh_gossip::TopicId;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
 
@@ -400,7 +400,7 @@ mod tests {
         let url: iroh::RelayUrl = "https://relay.example/".parse().expect("a relay URL");
         let configured = [
             (RelayChoice::Pinned, EndpointRole::Beacon),
-            (RelayChoice::Custom(vec![url]), EndpointRole::Beacon),
+            (RelayChoice::Custom(vec![url.into()]), EndpointRole::Beacon),
             (RelayChoice::Disabled, EndpointRole::BeaconWithoutRelay),
         ];
 

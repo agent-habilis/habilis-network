@@ -165,14 +165,6 @@ async fn url_of_a_relay_that_is_down() -> RelayUrl {
 }
 
 async fn a_joiner_that_the_first_relay_refuses(later: Later, payload: Payload, holder: Holder) {
-    // The joiner goes on dialing the full relay, and iroh says so each time.
-    habilis_network_test_tracing::expect_warn(
-        "iroh::socket::transports::relay::actor",
-        "Failed to connect to relay server",
-    );
-    if matches!(later, Later::DownThenLive) {
-        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
-    }
     // The proof that the first relay refused the joiner.
     habilis_network_test_tracing::expect_warn("iroh_relay::server::http_server", "relay full");
     let (first, _first_server, full) = filling_relay::spawn_relay_that_fills().await;

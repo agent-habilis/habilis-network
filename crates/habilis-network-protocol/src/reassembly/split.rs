@@ -1,0 +1,122 @@
+//! How a body that is over one wire frame is cut into shards.
+//!
+//! The functions are pure. The sender counts in JSON-escaped bytes, because the body travels
+//! inside a JSON string, and the [`ReassemblyStore`](super::ReassemblyStore) joins the chunks
+//! again byte for byte. The split adds no field to a frame and changes no byte on the wire.
+
+use habilis_network_util::consts::MAX_SHARD_TOTAL;
+
+use super::chunks::Chunks;
+use crate::messages::{Shard, ShardGroup};
+
+/// Headroom subtracted from a shard's body budget so the first shard's measured
+/// envelope still covers later shards, whose `seq` may have grown a digit or two.
+const PART_BUDGET_MARGIN: usize = 16;
+
+/// The JSON-escaped byte length of one char inside a `"…"` string.
+///
+/// `serde_json` keeps non-ASCII as UTF-8; only the quote, the backslash, and `\n`/`\t`/`\r` expand.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::reassembly::escaped_char_len;
+///
+/// assert_eq!(escaped_char_len('a'), 1);
+/// assert_eq!(escaped_char_len('"'), 2);
+/// assert_eq!(escaped_char_len('世'), 3);
+/// ```
+#[must_use]
+pub fn escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\t' | '\r' => 2,
+        ch if (ch as u32) < 0x20 => 6, // other controls → \u00XX (rejected by MessageBody)
+        ch => ch.len_utf8(),
+    }
+}
+
+/// The escaped-body budget of one shard: `wire_cap` minus the serialized length of an empty-body
+/// shard, minus a margin. Measure that envelope on the shard that [`probe_shard`] returns.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::reassembly::shard_body_budget;
+///
+/// assert_eq!(shard_body_budget(3840, 400), 3840 - 400 - 16);
+/// // An envelope over the cap leaves no room, and does not wrap.
+/// assert_eq!(shard_body_budget(100, 400), 0);
+/// ```
+#[must_use]
+pub fn shard_body_budget(wire_cap: usize, empty_envelope_len: usize) -> usize {
+    wire_cap.saturating_sub(empty_envelope_len + PART_BUDGET_MARGIN)
+}
+
+/// The shard whose envelope is the largest of a group: its index and total have the most digits.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::ShardGroup;
+/// use habilis_network_protocol::reassembly::probe_shard;
+///
+/// let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000").expect("a uuid");
+/// let probe = probe_shard(&group);
+/// assert_eq!(probe.total, 65_536);
+/// assert_eq!(probe.index, 65_535);
+/// ```
+#[must_use]
+pub fn probe_shard(group: &ShardGroup) -> Shard {
+    Shard::new(group.clone(), MAX_SHARD_TOTAL).index(MAX_SHARD_TOTAL - 1)
+}
+
+/// The byte length of the first chunk of `body` whose JSON-escaped length fits `budget`: 0 when
+/// not one char fits.
+pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
+    let mut used = 0;
+    let mut end = 0;
+    for (offset, ch) in body.char_indices() {
+        let cost = escaped_char_len(ch);
+        if used + cost > budget {
+            break;
+        }
+        used += cost;
+        end = offset + ch.len_utf8();
+    }
+    end
+}
+
+/// Split `body` into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
+///
+/// `None` if it would need more than [`MAX_SHARD_TOTAL`] shards (the caller refuses the send), or
+/// if `budget` is zero.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::reassembly::split_body;
+///
+/// let chunks = split_body("héllo wörld", 6).expect("a small body fits the shard cap");
+/// assert_eq!(chunks.collect::<String>(), "héllo wörld");
+/// assert!(split_body("a", 0).is_none());
+/// ```
+#[must_use]
+pub fn split_body(body: &str, budget: usize) -> Option<Chunks<'_>> {
+    if budget == 0 {
+        return None;
+    }
+    let mut rest = body;
+    let mut count: usize = 0;
+    while !rest.is_empty() {
+        let len = chunk_len(rest, budget);
+        if len == 0 {
+            return None; // a single char exceeds the budget — never, for a sane budget
+        }
+        rest = &rest[len..];
+        count += 1;
+        if count > MAX_SHARD_TOTAL as usize {
+            return None;
+        }
+    }
+    Some(Chunks::new(body, budget, count))
+}

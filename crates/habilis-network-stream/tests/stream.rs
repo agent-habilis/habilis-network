@@ -653,7 +653,6 @@ fn a_hash_minted_right_after_the_bind_names_the_relay_that_the_node_stays_on() {
 fn a_hash_names_a_live_relay_when_the_first_relay_is_down() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 2, async {
-        habilis_network_test_tracing::expect_warn("iroh::net_report::reportgen", "probe failed");
         let down: iroh::RelayUrl = "http://127.0.0.1:1/".parse().expect("a URL");
         let (live, _relay) = test_relay::spawn_plain().await.expect("relay");
 

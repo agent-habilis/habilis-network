@@ -5,7 +5,7 @@
 //! modules that had no reason to know about it. One home instead.
 
 use crate::transport;
-use iroh_gossip::net::Gossip;
+use iroh_gossip::Gossip;
 #[cfg(feature = "host")]
 use std::net;
 use std::time::Duration;
@@ -17,15 +17,20 @@ mod log_capture;
 mod wire_counter;
 
 use std::collections::HashSet;
+use std::fs::{self, File, TryLockError};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::{env, io, process};
 
-use iroh::{EndpointId, SecretKey};
+use iroh::{EndpointId, RelayUrl, SecretKey};
+use iroh_gossip::{DeliveryScope, Message};
 use sha2::{Digest as _, Sha256};
 
 use crate::daemon::state::{
     EventLoopState, FrameOverheads, MeshChunks, MeshSecrets, RunKeys, StateInit,
 };
 use crate::protocol::identity::Identity;
+use crate::protocol::meshes::RelayChoice;
 use crate::protocol::{AuthorKey, Channel, MeshId, Nickname, SymmetricKey, peer_addr_error};
 use crate::transport::Sessions;
 use crate::util::clock::Instant;
@@ -191,6 +196,63 @@ pub(crate) fn longest_mesh_id() -> MeshId {
     best.expect("a long valid mesh id")
 }
 
+/// The ports that a test leases: above the ports that need a privilege (below 1024) and below the
+/// ephemeral ports of Linux (from 32768) and macOS (from 49152), which the system gives to each
+/// socket that asks for any port.
+const TEST_PORTS: Range<u16> = 20_000..32_000;
+
+/// Take `port` for this test process, or `None` when a test holds it. The lock of its file lasts as
+/// long as the file is open.
+fn lease(port: u16) -> Option<File> {
+    let folder = env::temp_dir().join("habilis-network-test-ports");
+    fs::create_dir_all(&folder).expect("the folder of the port leases");
+    let mut options = File::options();
+    options.create(true).append(true);
+    let lease_path = folder.join(port.to_string());
+    let file = options.open(lease_path).expect("the lease file of a port");
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Error(error)) => panic!("the lease of port {port}: {error}"),
+    }
+}
+
+/// A loopback UDP port for a test that binds it later. No other test gets it while this test process
+/// lives, and no socket held it when it was chosen.
+pub(crate) fn free_udp_port() -> u16 {
+    static LEASES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    // Each test process starts at its own place, so that few leases are tried.
+    let count = TEST_PORTS.len();
+    let first = usize::try_from(process::id()).expect("a pid") * 16 % count;
+    for step in 0..count {
+        let place = u16::try_from((first + step) % count).expect("a place in the range");
+        let port = TEST_PORTS.start + place;
+        let Some(file) = lease(port) else { continue };
+        if bind_error(port).is_none() {
+            LEASES.lock().expect("the port leases").push(file);
+            return port;
+        }
+    }
+    panic!("no free port in {TEST_PORTS:?}");
+}
+
+/// Why `port` does not bind now, on the loopback address or on any address.
+fn bind_error(port: u16) -> Option<io::Error> {
+    [net::Ipv4Addr::LOCALHOST, net::Ipv4Addr::UNSPECIFIED]
+        .into_iter()
+        .find_map(|address| net::UdpSocket::bind((address, port)).err())
+}
+
+/// The state of each of `ports`, for the message of an assert that a busy port can fail.
+pub(crate) fn port_states(ports: &[u16]) -> String {
+    let states = ports.iter().map(|&port| match bind_error(port) {
+        None => format!("{port} free"),
+        Some(error) => format!("{port} {error}"),
+    });
+    let listed: Vec<String> = states.collect();
+    listed.join(", ")
+}
+
 /// A deterministic endpoint id from `seed`, so a test can name the same peer
 /// twice and assert on identity.
 pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
@@ -201,11 +263,11 @@ pub(crate) fn endpoint_id(seed: u8) -> EndpointId {
 /// handshake hangs, as it does on a rung that is slow to answer. Keep the
 /// listener alive for as long as the url is in use.
 #[cfg(feature = "host")]
-pub(crate) fn silent_relay_rung() -> (net::TcpListener, iroh::RelayUrl) {
+pub(crate) fn silent_relay_rung() -> (net::TcpListener, RelayUrl) {
     let silent =
         net::TcpListener::bind((net::Ipv4Addr::LOCALHOST, 0)).expect("a silent loopback listener");
     let address = silent.local_addr().expect("its address");
-    let rung: iroh::RelayUrl = format!("http://{address}").parse().expect("a relay url");
+    let rung: RelayUrl = format!("http://{address}").parse().expect("a relay url");
     (silent, rung)
 }
 
@@ -268,6 +330,16 @@ mod log_capture_tests {
     }
 }
 
+/// TODO(pure): upstream `Message` is non-exhaustive with no constructor, so a test decodes one.
+pub(crate) fn gossip_message(
+    content: bytes::Bytes,
+    scope: DeliveryScope,
+    delivered_from: EndpointId,
+) -> Message {
+    let value = serde_json::to_value((content, scope, delivered_from)).expect("encode");
+    serde_json::from_value(value).expect("decode")
+}
+
 /// Two valid nicknames must not share a key, or two fixture peers merge in the peer set and the
 /// name map. A nickname holds up to 32 characters, so the key is a digest of the whole text.
 #[cfg(test)]
@@ -294,6 +366,27 @@ mod test_key_tests {
             "the same text gave two keys"
         );
     }
+}
+
+#[cfg(test)]
+mod free_port_tests {
+    use super::{TEST_PORTS, free_udp_port, lease};
+
+    /// Each test runs in its own process, beside others: a port that one of them chose must be
+    /// refused to the next, between the choice and the bind too.
+    #[test]
+    fn a_chosen_port_is_refused_to_a_second_taker() {
+        let port = free_udp_port();
+        assert!(lease(port).is_none(), "another test can take port {port}");
+        assert!(TEST_PORTS.contains(&port), "port {port}");
+        assert_ne!(free_udp_port(), port, "2 calls gave one port");
+    }
+}
+
+/// The choice of a mesh that names `relays`.
+pub(crate) fn custom_relays(relays: &[RelayUrl]) -> RelayChoice {
+    let named = relays.iter().cloned().map(Into::into);
+    RelayChoice::Custom(named.collect())
 }
 
 /// Sessions a test can hold without a negotiation. Clones share the set.

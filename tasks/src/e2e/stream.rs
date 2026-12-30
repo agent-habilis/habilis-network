@@ -253,8 +253,9 @@ fn open_page(url: &str, role: &str, browser: &str) -> Result<Page, String> {
     });
     if ready.is_none() {
         return Err(format!(
-            "the page never opened as a {role}: {}",
-            page_text(&page, "failed")
+            "the page never opened as a {role}: {}\n\u{2500}\u{2500} browser console \u{2500}\u{2500}\n{}",
+            page_text(&page, "failed"),
+            page.console()
         ));
     }
     Ok(page)
@@ -701,7 +702,10 @@ fn fail<T>(cli: &mut Cli, page: Option<&Page>, reason: &str) -> Result<T, Failur
             page.console()
         );
     }
-    let dump = format!("{}{browser}", cli.transcript());
+    let dump = format!(
+        "\u{2500}\u{2500} reason \u{2500}\u{2500}\n{reason}\n{}{browser}",
+        cli.transcript()
+    );
     let path = repo_root().join("target/stream-e2e.log");
     let _ = fs::write(&path, dump);
     output::detail(&format!("full log: {}", path.display()));

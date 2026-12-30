@@ -13,6 +13,9 @@ pub mod bijection;
 pub mod clock;
 pub mod consts;
 pub mod cooldown;
+/// The signals that ask a program to end, for each program with a graceful end.
+#[cfg(all(unix, feature = "host"))]
+pub mod end_signals;
 /// The walks that keep the files of a live run fresh from a cleaner of old temp files.
 #[cfg(all(unix, feature = "host"))]
 pub mod folder_walk;
@@ -47,6 +50,8 @@ mod runtime_dir;
 
 #[cfg(all(unix, feature = "host"))]
 pub use runtime_base_check::RuntimeBaseCheck;
+#[cfg(all(unix, feature = "host"))]
+pub use runtime_dir::SOCKET_PATH_CAPACITY;
 #[cfg(all(unix, feature = "host"))]
 pub use runtime_dir::check_runtime_base;
 pub use runtime_dir::mesh_prefix;

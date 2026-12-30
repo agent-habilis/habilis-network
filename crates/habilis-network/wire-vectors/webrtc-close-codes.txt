@@ -1,7 +1,7 @@
 cap-refused	1
 signal-failed	2
 signal-aborted	3
-gossip-relay-refused	4
+gossip-relay-refused	12
 unicast-relay-refused	5
 idle	8
 not-a-neighbor	9
