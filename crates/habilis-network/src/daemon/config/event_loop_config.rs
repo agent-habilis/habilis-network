@@ -3,11 +3,11 @@
 use super::co_host_policy::CoHostPolicy;
 use super::driver_mode::DriverMode;
 use super::endpoint_owner::EndpointOwner;
+#[cfg(feature = "host")]
 use crate::daemon::daemon_lock::DaemonLock;
 use crate::daemon::setup::LiveCount;
 #[cfg(feature = "host")]
 use crate::daemon::shutdown::{Owner, OwnerPidError};
-#[cfg(feature = "host")]
 use crate::member_role::MemberRole;
 #[cfg(feature = "multihop")]
 use habilis_network_iroh_multihop_transport::Topology;

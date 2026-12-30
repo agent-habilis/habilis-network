@@ -739,8 +739,6 @@ async fn refuse_twin(
     refuse_answering_socket(base, &id, author).await
 }
 
-/// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
-/// it from the id, so one source of truth either way.
 /// An observer never serves the rendezvous, so a mesh that it created would have none.
 fn refuse_observer_create(kind: &SetupKind, role: MemberRole) -> Result<()> {
     if role.is_observer() && matches!(kind, SetupKind::Create { .. }) {
@@ -766,6 +764,8 @@ fn cohost_of(role: MemberRole, policy: CoHostPolicy) -> CoHostPolicy {
     }
 }
 
+/// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
+/// it from the id, so one source of truth either way.
 fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
     let mesh_config = match kind {
         SetupKind::Create { config, .. } => config,
