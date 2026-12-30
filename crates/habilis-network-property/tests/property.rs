@@ -26,6 +26,8 @@ fn runs_here(test: &str) -> bool {
     if set {
         let (passed, printed) = child(test, &[]);
         assert!(passed, "{printed}");
+        // A name that no test has runs 0 tests, and that run passes.
+        assert!(printed.contains("1 passed"), "{printed}");
     }
     !set
 }

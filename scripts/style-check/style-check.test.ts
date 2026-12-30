@@ -573,6 +573,11 @@ test("property_name: a brace in a string, a char or a comment does not end a bod
   expectExit("src/a.rs", `fn outer() {}\nfn parse() {\n    ${body}\n    Property::new(8).check(run);\n}`, 1);
 });
 
+// The limit of bodyOf: the brace of a const argument in a return type is taken for the body, so the call is in no body.
+test("property_name: a brace const argument in a return type hides the test", () => {
+  expectExit("src/a.rs", `fn parse() -> Buffer<{ 4 }> {\n    Property::new(8).check(run);\n}`, 0);
+});
+
 test("property_name: the tests of the runner itself are left out", () => {
   expectExit("crates/habilis-network-property/tests/a.rs", property("a_run_has_256_cases"), 0);
 });
