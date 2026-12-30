@@ -1889,10 +1889,6 @@ mod tests {
     #[test]
     fn a_cell_for_a_next_hop_without_a_vector_is_dropped_and_releases_its_bytes() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            ::habilis_network_test_tracing::expect_warn(
-                "habilis_network_iroh_multihop_transport::underlay",
-                "reason=\"next hop has no vector\"",
-            );
             let (forwarder, _app, _received) = forwarder().await;
             let stranger_hop = stranger(7);
 
@@ -1907,6 +1903,29 @@ mod tests {
                 0,
                 "the bytes of the cell are released"
             );
+            assert_eq!(forwarder.counters().dropped, 1, "the drop is counted");
+            forwarder.underlay.close().await;
+        });
+    }
+
+    /// A cell that does not fit the byte budget of the writers is dropped with a warning, and no writer is spawned.
+    #[test]
+    fn a_cell_beyond_the_byte_budget_is_dropped_with_a_warning() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network_iroh_multihop_transport::underlay",
+                "reason=\"forwarding byte budget exhausted\"",
+            );
+            let (forwarder, _app, _received) = forwarder().await;
+            let neighbor = stranger(7);
+            learn_vector(&forwarder, 7, &underlay_of(7), &[]);
+            let queued = &forwarder.pool.queued_bytes;
+            queued.store(super::FORWARD_QUEUE_BYTES, Ordering::Relaxed);
+
+            let one_more = cell(neighbor.app_id, stranger(1).app_id, 3);
+            forwarder.enqueue(neighbor.app_id, one_more);
+
+            assert_eq!(live_writers(&forwarder), 0, "no writer is spawned");
             assert_eq!(forwarder.counters().dropped, 1, "the drop is counted");
             forwarder.underlay.close().await;
         });

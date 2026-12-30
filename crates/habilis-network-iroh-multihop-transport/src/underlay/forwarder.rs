@@ -312,7 +312,7 @@ impl Forwarder {
             topology.underlay_of(neighbor)
         };
         let Some(address) = address else {
-            self.note_drop("next hop has no vector");
+            self.note_normal_drop("next hop has no vector");
             return;
         };
         let key = UnderlayId::new(address.id);
