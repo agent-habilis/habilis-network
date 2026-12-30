@@ -419,8 +419,8 @@ impl Guard {
     }
 
     /// Lets the test log a WARN event that [`Self::expect_warn`] would match, and passes the test
-    /// without it too. Use it only where the warning is correct and its time is not in the hand of
-    /// the test.
+    /// without it too. Any number of such events passes. Use it only where the warning is correct
+    /// and its time is not in the hand of the test.
     pub fn allow_warn(&self, target: &str, text: &str) {
         self.slot
             .expected
@@ -490,7 +490,12 @@ impl Slot {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
         for logged in self.events.lock().iter() {
-            let place: Option<usize> = expected.iter().position(|want| want.matches(logged));
+            // An allowed WARN must not take the event that an expected one waits for.
+            let waiting: Option<usize> = expected
+                .iter()
+                .position(|want| !want.satisfied && want.matches(logged));
+            let place: Option<usize> =
+                waiting.or_else(|| expected.iter().position(|want| want.matches(logged)));
             let hit = place.and_then(|place| expected.get_mut(place));
             match hit {
                 Some(want) if logged.after.is_none() => want.satisfied = true,

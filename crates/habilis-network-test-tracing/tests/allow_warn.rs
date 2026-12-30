@@ -53,3 +53,40 @@ fn an_allowed_warn_does_not_excuse_an_error_of_the_same_text() {
     let text = text.expect("the guard must panic");
     assert!(text.contains("unexpected ERROR"), "{text}");
 }
+
+#[test]
+fn an_allowed_warn_before_an_expected_one_leaves_the_event_to_the_expected_one() {
+    let log = habilis_network_test_tracing::init();
+    log.allow_warn(module_path!(), "link lost");
+    log.expect_warn(module_path!(), "link lost");
+    tracing::warn!("link lost");
+}
+
+#[test]
+fn an_expected_warn_before_an_allowed_one_gets_the_event() {
+    let log = habilis_network_test_tracing::init();
+    log.expect_warn(module_path!(), "link lost");
+    log.allow_warn(module_path!(), "link lost");
+    tracing::warn!("link lost");
+}
+
+#[test]
+fn an_allowed_warn_does_not_stand_in_for_an_expected_one_that_did_not_come() {
+    for allowed_first in [true, false] {
+        let text = panic_text(|| {
+            let log = habilis_network_test_tracing::init();
+            if allowed_first {
+                log.allow_warn(module_path!(), "link lost");
+            }
+            log.expect_warn(module_path!(), "link lost");
+            if !allowed_first {
+                log.allow_warn(module_path!(), "link lost");
+            }
+        });
+        let text = text.expect("the guard must panic");
+        assert!(
+            text.contains("it was not logged"),
+            "{allowed_first}: {text}"
+        );
+    }
+}
