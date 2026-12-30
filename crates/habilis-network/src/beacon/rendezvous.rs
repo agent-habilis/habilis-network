@@ -72,6 +72,25 @@ pub(crate) type RendezvousLane = Option<(
     transport::SignalAdmission,
 )>;
 
+/// Puts `closed` in `slot`, which then answers when every close that it was given ended. The probe
+/// of the id starts on that answer, and an old beacon that still closes answers for the id: so no
+/// writer drops a close that is pending. The closes are joined on their own task, so that no writer
+/// waits in the event loop.
+pub(crate) fn keep_close(slot: &mut Option<oneshot::Receiver<()>>, closed: oneshot::Receiver<()>) {
+    let Some(pending) = slot.take() else {
+        *slot = Some(closed);
+        return;
+    };
+    let (ended, all) = oneshot::channel();
+    task::spawn(async move {
+        // An error says that the close task is gone, and then nothing is left to wait for.
+        let _ = pending.await;
+        let _ = closed.await;
+        let _ = ended.send(());
+    });
+    *slot = Some(all);
+}
+
 impl Rendezvous {
     /// The index of the rung in `ladder` that this beacon is bound on: `0` is the first rung that a
     /// joiner tries. `None` when it is bound on none of them (a public beacon).

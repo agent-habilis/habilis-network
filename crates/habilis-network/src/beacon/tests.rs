@@ -2954,6 +2954,51 @@ fn a_claim_again_binds_a_new_beacon_and_closes_the_old_one() {
     });
 }
 
+/// A claim again runs in the event loop. It must not wait there for the close of an older beacon:
+/// it keeps that close beside its own.
+#[test]
+fn a_claim_again_does_not_wait_for_a_pending_close() {
+    use super::{Held, RungWatch};
+    use crate::lookup::test_relay;
+
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+        let mut params = public_params();
+        params.lookups = LookupOpts::new(testing::custom_relays(slice::from_ref(&relay)));
+        params.bootstrap_relay = Some(relay);
+        let peer = loopback_endpoint().await;
+        let book = lookup::address_book(&peer);
+        let mut beacon = None;
+        assert!(
+            claim::claim(&params, &peer, &book, &mut beacon).await,
+            "the beacon stands up"
+        );
+        let (reports, _arrivals) = mpsc::unbounded_channel();
+        let mut rungs = RungWatch::new(reports);
+        let (done, pending) = oneshot::channel();
+        let mut closing = Some(pending);
+
+        let claimed = time::timeout(
+            std_Duration::from_secs(20),
+            claim::claim_again(&params, &peer, &book, &mut beacon, &mut rungs, &mut closing),
+        )
+        .await;
+
+        let result = claimed.expect("the claim again waits for the pending close");
+        assert_eq!(result, Held::Claimed, "the claim again binds");
+        done.send(()).expect("the pending close is awaited");
+        closing
+            .take()
+            .expect("a close to wait for")
+            .await
+            .expect("both closes end");
+        if let Some(held) = beacon.take() {
+            held.shed_and_wait().await;
+        }
+        peer.close().await;
+    });
+}
+
 /// **A claimed beacon names the member that serves it.**
 ///
 /// Two holders of one rendezvous id are the same endpoint id, so a dial that connects does not say

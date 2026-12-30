@@ -493,7 +493,7 @@ fn shed_beacon(
     let released = held
         .rung_in(&params.bind_ports)
         .map(|index| params.bind_ports[index]);
-    state.beacon_closing = Some(held.shed_then());
+    beacon::keep_close(&mut state.beacon_closing, held.shed_then());
     state.end_later_rung_asks();
     state.next_holder_probe = None;
     state.cancel_rendezvous_round();
@@ -941,10 +941,8 @@ pub(super) fn apply_bind_outcome(
             *rendezvous = Some(built);
         }
         beacon::BindKind::Rebind => {
-            if let Some(old) = rendezvous.replace(built)
-                && let Some(previous) = state.beacon_closing.replace(old.shed_then())
-            {
-                prober_closes.push(previous);
+            if let Some(old) = rendezvous.replace(built) {
+                beacon::keep_close(&mut state.beacon_closing, old.shed_then());
             }
         }
     }
@@ -1024,7 +1022,7 @@ fn release_to_rival(
         released = held
             .rung_in(&arm.params.bind_ports)
             .map(|index| arm.params.bind_ports[index]);
-        state.beacon_closing = Some(held.shed_then());
+        beacon::keep_close(&mut state.beacon_closing, held.shed_then());
     }
     state.end_later_rung_asks();
     state.next_holder_probe = None;
@@ -4098,6 +4096,121 @@ mod tests {
             }
         }
         assert!(rendezvous.is_none(), "the premise: {way:?} lets go");
+    }
+
+    /// Shed the beacon of `member` in `way` while the close of an older beacon is pending, and assert
+    /// that the slot answers only after that close too: the probe of the id starts on its answer, and
+    /// an old beacon that still closes answers for the id.
+    async fn assert_the_pending_close_is_kept(way: ShedWay) {
+        let params = public_params();
+        let mut member = Member::new(&params).await;
+        member.claim(&params).await;
+        let (done, pending) = oneshot::channel();
+        member.state.beacon_closing = Some(pending);
+        // Alive to the end, as the list of the loop is: a close that goes there is still waited for.
+        let mut prober_closes = Vec::new();
+
+        match way {
+            ShedWay::LowerRung => {
+                super::shed_beacon(&mut member.state, &params, &mut member.rendezvous);
+            }
+            ShedWay::Rival => {
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                super::release_to_rival(&mut member.state, &arm, &mut member.rendezvous);
+            }
+            ShedWay::Rebind => {
+                let built = beacon::build_public_rendezvous_endpoint(&params, member.endpoint.id())
+                    .await
+                    .expect("the new beacon binds");
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let context = HandlerCtx {
+                    sender: &member.sender,
+                    endpoint: &member.endpoint,
+                    mesh: &member.mesh,
+                    author: &member.author,
+                    identity: &member.identity,
+                    our_pubkey: member.identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: params.id,
+                    external_msg_tx: None,
+                    sink: &member.sink,
+                };
+                super::apply_bind_outcome(
+                    &mut member.state,
+                    &context,
+                    &arm,
+                    &mut member.rendezvous,
+                    &mut prober_closes,
+                    beacon::BindOutcome {
+                        kind: beacon::BindKind::Rebind,
+                        built: Some(built),
+                        stale: false,
+                    },
+                );
+            }
+        }
+
+        assert!(!done.is_closed(), "nobody waits for the pending close");
+        let mut closing = member
+            .state
+            .beacon_closing
+            .take()
+            .expect("a close to wait for");
+        assert!(
+            time::timeout(Duration::from_secs(1), &mut closing)
+                .await
+                .is_err(),
+            "the slot answered before the old beacon closed"
+        );
+        done.send(()).expect("the pending close is awaited");
+        time::timeout(Duration::from_secs(5), closing)
+            .await
+            .expect("both closes end")
+            .expect("the slot says that they ended");
+
+        if let Some(held) = member.rendezvous.take() {
+            held.shed_and_wait().await;
+        }
+        member.endpoint.close().await;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ShedWay {
+        LowerRung,
+        Rival,
+        Rebind,
+    }
+
+    #[test]
+    fn a_shed_for_a_lower_rung_keeps_the_pending_close() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_pending_close_is_kept(ShedWay::LowerRung),
+        );
+    }
+
+    #[test]
+    fn a_release_to_a_rival_keeps_the_pending_close() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_pending_close_is_kept(ShedWay::Rival),
+        );
+    }
+
+    #[test]
+    fn a_rebind_keeps_the_pending_close() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_pending_close_is_kept(ShedWay::Rebind),
+        );
     }
 
     #[test]

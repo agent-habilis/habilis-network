@@ -76,7 +76,7 @@ pub(crate) use knock_limits::KnockLimits;
 pub(crate) use knocker::Knocker;
 pub(crate) use later_rungs::LaterRungs;
 pub(crate) use lookups::beacon_lookups;
-pub(crate) use rendezvous::{Rendezvous, RendezvousLane};
+pub(crate) use rendezvous::{Rendezvous, RendezvousLane, keep_close};
 #[cfg(test)]
 pub(crate) use rendezvous_bind::build_public_rendezvous_endpoint;
 pub(crate) use rendezvous_bind::{
