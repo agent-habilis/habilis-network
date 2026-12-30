@@ -2,9 +2,9 @@
 
 use crate::MeshId;
 
-/// The change one [`super::Listings::note`] made: a newly seen mesh or a
-/// refreshed peer count. Departures aren't here — they come from
-/// [`super::Listings::expire`], which returns the aged-out ids directly. A consumer
+/// A change that [`super::Listings::note`] made: a newly seen mesh, a
+/// refreshed peer count, or a listing that the cap removed. A listing that ages
+/// out comes from [`super::Listings::expire`], which returns its id. A consumer
 /// maps this onto its own public directory-event type.
 ///
 /// # Examples
@@ -26,8 +26,8 @@ use crate::MeshId;
 /// let ad = |peers: usize| format!(r#"{{"id":"{text}","peers":{peers}}}"#);
 /// let mut listings = Listings::new();
 /// let now = Instant::now();
-/// assert!(matches!(listings.note(&ad(3), now), Some(ListingChange::Found(_))));
-/// assert!(matches!(listings.note(&ad(4), now), Some(ListingChange::Updated(_))));
+/// assert!(matches!(listings.note(&ad(3), now).next(), Some(ListingChange::Found(_))));
+/// assert!(matches!(listings.note(&ad(4), now).next(), Some(ListingChange::Updated(_))));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -37,4 +37,6 @@ pub enum ListingChange {
     /// A re-ad whose visible data (peer count) changed. A re-ad with an
     /// unchanged count produces no event — see [`super::Listings::note`].
     Updated(MeshId),
+    /// A listing that a new mesh pushed out of a full set.
+    Lost(MeshId),
 }
