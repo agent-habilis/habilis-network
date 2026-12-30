@@ -1364,7 +1364,7 @@ checksum = "6a756c3fac73139e83f14c2d742155dd2b78d3ee56597b419a0579b7bdd6dd78"
 [[package]]
 name = "iroh"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
+source = "git+https://github.com/agent-habilis/iroh?rev=9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e#9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e"
 dependencies = [
  "backon",
  "blake3",
@@ -1412,7 +1412,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
+source = "git+https://github.com/agent-habilis/iroh?rev=9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e#9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -1431,7 +1431,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
+source = "git+https://github.com/agent-habilis/iroh?rev=9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e#9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -1480,7 +1480,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.7.0"
-source = "git+https://github.com/agent-habilis/iroh?rev=dff5b184212846a5e3f03704d22a3bf411d43499#dff5b184212846a5e3f03704d22a3bf411d43499"
+source = "git+https://github.com/agent-habilis/iroh?rev=9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e#9c89ace4db1ba15519ce0e5a7af5a9ec47d1944e"
 dependencies = [
  "blake3",
  "bytes",
@@ -1892,8 +1892,7 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
+source = "git+https://github.com/agent-habilis/net-tools?rev=859f74e3a313bf6f2a447884c6e21ce85aceafa8#859f74e3a313bf6f2a447884c6e21ce85aceafa8"
 dependencies = [
  "atomic-waker",
  "bytes",
