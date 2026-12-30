@@ -434,6 +434,7 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::SocketAddr;
     use std::sync::{Arc, Weak};
     use std::time::Duration;
@@ -2068,6 +2069,38 @@ mod tests {
     fn a_member_that_waited_for_the_lane_is_probed_at_its_new_ip_address() {
         run(async {
             assert!(probed_at_an_ip_address(true).await, "it waits for no probe");
+        });
+    }
+
+    /// **A node at its ceiling probes nobody, and a `Pending` mark that waits for nothing does not hold the peer back
+    /// after that**: the next call with a free unit starts the probe.
+    #[test]
+    fn a_peer_with_a_stale_pending_is_probed_when_a_full_node_has_room_again() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Present;
+            state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+            let admission = SignalAdmission::new(1);
+            state.unicast_pool.set_admission(admission.clone());
+            admission.set_neighbors(&HashSet::from([endpoint_id(8)]));
+            let nobody: SocketAddr = "127.0.0.1:9".parse().expect("a literal address");
+            let address = EndpointAddr::new(endpoint_id(9)).with_ip_addr(nobody);
+            state.direct.insert(address.id, DirectState::Pending);
+            let context = holder.context(8);
+
+            let at_the_ceiling = probe::ensure_direct(&mut state, &context, address.id, &address);
+
+            assert_eq!(at_the_ceiling, probe::Ensured::Nothing, "at the ceiling");
+            assert!(!state.probe_in_flight(address.id), "a full node probes");
+            admission.set_neighbors(&HashSet::new());
+
+            let with_room = probe::ensure_direct(&mut state, &context, address.id, &address);
+
+            assert_eq!(with_room, probe::Ensured::Dialing(None), "with a free unit");
+            assert!(state.probe_in_flight(address.id), "the mark holds it back");
+            holder.endpoint.close().await;
         });
     }
 

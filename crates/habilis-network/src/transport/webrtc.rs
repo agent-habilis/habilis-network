@@ -2658,17 +2658,21 @@ mod tests {
         (endpoint, handle)
     }
 
-    /// Send 1 frame to `peer` over the session, as soon as `hub` holds it. The returned connection
-    /// stays open.
+    /// Send 1 frame to `peer` over the session, as soon as `hub` holds it. Gives the connection, which
+    /// stays open, and the sessions of `hub` at the attach.
     #[cfg(feature = "iroh-test-utils")]
     async fn frame_at_the_attach(
         endpoint: &Endpoint,
         hub: &WebRtcHandle,
         peer: EndpointId,
-    ) -> Connection {
+    ) -> (
+        Connection,
+        habilis_network_iroh_webrtc_transport::HeldSessions,
+    ) {
         while !hub.has_session(&peer) {
             time::sleep(Duration::from_millis(5)).await;
         }
+        let attached = hub.held_sessions();
         let session = habilis_network_iroh_webrtc_transport::custom_addr(peer);
         let address = EndpointAddr::from_parts(peer, [iroh::TransportAddr::Custom(session)]);
         let connection: Connection = endpoint
@@ -2682,7 +2686,7 @@ mod tests {
         let mut stream = connection.open_uni().await.expect("a stream");
         stream.write_all(b"frame").await.expect("a frame");
         stream.finish().expect("the end of the frame");
-        connection
+        (connection, attached)
     }
 
     /// **A new member and a peer with room both offer, and the pair ends with one session.** The relay
@@ -2779,12 +2783,14 @@ mod tests {
             senders.extend(frame.expect("a frame was lost"));
         }
         assert_eq!(senders, HashSet::from([member_id, peer_id]), "the senders");
-        for (end, hub, other, connection) in [
+        for (end, hub, other, (connection, attached)) in [
             ("member", &member_hub, peer_id, &from_member),
             ("peer", &peer_hub, member_id, &from_peer),
         ] {
             assert!(hub.has_session(&other), "the {end} lost the session");
             assert_eq!(hub.session_count(), 1, "the sessions of the {end}");
+            let held = hub.held_sessions();
+            assert_eq!(&held, attached, "the {end} has another session of the pair");
             assert!(
                 super::super::payload_path::selected_is_direct(connection),
                 "the connection of the {end} left the session"

@@ -510,7 +510,8 @@ fn two_nodes_that_open_a_stream_of_each_other_once_both_read() {
 
 /// Each node offers the other a data channel, and a pair has one: the node that gives its offer up reads over the
 /// channel of the other offer. A second open of that node waits for the same channel, because an offer that lost to the
-/// one of the peer is no failure for the caller that waits for the session.
+/// one of the peer is no failure for the caller that waits for the session. A stream has one reader, so the producer
+/// refuses the other open: `Taken` while the first one reads, `Unknown` when the stream has ended.
 #[test]
 fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
     let guard = habilis_network_test_tracing::init();
@@ -539,7 +540,10 @@ fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
                 let mut reader = answer.expect("each open of a node has a data channel");
                 match read_all(&mut reader).await {
                     Ok(bytes) => arrived.push(bytes),
-                    Err(error) => assert!(refusal(&error).is_some(), "{node}: {error:#}"),
+                    Err(error) => assert!(
+                        matches!(refusal(&error), Some(Refused::Taken | Refused::Unknown)),
+                        "{node}: {error:#}"
+                    ),
                 }
             }
             assert_eq!(
