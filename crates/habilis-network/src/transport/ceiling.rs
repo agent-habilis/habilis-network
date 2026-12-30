@@ -12,7 +12,7 @@
 //!
 //! A second limit, `2C`, holds all the QUIC connections: the direct units, the pinned
 //! connections, and the inbound connections above `C`. At the cap a dial or an offer that this
-//! node makes unprompted evicts nobody: it becomes an extra. A dial at `C` that has a multihop
+//! node makes unprompted, and a session that another node offers, evict nobody: they become extras. A dial at `C` that has a multihop
 //! route pins its peer and takes no unit (see [`Ceiling::plan_dial`]). An inbound connection above
 //! `C` is accepted and takes no unit. A connection or a session that finds no free unit and no
 //! peer that can go (each is a gossip neighbor or busy) takes no unit either. These are the
@@ -152,14 +152,16 @@ pub(crate) enum DialPlan {
 }
 
 /// Whether the caller of a dial or a session may evict another peer at the ceiling. At the cap a
-/// dial or an offer that this node makes unprompted evicts nobody: it becomes an extra.
+/// dial or an offer that this node makes unprompted, and a session that another node offers, evict
+/// nobody: they become extras.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DialReason {
-    /// A send and the recovery of a lost link are demand; so is the answer to a session offer. At
-    /// the ceiling it evicts the least recently used peer.
+    /// A send or the recovery of a lost link: at the ceiling it evicts the least recently used
+    /// peer.
     Demand,
     /// A dial or an offer that this node makes unprompted (a courtesy reply, a direct-path probe,
-    /// or an unprompted session offer): at the ceiling it takes an extra and evicts nobody.
+    /// or an unprompted session offer), or a session that another node offers: at the ceiling it
+    /// takes an extra and evicts nobody.
     Unprompted,
 }
 

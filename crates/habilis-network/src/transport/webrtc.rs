@@ -103,8 +103,11 @@ mod tests {
     use crate::transport::admission::SignalAdmission;
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
-    use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, WebRtcHandle};
+    use habilis_network_iroh_webrtc_transport::{
+        MAX_ENVELOPE_BYTES, WEBRTC_TRANSPORT_ID, WebRtcHandle,
+    };
     use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::endpoint::transports::{Addr, PathSelection, PathSelectionContext, PathSelector};
     use iroh::endpoint::{Accepting, BeforeConnectOutcome, Connection, EndpointHooks};
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -706,11 +709,10 @@ mod tests {
 
     /// **A node with a ceiling of two holds two sessions, and the third offer is answered.**
     ///
-    /// The ceiling is the setting of the node (C). No offer is refused for it. The session
-    /// that was used least recently is detached when the third attaches, so the node keeps
-    /// two sessions.
+    /// The ceiling is the setting of the node (C). No offer is refused for it. The third session
+    /// is an extra, so the two that hold a unit stay.
     #[test]
-    fn a_node_with_a_ceiling_of_two_answers_a_third_offer_and_detaches_the_oldest() {
+    fn a_node_with_a_ceiling_of_two_answers_a_third_offer_and_detaches_nobody() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             4,
@@ -735,19 +737,16 @@ mod tests {
                     clients.push((client, client_hub));
                 }
 
-                assert!(
-                    until(|| !server_hub.has_session(&clients[0].0.id())).await,
-                    "the least recently used session is detached"
-                );
-                assert!(
-                    server_hub.has_session(&clients[1].0.id()),
-                    "the first offer's session is still attached at a ceiling of two"
-                );
-                assert!(
-                    server_hub.has_session(&clients[2].0.id()),
-                    "the second offer's session is still attached at a ceiling of two"
-                );
-                assert_eq!(server_hub.session_count(), 2, "the node holds two sessions");
+                wait_answered(&admission, &server_hub, clients[2].0.id()).await;
+                for (client, _) in &clients {
+                    assert!(
+                        server_hub.has_session(&client.id()),
+                        "each session is still attached at a ceiling of two"
+                    );
+                }
+                let ids = clients.iter().map(|(client, _)| client.id());
+                let extras: Vec<bool> = ids.map(|id| admission.is_extra(id)).collect();
+                assert_eq!(extras, [false, false, true], "only the third is an extra");
 
                 router.shutdown().await.expect("shutdown");
                 for (client, _) in clients {
@@ -758,8 +757,62 @@ mod tests {
         );
     }
 
-    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the second session
-    /// evicts the first. The first peer offers again at once, and the dialer reads the refusal as the
+    /// **An answered offer takes an extra at the ceiling, like an inbound connection.** The two sessions that hold a
+    /// unit stay, whatever number of members offers. Above twice the ceiling the oldest extra goes.
+    #[test]
+    fn an_answered_offer_at_the_ceiling_is_an_extra_and_no_unit_goes_for_it() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let admission = SignalAdmission::new(2);
+                let router = serve(&server, &server_hub, &admission);
+
+                let mut clients = Vec::new();
+                let mut held = Vec::new();
+                for _ in 0..5 {
+                    let (client, client_hub) = endpoint().await;
+                    dial_signal::dial_signal_with(
+                        &client,
+                        &lookup::address_book(&client),
+                        server.addr(),
+                        &client_hub,
+                        quick(),
+                        IceProfile { host_only: true },
+                    )
+                    .await
+                    .expect("every offer attaches");
+                    clients.push((client, client_hub));
+                    let limit = clients.len().min(4);
+                    let _ = until(|| server_hub.session_count() == limit).await;
+                    let ids = clients.iter().map(|(member, _)| member.id());
+                    let live: Vec<bool> = ids.map(|id| server_hub.has_session(&id)).collect();
+                    held.push(live);
+                }
+
+                assert_eq!(
+                    held[3],
+                    [true, true, true, true],
+                    "two units and two extras: each member keeps its session"
+                );
+                assert_eq!(
+                    held[4],
+                    [true, true, false, true, true],
+                    "above twice the ceiling only the oldest extra goes"
+                );
+
+                router.shutdown().await.expect("shutdown");
+                for (client, _) in clients {
+                    client.close().await;
+                }
+                server.close().await;
+            },
+        );
+    }
+
+    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the second peer becomes
+    /// a gossip neighbor, and that evicts the first. The first peer offers again at once, and the dialer reads the refusal as the
     /// `EVICTED` code, so it can wait instead of taking the place back.
     #[test]
     fn a_peer_whose_session_was_evicted_reads_the_evicted_code_on_its_next_offer() {
@@ -785,6 +838,8 @@ mod tests {
                     .await
                     .expect("an offer attaches");
                 }
+                wait_answered(&admission, &server_hub, second.id()).await;
+                admission.set_neighbors(&HashSet::from([second.id()]));
                 assert!(
                     until(|| !server_hub.has_session(&first.id())).await,
                     "the first session was evicted"
@@ -5537,6 +5592,562 @@ mod tests {
                 second_router.shutdown().await.expect("shutdown");
                 first.close().await;
                 second.close().await;
+            },
+        );
+    }
+
+    /// A loopback answerer wired to `SignalAdmission::new(cap)` and serving signaling, nudges, and
+    /// unicast connections.
+    async fn answerer_with_ceiling(
+        cap: usize,
+    ) -> (Endpoint, WebRtcHandle, SignalAdmission, Router) {
+        let key = SecretKey::generate();
+        let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
+        let admission = SignalAdmission::new(cap);
+        let transport = handle.transport();
+        let hook = admission.connection_hook();
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled);
+        let builder = builder.add_custom_transport(transport).hooks(hook);
+        let endpoint: Endpoint = builder.bind().await.expect("bind answerer endpoint");
+        admission.set_local(endpoint.id());
+        let signal: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
+            handle.clone(),
+            endpoint.clone(),
+            lookup::address_book(&endpoint),
+            endpoint.id(),
+            admission.clone(),
+            // Host candidates only: these tests must not touch STUN.
+            IceProfile { host_only: true },
+        );
+        let signal = signal.deadlines(quick());
+        let router = Router::builder(endpoint.clone());
+        let router = router.accept(NUDGE_ALPN, NudgeAcceptor);
+        let router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, signal);
+        let router: Router = router.accept(transport::UNICAST_ALPN, HoldUnicast).spawn();
+        (endpoint, handle, admission, router)
+    }
+
+    /// A loopback unicast peer that holds accepted connections open until closed.
+    async fn unicast_holder() -> (Endpoint, Router) {
+        let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+        let endpoint: Endpoint = builder.bind().await.expect("bind unicast holder");
+        let router: Router = Router::builder(endpoint.clone())
+            .accept(transport::UNICAST_ALPN, HoldUnicast)
+            .spawn();
+        (endpoint, router)
+    }
+
+    /// Wait until the answerer finished registering `peer`'s session and released its round slot.
+    async fn wait_answered(admission: &SignalAdmission, handle: &WebRtcHandle, peer: EndpointId) {
+        assert!(
+            until(|| admission.in_flight() == 0 && handle.has_session(&peer)).await,
+            "answerer must finish registering the session for {peer}"
+        );
+    }
+
+    /// Path selector for tests that verify a bare-id dial actually rides the attached `WebRTC`
+    /// session rather than falling back to the cached loopback IP path from signaling.
+    #[derive(Debug)]
+    struct PreferWebRtc;
+
+    impl PathSelector for PreferWebRtc {
+        fn select(&self, context: &PathSelectionContext<'_>) -> PathSelection {
+            let mut selection = PathSelection::none();
+            let mut fallback = None;
+            for path in context.paths() {
+                if matches!(
+                    path.network_path().remote(),
+                    Addr::Custom(address) if address.id() == WEBRTC_TRANSPORT_ID
+                ) {
+                    selection.set(&path);
+                    return selection;
+                }
+                if fallback.is_none() {
+                    fallback = Some(path);
+                }
+            }
+            if let Some(path) = fallback {
+                selection.set(&path);
+            }
+            selection
+        }
+    }
+
+    /// **At the ceiling, an offered session becomes an extra, stays usable, and evicts nobody.**
+    /// A node at `C = 2` (one gossip neighbor and one direct unicast peer) answers a session offer
+    /// from an unheld peer. The held direct peer stays open, the newcomer becomes an extra, and
+    /// a bare-id dial from the newcomer selects the `WebRTC` session path.
+    #[test]
+    fn an_offered_session_at_the_ceiling_becomes_an_extra_and_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::pool::UnicastPool;
+                use std::collections::HashSet;
+                use std::sync::Arc;
+
+                let (victim_server, victim_router) = unicast_holder().await;
+                let (server, server_hub, server_admission, server_router) =
+                    answerer_with_ceiling(2).await;
+
+                let server_book = lookup::address_book(&server);
+                lookup::add_peer_addr(&server_book, victim_server.addr());
+                let pool = UnicastPool::new(server.clone(), true);
+                pool.set_admission(server_admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                let neighbor = testing::endpoint_id(1);
+                server_admission.set_neighbors(&HashSet::from([neighbor]));
+                assert_eq!(
+                    server_admission.direct_units(),
+                    2,
+                    "ceiling is full with one neighbor and one direct unicast peer"
+                );
+
+                let offerer_key = SecretKey::generate();
+                let offerer_hub = WebRtcHandle::new(WebRtcTransport::new(offerer_key.public()));
+                let offerer_transport = offerer_hub.transport();
+                // Shared across every connection path selection callback inside iroh's endpoint.
+                let selector = Arc::new(PreferWebRtc);
+                let offerer_builder = Endpoint::builder(presets::Minimal)
+                    .secret_key(offerer_key)
+                    .relay_mode(RelayMode::Disabled);
+                let offerer_builder = offerer_builder
+                    .add_custom_transport(offerer_transport)
+                    .path_selector(selector);
+                let offerer: Endpoint = offerer_builder.bind().await.expect("bind offerer");
+                dial_signal::dial_signal_with(
+                    &offerer,
+                    &lookup::address_book(&offerer),
+                    server.addr(),
+                    &offerer_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("offerer attaches session to server at the ceiling");
+                wait_answered(&server_admission, &server_hub, offerer.id()).await;
+
+                let victim_closed = victim_connection.close_reason();
+                let offerer_is_extra = server_admission.is_extra(offerer.id());
+                let units_after = server_admission.direct_units();
+
+                // Prove the extra session itself carries traffic: select the WebRTC custom path.
+                web_rtc_signal_acceptor::register_session_addr(
+                    &lookup::address_book(&offerer),
+                    server.id(),
+                );
+                let target = EndpointAddr::new(server.id());
+                let session_connection: Connection = offerer
+                    .connect(target, transport::UNICAST_ALPN)
+                    .await
+                    .expect("bare-id dial over attached extra session");
+                let deadline = time::Instant::now() + Duration::from_secs(2);
+                while probe::selected_kind(&session_connection) != PathKind::WebRtc
+                    && time::Instant::now() < deadline
+                {
+                    time::sleep(Duration::from_millis(20)).await;
+                }
+                let selected_path = probe::selected_kind(&session_connection);
+                session_connection.close(0u32.into(), b"done");
+
+                server_router.shutdown().await.expect("shutdown server");
+                victim_router.shutdown().await.expect("shutdown victim");
+                offerer.close().await;
+                victim_server.close().await;
+                server.close().await;
+
+                assert!(
+                    victim_closed.is_none(),
+                    "an offered session at the ceiling evicted a held peer: {victim_closed:?}"
+                );
+                assert!(
+                    offerer_is_extra,
+                    "the offered session at a full ceiling must be an extra"
+                );
+                assert_eq!(units_after, 2, "direct units stay at the ceiling");
+                assert_eq!(
+                    selected_path,
+                    PathKind::WebRtc,
+                    "the bare-id dial must select the WebRTC extra session path"
+                );
+            },
+        );
+    }
+
+    /// **An offered session extra that becomes a gossip neighbor takes a unit and evicts only then.**
+    /// Answering a joiner at `C = 2` evicts nobody while the joiner holds only the extra session;
+    /// once `set_neighbors` adds the joiner, the held non-neighbor peer is evicted and the joiner
+    /// keeps its session as a direct unit.
+    #[test]
+    fn an_offered_session_extra_that_becomes_a_neighbor_takes_a_unit_and_evicts_only_then() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::pool::UnicastPool;
+                use std::collections::HashSet;
+
+                let (victim_server, victim_router) = unicast_holder().await;
+                let (server, server_hub, server_admission, server_router) =
+                    answerer_with_ceiling(2).await;
+
+                let server_book = lookup::address_book(&server);
+                lookup::add_peer_addr(&server_book, victim_server.addr());
+                let pool = UnicastPool::new(server.clone(), true);
+                pool.set_admission(server_admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                let neighbor = testing::endpoint_id(1);
+                server_admission.set_neighbors(&HashSet::from([neighbor]));
+
+                let (joiner, joiner_hub) = endpoint_with_lookup().await;
+                dial_signal::dial_signal_with(
+                    &joiner,
+                    &lookup::address_book(&joiner),
+                    server.addr(),
+                    &joiner_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("joiner attaches session to server at the ceiling");
+                wait_answered(&server_admission, &server_hub, joiner.id()).await;
+
+                let victim_closed_before_link = victim_connection.close_reason();
+                let joiner_extra_before_link = server_admission.is_extra(joiner.id());
+
+                server_admission.set_neighbors(&HashSet::from([neighbor, joiner.id()]));
+
+                let victim_closed_after_link = victim_connection.close_reason();
+                let joiner_has_session = server_hub.has_session(&joiner.id());
+                let units_after_link = server_admission.direct_units();
+
+                server_router.shutdown().await.expect("shutdown server");
+                victim_router.shutdown().await.expect("shutdown victim");
+                joiner.close().await;
+                server.close().await;
+
+                assert!(
+                    victim_closed_before_link.is_none(),
+                    "opening the offered session must not evict before the link comes up"
+                );
+                assert!(
+                    joiner_extra_before_link,
+                    "the joiner starts as an extra before its link comes up"
+                );
+                assert!(
+                    victim_closed_after_link.is_some(),
+                    "making the joiner a neighbor must evict the non-neighbor peer"
+                );
+                assert!(
+                    joiner_has_session,
+                    "the joiner keeps its session after becoming a neighbor"
+                );
+                assert_eq!(units_after_link, 2, "direct units stay at the ceiling");
+            },
+        );
+    }
+
+    /// **An offered extra session idles out after `EXTRA_IDLE`, and a later offer starts a new round.**
+    /// A peer whose session took an extra at `C` is not idle before `EXTRA_IDLE`, is returned by
+    /// `idle_sessions` at `EXTRA_IDLE`, and after detach can attach a fresh session in a new round
+    /// while still evicting nobody.
+    #[test]
+    fn an_offered_session_extra_idles_out_after_extra_idle_and_allows_a_new_round() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::ceiling::EXTRA_IDLE;
+                use super::super::pool::UnicastPool;
+                use std::collections::HashSet;
+
+                let (victim_server, victim_router) = unicast_holder().await;
+                let (server, server_hub, server_admission, server_router) =
+                    answerer_with_ceiling(2).await;
+
+                let server_book = lookup::address_book(&server);
+                lookup::add_peer_addr(&server_book, victim_server.addr());
+                let pool = UnicastPool::new(server.clone(), true);
+                pool.set_admission(server_admission.clone());
+                let victim_connection: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("victim connection");
+                let neighbor = testing::endpoint_id(1);
+                server_admission.set_neighbors(&HashSet::from([neighbor]));
+
+                let (offerer, offerer_hub) = endpoint_with_lookup().await;
+                let before_offer = clock::Instant::now();
+                dial_signal::dial_signal_with(
+                    &offerer,
+                    &lookup::address_book(&offerer),
+                    server.addr(),
+                    &offerer_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("first offered session attaches");
+                wait_answered(&server_admission, &server_hub, offerer.id()).await;
+
+                let after_attach = clock::Instant::now();
+                let before_window =
+                    before_offer + EXTRA_IDLE.saturating_sub(Duration::from_millis(1));
+                let before_idle: Vec<EndpointId> =
+                    server_admission.idle_sessions(before_window, tuning::DIRECT_IDLE_BACKSTOP);
+                let at_idle: Vec<EndpointId> = server_admission
+                    .idle_sessions(after_attach + EXTRA_IDLE, tuning::DIRECT_IDLE_BACKSTOP);
+
+                assert!(
+                    server_hub.detach(&offerer.id()),
+                    "detach idle extra session"
+                );
+                let _ = offerer_hub.detach(&server.id());
+
+                dial_signal::dial_signal_with(
+                    &offerer,
+                    &lookup::address_book(&offerer),
+                    server.addr(),
+                    &offerer_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("second round after idle detach must attach");
+                wait_answered(&server_admission, &server_hub, offerer.id()).await;
+
+                let victim_closed = victim_connection.close_reason();
+                let offerer_is_extra_again = server_admission.is_extra(offerer.id());
+
+                server_router.shutdown().await.expect("shutdown server");
+                victim_router.shutdown().await.expect("shutdown victim");
+                offerer.close().await;
+                server.close().await;
+
+                assert!(
+                    before_idle.is_empty(),
+                    "extra session must not idle out before EXTRA_IDLE: {before_idle:?}"
+                );
+                assert_eq!(
+                    at_idle,
+                    vec![offerer.id()],
+                    "extra session must idle out at EXTRA_IDLE"
+                );
+                assert!(
+                    victim_closed.is_none(),
+                    "neither round may evict a held peer: {victim_closed:?}"
+                );
+                assert!(
+                    offerer_is_extra_again,
+                    "the re-attached session at a full ceiling is an extra again"
+                );
+            },
+        );
+    }
+
+    /// **At `2C`, an offered session trims the oldest extra and keeps every direct unit open.**
+    /// On a cache with `C = 2` (`2C = 4`), two direct unicast units fill `C` and two offered
+    /// sessions fill `2C`. A third offered session is admitted as an extra and `trim_total`
+    /// detaches the oldest extra session while both direct units stay open and total connections
+    /// stay at `2C`.
+    #[test]
+    fn at_twice_the_ceiling_an_offered_session_evicts_the_oldest_extra_and_keeps_the_direct_units()
+    {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::pool::UnicastPool;
+
+                let (first_unit_server, first_unit_router) = unicast_holder().await;
+                let (second_unit_server, second_unit_router) = unicast_holder().await;
+                let (server, server_hub, server_admission, server_router) =
+                    answerer_with_ceiling(2).await;
+
+                let server_book = lookup::address_book(&server);
+                lookup::add_peer_addr(&server_book, first_unit_server.addr());
+                lookup::add_peer_addr(&server_book, second_unit_server.addr());
+                let pool = UnicastPool::new(server.clone(), true);
+                pool.set_admission(server_admission.clone());
+                let first_unit_connection: Connection = pool
+                    .warm_or_dial(first_unit_server.id())
+                    .await
+                    .expect("first direct unit");
+                let second_unit_connection: Connection = pool
+                    .warm_or_dial(second_unit_server.id())
+                    .await
+                    .expect("second direct unit");
+                assert_eq!(server_admission.direct_units(), 2, "ceiling C=2 is full");
+
+                let (first_extra, first_extra_hub) = endpoint_with_lookup().await;
+                dial_signal::dial_signal_with(
+                    &first_extra,
+                    &lookup::address_book(&first_extra),
+                    server.addr(),
+                    &first_extra_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("first extra session attaches");
+                wait_answered(&server_admission, &server_hub, first_extra.id()).await;
+
+                let (second_extra, second_extra_hub) = endpoint_with_lookup().await;
+                dial_signal::dial_signal_with(
+                    &second_extra,
+                    &lookup::address_book(&second_extra),
+                    server.addr(),
+                    &second_extra_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("second extra session attaches");
+                wait_answered(&server_admission, &server_hub, second_extra.id()).await;
+                assert_eq!(
+                    server_admission.ledger().connections,
+                    4,
+                    "two units and two extras fill 2C=4"
+                );
+
+                let (third_extra, third_extra_hub) = endpoint_with_lookup().await;
+                dial_signal::dial_signal_with(
+                    &third_extra,
+                    &lookup::address_book(&third_extra),
+                    server.addr(),
+                    &third_extra_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("third extra session attaches");
+                wait_answered(&server_admission, &server_hub, third_extra.id()).await;
+
+                let first_unit_closed = first_unit_connection.close_reason();
+                let second_unit_closed = second_unit_connection.close_reason();
+                let first_extra_alive = server_hub.has_session(&first_extra.id());
+                let second_extra_alive = server_hub.has_session(&second_extra.id());
+                let third_extra_alive = server_hub.has_session(&third_extra.id());
+                let ledger = server_admission.ledger();
+
+                server_router.shutdown().await.expect("shutdown server");
+                first_unit_router
+                    .shutdown()
+                    .await
+                    .expect("shutdown first unit");
+                second_unit_router
+                    .shutdown()
+                    .await
+                    .expect("shutdown second unit");
+                first_extra.close().await;
+                second_extra.close().await;
+                third_extra.close().await;
+                server.close().await;
+
+                assert!(
+                    first_unit_closed.is_none(),
+                    "first direct unit must stay open at 2C: {first_unit_closed:?}"
+                );
+                assert!(
+                    second_unit_closed.is_none(),
+                    "second direct unit must stay open at 2C: {second_unit_closed:?}"
+                );
+                assert!(
+                    !first_extra_alive,
+                    "oldest extra session must be trimmed above 2C"
+                );
+                assert!(
+                    second_extra_alive && third_extra_alive,
+                    "newer extra sessions must stay attached"
+                );
+                assert_eq!(ledger.units, 2, "direct units stay at C=2");
+                assert_eq!(ledger.connections, 4, "total connections stay at 2C=4");
+            },
+        );
+    }
+
+    /// **Below the ceiling an offered session takes a unit, not an extra.**
+    /// At `C = 2` with one unit held (`C - 1`), answering a session offer gives the newcomer the
+    /// free unit, leaves the existing peer open, and does not idle the newcomer out at
+    /// `EXTRA_IDLE`.
+    #[test]
+    fn an_offered_session_below_the_ceiling_takes_a_unit() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::ceiling::EXTRA_IDLE;
+                use super::super::pool::UnicastPool;
+
+                let (holder_server, holder_router) = unicast_holder().await;
+                let (server, server_hub, server_admission, server_router) =
+                    answerer_with_ceiling(2).await;
+
+                let server_book = lookup::address_book(&server);
+                lookup::add_peer_addr(&server_book, holder_server.addr());
+                let pool = UnicastPool::new(server.clone(), true);
+                pool.set_admission(server_admission.clone());
+                let holder_connection: Connection = pool
+                    .warm_or_dial(holder_server.id())
+                    .await
+                    .expect("holder connection");
+                assert_eq!(
+                    server_admission.direct_units(),
+                    1,
+                    "one unit held leaves C - 1 = 1 free unit"
+                );
+
+                let (offerer, offerer_hub) = endpoint_with_lookup().await;
+                dial_signal::dial_signal_with(
+                    &offerer,
+                    &lookup::address_book(&offerer),
+                    server.addr(),
+                    &offerer_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect("offerer attaches session below the ceiling");
+                wait_answered(&server_admission, &server_hub, offerer.id()).await;
+
+                let start = clock::Instant::now();
+                let idle_at_extra: Vec<EndpointId> = server_admission
+                    .idle_sessions(start + EXTRA_IDLE, tuning::DIRECT_IDLE_BACKSTOP);
+                let holder_closed = holder_connection.close_reason();
+                let offerer_is_extra = server_admission.is_extra(offerer.id());
+                let units_after = server_admission.direct_units();
+
+                server_router.shutdown().await.expect("shutdown server");
+                holder_router.shutdown().await.expect("shutdown holder");
+                offerer.close().await;
+                holder_server.close().await;
+                server.close().await;
+
+                assert!(
+                    holder_closed.is_none(),
+                    "an offered session below the ceiling must not evict: {holder_closed:?}"
+                );
+                assert!(
+                    !offerer_is_extra,
+                    "an offered session below the ceiling must take a unit, not an extra"
+                );
+                assert_eq!(
+                    units_after, 2,
+                    "the offered session must take the free unit at C - 1"
+                );
+                assert!(
+                    idle_at_extra.is_empty(),
+                    "a unit session must not idle out at EXTRA_IDLE: {idle_at_extra:?}"
+                );
             },
         );
     }

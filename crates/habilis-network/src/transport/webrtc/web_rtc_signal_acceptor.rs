@@ -358,7 +358,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    if !admission.note_success_of_round(remote, epoch, DialReason::Demand) {
+                    if !admission.note_success_of_round(remote, epoch, DialReason::Unprompted) {
                         connection.close(SIGNAL_ABORTED.into(), b"round given up");
                         return;
                     }
