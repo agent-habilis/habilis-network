@@ -42,9 +42,21 @@ const PROOF_FEATURES: &[(&str, &str)] = &[
     ("habilis-network-iroh-webrtc-transport", "native"),
 ];
 
-/// The unstable features of Kani that the proofs use: a crate with a contract does not build without the first,
-/// and `stub_verified` needs the second.
-const UNSTABLE: &[&str] = &["-Z", "function-contracts", "-Z", "stubbing"];
+/// The unstable features of Kani that a call uses: a crate with a contract does not build without the first,
+/// `stub_verified` needs the second, and `--cbmc-args` needs the third.
+const UNSTABLE: &[&str] = &[
+    "-Z",
+    "function-contracts",
+    "-Z",
+    "stubbing",
+    "-Z",
+    "unstable-options",
+];
+
+/// The number of address bits that name an object in CBMC, where Kani takes 16. The check of a contract allocates
+/// sets with an entry for each object that these bits can name, so fewer bits make it faster. A harness with more
+/// objects than fit fails, so it cannot pass by mistake.
+const OBJECT_BITS: &[&str] = &["--cbmc-args", "--object-bits", "10"];
 
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
@@ -78,7 +90,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
             );
             continue;
         }
-        outputs.push((call.join(" "), run.stdout));
+        outputs.push((package_flags(&call), run.stdout));
         if !run.status.success() && failed.is_none() {
             failed = Some(run.status);
         }
@@ -214,11 +226,7 @@ fn stream_kani(
     extra: &[String],
 ) -> Result<KaniRun, Box<dyn error::Error>> {
     let mut child = Command::new("cargo")
-        .arg("kani")
-        .args(packages)
-        .args(UNSTABLE)
-        .args(parallel(extra))
-        .args(extra)
+        .args(kani_arguments(packages, extra))
         .current_dir(sh.current_dir())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -236,6 +244,37 @@ fn stream_kani(
         stdout: kept,
         status,
     })
+}
+
+/// The `-p` flags of a call, without its `--features`: `cargo task kani` adds the feature of a crate itself.
+fn package_flags(call: &[String]) -> String {
+    let flags: Vec<&str> = call
+        .iter()
+        .map(String::as_str)
+        .take_while(|word| *word != "--features")
+        .collect();
+    flags.join(" ")
+}
+
+/// The arguments of `cargo` for one call. `--cbmc-args` takes every word after it, so it goes after `extra`, and
+/// a caller that sets it replaces the default.
+fn kani_arguments(packages: &[String], extra: &[String]) -> Vec<String> {
+    let object_bits = if extra.iter().any(|flag| flag == "--cbmc-args") {
+        &[]
+    } else {
+        OBJECT_BITS
+    };
+    let owned =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|&word| word.to_owned()).collect() };
+    [
+        owned(&["kani"]),
+        packages.to_vec(),
+        owned(UNSTABLE),
+        owned(parallel(extra)),
+        extra.to_vec(),
+        owned(object_bits),
+    ]
+    .concat()
 }
 
 /// The flags that verify the harnesses on every core, without the ones that `extra` sets itself. Kani
@@ -258,7 +297,7 @@ fn parallel(extra: &[String]) -> &'static [&'static str] {
 }
 
 /// The covers that fail the guard in the output of each call, given as the scope of the call (its
-/// `-p` and `--features`) and its output. Each call is read on its own: it prints its own `Complete - N
+/// `-p` flags) and its output. Each call is read on its own: it prints its own `Complete - N
 /// total.` line, which counts only its own harnesses.
 fn vacuous_in_calls(calls: &[(String, String)]) -> Vec<VacuousCover> {
     calls
@@ -313,8 +352,8 @@ mod tests {
 
     use super::{
         NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, count_finding, expected_harnesses,
-        is_proof_attribute, kani_calls, matched_nothing, names_a_harness, parallel, selected,
-        vacuous_in_calls, verified_total,
+        is_proof_attribute, kani_arguments, kani_calls, matched_nothing, names_a_harness,
+        package_flags, parallel, selected, vacuous_in_calls, verified_total,
     };
     use crate::util::repo_root;
 
@@ -541,6 +580,52 @@ mod tests {
             parallel(&flags(&["-jx"])),
             ["--jobs", "--output-format=terse"],
             "`-jx` is no count"
+        );
+    }
+
+    #[test]
+    fn a_call_with_no_flag_of_the_caller_has_the_defaults_in_their_order() {
+        assert_eq!(
+            kani_arguments(&flags(&["-p", "demo"]), &[]).join(" "),
+            "kani -p demo -Z function-contracts -Z stubbing -Z unstable-options --jobs --output-format=terse \
+             --cbmc-args --object-bits 10",
+            "`--cbmc-args` takes every word after it"
+        );
+    }
+
+    #[test]
+    fn the_scope_of_a_hint_is_what_the_task_takes() {
+        for call in kani_calls(PROOF_CRATES) {
+            let scope = package_flags(&call);
+            assert!(scope.starts_with("-p habilis-network"), "{scope}");
+            assert!(!scope.contains("--features"), "{scope}");
+        }
+    }
+
+    #[test]
+    fn the_flag_of_cbmc_comes_after_the_flags_of_the_caller() {
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &flags(&["--harness", "one"]));
+        let place = arguments.iter().position(|word| word == "--cbmc-args");
+        let harness = arguments.iter().position(|word| word == "--harness");
+        assert!(harness < place, "{arguments:?}");
+        assert!(
+            arguments.ends_with(&flags(&["--cbmc-args", "--object-bits", "10"])),
+            "{arguments:?}"
+        );
+    }
+
+    #[test]
+    fn a_caller_that_sets_the_flag_of_cbmc_replaces_the_default() {
+        let own = flags(&["--cbmc-args", "--object-bits", "12"]);
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &own);
+        assert!(arguments.ends_with(&own), "{arguments:?}");
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|word| *word == "--cbmc-args")
+                .count(),
+            1,
+            "{arguments:?}"
         );
     }
 

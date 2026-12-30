@@ -38,9 +38,9 @@ impl VacuousCover {
     /// The covers of `output` that fail the guard: one whose status is not `SATISFIED` (`UNSATISFIABLE`, `UNREACHABLE`, or a status that a later Kani adds), and a harness
     /// whose covers were not all read and satisfied. A harness that prints cover checks must print the
     /// summary `** X of Y cover properties satisfied` with `X == Y` and `Y` cover checks above it, so a
-    /// change in the format of the output fails the guard instead of passing it. `scope` is the part of
-    /// the `cargo kani` command line that selects the crate of the call (`-p <crate>`, and `--features` when
-    /// the crate needs one), so that the hint of a finding can be run as it stands.
+    /// change in the format of the output fails the guard instead of passing it. `scope` is the `-p <crate>`
+    /// of the call. The hint of a finding goes through `cargo task kani` with it, so that a repeated harness gets the
+    /// flags of the task and its feature.
     pub(crate) fn in_output(output: &str, scope: &str) -> Vec<Self> {
         if output.lines().any(is_terse) {
             return Self::in_terse_output(output, scope);
@@ -306,7 +306,7 @@ impl Running {
             }),
             Some((satisfied, total)) if satisfied != total => Some(VacuousCover {
                 description: format!(
-                    "{satisfied} of {total} covers satisfied; run `cargo kani {scope} --harness {harness}` to see which"
+                    "{satisfied} of {total} covers satisfied; run `cargo task kani {scope} -- --output-format=regular --harness {harness}` to see which"
                 ),
                 harness,
                 status: "UNSATISFIED".to_owned(),
@@ -774,18 +774,18 @@ Complete - 2 successfully verified harnesses, 0 failures, 2 total.
     }
 
     #[test]
-    fn the_hint_of_a_finding_names_the_crate_and_its_feature() {
+    fn the_hint_of_a_finding_repeats_the_harness_through_the_task() {
         let run = "Thread 0: Checking harness demo::proofs::a...
 Thread 0: 
 Thread 0:  ** 1 of 2 cover properties satisfied
 Thread 0: VERIFICATION:- SUCCESSFUL
 Complete - 1 successfully verified harnesses, 0 failures, 1 total.
 ";
-        let found = VacuousCover::in_output(run, "-p demo --features native");
+        let found = VacuousCover::in_output(run, "-p demo");
         assert_eq!(
             found.first().map(|cover| cover.description.as_str()),
             Some(
-                "1 of 2 covers satisfied; run `cargo kani -p demo --features native --harness demo::proofs::a` to see which"
+                "1 of 2 covers satisfied; run `cargo task kani -p demo -- --output-format=regular --harness demo::proofs::a` to see which"
             ),
             "the hint can be run as it stands"
         );
@@ -903,6 +903,20 @@ Complete - 0 successfully verified harnesses, 1 failures, 1 total.
             named,
             [("contracts::overflows", "FAILED"), ("", "FAILED")],
             "a harness that should panic and does is no finding"
+        );
+    }
+
+    /// A real run of Kani 0.69 with `--object-bits 3`: CBMC stops before it checks anything, and the terse result
+    /// gives no reason.
+    #[test]
+    fn a_real_run_with_too_few_object_bits_is_a_failed_harness() {
+        let run = include_str!("real_too_few_object_bits.txt");
+        let found = VacuousCover::in_output(run, "-p demo");
+        let failed = found.iter().find(|cover| cover.status == "FAILED");
+        assert_eq!(
+            failed.map(|cover| cover.harness.as_str()),
+            Some("chunk_map::proofs::a_push_panics_exactly_for_a_misplaced_or_too_long_chunk"),
+            "a harness that CBMC did not check is no proof"
         );
     }
 
