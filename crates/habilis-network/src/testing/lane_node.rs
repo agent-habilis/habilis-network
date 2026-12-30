@@ -91,7 +91,7 @@ impl LaneNode {
 
     /// Stops the gossip actor: a request to the sender returns an error from here on.
     pub(crate) async fn stop_gossip(&self) {
-        let _ = self.gossip.shutdown().await;
+        super::stop_gossip(&self.gossip, &self.sender).await;
     }
 
     pub(crate) fn context(&self) -> handler_ctx::HandlerCtx<'_> {
