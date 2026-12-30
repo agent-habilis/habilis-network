@@ -624,7 +624,25 @@ function countDynParams(raw: string): number {
   return count;
 }
 
+// A test that calls Property::new starts with prop_: the nightly job selects the properties by that name.
+function countUnprefixedProperties(raw: string): number {
+  const text = blankStrings(stripComments(raw));
+  let count = 0;
+  for (const call of text.matchAll(/\bProperty::new\(/g)) {
+    const name = [...text.slice(0, call.index).matchAll(/\bfn\s+(\w+)/g)].at(-1)?.[1];
+    if (name !== undefined && !name.startsWith("prop_")) count++;
+  }
+  return count;
+}
+
 const RULES: Rule[] = [
+  {
+    name: "property_name",
+    scan: countUnprefixedProperties,
+    skip: /^crates\/habilis-network-property\//,
+    glob: "*.rs",
+    why: "Start the name of a test that runs a property with prop_: the nightly job selects it by that name.",
+  },
   {
     name: "poison",
     pattern: /PoisonError|unwrap_or_else\([|][^|]*[|][^)]*into_inner/,
