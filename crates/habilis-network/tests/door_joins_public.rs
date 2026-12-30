@@ -411,6 +411,13 @@ fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
             options.topic(Some(topic.clone()))
         };
         let creator = Member::open(on_topic("creator")).await;
+        // Each member logs this one as it opens. A log with no debug line would fail the wait below
+        // with no cause, and would pass the check of the lookups at the end, which says nothing.
+        assert!(
+            habilis_network_test_tracing::captured_logs()
+                .contains("registered a direct peer address with the endpoint"),
+            "no debug line of `habilis_network::lookup` in the log: is `RUST_LOG` set without it?"
+        );
         holds_the_beacon(&creator).await;
         let early = Member::open(on_topic("early")).await;
         assert!(
