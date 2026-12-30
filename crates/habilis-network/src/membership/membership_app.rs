@@ -1106,7 +1106,7 @@ impl MembershipApp {
                 match routed {
                     Ok(Resend::Unicast(eid, bytes)) => {
                         let pool = state.unicast_pool.clone();
-                        let registration = pool.register_dial(eid);
+                        let registration = pool.register_planned_dial(eid, || None);
                         task::spawn(async move {
                             let sent = pool
                                 .send_registered(registration, eid, bytes.into_bytes())

@@ -309,7 +309,7 @@ impl UnicastPool {
         }
     }
 
-    /// [`Self::dial_and_send`] after a failed write, planned again. A pinned peer is not dialed
+    /// A send after a failed write, planned again. A pinned peer is not dialed
     /// again here: only the loop holds a fresh route to it, so the next send plans the dial, and the
     /// frame of this one is dropped as the frame of any write that fails after QUIC buffered it. A
     /// waiter has the dial of another caller to wait for, and the dial turn serializes the two.
@@ -373,7 +373,8 @@ impl UnicastPool {
     /// The place of a courtesy send, or `None` when the node may not dial for it. A waiter has a dial to
     /// wait for. A dialer takes the `route` to the peer at the ceiling and pins it, or takes a free unit.
     /// A courtesy dial that finds neither evicts nobody: a backfill is not the answer to a request, and
-    /// the peer is reached through multihop when a send needs it.
+    /// the peer is reached through multihop when a send needs it. A backfill can wait for a place, because a later pass
+    /// sends it. A goodbye cannot, so [`Self::say_goodbye`] dials at once.
     fn courtesy_place(
         &self,
         eid: EndpointId,
@@ -489,7 +490,7 @@ impl UnicastPool {
     }
 
     /// Send `bytes` over a warm connection to `eid` if one exists. `Cold` means no warm
-    /// connection: the caller then dials via [`Self::dial_and_send`]. The send runs on a task so
+    /// connection: the caller then dials via [`Self::send_registered`]. The send runs on a task so
     /// the event loop never blocks on QUIC I/O, and the handle of `Sent` gives its verdict: the
     /// peer took the frame (see [`send_one`]), or it did not. A send that ends with no
     /// acknowledgement because the connection ended evicts the connection and redials-and-resends
@@ -895,8 +896,29 @@ impl UnicastPool {
     /// # Errors
     /// A detached pool, an endpoint on failed-dial cooldown, a dial that
     /// fails/times out, or a stream write error.
+    #[cfg(test)]
     pub(crate) async fn dial_and_send(&self, eid: EndpointId, bytes: Bytes) -> Result<()> {
-        self.send_registered(self.register_dial(eid), eid, bytes)
+        self.send_registered(self.register_planned_dial(eid, || None), eid, bytes)
+            .await
+    }
+
+    /// Send the last frame of this node to `eid`, also at a full node. It takes no unit from a member: the open
+    /// connections carry the goodbyes to their own peers, and one that closes for this dial loses its own. The dial takes
+    /// a free unit, or the `route` to the peer, or an extra. An extra above `2C` closes the least recently used idle extra.
+    ///
+    /// # Errors
+    /// An endpoint on failed-dial cooldown, a dial that fails or times out, or a stream write error.
+    pub(crate) async fn say_goodbye(
+        &self,
+        eid: EndpointId,
+        bytes: Bytes,
+        route: Option<iroh::TransportAddr>,
+    ) -> Result<()> {
+        let registration = self.register_dial(eid);
+        if matches!(registration, Registration::Dialer(_)) {
+            self.plan_dial(eid, route, Asker::Courtesy);
+        }
+        self.send_for(Asker::Courtesy, registration, eid, bytes)
             .await
     }
 
@@ -1123,7 +1145,7 @@ impl UnicastPool {
             WarmSend::Refused => bail!("{RELAY_REFUSED}"),
             WarmSend::Cold => {}
         }
-        self.send_registered(self.register_dial(eid), eid, bytes)
+        self.send_registered(self.register_planned_dial(eid, || None), eid, bytes)
             .await
     }
 
@@ -1229,7 +1251,7 @@ impl UnicastPool {
     /// ask for their connection with their own hold.
     ///
     /// # Errors
-    /// See [`Self::dial_and_send`].
+    /// See [`Self::send_registered`].
     #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     pub(crate) async fn warm_or_dial(&self, eid: EndpointId) -> Result<Connection> {
         if self.inner.endpoint.is_none() {
@@ -1238,7 +1260,7 @@ impl UnicastPool {
         if let Some(connection) = self.warm(eid).await {
             return Ok(connection);
         }
-        let registration = self.register_dial(eid);
+        let registration = self.register_planned_dial(eid, || None);
         self.connection_through(registration, eid, Asker::Send)
             .await
     }
@@ -1248,7 +1270,7 @@ impl UnicastPool {
     /// does not count as a send. See [`Self::probe_done`].
     ///
     /// # Errors
-    /// See [`Self::dial_and_send`].
+    /// See [`Self::send_registered`].
     pub(crate) async fn probe_connection(&self, eid: EndpointId) -> Result<Connection> {
         if self.inner.endpoint.is_none() {
             bail!("unicast pool has no endpoint");

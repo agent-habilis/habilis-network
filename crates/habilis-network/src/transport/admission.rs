@@ -1544,14 +1544,23 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let admission = SignalAdmission::new(1);
-        admission.lock().ceiling.register_quic(peer(1), start);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
         let old = admission.busy(peer(1));
         admission.lock().ceiling.unregister_quic(peer(1));
-        admission.lock().ceiling.register_quic(peer(1), start);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
         let send = admission.busy(peer(1));
         drop(old);
 
-        let beside = admission.lock().ceiling.register_quic(peer(2), start);
+        let beside = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(2), start);
         assert!(
             beside.evict.is_empty(),
             "a peer with a send in flight is not evicted: {beside:?}"
@@ -1559,7 +1568,10 @@ mod tests {
 
         admission.lock().ceiling.unregister_quic(peer(2));
         drop(send);
-        let after = admission.lock().ceiling.register_quic(peer(3), start);
+        let after = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(3), start);
         assert_eq!(after.evict, vec![peer(1)], "a peer with no send can go");
     }
 
@@ -1572,7 +1584,7 @@ mod tests {
         admission
             .lock()
             .ceiling
-            .register_quic(peer(1), Instant::now());
+            .register_quic_on_demand(peer(1), Instant::now());
         let send = admission.busy(peer(1));
         drop(early);
         assert!(
@@ -1589,10 +1601,16 @@ mod tests {
         let start = Instant::now();
         let opened = start + Duration::from_secs(5);
         let admission = SignalAdmission::new(1);
-        admission.lock().ceiling.register_quic(peer(1), start);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
         let old = admission.busy(peer(1));
         admission.lock().ceiling.unregister_quic(peer(1));
-        admission.lock().ceiling.register_quic(peer(1), opened);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), opened);
         drop(old);
         assert_eq!(
             admission.last_use(peer(1)),
@@ -1608,14 +1626,23 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let admission = SignalAdmission::new(1);
-        admission.lock().ceiling.register_quic(peer(1), start);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
         admission.lock().ceiling.register_session(peer(1), start);
         let send = admission.busy(peer(1));
         admission.lock().ceiling.unregister_quic(peer(1));
-        admission.lock().ceiling.register_quic(peer(1), start);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
         assert!(admission.is_busy(peer(1)), "the send is in flight");
         drop(send);
-        let admitted = admission.lock().ceiling.register_quic(peer(2), start);
+        let admitted = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(2), start);
         assert_eq!(
             admitted.evict,
             vec![peer(1)],
@@ -1630,7 +1657,7 @@ mod tests {
         admission
             .lock()
             .ceiling
-            .register_quic(peer(1), Instant::now());
+            .register_quic_on_demand(peer(1), Instant::now());
         let (first, second) = (admission.busy(peer(1)), admission.busy(peer(1)));
         drop(first);
         assert!(

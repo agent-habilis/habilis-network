@@ -12,8 +12,8 @@ use crate::util::moment::Moment;
 pub(super) enum Hold<Time = Instant> {
     /// A send of this node opened or used it: it closes after the idle timeout.
     Used,
-    /// Only courtesy frames used it, as the answer to a peer. It closes as a [`Self::Used`] one does, but it shows no
-    /// need of this node: the peer can cause it.
+    /// Only courtesy frames used it. It closes as a [`Self::Used`] one does, but it shows no need of this node: a peer
+    /// can cause such a frame.
     Answered,
     /// A direct-path probe opened it and is still running.
     Probing,

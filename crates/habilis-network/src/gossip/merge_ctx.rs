@@ -728,8 +728,10 @@ pub fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
     for endpoint_id in farewell_targets(state) {
         let pool = state.unicast_pool.clone();
         let bytes = bytes.clone();
+        let route = probe::route_to(state, endpoint_id);
         task::spawn(async move {
-            if let Err(error) = pool.dial_and_send(endpoint_id, bytes.into_bytes()).await {
+            let sent = pool.say_goodbye(endpoint_id, bytes.into_bytes(), route);
+            if let Err(error) = sent.await {
                 tracing::debug!(target: "habilis_network::gossip", %error, "unicast farewell mirror failed");
             }
         });

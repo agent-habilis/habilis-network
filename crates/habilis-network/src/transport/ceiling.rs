@@ -397,7 +397,8 @@ impl Ceiling {
                 self.promote_extras();
                 admission
             }
-            Some(Dial::Unprompted { .. }) => {
+            // No record means that the reason is not known, and an unknown reason evicts nobody.
+            Some(Dial::Unprompted { .. }) | None => {
                 let place = if self.takes_extra(peer) {
                     Place::Extra
                 } else {
@@ -405,10 +406,19 @@ impl Ceiling {
                 };
                 self.register_with(peer, now, Step::QuicOpened(place))
             }
-            Some(Dial::Demand { .. }) | None => {
+            Some(Dial::Demand { .. }) => {
                 self.register_with(peer, now, Step::QuicOpened(Place::Unit))
             }
         }
+    }
+
+    /// [`Self::register_quic`] for the connection of a send, for a test. The dial that the test planned stays.
+    #[cfg(test)]
+    pub(crate) fn register_quic_on_demand(&mut self, peer: EndpointId, now: Instant) -> Admission {
+        self.dials
+            .entry(peer)
+            .or_insert(Dial::Demand { unit: false });
+        self.register_quic(peer, now)
     }
 
     /// Whether a new session with `peer` registers with no eviction: a unit is free for it, and
@@ -957,7 +967,7 @@ mod tests {
             usize::MAX,
             "twice a huge cap saturates"
         );
-        let admission = ceiling.register_quic(testing::endpoint_id(1), start);
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         assert!(
             admission.evict.is_empty(),
             "a huge cap evicts nobody: {admission:?}"
@@ -1038,7 +1048,10 @@ mod tests {
                 u8::try_from(index).expect("the test caps are at most 10, so the index fits a u8"),
             );
             assert!(
-                ceiling.register_quic(peer, start).evict.is_empty(),
+                ceiling
+                    .register_quic_on_demand(peer, start)
+                    .evict
+                    .is_empty(),
                 "a full ceiling evicts nobody for the first quic peer"
             );
             // The lower the index, the older the last use.
@@ -1065,7 +1078,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = full(4, start);
         let now = at(start, 200);
-        let admission = ceiling.register_quic(testing::endpoint_id(100), now);
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(100), now);
         assert_eq!(
             admission.evict.first(),
             Some(&testing::endpoint_id(0)),
@@ -1090,7 +1103,7 @@ mod tests {
         for index in 0..4u8 {
             assert!(
                 ceiling
-                    .register_quic(testing::endpoint_id(index), start)
+                    .register_quic_on_demand(testing::endpoint_id(index), start)
                     .evict
                     .is_empty(),
                 "a peer under the ceiling evicts nobody"
@@ -1109,11 +1122,11 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let (old, young) = (testing::endpoint_id(1), testing::endpoint_id(2));
-        ceiling.register_quic(old, start);
-        ceiling.register_quic(young, at(start, 95));
+        ceiling.register_quic_on_demand(old, start);
+        ceiling.register_quic_on_demand(young, at(start, 95));
         ceiling.touch(old, at(start, 99));
         ceiling.touch(young, at(start, 96));
-        let admission = ceiling.register_quic(testing::endpoint_id(3), at(start, 100));
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(3), at(start, 100));
         assert_eq!(
             admission.evict.first(),
             Some(&old),
@@ -1126,10 +1139,10 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 1));
         ceiling.touch(testing::endpoint_id(2), at(start, 5));
-        let admission = ceiling.register_quic(testing::endpoint_id(3), at(start, 10));
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(3), at(start, 10));
         assert_eq!(
             admission.evict.first(),
             Some(&testing::endpoint_id(1)),
@@ -1148,7 +1161,7 @@ mod tests {
             (peer, ceiling.busy_begin(peer).expect("an entry"))
         });
         let newcomer = testing::endpoint_id(9);
-        let admission = ceiling.register_quic(newcomer, at(start, 200));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 200));
         assert!(admission.evict.is_empty(), "nobody is idle");
         assert_eq!(admission.over_ceiling, 0, "a busy peer is never evicted");
         assert_eq!(ceiling.units(), 2, "the newcomer takes no unit");
@@ -1160,7 +1173,7 @@ mod tests {
         for (peer, mark) in sends {
             ceiling.busy_end(peer, mark, at(start, 201));
         }
-        let later = ceiling.register_quic(testing::endpoint_id(10), at(start, 400));
+        let later = ceiling.register_quic_on_demand(testing::endpoint_id(10), at(start, 400));
         assert_eq!(
             later.evict.len(),
             1,
@@ -1177,7 +1190,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = full(10, start);
-        let first = ceiling.register_quic(testing::endpoint_id(100), at(start, 200));
+        let first = ceiling.register_quic_on_demand(testing::endpoint_id(100), at(start, 200));
         // 10 + 1 - 9 = 2 victims: one that is needed, one for the batch.
         assert_eq!(
             first.evict.len(),
@@ -1187,9 +1200,9 @@ mod tests {
         apply(&mut ceiling, &first);
         assert_eq!(ceiling.units(), 9, "nine units remain after the batch");
         // Two seconds later: only what is needed.
-        let second = ceiling.register_quic(testing::endpoint_id(101), at(start, 202));
+        let second = ceiling.register_quic_on_demand(testing::endpoint_id(101), at(start, 202));
         assert!(second.evict.is_empty(), "9 + 1 fits");
-        let third = ceiling.register_quic(testing::endpoint_id(102), at(start, 203));
+        let third = ceiling.register_quic_on_demand(testing::endpoint_id(102), at(start, 203));
         assert_eq!(
             third.evict.len(),
             1,
@@ -1197,7 +1210,7 @@ mod tests {
         );
         apply(&mut ceiling, &third);
         // Five seconds after the first batch: a batch again.
-        let fourth = ceiling.register_quic(testing::endpoint_id(103), at(start, 206));
+        let fourth = ceiling.register_quic_on_demand(testing::endpoint_id(103), at(start, 206));
         assert_eq!(
             fourth.evict.len(),
             2,
@@ -1219,7 +1232,7 @@ mod tests {
                 u8::try_from(state >> 56).expect("a u64 shifted right by 56 fits a u8"),
             );
             let now = at(start, step * 3);
-            let admission = ceiling.register_quic(peer, now);
+            let admission = ceiling.register_quic_on_demand(peer, now);
             apply(&mut ceiling, &admission);
             ceiling.touch(peer, now);
             assert!(
@@ -1291,7 +1304,7 @@ mod tests {
         let neighbor = testing::endpoint_id(1);
         ceiling.set_neighbors(&HashSet::from([neighbor]), start);
         ceiling.register_session(neighbor, start);
-        ceiling.register_quic(neighbor, start);
+        ceiling.register_quic_on_demand(neighbor, start);
         assert_eq!(
             ceiling.units(),
             1,
@@ -1315,8 +1328,8 @@ mod tests {
         let cached = testing::endpoint_id(2);
         // The neighbor is the oldest and the least recently used, so it would go first.
         ceiling.set_neighbors(&HashSet::from([neighbor]), start);
-        ceiling.register_quic(cached, at(start, 10));
-        let admission = ceiling.register_quic(testing::endpoint_id(3), at(start, 200));
+        ceiling.register_quic_on_demand(cached, at(start, 10));
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(3), at(start, 200));
         assert_eq!(
             admission.evict,
             vec![cached],
@@ -1334,7 +1347,7 @@ mod tests {
         let rendezvous = testing::endpoint_id(1);
         ceiling.set_rendezvous(rendezvous);
         ceiling.register_inbound(rendezvous, start);
-        ceiling.register_quic(testing::endpoint_id(2), at(start, 100));
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 100));
         let admission = ceiling.register_inbound(testing::endpoint_id(3), at(start, 200));
         assert_eq!(
             ceiling.connections(),
@@ -1357,7 +1370,7 @@ mod tests {
             start,
         );
         let newcomer = testing::endpoint_id(3);
-        let admission = ceiling.register_quic(newcomer, at(start, 200));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 200));
         assert!(
             admission.evict.is_empty(),
             "no peer that a ceiling may evict is left"
@@ -1401,7 +1414,7 @@ mod tests {
             let mixed = testing::endpoint_id(9);
             let taken: Admission = if session_first {
                 ceiling.register_unprompted_session(mixed, at(start, 1));
-                ceiling.register_quic(mixed, at(start, 2))
+                ceiling.register_quic_on_demand(mixed, at(start, 2))
             } else {
                 ceiling.register_inbound(mixed, at(start, 1));
                 ceiling.register_session(mixed, at(start, 2))
@@ -1431,10 +1444,10 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let peer = testing::endpoint_id(1);
-        ceiling.register_quic(peer, start);
+        ceiling.register_quic_on_demand(peer, start);
         let first = ceiling.busy_begin(peer).expect("an entry");
         ceiling.unregister_quic(peer);
-        ceiling.register_quic(peer, start);
+        ceiling.register_quic_on_demand(peer, start);
         let second = ceiling.busy_begin(peer).expect("an entry");
         assert_ne!(first.0, second.0, "the 2 entries are not one");
     }
@@ -1445,7 +1458,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let cached = testing::endpoint_id(3);
-        ceiling.register_quic(cached, start);
+        ceiling.register_quic_on_demand(cached, start);
         let _mark = ceiling.busy_begin(cached).expect("an entry");
         let admission = ceiling.set_neighbors(
             &HashSet::from([testing::endpoint_id(1), testing::endpoint_id(2)]),
@@ -1465,7 +1478,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
@@ -1478,7 +1491,7 @@ mod tests {
             ceiling.pinned(peer),
             "the dial in flight still needs its pin when the inbound connection closes"
         );
-        ceiling.register_quic(peer, at(start, 2));
+        ceiling.register_quic_on_demand(peer, at(start, 2));
         ceiling.unregister_quic(peer);
         assert!(
             !ceiling.pinned(peer),
@@ -1492,17 +1505,17 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
         let unit = testing::endpoint_id(1);
-        ceiling.register_quic(unit, start);
+        ceiling.register_quic_on_demand(unit, start);
         let _mark = ceiling.busy_begin(unit).expect("an entry");
         let extra = testing::endpoint_id(2);
-        ceiling.register_quic(extra, at(start, 10));
+        ceiling.register_quic_on_demand(extra, at(start, 10));
         let pinned = testing::endpoint_id(3);
         assert_eq!(
             ceiling.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "the dial is planned through multihop"
         );
-        ceiling.register_quic(pinned, at(start, 11));
+        ceiling.register_quic_on_demand(pinned, at(start, 11));
         assert!(ceiling.is_extra(extra), "the second connection is an extra");
         ceiling.unregister_quic(unit);
         assert!(
@@ -1521,7 +1534,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         assert_eq!(
             ceiling.plan_dial(testing::endpoint_id(2), false, DialReason::Demand),
             DialPlan::Direct,
@@ -1534,7 +1547,7 @@ mod tests {
             ceiling.is_extra(inbound),
             "the last unit belongs to the dial in flight"
         );
-        let dialed = ceiling.register_quic(testing::endpoint_id(2), at(start, 2));
+        let dialed = ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 2));
         assert!(
             dialed.evict.is_empty() && ceiling.units() == 2,
             "the dial takes the unit that it reserved"
@@ -1546,14 +1559,14 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the dial is planned through multihop"
         );
-        ceiling.register_quic(peer, at(start, 1));
+        ceiling.register_quic_on_demand(peer, at(start, 1));
         ceiling.set_neighbors(&HashSet::from([peer]), at(start, 2));
         assert!(
             !ceiling.pinned(peer),
@@ -1572,15 +1585,15 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let first = testing::endpoint_id(1);
-        ceiling.register_quic(first, start);
-        ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
+        ceiling.register_quic_on_demand(first, start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
-        ceiling.register_quic(peer, at(start, 2));
+        ceiling.register_quic_on_demand(peer, at(start, 2));
         ceiling.unregister_quic(first);
         assert_eq!(ceiling.units(), 1, "a unit is free");
 
@@ -1611,7 +1624,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
         let unit = testing::endpoint_id(1);
-        ceiling.register_quic(unit, start);
+        ceiling.register_quic_on_demand(unit, start);
         let peer = testing::endpoint_id(2);
         ceiling.register_unprompted_session(peer, at(start, 1));
         assert_eq!(
@@ -1619,7 +1632,7 @@ mod tests {
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
-        ceiling.register_quic(peer, at(start, 2));
+        ceiling.register_quic_on_demand(peer, at(start, 2));
         assert!(ceiling.pinned(peer), "the connection of the dial pins it");
 
         ceiling.unregister_quic(peer);
@@ -1639,8 +1652,8 @@ mod tests {
         let mut ceiling = Ceiling::new(2);
         let peer = testing::endpoint_id(2);
         let other = testing::endpoint_id(1);
-        ceiling.register_quic(other, start);
-        ceiling.register_quic(testing::endpoint_id(5), start);
+        ceiling.register_quic_on_demand(other, start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(5), start);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
@@ -1653,7 +1666,7 @@ mod tests {
         ceiling.register_inbound(cold, at(start, 2));
         ceiling.register_inbound(hot, at(start, 3));
 
-        ceiling.register_quic(peer, at(start, 4));
+        ceiling.register_quic_on_demand(peer, at(start, 4));
 
         assert!(ceiling.pinned(peer), "the connection of the dial pins it");
         assert!(ceiling.is_extra(peer), "a pinned peer kept its unit");
@@ -1686,15 +1699,15 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let first = testing::endpoint_id(1);
-        ceiling.register_quic(first, start);
-        ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
+        ceiling.register_quic_on_demand(first, start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
             DialPlan::Multihop,
             "the node is at its ceiling, so the dial rides multihop"
         );
-        ceiling.register_quic(peer, at(start, 2));
+        ceiling.register_quic_on_demand(peer, at(start, 2));
         ceiling.unregister_quic(first);
 
         let plan = ceiling.plan_dial(peer, false, DialReason::Demand);
@@ -1726,14 +1739,14 @@ mod tests {
         for free in 0..=holders.len() {
             let mut ceiling = Ceiling::new(2);
             for holder in holders {
-                ceiling.register_quic(holder, start);
+                ceiling.register_quic_on_demand(holder, start);
             }
             assert_eq!(
                 ceiling.plan_dial(peer, true, DialReason::Demand),
                 DialPlan::Multihop,
                 "the node is at its ceiling, so the dial rides multihop"
             );
-            ceiling.register_quic(peer, at(start, 5));
+            ceiling.register_quic_on_demand(peer, at(start, 5));
             let freed = holders.iter().take(free);
             for holder in freed {
                 ceiling.unregister_quic(*holder);
@@ -1769,7 +1782,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
@@ -1787,7 +1800,7 @@ mod tests {
             "no pinned connection is open yet"
         );
 
-        ceiling.register_quic(peer, at(start, 2));
+        ceiling.register_quic_on_demand(peer, at(start, 2));
         assert_eq!(
             ceiling.pinned_connected(),
             vec![peer],
@@ -1812,8 +1825,8 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let first = testing::endpoint_id(1);
-        ceiling.register_quic(first, start);
-        ceiling.register_quic(testing::endpoint_id(2), at(start, 1));
+        ceiling.register_quic_on_demand(first, start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), at(start, 1));
         let peer = testing::endpoint_id(3);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
@@ -1828,7 +1841,7 @@ mod tests {
             "the inbound connection took the free unit"
         );
 
-        ceiling.register_quic(peer, at(start, 3));
+        ceiling.register_quic_on_demand(peer, at(start, 3));
 
         assert!(
             ceiling.pinned(peer),
@@ -1855,7 +1868,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         let peer = testing::endpoint_id(2);
         assert_eq!(
             ceiling.plan_dial(peer, true, DialReason::Demand),
@@ -1882,7 +1895,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(3);
         for byte in 1..=3 {
-            ceiling.register_quic(testing::endpoint_id(byte), start);
+            ceiling.register_quic_on_demand(testing::endpoint_id(byte), start);
         }
         let admission = ceiling.set_neighbors(
             &HashSet::from([testing::endpoint_id(10), testing::endpoint_id(11)]),
@@ -1912,7 +1925,7 @@ mod tests {
         let neighbor = testing::endpoint_id(1);
         ceiling.set_neighbors(&HashSet::from([neighbor]), start);
         let extra = testing::endpoint_id(2);
-        ceiling.register_quic(extra, at(start, 10));
+        ceiling.register_quic_on_demand(extra, at(start, 10));
         assert!(
             ceiling.is_extra(extra),
             "no unit was free for the connection"
@@ -1930,10 +1943,10 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let (first, second) = (testing::endpoint_id(1), testing::endpoint_id(2));
-        ceiling.register_quic(first, start);
-        ceiling.register_quic(second, start);
+        ceiling.register_quic_on_demand(first, start);
+        ceiling.register_quic_on_demand(second, start);
         let newcomer = testing::endpoint_id(3);
-        let admission = ceiling.register_quic(newcomer, at(start, 100));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 100));
         assert_eq!(
             admission.newcomers,
             vec![newcomer],
@@ -2012,7 +2025,7 @@ mod tests {
         ceiling.set_rendezvous(rendezvous);
         ceiling.register_session(rendezvous, start);
         ceiling.set_neighbors(&HashSet::from([testing::endpoint_id(1)]), start);
-        ceiling.register_quic(cached, at(start, 10));
+        ceiling.register_quic_on_demand(cached, at(start, 10));
         let admission = ceiling.set_neighbors(
             &HashSet::from([testing::endpoint_id(1), testing::endpoint_id(3)]),
             at(start, 200),
@@ -2034,7 +2047,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
         let rendezvous = testing::endpoint_id(9);
-        ceiling.register_quic(rendezvous, start);
+        ceiling.register_quic_on_demand(rendezvous, start);
         assert_eq!(ceiling.units(), 1, "before it is known it is a unit");
         ceiling.set_rendezvous(rendezvous);
         assert_eq!(ceiling.units(), 0, "once known it takes no unit");
@@ -2048,7 +2061,7 @@ mod tests {
         let mut ceiling = Ceiling::new(2);
         let cached = testing::endpoint_id(2);
         ceiling.set_neighbors(&HashSet::from([testing::endpoint_id(1)]), start);
-        ceiling.register_quic(cached, at(start, 10));
+        ceiling.register_quic_on_demand(cached, at(start, 10));
         let newcomer = testing::endpoint_id(3);
         let admission = ceiling.register_session(newcomer, at(start, 200));
         assert_eq!(admission.evict, vec![cached], "the cached peer goes");
@@ -2056,6 +2069,21 @@ mod tests {
             !ceiling.is_extra(newcomer),
             "the session takes the unit that the eviction frees"
         );
+    }
+
+    /// **A connection with no dial record evicts nobody.** Its reason is not known, so at a full node it is an extra.
+    #[test]
+    fn a_connection_with_no_dial_record_takes_an_extra_and_evicts_nobody() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let (idle, peer) = (testing::endpoint_id(1), testing::endpoint_id(2));
+        let mut ceiling = Ceiling::new(1);
+        ceiling.register_session(idle, start);
+
+        let admission = ceiling.register_quic(peer, at(start, 100));
+
+        assert!(admission.evict.is_empty(), "an unknown reason evicted");
+        assert!(ceiling.is_extra(peer), "an unknown reason took a unit");
     }
 
     #[test]
@@ -2072,7 +2100,7 @@ mod tests {
                 .is_empty(),
             "the first extra fits in 2C"
         );
-        let admission = ceiling.register_quic(testing::endpoint_id(3), at(start, 200));
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(3), at(start, 200));
         assert_eq!(
             admission.evict,
             vec![session],
@@ -2087,7 +2115,7 @@ mod tests {
         let mut ceiling = Ceiling::new(2);
         let (old_neighbor, cached) = (testing::endpoint_id(1), testing::endpoint_id(2));
         ceiling.set_neighbors(&HashSet::from([old_neighbor]), start);
-        ceiling.register_quic(cached, at(start, 10));
+        ceiling.register_quic_on_demand(cached, at(start, 10));
         let admission = ceiling.set_neighbors(
             &HashSet::from([old_neighbor, testing::endpoint_id(3)]),
             at(start, 200),
@@ -2104,9 +2132,9 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
-        let admission = ceiling.register_quic(testing::endpoint_id(3), at(start, 100));
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
+        let admission = ceiling.register_quic_on_demand(testing::endpoint_id(3), at(start, 100));
         assert_eq!(
             admission.evict.len(),
             1,
@@ -2117,7 +2145,7 @@ mod tests {
         ceiling.touch(testing::endpoint_id(3), at(start, 101));
         assert!(
             ceiling
-                .register_quic(testing::endpoint_id(3), at(start, 102))
+                .register_quic_on_demand(testing::endpoint_id(3), at(start, 102))
                 .evict
                 .is_empty(),
             "the next newcomer evicts nobody after the eviction"
@@ -2141,7 +2169,7 @@ mod tests {
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
         ceiling.register_session(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(1), at(start, 1));
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), at(start, 1));
         assert_eq!(
             ceiling.units(),
             1,
@@ -2162,8 +2190,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
         assert_eq!(
             ceiling.plan_dial(testing::endpoint_id(3), true, DialReason::Demand),
             DialPlan::Multihop,
@@ -2189,8 +2217,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(3);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
         assert_eq!(
             ceiling.plan_dial(testing::endpoint_id(3), true, DialReason::Demand),
             DialPlan::Direct,
@@ -2214,15 +2242,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
         let pinned = testing::endpoint_id(3);
         assert_eq!(
             ceiling.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "planned"
         );
-        let admission = ceiling.register_quic(pinned, at(start, 100));
+        let admission = ceiling.register_quic_on_demand(pinned, at(start, 100));
         assert!(
             admission.evict.is_empty(),
             "a pinned connection evicts nobody"
@@ -2249,7 +2277,7 @@ mod tests {
         let mut ceiling = Ceiling::new(2);
         let neighbor = testing::endpoint_id(1);
         ceiling.set_neighbors(&HashSet::from([neighbor]), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
         let mut pinned = Vec::new();
         for seed in 10..13_u8 {
             let peer = testing::endpoint_id(seed);
@@ -2259,7 +2287,7 @@ mod tests {
                 "planned"
             );
             let when = at(start, 100 + u64::from(seed));
-            let admission = ceiling.register_quic(peer, when);
+            let admission = ceiling.register_quic_on_demand(peer, when);
             pinned.push((peer, admission));
         }
         assert!(
@@ -2278,8 +2306,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
-        ceiling.register_quic(testing::endpoint_id(2), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(2), start);
         for seed in 3..5_u8 {
             let admission = ceiling
                 .register_inbound(testing::endpoint_id(seed), at(start, 100 + u64::from(seed)));
@@ -2311,8 +2339,8 @@ mod tests {
         let neighbor_b = testing::endpoint_id(2);
         let extra_peer = testing::endpoint_id(3);
         ceiling.set_neighbors(&HashSet::from([neighbor_a, neighbor_b]), start);
-        ceiling.register_quic(neighbor_a, start);
-        ceiling.register_quic(neighbor_b, start);
+        ceiling.register_quic_on_demand(neighbor_a, start);
+        ceiling.register_quic_on_demand(neighbor_b, start);
         // All C units are un-evictable neighbors, so `extra_peer`'s session is demoted to Extra.
         let session_admission = ceiling.register_session(extra_peer, at(start, 100));
         assert!(
@@ -2339,7 +2367,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(1);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         let pinned = testing::endpoint_id(2);
         let planned_only = testing::endpoint_id(3);
         assert_eq!(
@@ -2356,7 +2384,7 @@ mod tests {
             ceiling.pinned_connected().is_empty(),
             "a plan without a connection lists nobody"
         );
-        ceiling.register_quic(pinned, start);
+        ceiling.register_quic_on_demand(pinned, start);
         assert_eq!(
             ceiling.pinned_connected(),
             vec![pinned],
@@ -2369,7 +2397,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(testing::endpoint_id(1), start);
+        ceiling.register_quic_on_demand(testing::endpoint_id(1), start);
         assert!(
             ceiling.has_room(testing::endpoint_id(2)),
             "one unit is free"
@@ -2426,7 +2454,10 @@ mod tests {
         let seventh = testing::endpoint_id(8);
         let newcomer = testing::endpoint_id(9);
         assert!(
-            ceiling.register_quic(victim, start).evict.is_empty(),
+            ceiling
+                .register_quic_on_demand(victim, start)
+                .evict
+                .is_empty(),
             "victim takes unit 7 below the ceiling"
         );
         assert_eq!(ceiling.units(), 7, "6 neighbors and 1 non-neighbor");
@@ -2444,7 +2475,7 @@ mod tests {
         );
         assert_eq!(ceiling.units(), 8, "ceiling is full while the dial runs");
 
-        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 2));
         assert!(
             admission.evict.is_empty(),
             "a proactive dial evicts nobody when its unit was taken: {admission:?}"
@@ -2470,7 +2501,10 @@ mod tests {
         let seventh = testing::endpoint_id(8);
         let newcomer = testing::endpoint_id(9);
         assert!(
-            ceiling.register_quic(victim, start).evict.is_empty(),
+            ceiling
+                .register_quic_on_demand(victim, start)
+                .evict
+                .is_empty(),
             "victim takes unit 7"
         );
         assert!(
@@ -2494,7 +2528,7 @@ mod tests {
         );
         assert_eq!(ceiling.units(), 8, "ceiling is full again");
 
-        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 2));
         assert!(
             admission.evict.is_empty(),
             "a proactive dial evicts nobody after its peer lost its session: {admission:?}"
@@ -2520,7 +2554,10 @@ mod tests {
         let seventh = testing::endpoint_id(8);
         let newcomer = testing::endpoint_id(9);
         assert!(
-            ceiling.register_quic(victim, start).evict.is_empty(),
+            ceiling
+                .register_quic_on_demand(victim, start)
+                .evict
+                .is_empty(),
             "victim takes unit 7"
         );
         assert!(
@@ -2544,7 +2581,7 @@ mod tests {
         );
         ceiling.unregister_quic(newcomer);
 
-        let admission = ceiling.register_quic(newcomer, at(start, 3));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 3));
         assert!(
             admission.evict.is_empty(),
             "an inbound in between must not let a proactive dial evict: {admission:?}"
@@ -2569,7 +2606,10 @@ mod tests {
         let seventh = testing::endpoint_id(8);
         let newcomer = testing::endpoint_id(9);
         assert!(
-            ceiling.register_quic(victim, start).evict.is_empty(),
+            ceiling
+                .register_quic_on_demand(victim, start)
+                .evict
+                .is_empty(),
             "victim takes unit 7 below the ceiling"
         );
         assert_eq!(
@@ -2586,7 +2626,7 @@ mod tests {
             "the seventh neighbor fills unit 8"
         );
 
-        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 2));
         assert_eq!(
             admission.evict,
             vec![victim],
@@ -2618,7 +2658,10 @@ mod tests {
         let neighbor_one = testing::endpoint_id(3);
         let neighbor_two = testing::endpoint_id(4);
         assert!(
-            ceiling.register_quic(victim, start).evict.is_empty(),
+            ceiling
+                .register_quic_on_demand(victim, start)
+                .evict
+                .is_empty(),
             "victim holds unit 1"
         );
         assert_eq!(
@@ -2633,7 +2676,7 @@ mod tests {
         ceiling.set_neighbors(&HashSet::from([neighbor_one, neighbor_two]), at(start, 1));
         assert_eq!(ceiling.units(), 3, "neighbors fill the ceiling");
 
-        let admission = ceiling.register_quic(newcomer, at(start, 2));
+        let admission = ceiling.register_quic_on_demand(newcomer, at(start, 2));
         assert_eq!(
             admission.evict,
             vec![victim],
@@ -2671,14 +2714,14 @@ mod tests {
         );
         assert!(
             pinned_ceiling
-                .register_quic(pinned, at(start, 2))
+                .register_quic_on_demand(pinned, at(start, 2))
                 .evict
                 .is_empty(),
             "pinned connection takes 0 direct units and evicts nobody"
         );
         assert!(
             pinned_ceiling
-                .register_quic(pro_a, at(start, 3))
+                .register_quic_on_demand(pro_a, at(start, 3))
                 .evict
                 .is_empty(),
             "first proactive dial takes the free unit without evicting"
@@ -2702,7 +2745,7 @@ mod tests {
             let victim = testing::endpoint_id(1);
             let neighbor = testing::endpoint_id(2);
             let target = testing::endpoint_id(3);
-            ceiling.register_quic(victim, start);
+            ceiling.register_quic_on_demand(victim, start);
             if holds_at_plan {
                 ceiling.set_neighbors(&HashSet::from([target]), start);
             } else {
@@ -2720,7 +2763,7 @@ mod tests {
                 "proactive dial reserves the 1 free unit (holds_at_plan={holds_at_plan})"
             );
             ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 2));
-            let admission = ceiling.register_quic(target, at(start, 3));
+            let admission = ceiling.register_quic_on_demand(target, at(start, 3));
             assert!(
                 admission.evict.is_empty(),
                 "a released demand dial must not make a later proactive dial evict (holds_at_plan={holds_at_plan}): {admission:?}"
@@ -2742,7 +2785,7 @@ mod tests {
         let victim = testing::endpoint_id(1);
         let neighbor = testing::endpoint_id(2);
         let newcomer = testing::endpoint_id(3);
-        ceiling.register_quic(victim, start);
+        ceiling.register_quic_on_demand(victim, start);
         ceiling.set_neighbors(&HashSet::from([neighbor]), at(start, 1));
 
         let admission = ceiling.register_unprompted_session(newcomer, at(start, 2));
@@ -2833,8 +2876,8 @@ mod tests {
         let peer_b = testing::endpoint_id(2);
         let peer_c = testing::endpoint_id(3);
 
-        ceiling.register_quic(holder_one, start);
-        ceiling.register_quic(holder_two, start);
+        ceiling.register_quic_on_demand(holder_one, start);
+        ceiling.register_quic_on_demand(holder_two, start);
         assert_eq!(
             ceiling.plan_dial(other_dial, false, DialReason::Demand),
             DialPlan::Direct,
@@ -2891,7 +2934,7 @@ mod tests {
         let peer_a = testing::endpoint_id(2);
         let peer_b = testing::endpoint_id(3);
 
-        ceiling.register_quic(holder, start);
+        ceiling.register_quic_on_demand(holder, start);
         assert_eq!(
             ceiling.plan_dial(peer_a, false, DialReason::Demand),
             DialPlan::Direct,
@@ -2945,7 +2988,7 @@ mod tests {
         let waiting = testing::endpoint_id(2);
 
         let mut ceiling = Ceiling::new(2);
-        ceiling.register_quic(holder, start);
+        ceiling.register_quic_on_demand(holder, start);
         assert_eq!(
             ceiling.plan_dial(rendezvous, false, DialReason::Demand),
             DialPlan::Direct,
@@ -2970,7 +3013,7 @@ mod tests {
         assert_eq!(ceiling.units(), 2, "holder and waiting peer hold two units");
 
         let mut second = Ceiling::new(2);
-        second.register_quic(holder, start);
+        second.register_quic_on_demand(holder, start);
         assert_eq!(
             second.plan_dial(rendezvous, false, DialReason::Demand),
             DialPlan::Direct,
@@ -3000,7 +3043,7 @@ mod tests {
         let neighbor = testing::endpoint_id(2);
         let peer_a = testing::endpoint_id(3);
 
-        ceiling.register_quic(holder, start);
+        ceiling.register_quic_on_demand(holder, start);
         assert_eq!(
             ceiling.plan_dial(peer_a, false, DialReason::Demand),
             DialPlan::Direct,
@@ -3036,7 +3079,7 @@ mod tests {
         let peer = testing::endpoint_id(2);
         for by_session in [false, true] {
             let mut ceiling = Ceiling::new(2);
-            ceiling.register_quic(holder, start);
+            ceiling.register_quic_on_demand(holder, start);
             assert_eq!(
                 ceiling.plan_dial(peer, false, DialReason::Demand),
                 DialPlan::Direct,

@@ -860,6 +860,54 @@ mod tests {
         );
     }
 
+    /// **A goodbye at a full node takes no unit from a member and still goes out.** The open connections carry the
+    /// goodbyes to their own peers, so none of them may close for the dial of another goodbye.
+    #[test]
+    fn a_goodbye_at_a_full_node_takes_no_unit_and_still_goes_out() {
+        use crate::gossip;
+        use crate::transport::admission::SignalAdmission;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (frames, mut received) = mpsc::unbounded_channel();
+                let (server, _server_sender) = loopback_node().await;
+                let router = Router::builder(server.clone())
+                    .accept(transport::UNICAST_ALPN, Collect(frames))
+                    .spawn();
+                let admission = SignalAdmission::new(1);
+                let hooked = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = hooked.bind().await.expect("bind the leaver");
+                let peer = server.id();
+                let mut state = state_with_pool(&client, server.addr());
+                state.peers.insert(test_key("bob"));
+                state.unicast_pool.set_admission(admission.clone());
+                let member = endpoint_id(7);
+                admission.note_success(member);
+
+                let goodbye = open_broadcast().serialize().expect("serialize");
+                gossip::unicast_farewell(&state, &goodbye);
+
+                let frame = tokio_time::timeout(std_Duration::from_secs(10), received.recv()).await;
+                assert!(
+                    frame.is_ok_and(|bytes| bytes.is_some()),
+                    "the goodbye did not go out"
+                );
+                assert!(
+                    admission.is_extra(peer),
+                    "the goodbye took the unit of a member"
+                );
+                assert_eq!(admission.direct_units(), 1, "the member keeps its unit");
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
     /// **A send on a warm connection that reads relay replaces it once, then fails.**
     ///
     /// A connection that is young reads relay until its direct path is selected, so the check of
