@@ -135,10 +135,66 @@ mod tests {
     use super::{
         SEALED_ENVELOPE_LEN, SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound,
     };
+    use habilis_network_property::{Paths, Property, bytes, mutated, text};
     use habilis_network_protocol::{MessageBody, SymmetricKey};
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
+    }
+
+    #[test]
+    fn prop_a_decrypt_of_any_body_takes_no_sealed_one_without_a_key() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(512).check(|input| {
+            let raw = String::from_utf8_lossy(&bytes(input, 0..=120)?).into_owned();
+            let data = String::from_utf8_lossy(&bytes(input, 0..=60)?).into_owned();
+            let sealed = serde_json::to_string(&SealedBody::Enc { data }).expect("serializes");
+            assert_eq!(decrypt_body(&sealed, None), None, "no key, no plain text");
+            assert_eq!(
+                decrypt_body(&sealed, Some(&key(1))),
+                None,
+                "not sealed by this key"
+            );
+            assert_eq!(decrypt_body(&raw, Some(&key(1))), None, "a passworded mesh");
+            Ok(())
+        });
+    }
+
+    /// The seal is authenticated: an edit of a sealed body is refused, or changed nothing that counts.
+    #[test]
+    fn prop_a_mutated_sealed_body_gives_the_plain_text_or_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let plain = MessageBody::try_new("the plain text").expect("a body");
+        let sealed = encrypt_body(&plain, &key(1)).expect("it seals");
+        assert_eq!(
+            decrypt_body(sealed.as_str(), Some(&key(1))).as_deref(),
+            Some(plain.as_str()),
+            "the sealed body opens"
+        );
+        let mut with_the_key = Paths::default();
+        let mut without_a_key = Paths::default();
+        Property::new(1024).check(|input| {
+            let edited = mutated(input, sealed.as_str().as_bytes())?;
+            let edited = String::from_utf8_lossy(&edited);
+            if let Some(opened) = decrypt_body(&edited, Some(&key(1))) {
+                assert_eq!(opened, plain.as_str(), "{edited}");
+            }
+            with_the_key.record(decrypt_body(&edited, Some(&key(1))).is_some());
+            // Space around the JSON changes no sealed byte, so this body opens.
+            let space = text(input, 0..=4, " \t\r\n")?;
+            let padded = format!("{space}{}{space}", sealed.as_str());
+            let opened = decrypt_body(&padded, Some(&key(1)));
+            assert_eq!(opened.as_deref(), Some(plain.as_str()), "a padded body");
+            with_the_key.record(opened.is_some());
+            let passed = decrypt_body(&edited, None);
+            if let Some(passed) = &passed {
+                assert_eq!(passed.as_str(), edited, "a plain body passes as it is");
+            }
+            without_a_key.record(passed.is_some());
+            Ok(())
+        });
+        with_the_key.assert_both("decrypt_body with the key");
+        without_a_key.assert_both("decrypt_body without a key");
     }
 
     /// A bound is a bound: the sealed text of a body is never shorter than its plain length, so a plain

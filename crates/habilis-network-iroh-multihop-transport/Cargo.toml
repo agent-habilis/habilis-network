@@ -50,6 +50,7 @@ test-hooks = []
 
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
+habilis-network-property = { path = "../habilis-network-property" }
 tokio.workspace = true
 # The vectors of the wire read and write JSON.
 serde_json.workspace = true

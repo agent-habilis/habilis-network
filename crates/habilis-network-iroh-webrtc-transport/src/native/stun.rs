@@ -469,6 +469,7 @@ mod tests {
         HEADER_LEN, IceConfig, MAGIC_COOKIE, Rejected, TRANSACTION_ID_LEN, binding_request,
         gather_reflexive, parse_binding_response,
     };
+    use habilis_network_property::{Paths, Property, bytes, mutated};
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
     use tokio::net::UdpSocket;
@@ -507,6 +508,44 @@ mod tests {
         value.extend_from_slice(&port.to_be_bytes());
         value.extend(address.iter().zip(mask).map(|(byte, mask)| byte ^ mask));
         value
+    }
+
+    #[test]
+    fn prop_a_parse_of_any_datagram_does_not_panic() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(1024).check(|input| {
+            let datagram = bytes(input, 0..=80)?;
+            let _ = parse_binding_response(&datagram, &TXID);
+            // The header of a reply to this request, so that the attributes are read.
+            let _ = parse_binding_response(&response(ATTR_MAPPED_ADDRESS, &datagram, TXID), &TXID);
+            Ok(())
+        });
+    }
+
+    /// An edit of a reply is refused, or gives an address. A reply of another request is refused.
+    #[test]
+    fn prop_a_mutated_reply_of_another_request_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let valid = response(ATTR_XOR_MAPPED_ADDRESS, &xor_ipv4_value(), TXID);
+        assert!(
+            parse_binding_response(&valid, &TXID).is_ok(),
+            "the reply parses"
+        );
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let edited = mutated(input, &valid)?;
+            let accepted = parse_binding_response(&edited, &TXID).is_ok();
+            if accepted {
+                assert_eq!(
+                    edited.get(8..HEADER_LEN),
+                    Some(&TXID[..]),
+                    "the reply of this request"
+                );
+            }
+            paths.record(accepted);
+            Ok(())
+        });
+        paths.assert_both("parse_binding_response");
     }
 
     #[test]

@@ -19,9 +19,11 @@
 //! ```
 
 mod bounded;
+mod paths;
 mod property;
 mod tally;
 
-pub use bounded::{collection, text, unicode_char, unicode_text};
+pub use bounded::{bytes, collection, mutated, text, unicode_char, unicode_text};
+pub use paths::Paths;
 pub use property::Property;
 pub use tally::Tally;

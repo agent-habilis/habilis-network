@@ -1710,6 +1710,7 @@ mod tests {
     };
     use crate::ChunkPointer;
     use habilis_network_chunks::Root;
+    use habilis_network_property::{Paths, Property, bytes, mutated};
     use habilis_network_protocol::digest::{DigestEntry, DigestPage};
     use habilis_network_protocol::messages::{MessageError, Verified};
     use habilis_network_protocol::{
@@ -1737,6 +1738,46 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[..8].copy_from_slice(&index.to_be_bytes());
         AuthorKey::from(bytes)
+    }
+
+    /// A frame of another member holds any body. The store takes a slice and shows the value of
+    /// that body, or it refuses the frame and shows nothing.
+    #[test]
+    fn prop_a_mutated_slice_body_shows_its_own_value_or_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let valid = json!({"version": 1, "value": {"a": [1, "b", null]}}).to_string();
+        let mut paths = Paths::default();
+        Property::new(256).check(|input| {
+            let edited = mutated(input, valid.as_bytes())?;
+            let raw = bytes(input, 0..=80)?;
+            for body in [valid.clone().into_bytes(), edited, raw] {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                if MessageBody::try_new(&text).is_err() {
+                    continue;
+                }
+                let mut store = store();
+                let applied =
+                    apply(&mut store, &frame_with_body(key(1), &text)) == SliceIngest::Applied;
+                let shown: Vec<Value> = store.view().into_iter().map(|(_, value)| value).collect();
+                let expected: Vec<Value> = if applied {
+                    let sent: Value = serde_json::from_str(&text).expect("an applied body is JSON");
+                    let value = sent["value"].clone();
+                    if value.is_null() {
+                        Vec::new()
+                    } else {
+                        vec![value]
+                    }
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(shown, expected, "{text}");
+                if body != valid.as_bytes() {
+                    paths.record(applied);
+                }
+            }
+            Ok(())
+        });
+        paths.assert_both("SliceBody");
     }
 
     /// A frame of `key` with `version` and `value`, carrying the slice body.

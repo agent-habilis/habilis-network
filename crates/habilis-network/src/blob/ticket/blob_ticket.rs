@@ -247,3 +247,51 @@ mod one_text {
         );
     }
 }
+
+#[cfg(test)]
+mod parser_properties {
+    use std::fs;
+    use std::path::Path;
+
+    use habilis_network_property::{Paths, Property, bytes, mutated};
+
+    use super::BlobTicket;
+    use crate::protocol::base58check;
+
+    /// A ticket that decodes has one text.
+    fn assert_one_text(text: &str) -> bool {
+        let Ok(ticket) = BlobTicket::decode(text) else {
+            return false;
+        };
+        assert_eq!(ticket.encode(), text.trim(), "one text");
+        true
+    }
+
+    #[test]
+    fn prop_a_blob_ticket_has_one_text() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let text = fs::read_to_string(path).expect("the fixture is there");
+        let framed =
+            base58check::decode(text.trim_end(), "fixture").expect("a fixture is a ticket");
+        assert!(assert_one_text(text.trim_end()), "the fixture decodes");
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            // The checksum is made again, so the edit reaches the fields.
+            let edited = mutated(input, &framed)?;
+            paths.record(assert_one_text(&base58check::encode(&edited)));
+            // An edit rarely hits the byte of the kind, so it gets its own input.
+            let mut retagged = framed.clone();
+            if let Some(kind) = retagged.get_mut(1) {
+                *kind = input.arbitrary()?;
+            }
+            paths.record(assert_one_text(&base58check::encode(&retagged)));
+            let raw = bytes(input, 0..=200)?;
+            paths.record(assert_one_text(&base58check::encode(&raw)));
+            paths.record(assert_one_text(&String::from_utf8_lossy(&raw)));
+
+            Ok(())
+        });
+        paths.assert_both("BlobTicket::decode");
+    }
+}

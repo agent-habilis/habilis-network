@@ -98,3 +98,66 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod parser_properties {
+    use habilis_network_property::{Paths, Property, bytes, mutated};
+    use iroh::SecretKey;
+
+    use super::{Cell, MAX_CELL_BYTES, frame_len, frame_prefix};
+    use crate::app_id::AppId;
+
+    /// A body that decodes is a cell that its own bytes give back.
+    fn assert_stable(body: &[u8]) -> bool {
+        let decoded: postcard::Result<Cell> = postcard::from_bytes(body);
+        let Ok(cell) = decoded else {
+            return false;
+        };
+        let written = postcard::to_allocvec(&cell).expect("a cell serializes");
+        let again: Cell = postcard::from_bytes(&written).expect("what was written reads");
+        assert_eq!(again, cell, "a cell after a second trip");
+        true
+    }
+
+    #[test]
+    fn prop_a_frame_takes_a_length_up_to_the_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let cap = u32::try_from(MAX_CELL_BYTES).expect("the cap fits");
+        let mut paths = Paths::default();
+        Property::new(64).check(|input| {
+            let near = input.int_in_range(0..=2 * cap)?;
+            let announced = *input.choose(&[cap, cap + 1, near])?;
+            let prefix = announced.to_be_bytes();
+            let len = frame_len(prefix);
+            assert_eq!(len.is_ok(), announced <= cap, "the cap: {announced}");
+            if let Ok(len) = len {
+                assert_eq!(frame_prefix(len), Ok(prefix), "one prefix of a length");
+            }
+            paths.record(len.is_ok());
+            Ok(())
+        });
+        paths.assert_both("frame_len");
+    }
+
+    #[test]
+    fn prop_a_cell_is_stable() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let id = |seed: [u8; 32]| AppId::new(SecretKey::from_bytes(&seed).public());
+            let cell = Cell {
+                dst: id(input.arbitrary()?),
+                src: id(input.arbitrary()?),
+                hops_left: input.arbitrary()?,
+                packet: bytes(input, 0..=64)?,
+            };
+            let valid = postcard::to_allocvec(&cell).expect("a cell serializes");
+            assert!(assert_stable(&valid), "a written cell reads");
+            paths.record(assert_stable(&mutated(input, &valid)?));
+            paths.record(assert_stable(&bytes(input, 0..=120)?));
+
+            Ok(())
+        });
+        paths.assert_both("Cell");
+    }
+}

@@ -20,6 +20,47 @@ pub fn collection<T, I: FromIterator<T>>(
     iter::repeat_with(|| item(input)).take(count).collect()
 }
 
+/// Bytes of any value, with a count in `length`.
+///
+/// # Errors
+/// The error of the input.
+///
+/// # Panics
+/// If `length` is empty.
+pub fn bytes(input: &mut Unstructured<'_>, length: RangeInclusive<usize>) -> Result<Vec<u8>> {
+    collection(input, length, |input| {
+        let byte = input.arbitrary()?;
+        Ok(byte)
+    })
+}
+
+/// `valid` after 1 to 4 edits: a byte changes, comes or goes, or the end is cut. A parser gets
+/// further with it than with any bytes. An edit can undo another one.
+///
+/// # Errors
+/// The error of the input.
+pub fn mutated(input: &mut Unstructured<'_>, valid: &[u8]) -> Result<Vec<u8>> {
+    let mut edited = valid.to_vec();
+    for _ in 0..input.int_in_range(1..=4_u8)? {
+        let at = input.int_in_range(0..=edited.len())?;
+        match input.int_in_range(0..=3_u8)? {
+            0 => {
+                if let Some(byte) = edited.get_mut(at) {
+                    *byte ^= input.int_in_range(1..=u8::MAX)?;
+                }
+            }
+            1 => edited.insert(at, input.arbitrary()?),
+            2 => {
+                if at < edited.len() {
+                    edited.remove(at);
+                }
+            }
+            _ => edited.truncate(at),
+        }
+    }
+    Ok(edited)
+}
+
 /// Text of the characters of `charset`, with a count of characters in `length`.
 ///
 /// # Errors

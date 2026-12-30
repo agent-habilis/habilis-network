@@ -693,9 +693,10 @@ fn mesh_id_round_trips_max_byte_name() {
 
 mod prop {
     use arbitrary::Error;
-    use habilis_network_property::Property;
+    use habilis_network_property::{Paths, Property, bytes, mutated};
 
     use super::{LockedMesh, Mesh, MeshConfig, MeshName};
+    use crate::base58check;
     use crate::crypto::Seed;
     use crate::generate::{mesh_config, mesh_name, seed};
 
@@ -716,6 +717,74 @@ mod prop {
         Mesh::try_new(seed, name, MeshConfig::loopback())
             .expect("the fixture seed, name and loopback config form a valid mesh")
             .to_string()
+    }
+
+    /// An id that parses is the one spelling of its mesh.
+    fn assert_one_spelling(text: &str) -> bool {
+        let decoded: Result<LockedMesh, _> = text.parse();
+        let Ok(locked) = decoded else {
+            return false;
+        };
+        assert_eq!(locked.to_string(), text, "one spelling");
+        true
+    }
+
+    #[test]
+    fn prop_a_mesh_id_has_one_spelling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let locked = LockedMesh {
+                name: mesh_name(input)?,
+                seed: seed(input)?,
+                config: mesh_config(input)?,
+            };
+            assert!(
+                assert_one_spelling(&locked.to_string()),
+                "a written id parses"
+            );
+            let valid = base58check::decode(&locked.to_string(), "mesh identifier")
+                .expect("an id that this code wrote");
+            // The checksum is made again, so the edit reaches the fields.
+            let edited = mutated(input, &valid)?;
+            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            // An edit rarely hits the byte of the version, so it gets its own input.
+            let mut retagged = valid.clone();
+            if let Some(version) = retagged.first_mut() {
+                *version = input.arbitrary()?;
+            }
+            paths.record(assert_one_spelling(&base58check::encode(&retagged)));
+            let raw = bytes(input, 0..=120)?;
+            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
+
+            Ok(())
+        });
+        paths.assert_both("LockedMesh::from_str");
+    }
+
+    /// A config that the decoder takes is written as the same bytes.
+    fn assert_canonical(raw: &[u8]) -> bool {
+        let Ok(config) = MeshConfig::try_from(raw) else {
+            return false;
+        };
+        assert_eq!(config.to_bytes(), raw, "one encoding of a config");
+        true
+    }
+
+    #[test]
+    fn prop_a_config_is_canonical() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(1024).check(|input| {
+            let valid = mesh_config(input)?.to_bytes();
+            assert!(assert_canonical(&valid), "a written config decodes");
+            paths.record(assert_canonical(&mutated(input, &valid)?));
+            paths.record(assert_canonical(&bytes(input, 0..=80)?));
+
+            Ok(())
+        });
+        paths.assert_both("MeshConfig::try_from");
     }
 
     #[test]

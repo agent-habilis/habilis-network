@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use arbitrary::Unstructured;
 
-use habilis_network_property::{Property, collection, text, unicode_char, unicode_text};
+use habilis_network_property::{
+    Property, bytes, collection, mutated, text, unicode_char, unicode_text,
+};
 
 #[test]
 fn a_collection_takes_each_length_of_its_range() {
@@ -84,4 +86,40 @@ fn the_numbers_jump_the_surrogates() {
         let character = unicode_char(&mut Unstructured::new(&bytes));
         assert_eq!(character, Ok(expected), "{bytes:?}");
     }
+}
+
+#[test]
+fn mutated_bytes_grow_shrink_and_change() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let valid = [7_u8; 8];
+    let mut lengths = BTreeSet::new();
+    let mut changed = false;
+    Property::new(64).check(|input| {
+        let edited = mutated(input, &valid)?;
+        lengths.insert(edited.len().cmp(&valid.len()));
+        changed |= edited.len() == valid.len() && edited != valid;
+        Ok(())
+    });
+    assert_eq!(lengths.len(), 3, "shorter, equal and longer");
+    assert!(changed, "a byte changes");
+}
+
+#[test]
+fn mutated_takes_an_empty_value() {
+    let _guard = ::habilis_network_test_tracing::init();
+    Property::new(64).check(|input| {
+        let edited = mutated(input, &[])?;
+        assert!(edited.len() <= 4, "{edited:?}");
+        assert!(bytes(input, 0..=3)?.len() <= 3, "the count of bytes");
+        Ok(())
+    });
+}
+
+#[test]
+#[should_panic(expected = "a parser: accepted 1, refused 0")]
+fn a_parser_that_no_input_refuses_fails() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut paths = habilis_network_property::Paths::default();
+    paths.record(true);
+    paths.assert_both("a parser");
 }

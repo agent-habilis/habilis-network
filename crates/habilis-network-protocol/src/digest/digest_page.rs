@@ -585,3 +585,101 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod parser_properties {
+    use arbitrary::{Result, Unstructured};
+    use habilis_network_property::{Paths, Property, bytes, collection, mutated, text};
+
+    use super::{DigestEntry, DigestPage, page_hash};
+    use crate::digest::DigestRoot;
+    use crate::{AuthorKey, ContentHash};
+
+    /// A page that parses holds keys in order inside its range, and the writer gives it back.
+    fn assert_valid_page(data: &[u8]) -> bool {
+        let parsed: serde_json::Result<DigestPage> = serde_json::from_slice(data);
+        let Ok(page) = parsed else {
+            return false;
+        };
+        let keys: Vec<AuthorKey> = page.entries().iter().map(DigestEntry::key).collect();
+        assert!(
+            keys.is_sorted_by(|left, right| left.as_bytes() < right.as_bytes()),
+            "keys in order"
+        );
+        assert!(keys.iter().all(|key| page.covers(key)), "keys in the range");
+        assert!(page.index() < page.total(), "an index under the total");
+        assert_eq!(
+            page.hash(),
+            page_hash(page.entries()),
+            "the hash of the entries"
+        );
+        let text = serde_json::to_vec(&page).expect("a parsed page serializes");
+        let again: DigestPage = serde_json::from_slice(&text).expect("it parses");
+        assert_eq!(again, page, "a page after a second trip");
+        true
+    }
+
+    /// A root that parses is the same root after a second trip.
+    fn assert_valid_root(data: &[u8]) -> bool {
+        let parsed_root: serde_json::Result<DigestRoot> = serde_json::from_slice(data);
+        let Ok(root) = parsed_root else {
+            return false;
+        };
+        let text = serde_json::to_vec(&root).expect("a parsed root serializes");
+        let again: DigestRoot = serde_json::from_slice(&text).expect("it parses");
+        assert_eq!(again, root, "a root after a second trip");
+        true
+    }
+
+    fn page(input: &mut Unstructured<'_>) -> Result<DigestPage> {
+        let mut sorted: Vec<u8> = bytes(input, 1..=4)?;
+        sorted.sort_unstable();
+        sorted.dedup();
+        let entries: Vec<DigestEntry> = sorted
+            .iter()
+            .map(|&first| {
+                DigestEntry::new(AuthorKey::from([first; 32]), 1, ContentHash::of(&[first]))
+            })
+            .collect();
+        let rows = input.int_in_range(1..=4_usize)?;
+        let total = entries.len().div_ceil(rows);
+        let index = input.int_in_range(0..=total - 1)?;
+        Ok(DigestPage::build(&entries, rows, index, total).expect("sorted rows make a page"))
+    }
+
+    #[test]
+    fn prop_a_digest_is_valid() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut pages = Paths::default();
+        let mut roots = Paths::default();
+        Property::new(1024).check(|input| {
+            let written = serde_json::to_vec(&page(input)?).expect("a page serializes");
+            assert!(assert_valid_page(&written), "a built page parses");
+            pages.record(assert_valid_page(&mutated(input, &written)?));
+            // Each edit of a row or of a hash is refused, so space around the JSON is the
+            // second input that parses, for a page and for a root.
+            let space = text(input, 1..=4, " \t\r\n")?;
+            let mut padded = space.clone().into_bytes();
+            padded.extend_from_slice(&written);
+            padded.extend_from_slice(space.as_bytes());
+            pages.record(assert_valid_page(&padded));
+            let counts: Vec<u8> = collection(input, 2..=2, |input| input.int_in_range(1..=9))?;
+            let root = format!(
+                r#"{{"root":"{}","total":{}}}"#,
+                String::from_utf8_lossy(&ContentHash::of(&counts).hex()),
+                counts[0]
+            );
+            assert!(assert_valid_root(root.as_bytes()), "a written root parses");
+            roots.record(assert_valid_root(&mutated(input, root.as_bytes())?));
+            let padded_root = format!("{space}{root}{space}");
+            roots.record(assert_valid_root(padded_root.as_bytes()));
+            let raw = bytes(input, 0..=120)?;
+            pages.record(assert_valid_page(&raw));
+            roots.record(assert_valid_root(&raw));
+
+            Ok(())
+        });
+        pages.assert_both("DigestPage");
+        roots.assert_both("DigestRoot");
+    }
+}

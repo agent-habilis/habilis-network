@@ -625,7 +625,7 @@ mod signing {
 
 mod prop {
     use arbitrary::{Result, Unstructured};
-    use habilis_network_property::{Property, text};
+    use habilis_network_property::{Paths, Property, bytes, mutated, text};
 
     use super::super::{
         AppFrameParams, AppTag, MAX_MESSAGE_SIZE, Message, MessageBody, MessageError, MessageKind,
@@ -697,6 +697,53 @@ mod prop {
             );
             Ok(())
         });
+    }
+
+    /// A frame that parses is a message that the writer gives back as it is. Only a frame near the
+    /// size cap can grow past it when it is written again.
+    fn assert_stable(data: &[u8]) -> bool {
+        let Ok(parsed) = Message::parse(data) else {
+            return false;
+        };
+        let written = match parsed.serialize() {
+            Ok(written) => written,
+            Err(MessageError::Oversize { .. }) => return true,
+            Err(other) => panic!("a parsed message does not serialize: {other}"),
+        };
+        let again = Message::parse(&written).expect("what the writer wrote parses");
+        assert_eq!(
+            again.canonical_bytes(),
+            parsed.canonical_bytes(),
+            "the signed fields after a second trip"
+        );
+        assert_eq!(
+            again.serialize().expect("it serialized before"),
+            written,
+            "one spelling"
+        );
+        true
+    }
+
+    #[test]
+    fn prop_a_parse_of_a_frame_is_stable() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut paths = Paths::default();
+        Property::new(512).check(|input| {
+            let author = nickname(input)?;
+            let message = app_message(&author, message_body(input, 20)?);
+            let valid = message.serialize().expect("a small message serializes");
+            let parsed = Message::parse(&valid).expect("a written frame parses");
+            assert_eq!(
+                parsed.serialize().expect("it serialized before"),
+                valid,
+                "the frame that was written"
+            );
+            paths.record(assert_stable(&mutated(input, &valid)?));
+            paths.record(assert_stable(&bytes(input, 0..=200)?));
+
+            Ok(())
+        });
+        paths.assert_both("Message::parse");
     }
 
     #[test]

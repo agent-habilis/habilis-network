@@ -792,3 +792,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod parser_properties {
+    use habilis_network_property::{Paths, Property, bytes, mutated};
+
+    use super::{InviteTicket, mint};
+    use crate::crypto::Seed;
+    use crate::meshes::{Mesh, MeshConfig};
+    use crate::{JoinTarget, base58check, generate};
+
+    /// A ticket that decodes has one spelling, and a join takes it as an invite.
+    fn assert_one_spelling(token: &str) -> bool {
+        let target: Result<JoinTarget, _> = token.parse();
+        let Ok(ticket) = InviteTicket::decode(token) else {
+            return false;
+        };
+        assert_eq!(ticket.encode(), token.trim(), "one spelling");
+        assert_eq!(
+            target.ok(),
+            Some(JoinTarget::Invite(ticket)),
+            "the join target"
+        );
+        true
+    }
+
+    #[test]
+    fn prop_an_invite_has_one_spelling() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut mesh = Mesh::try_new(
+            Seed::new([1; 32]),
+            "t".parse().expect("a mesh name"),
+            MeshConfig::loopback(),
+        )
+        .expect("a mesh");
+        mesh.set_invite();
+        let token = mint(&mesh, None, None).expect("the creator mints");
+        let framed = base58check::decode(&token, "invite ticket").expect("a minted ticket");
+        assert!(assert_one_spelling(&token), "a minted invite decodes");
+        let mut paths = Paths::default();
+        Property::new(512).check(|input| {
+            // The checksum is made again, so the edit reaches the fields.
+            let edited = mutated(input, &framed)?;
+            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            let padded = format!(" {} ", generate::plain_text(input, 4)?);
+            assert_one_spelling(&format!("{token}{}", padded.trim()));
+            let raw = bytes(input, 0..=200)?;
+            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
+
+            Ok(())
+        });
+        paths.assert_both("InviteTicket::decode");
+    }
+}
