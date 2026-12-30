@@ -64,3 +64,28 @@ jobs:
             mesh-suite.log
             target/mesh-cell-*.log
           if-no-files-found: ignore
+
+  # A pull request runs each property from one fixed base seed. This job runs them from a new one.
+  properties:
+    name: properties (seed from the run id)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Properties
+        env:
+          PROPERTY_SEED: ${{ github.run_id }}
+        run: |
+          echo "PROPERTY_SEED=$PROPERTY_SEED"
+          bun test scripts/nightly-properties/nightly-properties.test.ts
+          bun scripts/nightly-properties/nightly-properties.ts

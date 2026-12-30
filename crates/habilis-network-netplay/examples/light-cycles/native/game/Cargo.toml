@@ -43,4 +43,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 habilis-network-test-tracing.workspace = true
-proptest = "1"
+arbitrary = "1.5"
+habilis-network-property = { path = "../../../../../habilis-network-property" }

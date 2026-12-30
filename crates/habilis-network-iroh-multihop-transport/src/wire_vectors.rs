@@ -11,7 +11,7 @@ use iroh::SecretKey;
 use iroh_base::EndpointAddr;
 
 use crate::app_id::AppId;
-use crate::cell::{Cell, FrameTooLong, MAX_CELL_BYTES, frame_len, frame_prefix};
+use crate::cell::{Cell, FrameTooLong, MAX_CELL_BYTES, decode_cell, frame_len, frame_prefix};
 use crate::destination::Destination;
 use crate::link_metric::LinkMetric;
 use crate::topology::{LINK_VECTOR_DOMAIN, LinkVector, signing_bytes};
@@ -94,7 +94,7 @@ fn a_cell_is_written_as_its_fixture_and_read_back_from_it() {
             "{file}: the bytes it is written as, to paste into the fixture"
         );
 
-        let read: Cell = postcard::from_bytes(&bytes_of(fixture)).expect("the fixture is a cell");
+        let read = decode_cell(&bytes_of(fixture)).expect("the fixture is a cell");
         let Cell {
             dst,
             src,

@@ -51,7 +51,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
-proptest.workspace = true
+arbitrary.workspace = true
+habilis-network-property = { path = "../habilis-network-property" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # The loopback integration test drives two real nodes, which needs a runtime.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -1040,6 +1040,9 @@ Without the bound, measured costs can make a path of ten links the cheapest, and
 Measured on a table with a way of ten links at cost 50 and a way of two links at cost 1 000 (`a_cell_takes_the_cheapest_way_that_its_forwards_can_finish`): an unbounded search sent the cell on the ten links, where it ran out of forwards after nine; the bounded search delivered it in two.
 The gate of the node puts each neighbor in one of three states. A neighbor that admits cells is taken before a neighbor that waits for a direct path, whatever the cost. A neighbor that waited for the whole deadline (`relay_stuck_after`, 20 s) is stuck: it is no candidate and it leaves the link vector. An equal cost goes to the lowest app id, and a cell never goes back to the hop that it came from.
 The cells for a neighbor in wait stay in the bounded queue of its writer and go out when a direct path is selected. At the deadline they are dropped and counted. A queue that is full drops the cell and counts it, with a debug line.
+The side that receives applies the same gate: off the relay policy, it refuses each cell of a connection on which it reads no direct path.
+It closes that connection when a cell is refused, the first refusal is `refused_close_after` (5 s) or more ago, no cell was admitted since, and no gap between 2 refusals was longer than `relay_stuck_after`.
+The writer then dials again, because nothing else tells it that its cells are refused.
 The address of a peer is its application id and nothing more: no route is stored in iroh, so none can go stale.
 
 The cost of a link is the floor of the node that advertises it plus a measured part (`MultihopHandle::link_costs`, `link_estimate.rs`).

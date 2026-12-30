@@ -557,3 +557,39 @@ test("catch_unwind: a catch_unwind in the body of an extern C fn passes", () => 
 test("catch_unwind: a catch_unwind in a helper marked as a C boundary passes", () => {
   expectExit("src/a.rs", "// C boundary: the extern \"C\" entry points call this\nfn guard() -> i32 {\n    std::panic::catch_unwind(|| 1).unwrap_or(0)\n}", 0);
 });
+
+const property = (name: string) =>
+  `#[test]\nfn ${name}() {\n    let _guard = init();\n    Property::new(8).check(|input| run(input));\n}`;
+
+test("property_name: a test that runs a property has the prop_ prefix", () => {
+  expectExit("src/a.rs", property("the_parse_is_total"), 1);
+});
+
+test("property_name: a name with the prefix passes", () => {
+  expectExit("src/a.rs", property("prop_the_parse_is_total"), 0);
+});
+
+const withHelper = (name: string, helper: string) =>
+  `#[test]\nfn ${name}() {\n    fn ${helper}() {}\n    Property::new(8).check(|input| run(input));\n}`;
+
+test("property_name: a helper before the call does not name the test", () => {
+  expectExit("src/a.rs", withHelper("prop_the_parse_is_total", "generate"), 0);
+});
+
+test("property_name: a helper with the prefix does not cover the test", () => {
+  expectExit("src/a.rs", withHelper("the_parse_is_total", "prop_generate"), 1);
+});
+
+test("property_name: a brace in a string, a char or a comment does not end a body", () => {
+  const body = `let open = ('}', "}}"); // }\n    /* } */`;
+  expectExit("src/a.rs", `fn outer() {}\nfn parse() {\n    ${body}\n    Property::new(8).check(run);\n}`, 1);
+});
+
+// The limit of bodyOf: the brace of a const argument in a return type is taken for the body, so the call is in no body.
+test("property_name: a brace const argument in a return type hides the test", () => {
+  expectExit("src/a.rs", `fn parse() -> Buffer<{ 4 }> {\n    Property::new(8).check(run);\n}`, 0);
+});
+
+test("property_name: the tests of the runner itself are left out", () => {
+  expectExit("crates/habilis-network-property/tests/a.rs", property("a_run_has_256_cases"), 0);
+});

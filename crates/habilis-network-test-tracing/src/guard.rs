@@ -158,8 +158,27 @@ pub fn expect_warn(target: &str, text: &str) {
         target: target.to_owned(),
         text: text.to_owned(),
         level: Level::WARN,
-        seen: false,
+        satisfied: false,
     });
+}
+
+/// Like [`Guard::allow_warn`], for the test of the calling thread, where the guard is out of its
+/// reach: in a body that [`run`] or [`run_multi_thread`] took the guard of.
+///
+/// # Panics
+///
+/// Panics if the calling thread is not the thread of a live guard.
+pub fn allow_warn(target: &str, text: &str) {
+    let current = thread::current();
+    let name = current.name().unwrap_or_default();
+    let live = LIVE.lock();
+    let slot = live
+        .iter()
+        .find(|slot| slot.thread == name)
+        .unwrap_or_else(|| panic!("allow_warn outside a guarded test (thread {name})"));
+    slot.expected
+        .lock()
+        .push(Expectation::allowed(target, text));
 }
 
 /// Whether the test of the calling thread has logged a WARN from `target` (a
@@ -427,8 +446,18 @@ impl Guard {
             target: target.to_owned(),
             text: text.to_owned(),
             level: Level::WARN,
-            seen: false,
+            satisfied: false,
         });
+    }
+
+    /// Lets the test log a WARN event that [`Self::expect_warn`] would match, and passes the test
+    /// without it too. Any number of such events passes. Use it only where the warning is correct
+    /// and its time is not in the hand of the test.
+    pub fn allow_warn(&self, target: &str, text: &str) {
+        self.slot
+            .expected
+            .lock()
+            .push(Expectation::allowed(target, text));
     }
 
     /// Like [`Self::expect_warn`], for an ERROR event.
@@ -437,7 +466,7 @@ impl Guard {
             target: target.to_owned(),
             text: text.to_owned(),
             level: Level::ERROR,
-            seen: false,
+            satisfied: false,
         });
     }
 }
@@ -514,10 +543,15 @@ impl Slot {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
         for logged in self.events.lock().iter() {
-            let place: Option<usize> = expected.iter().position(|want| want.matches(logged));
+            // An allowed WARN must not take the event that an expected one waits for.
+            let waiting: Option<usize> = expected
+                .iter()
+                .position(|want| !want.satisfied && want.matches(logged));
+            let place: Option<usize> =
+                waiting.or_else(|| expected.iter().position(|want| want.matches(logged)));
             let hit = place.and_then(|place| expected.get_mut(place));
             match hit {
-                Some(want) if logged.after.is_none() => want.seen = true,
+                Some(want) if logged.after.is_none() => want.satisfied = true,
                 _ if logged.after.is_some() => problems.push(late_line(logged)),
                 Some(_) => {}
                 None => problems.push(format!(
@@ -531,7 +565,7 @@ impl Slot {
             }
         }
         for want in expected.iter() {
-            if want.seen {
+            if want.satisfied {
                 continue;
             }
             problems.push(format!(
@@ -555,10 +589,20 @@ struct Expectation {
     target: String,
     text: String,
     level: Level,
-    seen: bool,
+    /// Nothing is left to log: the event came, or the test passes without it.
+    satisfied: bool,
 }
 
 impl Expectation {
+    fn allowed(target: &str, text: &str) -> Self {
+        Self {
+            target: target.to_owned(),
+            text: text.to_owned(),
+            level: Level::WARN,
+            satisfied: true,
+        }
+    }
+
     fn matches(&self, logged: &Logged) -> bool {
         logged.level == self.level
             && target_is_within(&logged.target, &self.target)

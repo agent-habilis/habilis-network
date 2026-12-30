@@ -1002,21 +1002,21 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
