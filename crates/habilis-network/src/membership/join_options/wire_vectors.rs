@@ -91,6 +91,8 @@ fn each_fixture_decodes_to_its_options() {
             max_connections,
             #[cfg(feature = "iroh-test-utils")]
                 bind: _,
+            #[cfg(feature = "iroh-test-utils")]
+                topic_lookups: _,
         } = options;
         let [want_mesh, want_topic, want_nick, want_name] = row.names;
         assert_eq!(mesh.as_deref(), want_mesh, "{}: mesh", row.file);

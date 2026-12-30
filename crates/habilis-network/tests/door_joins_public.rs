@@ -407,7 +407,7 @@ fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
         let run_number: u64 = rand::random();
         let topic = format!("habilis-network-door-topic-{run_number:x}");
         let on_topic = |nick: &str| {
-            let options = created(nick, &relays.ladder);
+            let options = created(nick, &relays.ladder).topic_lookups([Lookup::Relay]);
             options.topic(Some(topic.clone()))
         };
         let creator = Member::open(on_topic("creator")).await;
@@ -425,6 +425,15 @@ fn a_topic_join_with_the_first_relay_full_links_to_the_holder() {
         assert!(linked, "no roster of 3");
         time::sleep(QUIET).await;
         assert_eq!(beacons_up(), 1, "1 holder");
+        // A topic takes every lookup unless a test says which, and no member of this test may
+        // reach the public DHT or the local network.
+        let logs = habilis_network_test_tracing::captured_logs();
+        for wired in [
+            "mainline DHT address-lookup wired",
+            "mDNS address-lookup wired",
+        ] {
+            assert!(!logs.contains(wired), "a member logged `{wired}`");
+        }
         late.leave().await;
         early.leave().await;
         creator.leave().await;
