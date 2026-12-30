@@ -22,8 +22,8 @@ use crate::topology::Topology;
 
 use super::delivered::Delivered;
 use super::{
-    Charged, LOG_TARGET, MAX_WRITERS, RelayRule, WRITER_QUEUE, WriterPool, path_list, paths_of,
-    writer_task,
+    Charged, DEFAULT_REFUSED_CLOSE_AFTER, LOG_TARGET, MAX_WRITERS, RelayRule, WRITER_QUEUE,
+    WriterPool, path_list, paths_of, writer_task,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -115,10 +115,17 @@ impl Forwarder {
             rule: RelayRule {
                 allow_relay,
                 stuck_after,
+                close_after: DEFAULT_REFUSED_CLOSE_AFTER,
             },
             topology,
             next_hops: Mutex::new(NextHopCache::default()),
         }
+    }
+
+    /// Close an accepted connection after `close_after` of refused cells.
+    pub(crate) fn refused_close_after(mut self, close_after: Duration) -> Self {
+        self.rule.close_after = close_after;
+        self
     }
 
     /// The next hop of a cell for `dst` that came from `from` (`None` for a cell that starts here), from the

@@ -7,10 +7,22 @@ use crate::app_id::UnderlayId;
 use crate::cell;
 
 use super::forwarder::Forwarder;
+use super::inbound_guard::{InboundGuard, Verdict};
 use super::{GateRole, LOG_TARGET, RelayGate};
 
 use iroh::endpoint;
 use n0_future::task;
+use n0_future::time::Instant;
+
+/// The code of a close of a connection whose cells this node refused.
+const REFUSED_CELLS: u32 = 1;
+
+/// What the streams of 1 accepted connection share.
+struct InboundGate {
+    gate: RelayGate,
+    guard: InboundGuard,
+}
+
 /// The `FORWARD_ALPN` accept side: read cells off each incoming uni-stream and
 /// hand them to the [`Forwarder`].
 #[derive(Debug, Clone)]
@@ -30,7 +42,7 @@ impl ForwardAcceptor {
         upstream: UnderlayId,
         connection: Connection,
         // the accept loop and its connections share the gate
-        gate: Arc<Mutex<RelayGate>>,
+        inbound: Arc<Mutex<InboundGate>>,
         mut recv: endpoint::RecvStream,
     ) {
         loop {
@@ -47,14 +59,26 @@ impl ForwardAcceptor {
                     break;
                 }
             };
-            let admitted = gate
-                .lock()
-                .expect("relay gate poisoned")
-                .admits(&connection);
+            let (admitted, verdict) = {
+                let mut inbound = inbound.lock().expect("relay gate poisoned");
+                let admitted = inbound.gate.admits(&connection);
+                (admitted, inbound.guard.note(Instant::now(), admitted))
+            };
             if admitted {
                 self.forwarder.handle_cell(cell, upstream);
             } else {
                 self.forwarder.note_inbound_refusal(upstream, &connection);
+            }
+            if let Verdict::Close { refused, lasted } = verdict {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    neighbor = ?upstream,
+                    refused,
+                    ?lasted,
+                    "multihop forwarder closes a connection: it refused each cell of it"
+                );
+                connection.close(REFUSED_CELLS.into(), b"multihop: cells refused");
+                break;
             }
         }
     }
@@ -67,17 +91,23 @@ impl ProtocolHandler for ForwardAcceptor {
         // connection. Every cell that arrives here is checked against it.
         let upstream = UnderlayId::new(connection.remote_id());
         // the accept loop and its connections share the gate
-        let gate = Arc::new(Mutex::new(RelayGate::new(
-            self.forwarder.rule.allow_relay,
-            self.forwarder.underlay.id(),
-            GateRole::Inbound,
-        )));
+        let inbound = Arc::new(Mutex::new(InboundGate {
+            gate: RelayGate::new(
+                self.forwarder.rule.allow_relay,
+                self.forwarder.underlay.id(),
+                GateRole::Inbound,
+            ),
+            guard: InboundGuard::new(
+                self.forwarder.rule.close_after,
+                self.forwarder.rule.stuck_after,
+            ),
+        }));
         // Loop ends when the upstream hop closes the connection: normal teardown.
         while let Ok(recv) = connection.accept_uni().await {
             task::spawn(self.clone().read_loop(
                 upstream,
                 connection.clone(),
-                Arc::clone(&gate),
+                Arc::clone(&inbound),
                 recv,
             ));
         }
