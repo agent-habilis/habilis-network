@@ -34,10 +34,15 @@ BEGIN {
         build = ENVIRON["FAKE_APART"] == here ? "apart" : target
         # As a `target-dir` of the new checkout that is another name of the source's.
         if (ENVIRON["FAKE_ALIAS"] != "" && here == "new") build = target = "alias/target"
-        printf "{\"target_directory\":\"%s/%s\",\"build_directory\":\"%s/%s\",\"packages\":[", dir, target, dir, build
-        printf "{\"name\":\"app\",\"id\":\"path+%sapp\",\"source\":null},", at
-        printf "{\"name\":\"far\",\"id\":\"registry+far\",\"source\":\"registry\"},"
-        printf "{\"name\":\"tasks\",\"id\":\"path+tasks\",\"source\":null}]}"
+        printf "{\"workspace_root\":\"/x\",\"target_directory\":\"%s/%s\",\"build_directory\":\"%s/%s\",\"packages\":[", dir, target, dir, build
+        printf "{\"manifest_path\":\"/x/Cargo.toml\",\"dependencies\":[],\"name\":\"app\",\"id\":\"path+%sapp\",\"source\":null},", at
+        printf "{\"manifest_path\":\"/x/Cargo.toml\",\"dependencies\":[],\"name\":\"far\",\"id\":\"registry+far\",\"source\":\"registry\"},"
+        printf "{\"manifest_path\":\"/x/Cargo.toml\",\"dependencies\":[],\"name\":\"tasks\",\"id\":\"path+tasks\",\"source\":null}]}"
+        exit
+    }
+    if (ARGV[1] == "tree") {
+        print all >> (dir "/tree.log")
+        print "app v0.1.0|"
         exit
     }
     if (ARGV[1] == "clean") {
@@ -943,4 +948,21 @@ fn warm_copies_no_incremental_folder() {
         );
         assert!(!new.join(folder).exists(), "{folder}");
     }
+}
+
+/// `cargo tree` needs the sources of each dependency, which rustfmt does not.
+#[test]
+fn a_named_fmt_reads_no_features_and_a_named_lint_does() {
+    let fake = Fake::new("fmt-features");
+    let asked = |task: &str| {
+        let output = fake
+            .command(task, "0")
+            .args(["-p", "app"])
+            .output()
+            .expect("cargo builds the runner before this test");
+        assert!(output.status.success(), "{task} -p fails: {output:?}");
+        calls(&fake, "tree.log")
+    };
+    assert_eq!(asked("fmt"), 0, "fmt needs the names only");
+    assert!(asked("lint") > 0, "lint passes the features of the crate");
 }

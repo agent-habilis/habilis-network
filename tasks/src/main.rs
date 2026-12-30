@@ -252,7 +252,7 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
 /// builds anything. A diff that touches no crate runs nothing.
 fn scoped(sh: &Shell, scope: &Scope, task: fn(&Shell, &Scope) -> TaskOutcome) -> TaskOutcome {
     match scope.resolve(sh)? {
-        Some(resolved) => task(sh, &resolved),
+        Some(resolved) => task(sh, &resolved.with_features(sh)?),
         None => Ok(()),
     }
 }

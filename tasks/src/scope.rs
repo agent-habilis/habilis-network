@@ -53,7 +53,7 @@ pub(crate) struct Scope {
     /// protocol crate includes. Each other file selects the whole workspace.
     #[arg(long, conflicts_with = "packages")]
     changed: bool,
-    /// What [`Packages::Named`] carries. [`Self::resolve`] reads it from cargo.
+    /// What [`Packages::Named`] carries. [`Self::with_features`] reads it from cargo.
     #[arg(skip)]
     features: Vec<String>,
     /// The commit that `--changed` compares with, through the merge base with `HEAD`. A recent
@@ -134,11 +134,7 @@ impl Scope {
     pub(crate) fn resolve(&self, sh: &Shell) -> Result<Option<Self>, Box<dyn error::Error>> {
         if !self.changed {
             self.validate(sh)?;
-            let mut scope = self.clone();
-            if !scope.packages.is_empty() {
-                scope.features = features_of(&workspace_tree(sh)?, &scope.packages)?;
-            }
-            return Ok(Some(scope));
+            return Ok(Some(self.clone()));
         }
         let members = selection_members(&metadata(sh)?);
         let files = changed_files(sh, self.base())?;
@@ -168,6 +164,15 @@ impl Scope {
                 Ok(None)
             }
         }
+    }
+
+    /// The scope with the features that a `-p` run passes to its rows. Only a task that builds
+    /// calls it: cargo needs the sources of each dependency to name them.
+    pub(crate) fn with_features(mut self, sh: &Shell) -> Result<Self, Box<dyn error::Error>> {
+        if !self.changed && !self.packages.is_empty() {
+            self.features = features_of(&workspace_tree(sh)?, &self.packages)?;
+        }
+        Ok(self)
     }
 
     /// Reject an unknown crate before any step runs.
