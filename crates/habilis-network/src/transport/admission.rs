@@ -868,6 +868,48 @@ mod tests {
         );
     }
 
+    /// **2 members with no other peer do not evict each other in a loop.** Each offers to a node with
+    /// 1 unit once a second for 10 minutes, and nothing but the refusal of the node holds an offer
+    /// back. So 1 member goes about once a minute. The clock is simulated: the test notes each eviction
+    /// again, at the second in which it happens.
+    #[test]
+    fn members_that_evict_each_other_at_a_full_node_wait_their_backoff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        let start = Instant::now();
+        let minutes = 10;
+        let mut evictions = 0;
+        let mut refused = 0;
+        for second in 0..minutes * 60 {
+            let now = start + Duration::from_secs(second);
+            for (member, other) in [(peer(1), peer(2)), (peer(2), peer(1))] {
+                match admission.try_admit_at(member, &hub, now) {
+                    Ok(round) => drop(round),
+                    Err(Refusal::HaveSession) => continue,
+                    Err(refusal) => {
+                        assert_eq!(refusal, Refusal::Evicted, "second {second}");
+                        refused += 1;
+                        continue;
+                    }
+                }
+                let other_had_it = hub.has_session(&other);
+                hub.attach(member);
+                admission.note_success(member);
+                assert!(!hub.has_session(&other), "2 sessions at second {second}");
+                if other_had_it {
+                    admission.note_eviction_of(other, now);
+                    evictions += 1;
+                }
+            }
+        }
+        assert!(
+            (minutes - 1..=minutes).contains(&evictions),
+            "{evictions} evictions in {minutes} minutes"
+        );
+        assert!(refused > 0, "the node refused no offer");
+    }
+
     /// An admission table whose row of offers to `peer(1)` is at its longest wait, from 31 s to
     /// 61 s after the returned time, with a session of that last offer attached.
     fn a_long_row_with_a_session() -> (SignalAdmission, FakeHub, Instant) {

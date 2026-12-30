@@ -76,7 +76,7 @@ use backend_web::{build_answer, build_offer};
 mod tests {
     use crate::daemon::state::RendezvousFlag;
     use crate::transport::ceiling::DialReason;
-    use crate::transport::webrtc::session_policy::Role;
+    use crate::transport::webrtc::session_policy::{Gate, MemberLink, PairFacts, Role, Session};
     use std::time::Duration;
     #[cfg(feature = "iroh-test-utils")]
     use tokio::time::Instant as tokio_Instant;
@@ -205,30 +205,71 @@ mod tests {
     #[test]
     fn the_higher_id_offers_when_the_proof_of_a_direct_path_is_stale() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert!(
-            session_policy::waits_for_the_offer(Role::Higher, false, None, false),
-            "nothing to say"
-        );
-        assert!(
-            session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Ip), true),
-            "the proof holds"
-        );
-        assert!(
-            !session_policy::waits_for_the_offer(Role::Higher, true, None, false),
-            "a frame is held for the peer"
-        );
-        assert!(
-            !session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Relay), true),
-            "the pair reads as relay although it was proven"
-        );
-        assert!(
-            session_policy::waits_for_the_offer(Role::Higher, false, Some(PathKind::Relay), false),
-            "never proven: the lower id offers"
-        );
-        assert!(
-            !session_policy::waits_for_the_offer(Role::Lower, false, Some(PathKind::Ip), true),
-            "the lower id never waits"
-        );
+        let waiting = PairFacts {
+            gate: Gate::Open,
+            needs_lane: false,
+            kind: None,
+            proven: false,
+            role: Role::Higher,
+            wanted: false,
+            member_link: MemberLink::Up,
+            session: Session::Absent,
+        };
+        for (waits, facts, why) in [
+            (true, waiting, "nothing to say"),
+            (
+                true,
+                PairFacts {
+                    kind: Some(PathKind::Ip),
+                    proven: true,
+                    ..waiting
+                },
+                "the proof holds",
+            ),
+            (
+                false,
+                PairFacts {
+                    wanted: true,
+                    ..waiting
+                },
+                "a frame is held for the peer",
+            ),
+            (
+                false,
+                PairFacts {
+                    member_link: MemberLink::Absent,
+                    ..waiting
+                },
+                "no link to a member: the peer can be the only one it reaches",
+            ),
+            (
+                false,
+                PairFacts {
+                    kind: Some(PathKind::Relay),
+                    proven: true,
+                    ..waiting
+                },
+                "the pair reads as relay although it was proven",
+            ),
+            (
+                true,
+                PairFacts {
+                    kind: Some(PathKind::Relay),
+                    ..waiting
+                },
+                "never proven: the lower id offers",
+            ),
+            (
+                false,
+                PairFacts {
+                    role: Role::Lower,
+                    ..waiting
+                },
+                "the lower id never waits",
+            ),
+        ] {
+            assert_eq!(session_policy::waits_for_the_offer(facts), waits, "{why}");
+        }
     }
 
     // Only the relay reads below a session: multihop is peer to peer, so its proof stays, and an
@@ -2362,6 +2403,383 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// **A new member gets its session from a peer that is full.** The new member has the higher id and
+    /// no link but the one to the rendezvous. The peer has a neighbor in its only unit, so it offers nothing by itself, and no
+    /// relay carries payload. The session must attach for a pair that needs the lane, and for a pair
+    /// with UDP on both ends whose probe failed. A refusal of the first offer is not final: the new
+    /// member offers again after the wait, in the pass that `wake_when_due` or the alive tick runs. The
+    /// test runs that pass by hand.
+    #[test]
+    fn a_new_member_with_the_higher_id_gets_a_session_from_a_full_peer() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for udp in [UdpTransport::Absent, UdpTransport::Present] {
+                    for refused_first in [false, true] {
+                        Box::pin(session_from_a_full_peer(udp, refused_first)).await;
+                    }
+                }
+            },
+        );
+    }
+
+    async fn session_from_a_full_peer(udp: UdpTransport, refused_first: bool) {
+        use crate::daemon::state::DirectState;
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+        use crate::transport::ceiling::EVICTED_BACKOFF;
+
+        let row = format!("{udp:?}, refused first {refused_first}");
+        let (endpoint, handle) = endpoint().await;
+        // The id of our endpoint is random, so many seeds are tried.
+        let key = (1u16..=u16::MAX)
+            .map(|seed| {
+                let mut bytes = [0u8; 32];
+                bytes[..2].copy_from_slice(&seed.to_le_bytes());
+                SecretKey::from_bytes(&bytes)
+            })
+            .find(|key| key.public() < endpoint.id())
+            .expect("a key below ours");
+        let (server, server_hub) = endpoint_with(key).await;
+        let full = server.id();
+        let server_admission = SignalAdmission::new(1);
+        server_admission.set_neighbors(&HashSet::from([testing::endpoint_id(8)]));
+        if refused_first {
+            server_admission.note_eviction_of(endpoint.id(), clock::Instant::now());
+        }
+        let router = serve(&server, &server_hub, &server_admission);
+
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint: &endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(handle.clone());
+        state.local_udp_transport = udp;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        // Loopback UDP always works: a cooldown stands for the punch that fails.
+        state.unicast_pool.note_dial_failure(full).await;
+        let address = server.addr();
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), address.clone());
+        // A link to the rendezvous is no link to a member.
+        state.rendezvous_id = Some(context.rendezvous_id);
+        state.linked_endpoints.insert(context.rendezvous_id);
+        let mut pass = || {
+            if udp == UdpTransport::Absent {
+                probe::ensure_direct(&mut state, &context, full, &address);
+            } else {
+                state.direct.insert(full, DirectState::RelayOnly);
+            }
+            retry::retry_sessions(&mut state, &context);
+            state.webrtc_admission.clone()
+        };
+
+        let admission = pass();
+        assert_eq!(admission.in_flight(), 1, "{row}: no offer");
+        if refused_first {
+            assert!(
+                until(|| admission.has_failed_round(&full) && admission.in_flight() == 0).await,
+                "{row}: the peer refuses the first offer"
+            );
+            assert!(!handle.has_session(&full), "{row}: a refused offer");
+            let now = clock::Instant::now();
+            assert!(
+                admission.try_admit_offer_at(full, &handle, now).is_err(),
+                "{row}: the next offer waits"
+            );
+            let after = now + tuning::CAP_REFUSAL_COOLDOWN;
+            assert!(
+                admission.try_admit_offer_at(full, &handle, after).is_ok(),
+                "{row}: the wait ends"
+            );
+            admission.end_waits(full);
+            let long_ago = now
+                .checked_sub(EVICTED_BACKOFF)
+                .expect("a time in the past");
+            server_admission.note_eviction_of(endpoint.id(), long_ago);
+            pass();
+            assert_eq!(admission.in_flight(), 1, "{row}: no second offer");
+        }
+        assert!(
+            until(|| handle.has_session(&full) && server_hub.has_session(&endpoint.id())).await,
+            "{row}: the new member waits with no session"
+        );
+
+        router.shutdown().await.expect("shutdown");
+        server.close().await;
+        endpoint.close().await;
+    }
+
+    /// What a peer knows of a new member when it is at its ceiling.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FullPeer {
+        /// It was full before the member came, so it never probed it.
+        NeverProbed,
+        /// It probed the member while it had room, and the punch failed.
+        ProbeFailed,
+    }
+
+    /// **A new member gets a session from a peer that was full before it came.** Both ends have UDP,
+    /// the punch between them fails, and no relay carries payload. The new member has the higher id
+    /// and no link to a member.
+    #[test]
+    fn a_new_member_gets_a_session_from_a_peer_that_was_full_before() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async { Box::pin(meets_a_full_peer(FullPeer::NeverProbed)).await },
+        );
+    }
+
+    /// **A new member gets a session from a peer that probed it and then filled up.** The pair is
+    /// the one of the test above, and the peer has the record of the failed probe.
+    #[test]
+    fn a_new_member_gets_a_session_from_a_peer_that_filled_up_after_its_probe() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async { Box::pin(meets_a_full_peer(FullPeer::ProbeFailed)).await },
+        );
+    }
+
+    async fn meets_a_full_peer(full_peer: FullPeer) {
+        use crate::daemon::state::DirectState;
+
+        let ((member, member_hub), (peer, peer_hub)) = member_and_lower_peer().await;
+        let member_admission = SignalAdmission::new(8);
+        let peer_admission = SignalAdmission::new(1);
+        peer_admission.set_neighbors(&HashSet::from([testing::endpoint_id(8)]));
+        let member_router = serve(&member, &member_hub, &member_admission);
+        let peer_router = serve(&peer, &peer_hub, &peer_admission);
+        let mut member_state = udp_node(&member, &member_hub, &member_admission, &peer).await;
+        let mut peer_state = udp_node(&peer, &peer_hub, &peer_admission, &member).await;
+
+        match full_peer {
+            FullPeer::NeverProbed => {
+                let ensured = offer_pass(&mut peer_state, &peer, Some(member.addr())).await;
+                assert_eq!(ensured, Some(probe::Ensured::Nothing), "a full peer probes");
+                assert!(
+                    !peer_state.direct.contains_key(&member.id()),
+                    "a full peer has a record of the new member"
+                );
+            }
+            FullPeer::ProbeFailed => {
+                peer_state
+                    .direct
+                    .insert(member.id(), DirectState::RelayOnly);
+                offer_pass(&mut peer_state, &peer, None).await;
+            }
+        }
+        member_state
+            .direct
+            .insert(peer.id(), DirectState::RelayOnly);
+        offer_pass(&mut member_state, &member, None).await;
+
+        let attached: bool =
+            until(|| member_hub.has_session(&peer.id()) && peer_hub.has_session(&member.id()))
+                .await;
+        member_router.shutdown().await.expect("shutdown");
+        peer_router.shutdown().await.expect("shutdown");
+        member.close().await;
+        peer.close().await;
+        assert!(attached, "{full_peer:?}: neither end offers a session");
+    }
+
+    /// **A new member and a peer with room both offer, and the pair ends with one session.** The peer
+    /// has the lower id and the record of the failed probe, so it offers. The new member has no link
+    /// to a member, so it offers too. The order of the 2 offers is a race.
+    #[test]
+    fn a_new_member_and_a_peer_with_room_that_both_offer_end_with_one_session() {
+        use crate::daemon::state::DirectState;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let ((member, member_hub), (peer, peer_hub)) = member_and_lower_peer().await;
+                let member_admission = SignalAdmission::new(8);
+                let peer_admission = SignalAdmission::new(8);
+                let member_router = serve(&member, &member_hub, &member_admission);
+                let peer_router = serve(&peer, &peer_hub, &peer_admission);
+                let mut member_state =
+                    udp_node(&member, &member_hub, &member_admission, &peer).await;
+                let mut peer_state = udp_node(&peer, &peer_hub, &peer_admission, &member).await;
+                member_state
+                    .direct
+                    .insert(peer.id(), DirectState::RelayOnly);
+                peer_state
+                    .direct
+                    .insert(member.id(), DirectState::RelayOnly);
+
+                Box::pin(async {
+                    tokio::join!(
+                        offer_pass(&mut member_state, &member, None),
+                        offer_pass(&mut peer_state, &peer, None)
+                    )
+                })
+                .await;
+                let (member_id, peer_id) = (member.id(), peer.id());
+                let is_attached =
+                    || member_hub.has_session(&peer_id) && peer_hub.has_session(&member_id);
+                let is_idle = || member_admission.in_flight() + peer_admission.in_flight() == 0;
+                let settled = async {
+                    while !(is_attached() && is_idle()) {
+                        time::sleep(Duration::from_millis(25)).await;
+                    }
+                };
+                time::timeout(Duration::from_secs(30), settled)
+                    .await
+                    .expect("both rounds end with a session");
+                // A late end of the slower round must not take the session away.
+                time::sleep(Duration::from_secs(1)).await;
+                for (end, hub, other) in [
+                    ("member", &member_hub, peer.id()),
+                    ("peer", &peer_hub, member.id()),
+                ] {
+                    assert!(hub.has_session(&other), "the {end} lost the session");
+                    assert_eq!(hub.session_count(), 1, "the sessions of the {end}");
+                }
+
+                member_router.shutdown().await.expect("shutdown");
+                peer_router.shutdown().await.expect("shutdown");
+                member.close().await;
+                peer.close().await;
+            },
+        );
+    }
+
+    /// **A higher id with a link to a member waits for the offer.** The pair is the one of the test
+    /// above, and only the link differs: the member can reach the mesh, so it offers nothing.
+    #[test]
+    fn a_member_with_a_link_and_the_higher_id_waits_for_the_offer() {
+        use crate::daemon::state::DirectState;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let ((member, member_hub), (peer, _peer_hub)) = member_and_lower_peer().await;
+                let admission = SignalAdmission::new(8);
+                let mut state = udp_node(&member, &member_hub, &admission, &peer).await;
+                state.direct.insert(peer.id(), DirectState::RelayOnly);
+                state.linked_endpoints.insert(testing::endpoint_id(8));
+
+                offer_pass(&mut state, &member, None).await;
+                assert_eq!(admission.in_flight(), 0, "a member with a link offers");
+
+                // The control: without the link the same pass offers.
+                state.linked_endpoints.clear();
+                offer_pass(&mut state, &member, None).await;
+                assert_eq!(admission.in_flight(), 1, "a member with no link waits");
+
+                admission.close();
+                member.close().await;
+                peer.close().await;
+            },
+        );
+    }
+
+    /// A new member, and a peer with a lower id than the member.
+    async fn member_and_lower_peer() -> ((Endpoint, WebRtcHandle), (Endpoint, WebRtcHandle)) {
+        let (member, member_hub) = endpoint().await;
+        // The id of our endpoint is random, so many seeds are tried.
+        let key: SecretKey = (1u16..=u16::MAX)
+            .map(|seed| {
+                let mut bytes = [0u8; 32];
+                bytes[..2].copy_from_slice(&seed.to_le_bytes());
+                SecretKey::from_bytes(&bytes)
+            })
+            .find(|key| key.public() < member.id())
+            .expect("a key below ours");
+        let (peer, peer_hub) = endpoint_with(key).await;
+        ((member, member_hub), (peer, peer_hub))
+    }
+
+    /// The state of a node with UDP that knows `peer` and cannot punch to it.
+    async fn udp_node(
+        endpoint: &Endpoint,
+        hub: &WebRtcHandle,
+        admission: &SignalAdmission,
+        peer: &Endpoint,
+    ) -> state::EventLoopState {
+        let mut state = testing::fresh_state();
+        state.webrtc = Some(hub.clone());
+        state.webrtc_admission = admission.clone();
+        state.local_udp_transport = UdpTransport::Present;
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+        state.unicast_pool.set_admission(admission.clone());
+        // Loopback UDP always works: a cooldown stands for the punch that fails.
+        state.unicast_pool.note_dial_failure(peer.id()).await;
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), peer.addr());
+        state
+    }
+
+    /// 1 retry pass of the node, after a probe of `probed` if one is given.
+    async fn offer_pass(
+        state: &mut state::EventLoopState,
+        endpoint: &Endpoint,
+        probed: Option<EndpointAddr>,
+    ) -> Option<probe::Ensured> {
+        use crate::protocol::MeshId;
+        use crate::protocol::identity::Identity;
+
+        let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+        let topic = gossip
+            .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+            .await
+            .expect("subscribe to a peerless topic");
+        let (gossip_sender, _receiver) = topic.split();
+        let sender = transport::MeshSender::new(gossip_sender);
+        let mesh = MeshId::from("test");
+        let identity = Identity::generate();
+        let our_pubkey = identity.author_key();
+        let author = testing::nick("alice");
+        let sink = event::SilentSink;
+        let context = handler_ctx::HandlerCtx {
+            sender: &sender,
+            endpoint,
+            mesh: &mesh,
+            author: &author,
+            identity: &identity,
+            our_pubkey,
+            max_connections: 16,
+            rendezvous_id: testing::endpoint_id(9),
+            external_msg_tx: None,
+            sink: &sink,
+        };
+        let ensured =
+            probed.map(|address| probe::ensure_direct(state, &context, address.id, &address));
+        retry::retry_sessions(state, &context);
+        ensured
     }
 
     /// A session nothing uses is detached once the idle window has passed, and

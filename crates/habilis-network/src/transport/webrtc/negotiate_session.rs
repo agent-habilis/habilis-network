@@ -1,7 +1,7 @@
 //! Negotiating one `WebRTC` session with a peer.
 
 use super::offer::{Origin, Place};
-use super::session_policy::{self, Gate, Leave, Role, Session, SessionPlan};
+use super::session_policy::{self, Gate, Leave, MemberLink, Role, Session, SessionPlan};
 use super::{nudge_acceptor, offer, retry};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::transport::admission::RoundEpoch;
@@ -45,7 +45,7 @@ pub(crate) fn negotiate_session_from(
     // won, and a round that finishes after it is detached (`spawn_offer_round`). **Either** end lacking IP
     // makes the lane the only direct path of the pair, so both are read: the lower id dials, and when a
     // browser is the lower id it is the browser that decides. The higher id waits to be dialled, so one
-    // offer crosses per pair, unless a frame is held for the peer (see `WebRtcSignalAcceptor::accept` for
+    // offer crosses per pair, unless this node wants the session or has no link to a member (see `WebRtcSignalAcceptor::accept` for
     // the offers that cross).
     let local = context.endpoint.id();
     let needs_lane = session_policy::pair_needs_lane(&address, state.local_udp_transport);
@@ -57,6 +57,11 @@ pub(crate) fn negotiate_session_from(
     } else {
         Gate::Open
     };
+    let member_link = if state.has_member_link() {
+        MemberLink::Up
+    } else {
+        MemberLink::Absent
+    };
     let facts = session_policy::PairFacts {
         gate,
         needs_lane,
@@ -67,7 +72,8 @@ pub(crate) fn negotiate_session_from(
         } else {
             Role::Lower
         },
-        frame_held: state.lane_session_wanted(peer, clock::Instant::now()),
+        wanted: state.lane_session_wanted(peer, clock::Instant::now()),
+        member_link,
         session: if handle.has_session(&peer) {
             Session::Attached
         } else {

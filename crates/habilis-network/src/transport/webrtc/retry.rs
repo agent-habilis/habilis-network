@@ -94,7 +94,9 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// whose direct-path probe failed (`RelayOnly`). A directed frame to it is parked,
 /// never dialed, so no send ever opens a connection, and its gossip graft waits
 /// for a proven direct path. A pair behind NAT, with addresses but no punched
-/// path, would wait for ever. A session is its way out.
+/// path, would wait for ever. A session is its way out, while a unit is free. At the ceiling this
+/// node stays held back, and a peer with no link to a member offers by itself (see
+/// [`session_policy::waits_for_the_offer`]).
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
     let now = clock::Instant::now();
     let linked = state.linked_endpoints.contains(&address.id);

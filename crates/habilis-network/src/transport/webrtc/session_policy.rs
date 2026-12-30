@@ -67,8 +67,10 @@ pub(crate) struct PairFacts {
     pub(crate) proven: bool,
     /// Which end of the pair this node is, by id.
     pub(crate) role: Role,
-    /// A frame is held for the peer.
-    pub(crate) frame_held: bool,
+    /// A frame is held for the peer, or a graft or a sweep wants the session.
+    pub(crate) wanted: bool,
+    /// Whether this node has a link to a member.
+    pub(crate) member_link: MemberLink,
     /// Whether a session of the pair is attached.
     pub(crate) session: Session,
 }
@@ -93,6 +95,16 @@ pub(crate) enum Role {
     Lower,
     /// The higher id: it waits to be dialled.
     Higher,
+}
+
+/// Whether this node has a gossip link to a member. A link to the rendezvous is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum MemberLink {
+    /// At least 1 link to a member is up.
+    Up,
+    /// No link to a member is up.
+    Absent,
 }
 
 /// Whether a session of a pair is attached.
@@ -151,7 +163,7 @@ pub(crate) fn session_plan(facts: PairFacts) -> SessionPlan {
             SessionPlan::Leave(Leave::ProvenDirect)
         };
     }
-    if waits_for_the_offer(facts.role, facts.frame_held, facts.kind, facts.proven) {
+    if waits_for_the_offer(facts) {
         return SessionPlan::Leave(Leave::WaitsForTheOffer);
     }
     let reads_as_relay = reads_below_a_session(facts.kind, facts.proven);
@@ -249,20 +261,21 @@ pub(crate) fn reads_below_a_session(kind: Option<probe::PathKind>, proven: bool)
 }
 
 /// Whether this node leaves the offer of a session to its peer. The higher id waits to be
-/// dialled, so that one offer crosses per pair, unless a frame is held for the peer or the
-/// proof of a direct path is stale.
+/// dialled, so that one offer crosses per pair, unless it wants the session, it has no
+/// link to a member, or its proof of a direct path is stale.
+///
+/// A node with no link must not wait: a peer at its ceiling holds back each offer that nobody
+/// asked for, and it can be the only peer that this node reaches.
 ///
 /// The proof is stale when the pair was `proven` direct and the selected path reads as the
 /// relay. Only the lower id has a path watcher (`ensure_watchers`), so a higher id that sends
 /// is the only one that can see the direct path go, and nobody else would offer. A crossing
 /// is settled in favour of the lower id (see `WebRtcSignalAcceptor::accept`).
-pub(crate) fn waits_for_the_offer(
-    role: Role,
-    frame_held: bool,
-    kind: Option<probe::PathKind>,
-    proven: bool,
-) -> bool {
-    role == Role::Higher && !frame_held && !proof_is_stale(kind, proven)
+pub(crate) fn waits_for_the_offer(facts: PairFacts) -> bool {
+    facts.role == Role::Higher
+        && !facts.wanted
+        && facts.member_link == MemberLink::Up
+        && !proof_is_stale(facts.kind, facts.proven)
 }
 
 /// Whether *this* node's rendezvous graft must wait for a data-channel

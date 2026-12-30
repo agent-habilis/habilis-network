@@ -902,6 +902,21 @@ impl SignalAdmission {
             .is_none()
     }
 
+    /// Note an eviction of `peer` at `at`, for a test that does not run the eviction.
+    #[cfg(test)]
+    pub(crate) fn note_eviction_of(&self, peer: EndpointId, at: Instant) {
+        self.lock().we_evicted.note(peer, at, Spread::ZERO);
+    }
+
+    /// End the waits of the offers to `peer`, for a test that does not sleep through them. The record
+    /// of the failed round stays.
+    #[cfg(test)]
+    pub(crate) fn end_waits(&self, peer: EndpointId) {
+        let mut inner = self.lock();
+        inner.refused.forget(&peer);
+        inner.pace.forget(&peer);
+    }
+
     /// Note an eviction by `peer`, for a test that does not run the eviction.
     #[cfg(test)]
     pub(crate) fn note_evicted(&self, peer: EndpointId) {
