@@ -11,7 +11,8 @@
 #![cfg(all(unix, feature = "host"))]
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use std::{env, fs, io, process, thread};
 
@@ -238,6 +239,53 @@ fn private_temp_dir() -> PathBuf {
     dir
 }
 
+/// The threads of the process `pid` and their stacks, from `sample` of macOS, cut to a size that a
+/// panic message can hold. Another system has no such program, and the text says so.
+fn stacks_of(pid: u32) -> String {
+    let id = pid.to_string();
+    let sampled = Command::new("sample")
+        .args([id.as_str(), "2", "-mayDie"])
+        .output();
+    let report = match sampled {
+        Ok(done) => String::from_utf8_lossy(&done.stdout).into_owned(),
+        Err(error) => return format!("no stacks: {error}"),
+    };
+    let graph = report
+        .find("Call graph:")
+        .map_or(report.as_str(), |start| &report[start..]);
+    let graph = graph
+        .split_once("Binary Images:")
+        .map_or(graph, |(stacks, _)| stacks);
+    let mut short = String::new();
+    let first_lines = graph.lines().take(200);
+    for line in first_lines {
+        short.extend(line.chars().take(200));
+        short.push('\n');
+    }
+    short
+}
+
+/// What a dead child wrote to `pipe`. A process that the child started can hold the pipe open, so
+/// the wait for more has a limit.
+fn written_to(mut pipe: ChildStdout) -> String {
+    // For `read` on the pipe.
+    use std::io::Read as _;
+    let (sender, chunks) = mpsc::channel();
+    thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+            if sender.send(chunk[..read].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut bytes = Vec::new();
+    while let Ok(more) = chunks.recv_timeout(Duration::from_secs(1)) {
+        bytes.extend(more);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Run `case` in a child, or be that child: the test named `name`. The child must end by SIGTERM,
 /// with its default action.
 fn check(name: &str, case: Case) {
@@ -266,9 +314,15 @@ fn check(name: &str, case: Case) {
             break status;
         }
         if Instant::now() >= deadline {
+            let stacks = stacks_of(child.id());
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the child of {name} did not end within 60 s");
+            let written = child.stdout.take().map(written_to).unwrap_or_default();
+            let reached = written.contains("REACHED");
+            panic!(
+                "the child of {name} did not end within 60 s (reached its end state: {reached})\n\
+                 --- its stacks\n{stacks}\n--- its stdout\n{written}"
+            );
         }
         thread::sleep(Duration::from_millis(50));
     };
