@@ -7,7 +7,7 @@ use crate::app_id::UnderlayId;
 use crate::cell;
 
 use super::forwarder::Forwarder;
-use super::{GateRole, RelayGate};
+use super::{GateRole, LOG_TARGET, RelayGate};
 
 use iroh::endpoint;
 use n0_future::task;
@@ -33,7 +33,20 @@ impl ForwardAcceptor {
         gate: Arc<Mutex<RelayGate>>,
         mut recv: endpoint::RecvStream,
     ) {
-        while let Ok(cell) = cell::read_cell(&mut recv).await {
+        loop {
+            let cell = match cell::read_cell(&mut recv).await {
+                Ok(Some(cell)) => cell,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        neighbor = ?upstream,
+                        error = %format_args!("{error:#}"),
+                        "multihop forwarder stops reading a stream"
+                    );
+                    break;
+                }
+            };
             let admitted = gate
                 .lock()
                 .expect("relay gate poisoned")

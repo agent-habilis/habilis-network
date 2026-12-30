@@ -12,7 +12,7 @@
 //! act on the cell at all, since only it knows who this node is and who sent the cell.
 
 use anyhow::{Context, Result, bail};
-use iroh::endpoint::{RecvStream, SendStream};
+use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
 use crate::app_id::AppId;
@@ -76,13 +76,23 @@ pub(crate) fn frame_prefix(len: usize) -> Result<[u8; 4], FrameTooLong> {
     }
 }
 
-/// Read one framed cell. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
+/// The sender finished the stream between 2 cells, or the connection closed.
+fn is_end_of_stream(error: &ReadExactError) -> bool {
+    matches!(
+        error,
+        ReadExactError::FinishedEarly(0) | ReadExactError::ReadError(ReadError::ConnectionLost(_))
+    )
+}
+
+/// Read one framed cell, or `None` at a normal end of the stream. A length above [`MAX_CELL_BYTES`] is refused before any allocation. The value of
 /// `hops_left` is not judged here: a node counts a cell above the limit and drops it, and keeps the connection.
-pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
+pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Option<Cell>> {
     let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
-        .await
-        .context("read cell length")?;
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(error) if is_end_of_stream(&error) => return Ok(None),
+        Err(error) => return Err(error).context("read cell length"),
+    }
     let len = match frame_len(len_buf) {
         Ok(len) => len,
         Err(FrameTooLong(announced)) => {
@@ -93,11 +103,11 @@ pub(crate) async fn read_cell(recv: &mut RecvStream) -> Result<Cell> {
     recv.read_exact(&mut buffer)
         .await
         .context("read cell body")?;
-    decode_cell(&buffer)
+    decode_cell(&buffer).map(Some)
 }
 
 /// The cell of a frame body. The writer adds no byte after a cell, so bytes after it are refused.
-fn decode_cell(body: &[u8]) -> Result<Cell> {
+pub(crate) fn decode_cell(body: &[u8]) -> Result<Cell> {
     let (cell, rest) = postcard::take_from_bytes(body).context("deserialize cell")?;
     if !rest.is_empty() {
         bail!("{} bytes after the cell", rest.len());
@@ -113,16 +123,26 @@ mod parser_properties {
     use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
     use iroh::SecretKey;
 
-    use super::{Cell, MAX_CELL_BYTES, decode_cell, frame_len, frame_prefix};
+    use super::{Cell, MAX_CELL_BYTES, decode_cell, frame_len, frame_prefix, is_end_of_stream};
     use crate::app_id::AppId;
+    use iroh::endpoint::ReadExactError;
 
-    /// A body that decodes is the bytes that the writer gives for its cell.
+    /// A body that decodes is 1 cell and nothing else. The writer gives bytes that read back as
+    /// that cell. They can be shorter than the body: postcard takes a length in a longer form.
     fn assert_stable(body: &[u8]) -> bool {
         let Ok(cell) = decode_cell(body) else {
             return false;
         };
         let written = postcard::to_allocvec(&cell).expect("a cell serializes");
-        assert_eq!(written, body, "the bytes of the cell");
+        assert!(written.len() <= body.len(), "the writer adds no byte");
+        assert_eq!(
+            decode_cell(&written).expect("a written cell reads"),
+            cell,
+            "the cell of the written bytes"
+        );
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert!(decode_cell(&longer).is_err(), "a byte after the cell");
         true
     }
 
@@ -140,6 +160,37 @@ mod parser_properties {
         assert!(decode_cell(&body).is_ok(), "the cell reads");
         body.push(0);
         assert!(decode_cell(&body).is_err(), "a byte after the cell");
+    }
+
+    #[test]
+    fn a_longer_spelling_of_a_length_is_the_same_cell() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let id = AppId::new(SecretKey::from_bytes(&[1; 32]).public());
+        let cell = Cell {
+            dst: id,
+            src: id,
+            hops_left: 1,
+            packet: vec![7],
+        };
+        let mut body = postcard::to_allocvec(&cell).expect("a cell serializes");
+        // The packet is the last field: the length 1 and the byte. 0x81 0x00 is 1 in 2 bytes.
+        body.truncate(body.len() - 2);
+        body.extend_from_slice(&[0x81, 0x00, 7]);
+
+        assert!(assert_stable(&body), "the cell reads");
+    }
+
+    #[test]
+    fn only_an_end_between_2_cells_is_a_normal_end() {
+        let _guard = ::habilis_network_test_tracing::init();
+        assert!(
+            is_end_of_stream(&ReadExactError::FinishedEarly(0)),
+            "between 2 cells"
+        );
+        assert!(
+            !is_end_of_stream(&ReadExactError::FinishedEarly(1)),
+            "inside a length"
+        );
     }
 
     #[test]
