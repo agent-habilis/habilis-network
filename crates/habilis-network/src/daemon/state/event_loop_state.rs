@@ -25,7 +25,6 @@ use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::mem;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -2280,14 +2279,6 @@ impl EventLoopState {
         }
         self.webrtc_admission.set_neighbors(&self.linked_endpoints);
         self.refresh_link_count();
-    }
-
-    /// Forget each link. A new subscription hears of the live neighbors only, so a link that ended
-    /// while nothing read the old one would stay for ever.
-    pub(crate) fn unlink_all(&mut self) {
-        for peer in mem::take(&mut self.linked_endpoints) {
-            self.unlink(peer);
-        }
     }
 
     /// Whether the census calls the state a silent partition: a meshed member that knows
