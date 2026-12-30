@@ -340,6 +340,69 @@ mod tests {
         });
     }
 
+    /// **A courtesy reply whose connection goes takes no place for itself.** The peer closes the warm connection under
+    /// the reply, and another peer has the one unit of the ceiling by then.
+    #[test]
+    fn a_courtesy_reply_whose_connection_was_lost_dials_nobody_at_the_ceiling() {
+        use crate::transport::admission::SignalAdmission;
+        use tokio::sync::oneshot;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let bind = |alpns| {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .alpns(alpns)
+                    .bind()
+            };
+            let server = bind(vec![transport::UNICAST_ALPN.to_vec()])
+                .await
+                .expect("a server");
+            let client = bind(Vec::new()).await.expect("a client");
+            lookup::add_peer_addr(&lookup::address_book(&client), server.addr());
+            let peer = server.id();
+            let pool = transport::UnicastPool::new(client.clone(), false);
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let mut state = fresh_state();
+            state.unicast_pool = pool.clone();
+            let (reached_tx, reached) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel();
+            let serving = task::spawn(async move {
+                let incoming = server.accept().await.expect("a dial");
+                let connection = incoming.await.expect("a connection");
+                let _streams = connection.accept_bi().await.expect("the reply");
+                let _ = reached_tx.send(());
+                let _ = release_rx.await;
+                connection.close(0u32.into(), b"lost");
+                server
+            });
+            pool.warm_or_dial(peer).await.expect("a warm connection");
+            let frame = directed_msg().serialize().expect("serialize");
+            assert!(
+                super::send_best_effort(peer, frame, &state).await,
+                "the reply goes on the warm connection"
+            );
+            reached.await.expect("the peer reads the reply");
+
+            admission.note_success(endpoint_id(7));
+            let _ = release.send(());
+
+            let dials = async {
+                while !pool.is_dialing(peer) {
+                    tokio_time::sleep(std_Duration::from_millis(1)).await;
+                }
+            };
+            let dialed = tokio_time::timeout(std_Duration::from_millis(500), dials).await;
+            assert!(
+                dialed.is_err(),
+                "the reply dials for a place of another peer"
+            );
+            let answerer = serving.await.expect("the server ends");
+            answerer.close().await;
+            client.close().await;
+        });
+    }
+
     /// A loopback endpoint with no relay, and a gossip sender on a peerless
     /// topic: the real pieces a directed send needs, and nothing reachable.
     async fn loopback_node() -> (iroh::Endpoint, transport::MeshSender) {
