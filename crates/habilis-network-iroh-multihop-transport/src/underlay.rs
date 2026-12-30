@@ -1603,7 +1603,7 @@ mod tests {
             }
             assert!(
                 replaced,
-                "5 s of refused cells: the writer kept its connection"
+                "only refused cells: the writer kept its connection"
             );
             habilis_network_iroh_transport_util::block_ip_to(receiver, []);
             while to.received.try_recv().is_ok() {}
