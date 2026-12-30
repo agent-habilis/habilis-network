@@ -434,6 +434,7 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::{Arc, Weak};
     use std::time::Duration;
 
@@ -454,17 +455,16 @@ mod tests {
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
     use crate::transport::webrtc::offer::Origin;
-    use crate::transport::webrtc::retry;
     use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
-    use crate::transport::webrtc::web_rtc_signal_acceptor;
+    use crate::transport::webrtc::{retry, web_rtc_signal_acceptor};
     use crate::transport::{
         ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport,
         UnicastPool, probe,
     };
     use crate::util::clock::Instant;
     use crate::util::tuning::{
-        DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
-        LANE_OFFERS_IN_FLIGHT,
+        ALIVE_INTERVAL, DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL,
+        DOOR_LINK_DEADLINE, LANE_OFFERS_IN_FLIGHT,
     };
     use crate::{beacon, lifecycle, lookup};
     use habilis_network_iroh_webrtc_transport::WebRtcHandle;
@@ -1966,6 +1966,55 @@ mod tests {
         });
     }
 
+    /// How many of `ticks` retry ticks start a round with the member. Each round fails at once.
+    async fn rounds_of_ticks(
+        state: &mut EventLoopState,
+        context: &HandlerCtx<'_>,
+        member: EndpointId,
+        ticks: usize,
+    ) -> usize {
+        let mut rounds = 0;
+        for _ in 0..ticks {
+            retry::retry_sessions(state, context);
+            probe::retry_direct(state, context, false).await;
+            rounds += state.webrtc_admission.in_flight();
+            state.webrtc_admission.give_up_rounds_of(member);
+        }
+        rounds
+    }
+
+    /// **The pace of the offers bounds the retry of a lane member whose rounds fail.** No tick inside the wait offers,
+    /// the first tick after it does, and that offer starts the next wait.
+    #[test]
+    fn a_lane_member_whose_rounds_fail_gets_one_offer_for_each_wait() {
+        run(async {
+            let holder = Holder::new().await;
+            let (mut state, address) = lane_wait_with_no_round(&holder, true);
+            let context = holder.context(8);
+            let member = address.id;
+            let now = Instant::now();
+            state.webrtc_admission.wait_longest_since(member, now);
+            assert_eq!(
+                rounds_of_ticks(&mut state, &context, member, 10).await,
+                0,
+                "a tick inside the wait offers"
+            );
+
+            state.webrtc_admission.forget_pace(member);
+            let past = now.checked_sub(ALIVE_INTERVAL);
+            state
+                .webrtc_admission
+                .wait_longest_since(member, past.expect("the clock runs for long enough"));
+            assert_eq!(
+                rounds_of_ticks(&mut state, &context, member, 10).await,
+                1,
+                "the wait is over: 1 offer, and the next wait holds the other ticks"
+            );
+            state.webrtc_admission.close();
+            holder.endpoint.close().await;
+        });
+    }
+
     async fn rounds_of_a_rebridge(marked: bool) -> usize {
         let holder = Holder::new().await;
         let (mut state, _address) = lane_wait_with_no_round(&holder, marked);
@@ -2019,6 +2068,116 @@ mod tests {
     fn a_member_that_waited_for_the_lane_is_probed_at_its_new_ip_address() {
         run(async {
             assert!(probed_at_an_ip_address(true).await, "it waits for no probe");
+        });
+    }
+
+    /// **A peer has one probe at a time**, for any number of calls. The probe ends with a verdict, and one with no direct
+    /// path makes the peer `RelayOnly`.
+    #[test]
+    fn a_peer_that_is_probed_gets_no_second_probe() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Present;
+            state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+            let nobody: SocketAddr = "127.0.0.1:9".parse().expect("a literal address");
+            let address = EndpointAddr::new(endpoint_id(9)).with_ip_addr(nobody);
+            let context = holder.context(8);
+            let _ = probe::ensure_direct(&mut state, &context, address.id, &address);
+            let first = state.direct_probes.get(&address.id).cloned();
+            let first = first.expect("the first call starts a probe");
+
+            for _ in 0..10 {
+                let _ = probe::ensure_direct(&mut state, &context, address.id, &address);
+            }
+
+            let last = state.direct_probes.get(&address.id).expect("a probe");
+            assert!(last.ptr_eq(&first), "a call started a second probe");
+
+            let unproven = probe::DirectOutcome {
+                peer: address.id,
+                direct: false,
+                answered: false,
+                running: first.upgrade(),
+                round: None,
+            };
+            probe::on_outcome(unproven, &mut state, &context).await;
+            assert_eq!(
+                state.direct.get(&address.id),
+                Some(&DirectState::RelayOnly),
+                "the verdict leaves the member in wait"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn the_round_of_a_member_that_left_grafts_nobody() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let peer = SecretKey::generate().public();
+            let guard = state
+                .webrtc_admission
+                .try_admit(peer, &webrtc)
+                .expect("a round");
+            state.direct.insert(peer, DirectState::Pending);
+
+            lifecycle::end_departed_endpoint(&mut state, &holder.context(8), peer).await;
+            assert_eq!(state.direct.get(&peer), None, "the goodbye clears the mark");
+            assert_eq!(
+                state.webrtc_admission.in_flight(),
+                0,
+                "the round still holds the slot"
+            );
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: None,
+                round: Some(guard.epoch()),
+            };
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                None,
+                "a member that left is proven and grafted again"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn the_probe_of_a_member_that_left_grafts_nobody() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let peer = SecretKey::generate().public();
+            // Arc: the outcome and the state each hold the mark of the probe.
+            let mark = Arc::new(());
+            state.direct.insert(peer, DirectState::Pending);
+            state.direct_probes.insert(peer, Arc::downgrade(&mark));
+
+            lifecycle::end_departed_endpoint(&mut state, &holder.context(8), peer).await;
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: Some(mark),
+                round: None,
+            };
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                None,
+                "a member that left is proven and grafted again"
+            );
+            holder.endpoint.close().await;
         });
     }
 }

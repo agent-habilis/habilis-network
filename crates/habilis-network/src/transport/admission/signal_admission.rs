@@ -375,6 +375,15 @@ impl SignalAdmission {
         self.lock().pace.forget(&peer);
     }
 
+    /// Tests only: the wait for the next offer to `peer` is the longest one, and it began at `began`.
+    #[cfg(test)]
+    pub(crate) fn wait_longest_since(&self, peer: EndpointId, began: Instant) {
+        let mut inner = self.lock();
+        for _ in 0..8 {
+            inner.pace.note(peer, began);
+        }
+    }
+
     /// Whether an offer of this node to `peer` holds the slot: the round is open, and a fresh offer of
     /// the peer crosses it.
     pub(crate) fn is_offering_to(&self, peer: EndpointId) -> bool {
@@ -431,6 +440,25 @@ impl SignalAdmission {
         tracing::debug!(target: transport::LOG_TARGET, peer = %peer.fmt_short(), "cancelled the signalling round of a peer whose holder changed");
         self.freed.notify_one();
         true
+    }
+
+    /// `peer` left: end its round if one runs, and give up the last one, also when it ended, because its success can
+    /// still wait for the event loop. The wait after a refusal stays, see [`Self::forget_failed_round`].
+    pub(crate) fn give_up_rounds_of(&self, peer: EndpointId) {
+        let mut inner = self.lock();
+        inner.give_up_admitted(peer);
+        let Some(slot) = inner
+            .slots
+            .get_mut(&peer)
+            .filter(|slot| slot.state.is_held())
+        else {
+            return;
+        };
+        if let Some(abort) = slot.end_round() {
+            abort.abort();
+        }
+        drop(inner);
+        self.freed.notify_one();
     }
 
     /// Take back the round `round` of `peer`: cancel it if it still runs, and detach the session of

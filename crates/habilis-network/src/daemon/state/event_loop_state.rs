@@ -1953,6 +1953,9 @@ impl EventLoopState {
     pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
         self.known_endpoints.remove(&endpoint);
         self.direct.remove(&endpoint);
+        // A verdict that waits for the loop, or that comes later, is of a peer that left: it grafts nobody.
+        self.direct_probes.remove(&endpoint);
+        self.webrtc_admission.give_up_rounds_of(endpoint);
         self.regraft_at.remove(&endpoint);
         self.lan_grafts.forget(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
