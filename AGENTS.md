@@ -263,7 +263,7 @@ If the correct fix is large, split it into small steps. Each step compiles and p
 Make the code as simple as possible. Remove cyclomatic complexity: each branch, flag, and special case must earn its place.
 The fewer special cases, the better. If two designs are correct, choose the one with fewer branches and fewer special cases.
 If a fix can remove a special case or add one, remove one. If a fix must add a special case, say why in the commit message and in the PR.
-Model a state as one value (an enum), not as several booleans, so that a state with no meaning cannot exist.
+Hold a state in 1 enum, not in flags or `Option`s that must agree. If 2 fields can hold a combination that must never exist, make them 1 type. 1 function makes each change, the field is private, and a Kani proof covers that function when it is pure. Test each pair of state and event, refused pairs too, against a table written by hand. Use no `_` arm over states or events.
 
 ## Compatibility
 
