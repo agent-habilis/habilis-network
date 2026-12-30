@@ -11,5 +11,4 @@ pub(crate) enum PathKind {
     /// above it.
     Multihop,
     Relay,
-    None,
 }

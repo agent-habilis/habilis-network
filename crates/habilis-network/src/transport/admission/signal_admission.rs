@@ -177,7 +177,7 @@ impl SignalAdmission {
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
-        let kinds = live.map(|connection| probe::selected_kind(&connection));
+        let kinds = live.filter_map(|connection| probe::selected_kind(&connection));
         probe::best_kind(kinds)
     }
 
@@ -210,7 +210,7 @@ impl SignalAdmission {
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
-        let kinds = live.map(|connection| probe::selected_kind(&connection));
+        let kinds = live.filter_map(|connection| probe::selected_kind(&connection));
         probe::any_not_ip(kinds)
     }
 

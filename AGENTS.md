@@ -42,6 +42,10 @@ An iroh `EndpointId`, and the gossip neighbor link to it. The node id is plumbin
 
 State: `linked_endpoints` in `daemon/state.rs`.
 
+The path of a connection is read from its open connections, never from a memory of one. A peer with an open connection has a path: the best selected one, while none is selected the last one read if it is still open, and else the best open one. A peer with no open connection has no path, and no word stands for that. `peer_path` and the topology snapshot read the same function.
+
+Code: `EventLoopState::peer_path`, `PathFacts::of`.
+
 ### peer
 
 Layer: membership. Keyed by author key.

@@ -20,8 +20,10 @@ pub struct PeerLink {
     pub endpoint: String,
     /// The nickname of the peer, when the roster knows it.
     pub nickname: Option<String>,
-    /// The path in use to the peer.
-    pub path: PathLabel,
+    /// The path in use to the peer. `null` in JSON when no connection to it is open: a session
+    /// that no connection rides yet, or a gossip link whose connection closed and whose end the
+    /// gossip layer has not reported yet.
+    pub path: Option<PathLabel>,
     /// For a multihop path, the endpoint id of the first hop of the route that the topology gives
     /// now, in hex. It is the route that a send would take, not a reading of the path in use.
     pub via: Option<String>,

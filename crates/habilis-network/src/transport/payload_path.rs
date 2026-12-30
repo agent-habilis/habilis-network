@@ -165,13 +165,12 @@ pub(crate) fn selected_is_ip(connection: &Connection) -> bool {
 pub(crate) fn selected_rung(connection: &Connection) -> Option<&'static str> {
     use super::probe::{PathKind, selected_kind};
 
-    match selected_kind(connection) {
-        PathKind::Ip => Some("ip"),
-        PathKind::WebRtc => Some("webrtc"),
-        PathKind::Multihop => Some("multihop"),
-        PathKind::Relay => Some("relay"),
-        PathKind::None => None,
-    }
+    selected_kind(connection).map(|kind| match kind {
+        PathKind::Ip => "ip",
+        PathKind::WebRtc => "webrtc",
+        PathKind::Multihop => "multihop",
+        PathKind::Relay => "relay",
+    })
 }
 
 /// Whether payload may go out on `conn` under the mesh's transport policy.

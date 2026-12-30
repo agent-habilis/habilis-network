@@ -443,7 +443,7 @@ fn is_on_multihop(snapshot: &TopologySnapshot, nick: &str) -> bool {
         .peers
         .iter()
         .find(|link| link.nickname.as_deref() == Some(nick));
-    found.is_some_and(|link| link.path == PathLabel::Multihop)
+    found.is_some_and(|link| link.path == Some(PathLabel::Multihop))
 }
 
 /// The snapshot of alice: dave is on the multihop path, pinned, with a current neighbor of alice as
@@ -458,7 +458,7 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
         found.unwrap_or_else(|| panic!("the snapshot of alice has no peer {far}: {snapshot:?}"));
     assert_eq!(
         dave_link.path,
-        PathLabel::Multihop,
+        Some(PathLabel::Multihop),
         "dave is on the multihop path: {snapshot:?}"
     );
     assert!(dave_link.pinned, "dave is pinned: {snapshot:?}");

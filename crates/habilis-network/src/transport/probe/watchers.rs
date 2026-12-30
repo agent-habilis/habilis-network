@@ -100,7 +100,7 @@ pub(crate) fn ensure_watchers(
                     return;
                 }
                 let mut kind = kinds::selected_kind(&connection);
-                if kind == PathKind::None {
+                if kind.is_none() {
                     // Between two path events the selection can read empty for
                     // a moment; only a loss that lasts is one.
                     time::sleep(NO_PATH_GRACE).await;
@@ -228,9 +228,9 @@ fn close_pinned_without_route(state: &EventLoopState) {
 pub(crate) fn forget_route_unless_climbing(
     route_dialed: &mut HashMap<EndpointId, iroh::TransportAddr>,
     peer: EndpointId,
-    kind: PathKind,
+    kind: Option<PathKind>,
 ) {
-    if kind != PathKind::Relay {
+    if kind != Some(PathKind::Relay) {
         route_dialed.remove(&peer);
     }
 }
@@ -297,7 +297,10 @@ pub(crate) async fn on_path_change(
         _ => return,
     }
     tracing::debug!(target: transport::LOG_TARGET, %peer, ?kind, "selected path changed");
-    state.path_kinds.insert(peer, kind);
+    match kind {
+        Some(kind) => state.path_kinds.insert(peer, kind),
+        None => state.path_kinds.remove(&peer),
+    };
     forget_route_unless_climbing(&mut state.route_dialed, peer, kind);
     // The pair may have just reached WebRTC, or IP: the underlay opens or drops its
     // session now, not at the alive tick.
@@ -322,7 +325,7 @@ pub(crate) async fn on_path_change(
             mark_proven(state, peer);
         }
         PathAction::Rerace => {
-            if kind == PathKind::Multihop {
+            if kind == Some(PathKind::Multihop) {
                 // Off the relay, so frames may flow; but the pair has no lane yet.
                 mark_proven(state, peer);
                 tracing::info!(target: transport::LOG_TARGET, %peer, ?kind, "pair is off the relay; racing for a lane");

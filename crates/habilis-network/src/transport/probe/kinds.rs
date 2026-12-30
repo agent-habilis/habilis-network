@@ -19,12 +19,12 @@ pub(crate) fn path_list(connection: &Connection) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn selected_kind(connection: &Connection) -> PathKind {
-    connection
-        .paths()
+pub(crate) fn selected_kind(connection: &Connection) -> Option<PathKind> {
+    let paths = connection.paths();
+    paths
         .iter()
         .find(Path::is_selected)
-        .map_or(PathKind::None, |path| kind_of(&path))
+        .map(|path| kind_of(&path))
 }
 
 /// The kind of one path.
@@ -79,21 +79,15 @@ pub(crate) fn best_kind(kinds: impl IntoIterator<Item = PathKind>) -> Option<Pat
         PathKind::WebRtc => 1,
         PathKind::Multihop => 2,
         PathKind::Relay => 3,
-        PathKind::None => 4,
     };
-    kinds
-        .into_iter()
-        .filter(|kind| *kind != PathKind::None)
-        .min_by_key(rank)
+    kinds.into_iter().min_by_key(rank)
 }
 
 /// Pure: whether any connection with a selected path reads as something below IP. A session
 /// that one connection rides is in use, whatever the others read: [`best_kind`] would read IP
 /// for `[Ip, WebRtc]`, and the session must stay.
 pub(crate) fn any_not_ip(kinds: impl IntoIterator<Item = PathKind>) -> bool {
-    kinds
-        .into_iter()
-        .any(|kind| !matches!(kind, PathKind::Ip | PathKind::None))
+    kinds.into_iter().any(|kind| kind != PathKind::Ip)
 }
 
 /// Pure: the kind of a pair's selected path, from the watcher's last report if it
@@ -101,5 +95,5 @@ pub(crate) fn any_not_ip(kinds: impl IntoIterator<Item = PathKind>) -> bool {
 /// gossips has no pooled connection and so no watcher, but its gossip connection
 /// is in the table.
 pub(crate) fn pair_kind(watched: Option<PathKind>, admitted: Option<PathKind>) -> Option<PathKind> {
-    watched.filter(|kind| *kind != PathKind::None).or(admitted)
+    watched.or(admitted)
 }

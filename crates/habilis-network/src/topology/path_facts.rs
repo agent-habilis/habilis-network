@@ -5,12 +5,11 @@ use std::time::Duration;
 use super::PathLabel;
 
 /// The order of the labels, best first: it is the order in which the engine prefers a path.
-const ORDER: [PathLabel; 5] = [
+const ORDER: [PathLabel; 4] = [
     PathLabel::Ip,
     PathLabel::Webrtc,
     PathLabel::Multihop,
     PathLabel::Relay,
-    PathLabel::Unknown,
 ];
 
 /// One open path of one connection.
@@ -30,10 +29,15 @@ pub(crate) struct PathFacts {
     pub(crate) kinds: Vec<PathLabel>,
     /// The round trip of the best selected path that has one.
     pub(crate) rtt: Option<Duration>,
+    /// The path in use, one of `kinds`: `None` only when no path is open.
+    pub(crate) in_use: Option<PathLabel>,
 }
 
 impl PathFacts {
-    pub(crate) fn of(paths: &[OpenPath]) -> Self {
+    /// What `paths` say. The path in use is the best selected one. While none is selected, as in
+    /// a change of path, it is `last`, the last one that was read, if it is still open, and else
+    /// the best open one.
+    pub(crate) fn of(paths: &[OpenPath], last: Option<PathLabel>) -> Self {
         let mut facts = Self::default();
         for label in ORDER {
             let mut of_label = paths.iter().filter(|path| path.label == label).peekable();
@@ -46,6 +50,12 @@ impl PathFacts {
                 .rtt
                 .or_else(|| measured.filter_map(|path| path.rtt).min());
         }
+        let selected: Option<PathLabel> = ORDER.into_iter().find(|label| {
+            let mut used = paths.iter().filter(|path| path.selected);
+            used.any(|path| path.label == *label)
+        });
+        let kept = last.filter(|label| facts.kinds.contains(label));
+        facts.in_use = selected.or(kept).or_else(|| facts.kinds.first().copied());
         facts
     }
 }
@@ -69,11 +79,14 @@ mod tests {
     #[test]
     fn an_ip_path_beside_a_relay_path_names_both() {
         let _guard = ::habilis_network_test_tracing::init();
-        let facts = PathFacts::of(&[
-            path(PathLabel::Relay, false, Some(80)),
-            path(PathLabel::Ip, true, Some(2)),
-            path(PathLabel::Ip, true, Some(3)),
-        ]);
+        let facts = PathFacts::of(
+            &[
+                path(PathLabel::Relay, false, Some(80)),
+                path(PathLabel::Ip, true, Some(2)),
+                path(PathLabel::Ip, true, Some(3)),
+            ],
+            None,
+        );
         assert_eq!(
             facts.kinds,
             [PathLabel::Ip, PathLabel::Relay],
@@ -90,10 +103,13 @@ mod tests {
     #[test]
     fn only_a_selected_path_with_a_reading_gives_a_round_trip() {
         let _guard = ::habilis_network_test_tracing::init();
-        let facts = PathFacts::of(&[
-            path(PathLabel::Ip, false, Some(2)),
-            path(PathLabel::Webrtc, true, None),
-        ]);
+        let facts = PathFacts::of(
+            &[
+                path(PathLabel::Ip, false, Some(2)),
+                path(PathLabel::Webrtc, true, None),
+            ],
+            None,
+        );
         assert_eq!(
             facts.kinds,
             [PathLabel::Ip, PathLabel::Webrtc],
@@ -101,9 +117,52 @@ mod tests {
         );
         assert_eq!(facts.rtt, None, "neither path gives a reading of its use");
         assert_eq!(
-            PathFacts::of(&[]),
+            PathFacts::of(&[], None),
             PathFacts::default(),
             "no connection says nothing"
+        );
+    }
+
+    /// The path in use is the best selected one. With none selected it is the last one read, while
+    /// it is open, and else the best open one. It is `None` only when no path is open.
+    #[test]
+    fn the_path_in_use_is_one_of_the_open_paths() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let open = [
+            path(PathLabel::Relay, false, None),
+            path(PathLabel::Multihop, false, None),
+        ];
+        let in_use = |paths: &[OpenPath], last| PathFacts::of(paths, last).in_use;
+        assert_eq!(
+            in_use(
+                &[
+                    path(PathLabel::Ip, false, None),
+                    path(PathLabel::Relay, true, None)
+                ],
+                Some(PathLabel::Ip)
+            ),
+            Some(PathLabel::Relay),
+            "the selected path wins over a better one and over the last reading"
+        );
+        assert_eq!(
+            in_use(&open, Some(PathLabel::Relay)),
+            Some(PathLabel::Relay),
+            "with no selection the last reading stays"
+        );
+        assert_eq!(
+            in_use(&open, Some(PathLabel::Ip)),
+            Some(PathLabel::Multihop),
+            "a last reading that is closed does not stay: the best open path"
+        );
+        assert_eq!(
+            in_use(&open, None),
+            Some(PathLabel::Multihop),
+            "with no reading at all, the best open path"
+        );
+        assert_eq!(
+            in_use(&[], Some(PathLabel::Ip)),
+            None,
+            "no open path, no path, whatever was read before"
         );
     }
 }

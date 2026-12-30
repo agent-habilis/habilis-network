@@ -14,13 +14,14 @@ pub(crate) enum PathAction {
     Rerace,
 }
 
-/// Pure: the race's answer to `selected` becoming the selected path.
-pub(crate) fn path_action(selected: PathKind, has_session: bool) -> PathAction {
+/// Pure: the race's answer to `selected` becoming the selected path, `None` when no path is
+/// selected any more.
+pub(crate) fn path_action(selected: Option<PathKind>, has_session: bool) -> PathAction {
     match selected {
-        PathKind::Ip if has_session => PathAction::Detach,
+        Some(PathKind::Ip) if has_session => PathAction::Detach,
         // A pair on multihop is off the relay but has no lane: race for one.
-        PathKind::Relay | PathKind::None | PathKind::Multihop => PathAction::Rerace,
-        PathKind::Ip | PathKind::WebRtc => PathAction::Proven,
+        None | Some(PathKind::Relay | PathKind::Multihop) => PathAction::Rerace,
+        Some(PathKind::Ip | PathKind::WebRtc) => PathAction::Proven,
     }
 }
 

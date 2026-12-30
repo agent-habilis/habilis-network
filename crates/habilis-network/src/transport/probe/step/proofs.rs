@@ -21,7 +21,7 @@ fn any_route() -> Option<TransportAddr> {
 #[kani::proof]
 fn a_nudge_never_carries_a_route_for_a_pair_on_ip_or_a_session_or_a_session_address_without_a_session()
  {
-    let kind: PathKind = kani::any();
+    let kind: Option<PathKind> = kani::any();
     let has_session: bool = kani::any();
     let route = any_route();
     let has_route = route.is_some();
@@ -37,7 +37,7 @@ fn a_nudge_never_carries_a_route_for_a_pair_on_ip_or_a_session_or_a_session_addr
         path_action(kind, has_session),
         "the step answers with the action of the race"
     );
-    if matches!(kind, PathKind::Ip | PathKind::WebRtc) {
+    if matches!(kind, Some(PathKind::Ip | PathKind::WebRtc)) {
         assert!(
             answer.nudge.is_none(),
             "a pair on UDP or a session is not nudged"
@@ -55,8 +55,7 @@ fn a_nudge_never_carries_a_route_for_a_pair_on_ip_or_a_session_or_a_session_addr
             "the nudge carries a session address only with a session"
         );
         assert!(
-            nudge.route.is_none()
-                || (has_route && matches!(kind, PathKind::Relay | PathKind::None)),
+            nudge.route.is_none() || (has_route && matches!(kind, None | Some(PathKind::Relay))),
             "the nudge carries a route only when the topology gave one and the pair is on the relay or on no path"
         );
     }
