@@ -1,4 +1,5 @@
 //! The admission gate of the signalling plane.
+use crate::topology::OpenPath;
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
@@ -178,6 +179,22 @@ impl SignalAdmission {
         let live = connections.filter(|connection| connection.close_reason().is_none());
         let kinds = live.map(|connection| probe::selected_kind(&connection));
         probe::best_kind(kinds)
+    }
+
+    /// Every open path of every live connection of `peer`.
+    pub(crate) fn open_paths(&self, peer: EndpointId) -> Vec<OpenPath> {
+        let handles: Vec<WeakConnectionHandle> = {
+            let inner = self.lock();
+            inner
+                .slots
+                .get(&peer)
+                .map(|slot| slot.conns.clone())
+                .unwrap_or_default()
+        };
+        let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
+        let live = connections.filter(|connection| connection.close_reason().is_none());
+        live.flat_map(|connection| probe::open_paths(&connection))
+            .collect()
     }
 
     /// Whether any live connection of `peer` with a selected path reads below IP: the relay, a

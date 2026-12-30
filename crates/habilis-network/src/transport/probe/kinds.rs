@@ -1,6 +1,7 @@
 //! The kinds of path, and how they rank.
 
 use super::path_kind::PathKind;
+use crate::topology::{OpenPath, PathLabel};
 
 use iroh::endpoint::Connection;
 
@@ -23,18 +24,38 @@ pub(crate) fn selected_kind(connection: &Connection) -> PathKind {
         .paths()
         .iter()
         .find(iroh::endpoint::Path::is_selected)
-        .map_or(PathKind::None, |path| {
-            if path.is_ip() {
-                PathKind::Ip
-            } else if path.is_relay() {
-                PathKind::Relay
-            } else if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
-                custom_kind(address.id())
-            } else {
-                // A kind of address that iroh does not have today.
-                PathKind::Multihop
+        .map_or(PathKind::None, |path| kind_of(&path))
+}
+
+/// The kind of one path.
+fn kind_of(path: &iroh::endpoint::Path<'_>) -> PathKind {
+    if path.is_ip() {
+        PathKind::Ip
+    } else if path.is_relay() {
+        PathKind::Relay
+    } else if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
+        custom_kind(address.id())
+    } else {
+        // A kind of address that iroh does not have today.
+        PathKind::Multihop
+    }
+}
+
+/// The open paths of `connection`, each with its round trip. A path with nothing received has none:
+/// its round trip is then the first guess of QUIC and no measure.
+pub(crate) fn open_paths(connection: &Connection) -> Vec<OpenPath> {
+    let paths = connection.paths();
+    paths
+        .iter()
+        .map(|path| {
+            let stats = path.stats();
+            OpenPath {
+                label: PathLabel::from(kind_of(&path)),
+                selected: path.is_selected(),
+                rtt: (stats.udp_rx.datagrams > 0).then_some(stats.rtt),
             }
         })
+        .collect()
 }
 
 /// Pure: the kind of a custom path by the id of its transport.

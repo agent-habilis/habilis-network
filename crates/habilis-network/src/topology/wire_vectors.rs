@@ -10,6 +10,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{PathLabel, PeerLink, TopologyGraph, TopologyLink, TopologySnapshot};
+use crate::protocol::AuthorKey;
 use crate::util::js_number::JsUint;
 
 /// A fixture file and the snapshot that it holds.
@@ -48,6 +49,9 @@ const ROWS: &[Row] = &[
                     neighbor: true,
                     pinned: false,
                     extra: false,
+                    key: None,
+                    paths: Vec::new(),
+                    rtt_ms: None,
                 },
                 PeerLink {
                     endpoint: id(3),
@@ -57,6 +61,9 @@ const ROWS: &[Row] = &[
                     neighbor: false,
                     pinned: true,
                     extra: true,
+                    key: None,
+                    paths: Vec::new(),
+                    rtt_ms: None,
                 },
             ],
             graph: Some(TopologyGraph {
@@ -71,6 +78,31 @@ const ROWS: &[Row] = &[
                 hop_limit: JsUint::from(3),
                 stuck: vec![id(3)],
             }),
+        },
+    },
+    Row {
+        file: "topology-snapshot-paths.json",
+        text: include_str!("../../wire-vectors/topology-snapshot-paths.json"),
+        value: || TopologySnapshot {
+            self_id: Some(id(1)),
+            max_connections: JsUint::from(16),
+            direct_units: JsUint::from(1),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(1),
+            connected_cap: JsUint::from(24),
+            peers: vec![PeerLink {
+                endpoint: id(2),
+                nickname: Some("bob".to_owned()),
+                path: PathLabel::Ip,
+                via: None,
+                neighbor: true,
+                pinned: false,
+                extra: false,
+                key: Some(AuthorKey::from([4u8; 32])),
+                paths: vec![PathLabel::Ip, PathLabel::Relay],
+                rtt_ms: Some(JsUint::from(3)),
+            }],
+            graph: None,
         },
     },
     Row {
@@ -111,8 +143,11 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
             neighbor,
             pinned,
             extra,
+            key,
+            paths,
+            rtt_ms,
         } = peer;
-        rows.push(json!({
+        let mut row = json!({
             "endpoint": endpoint,
             "nickname": nickname,
             "path": label_text(*path),
@@ -120,7 +155,23 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
             "neighbor": neighbor,
             "pinned": pinned,
             "extra": extra,
-        }));
+        });
+        // The three keys are there only when they say something.
+        if let Some(key) = key {
+            row["key"] = json!(key.to_string());
+        }
+        if !paths.is_empty() {
+            row["paths"] = json!(
+                paths
+                    .iter()
+                    .map(|path| label_text(*path))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(rtt_ms) = rtt_ms {
+            row["rtt_ms"] = json!(rtt_ms);
+        }
+        rows.push(row);
     }
     let graph = graph.as_ref().map(|graph| {
         let TopologyGraph {

@@ -34,7 +34,7 @@ pub(crate) use grafts::{
     Ensured, ensure_direct, ensure_direct_from, graft_proven, on_outcome, request_graft,
     retry_direct,
 };
-pub(crate) use kinds::{any_not_ip, best_kind, pair_kind, selected_kind};
+pub(crate) use kinds::{any_not_ip, best_kind, open_paths, pair_kind, selected_kind};
 #[cfg(test)]
 pub(crate) use lanes::is_lane_offer;
 pub(crate) use lanes::{lane_pick, plan_lane_offers, top_up_lane_offers};
