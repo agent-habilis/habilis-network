@@ -207,6 +207,88 @@ mod tests {
         );
     }
 
+    /// The vector of this node tells a peer that we are its neighbor. It makes no room at a peer that is full, so
+    /// the wait after a refusal at the cap stays, also when the peer turned us away as not a neighbor before it.
+    #[test]
+    fn a_vector_that_this_node_sent_keeps_the_wait_of_a_refusal_at_the_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(4);
+        let full = peer(34);
+        assert!(
+            admission.note_not_a_neighbor(full),
+            "one turn-away: offer again soon"
+        );
+        admission.note_refused(full);
+
+        admission.forget_not_a_neighbor();
+        assert!(
+            admission.lock().refused.on_cooldown(&full, Instant::now()),
+            "the peer is full, whatever vector we sent"
+        );
+    }
+
+    /// The wait of turn-aways in a row doubles up to the longest one. After the longest wait the next turn-away is a
+    /// first one again, and the one after it waits the longest wait again. That last pair pins what the code does today:
+    /// no rule asks for it, so a change of it can change this test.
+    #[test]
+    fn the_wait_after_turn_aways_grows_to_the_longest_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let stranger = peer(35);
+        let mut backoff = RefusalBackoff::default();
+        let mut now = Instant::now();
+        let moment = Duration::from_millis(1);
+        for (is_first, seconds) in [
+            (true, 0),
+            (false, 30),
+            (false, 60),
+            (false, 120),
+            (false, 240),
+            (false, 300),
+            (true, 0),
+            (false, 300),
+        ] {
+            assert_eq!(
+                backoff.note_stranger(stranger, now),
+                is_first,
+                "a turn-away that earns a wait of {seconds} s"
+            );
+            let wait = Duration::from_secs(seconds);
+            assert_eq!(
+                backoff.on_cooldown(&stranger, now + wait.saturating_sub(moment)),
+                !is_first,
+                "just before the end of a wait of {seconds} s"
+            );
+            now += wait;
+            assert!(
+                !backoff.on_cooldown(&stranger, now),
+                "at the end of a wait of {seconds} s"
+            );
+        }
+    }
+
+    /// A refusal at the cap and a turn-away are two reasons, so neither makes the wait of the other longer.
+    #[test]
+    fn a_refusal_and_a_turn_away_do_not_double_the_wait_of_each_other() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let both = peer(36);
+        let mut backoff = RefusalBackoff::default();
+        backoff.note(both, start);
+        backoff.note_stranger(both, start);
+        backoff.note_stranger(both, start);
+        assert!(
+            backoff.on_cooldown(
+                &both,
+                start + tuning::CAP_REFUSAL_COOLDOWN.saturating_sub(Duration::from_millis(1))
+            ),
+            "each of the two waits runs for the first wait"
+        );
+        assert!(
+            !backoff.on_cooldown(&both, start + tuning::CAP_REFUSAL_COOLDOWN),
+            "one refusal and two turn-aways earn the first wait only"
+        );
+    }
+
     /// A vector that this node sends is what a peer that turned its offer away lacked: the wait
     /// that two turn-aways in a row earned ends with it, and the next one is a first again.
     #[test]

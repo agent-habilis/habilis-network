@@ -3564,7 +3564,8 @@ mod route_wake_tests {
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{
-        Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
+        Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey,
+        TransportAddr,
     };
     use n0_future::StreamExt as _;
     use std::sync::Arc;
@@ -3574,9 +3575,12 @@ mod route_wake_tests {
     use super::{
         linkstate_arm, linkstate_due, linkstate_now, route_wake_arm, underlay_relay_changes,
     };
+    use crate::lookup;
     use crate::lookup::test_relay;
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
+    use crate::transport::underlay_webrtc::{Allowed, UnderlayWebRtc};
+    use crate::transport::{SignalAdmission, UdpTransport};
     use crate::util::tuning;
 
     use crate::testing;
@@ -3654,6 +3658,108 @@ mod route_wake_tests {
                         "{config:?}"
                     );
                 }
+            },
+        );
+    }
+
+    /// The offers of the underlay that run right after this node sent a vector, to a member that a
+    /// session is wanted with. `refusals` notes what the member answered before the vector.
+    async fn offers_after_a_vector(refusals: impl FnOnce(&SignalAdmission, EndpointId)) -> usize {
+        let node = LaneNode::start().await;
+        let context = node.context();
+        let mut state = node.state();
+        let secret = SecretKey::generate();
+        let me = MultihopHandle::new(
+            &secret,
+            loopback_underlay(&secret).await,
+            HandleConfig::default(),
+        )
+        .expect("a handle");
+        // Only the lower underlay id offers.
+        let (member, member_underlay) = loop {
+            let other = SecretKey::generate();
+            let underlay = loopback_underlay(&other).await;
+            if underlay.id() > node.endpoint.id() {
+                let handle = MultihopHandle::new(&other, underlay.clone(), HandleConfig::default());
+                break (handle.expect("a handle"), underlay.id());
+            }
+            underlay.close().await;
+        };
+        assert!(
+            me.feed_topology(member.link_vector(vec![(me.app_id(), 1)])),
+            "the vector of the member is new to us"
+        );
+        let underlay = UnderlayWebRtc {
+            handle: lookup::build_webrtc_handle(node.endpoint.id()),
+            admission: SignalAdmission::new(4),
+            book: lookup::address_book(&node.endpoint),
+            allowed: Allowed::default(),
+            endpoint: node.endpoint.clone(),
+        };
+        refusals(&underlay.admission, member_underlay);
+        state.multihop = Some(me.clone());
+        state.underlay_webrtc = Some(underlay.clone());
+        state.local_udp_transport = UdpTransport::Absent;
+        state.overlay = Overlay::Meshed;
+        state
+            .peer_endpoints
+            .insert(nick("bob"), EndpointAddr::new(member.app_id().get()));
+        linkstate_arm(&mut state, &context).await;
+        assert!(state.last_advertised.is_some(), "the vector went out");
+        let offers = underlay.admission.in_flight();
+        underlay.admission.close();
+        state.webrtc_admission.close();
+        member.close().await;
+        me.close().await;
+        node.endpoint.close().await;
+        offers
+    }
+
+    /// The vector of this node makes no room at a member that is full: the wait after its refusal
+    /// stays, also when it turned us away as not a neighbor before.
+    #[test]
+    fn a_vector_offers_nothing_to_a_member_that_refused_at_its_cap() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_not_a_neighbor(member);
+                    admission.note_refused(member);
+                }))
+                .await;
+                assert_eq!(offers, 0, "the member is full, whatever vector we sent");
+            },
+        );
+    }
+
+    #[test]
+    fn control_a_cap_refusal_with_no_turn_away_keeps_its_wait_after_a_vector() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_refused(member);
+                }))
+                .await;
+                assert_eq!(offers, 0, "the wait of the refusal runs");
+            },
+        );
+    }
+
+    #[test]
+    fn control_a_vector_offers_again_to_a_member_that_turned_us_away_twice() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_not_a_neighbor(member);
+                    admission.note_not_a_neighbor(member);
+                }))
+                .await;
+                assert_eq!(offers, 1, "the vector is what the member lacked");
             },
         );
     }
