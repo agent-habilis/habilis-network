@@ -446,7 +446,6 @@ mod tests {
                 "no record after {:?}: {found:?}",
                 started.elapsed()
             );
-            println!("record found after {:?}", started.elapsed());
         });
     }
 

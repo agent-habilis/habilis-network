@@ -273,7 +273,7 @@ impl SignalAdmission {
         }
         // Never for an offer of the peer: two sides that wait for each other never meet.
         // A loss that the sample has not seen yet.
-        if offering && !handle.has_session(&peer) {
+        if offering {
             inner.pace.lose(&peer, now);
         }
         if offering && inner.pace.waits(&peer, now) {

@@ -2733,10 +2733,6 @@ mod tests {
         );
     }
 
-    /// **A graft that this node asks for opens the session of a lane peer.** In a mesh where every
-    /// pair needs the lane and nothing is sent, no frame is held. The graft of a member is the
-    /// reason for its session: without it the pair stays `Pending` for ever and no member links
-    /// to another member.
     /// The side that offers dials the peer when the session attaches: iroh opens the path of
     /// the session on a connection only from its client side, when a dial names the address.
     #[test]
@@ -3008,6 +3004,10 @@ mod tests {
         endpoint.close().await;
     }
 
+    /// **A graft that this node asks for opens the session of a lane peer.** In a mesh where every
+    /// pair needs the lane and nothing is sent, no frame is held. The graft of a member is the
+    /// reason for its session: without it the pair stays `Pending` for ever and no member links
+    /// to another member.
     #[test]
     fn a_graft_of_a_cold_lane_peer_opens_its_session() {
         ::habilis_network_test_tracing::run_multi_thread(
