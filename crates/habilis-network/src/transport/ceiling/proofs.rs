@@ -1,6 +1,6 @@
 //! Kani proofs of the arithmetic of the ceiling, for every cap.
 
-use crate::transport::ceiling::{self, Entry, Quic, Session};
+use crate::transport::ceiling::{self, Entry, EntryNumber, Quic, Session};
 
 /// The target of a batch is ninety percent of the cap rounded up, and it never passes the cap and never overflows. The
 /// round-up is stated without a division: the target is the least number whose ten times is at least nine times the
@@ -40,6 +40,7 @@ fn any_entry() -> Entry {
     let quic: Quic = kani::any();
     let session: Session = kani::any();
     Entry {
+        number: EntryNumber::default(),
         opened_at: None,
         last_use: None,
         quic,

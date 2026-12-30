@@ -114,8 +114,20 @@ enum Session {
     Extra,
 }
 
+/// Which entry of the ledger this is. Each new entry gets the next number, so an entry that is gone and the next one of
+/// the same peer are not one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EntryNumber(u64);
+
+/// One send or one stream that is in flight. Only [`Ceiling::busy_begin`] makes it and [`Ceiling::busy_end`] takes it
+/// by value, and it has no `Clone`: a mark ends one time.
+#[derive(Debug)]
+#[must_use = "a mark that nobody gives back keeps its peer from every eviction"]
+pub(crate) struct BusyMark(EntryNumber);
+
 #[derive(Debug, Clone, Default, Copy)]
 struct Entry {
+    number: EntryNumber,
     opened_at: Option<Instant>,
     last_use: Option<Instant>,
     quic: Quic,
@@ -125,6 +137,7 @@ struct Entry {
     rendezvous: bool,
     /// The peer was a gossip neighbor since its entry opened.
     linked: bool,
+    /// The marks of this entry that are out.
     busy: u32,
 }
 
@@ -284,6 +297,8 @@ pub(crate) struct Ceiling {
     /// table refuses a newcomer at the cap instead (see `SignalAdmission::new_route_table`).
     evicts: bool,
     entries: HashMap<EndpointId, Entry>,
+    /// The number of the newest entry.
+    newest: EntryNumber,
     neighbors: HashSet<EndpointId>,
     /// The dials in flight, at most 1 for a peer.
     dials: HashMap<EndpointId, Dial>,
@@ -332,6 +347,7 @@ impl Ceiling {
             cap,
             evicts: true,
             entries: HashMap::new(),
+            newest: EntryNumber::default(),
             neighbors: HashSet::new(),
             dials: HashMap::new(),
             rendezvous: None,
@@ -431,11 +447,15 @@ impl Ceiling {
     fn entry(&mut self, peer: EndpointId, now: Instant) -> &mut Entry {
         let neighbor = self.neighbors.contains(&peer);
         let rendezvous = self.rendezvous == Some(peer);
-        let entry = self.entries.entry(peer).or_insert_with(|| Entry {
-            neighbor,
-            rendezvous,
-            linked: neighbor,
-            ..Entry::default()
+        let entry = self.entries.entry(peer).or_insert_with(|| {
+            self.newest = EntryNumber(self.newest.0 + 1);
+            Entry {
+                number: self.newest,
+                neighbor,
+                rendezvous,
+                linked: neighbor,
+                ..Entry::default()
+            }
         });
         entry.opened_at.get_or_insert(now);
         entry.last_use.get_or_insert(now);
@@ -849,17 +869,24 @@ impl Ceiling {
         }
     }
 
-    /// A send or a stream is in flight on the connection of `peer`.
-    pub(crate) fn busy_begin(&mut self, peer: EndpointId) {
-        if let Some(entry) = self.entries.get_mut(&peer) {
-            entry.busy += 1;
-        }
+    /// A send or a stream is in flight on the connection of `peer`: no admission evicts the peer until
+    /// [`Self::busy_end`] takes the mark back.
+    ///
+    /// A send that starts when the ledger has no entry of the peer has no mark for its whole life. It needs none: each
+    /// open unicast connection has an entry, so the connection of that send is closed, or the eviction that took the
+    /// entry closes it now, and a send never moves to another connection.
+    pub(crate) fn busy_begin(&mut self, peer: EndpointId) -> Option<BusyMark> {
+        let entry = self.entries.get_mut(&peer)?;
+        entry.busy += 1;
+        Some(BusyMark(entry.number))
     }
 
-    /// The send or stream that [`Self::busy_begin`] marked ended, at `now`.
-    pub(crate) fn busy_end(&mut self, peer: EndpointId, now: Instant) {
-        if let Some(entry) = self.entries.get_mut(&peer) {
-            entry.busy = entry.busy.saturating_sub(1);
+    /// The send or stream of the mark ended, at `now`. A mark of an entry that is gone changes nothing: the next entry
+    /// of the peer has marks of its own.
+    pub(crate) fn busy_end(&mut self, peer: EndpointId, BusyMark(number): BusyMark, now: Instant) {
+        let entry = self.entries.get_mut(&peer);
+        if let Some(entry) = entry.filter(|entry| entry.number == number) {
+            entry.busy -= 1;
             entry.last_use = Some(now);
         }
     }
@@ -1343,8 +1370,10 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = full(2, start);
-        ceiling.busy_begin(testing::endpoint_id(0));
-        ceiling.busy_begin(testing::endpoint_id(1));
+        let sends = [0, 1].map(|index| {
+            let peer = testing::endpoint_id(index);
+            (peer, ceiling.busy_begin(peer).expect("an entry"))
+        });
         let newcomer = testing::endpoint_id(9);
         let admission = ceiling.register_quic(newcomer, at(start, 200));
         assert!(admission.evict.is_empty(), "nobody is idle");
@@ -1355,8 +1384,9 @@ mod tests {
             "the newcomer of a ceiling of busy peers is an extra"
         );
         // The sends end: the next admission evicts one idle peer, and the extra stays.
-        ceiling.busy_end(testing::endpoint_id(0), at(start, 201));
-        ceiling.busy_end(testing::endpoint_id(1), at(start, 201));
+        for (peer, mark) in sends {
+            ceiling.busy_end(peer, mark, at(start, 201));
+        }
         let later = ceiling.register_quic(testing::endpoint_id(10), at(start, 400));
         assert_eq!(
             later.evict.len(),
@@ -1587,13 +1617,27 @@ mod tests {
     }
 
     #[test]
+    fn two_entries_of_one_peer_in_a_row_have_two_numbers() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let mut ceiling = Ceiling::new(2);
+        let peer = testing::endpoint_id(1);
+        ceiling.register_quic(peer, start);
+        let first = ceiling.busy_begin(peer).expect("an entry");
+        ceiling.unregister_quic(peer);
+        ceiling.register_quic(peer, start);
+        let second = ceiling.busy_begin(peer).expect("an entry");
+        assert_ne!(first.0, second.0, "the 2 entries are not one");
+    }
+
+    #[test]
     fn a_busy_peer_that_new_neighbors_push_over_the_ceiling_becomes_an_extra() {
         let _guard = ::habilis_network_test_tracing::init();
         let start = Instant::now();
         let mut ceiling = Ceiling::new(2);
         let cached = testing::endpoint_id(3);
         ceiling.register_quic(cached, start);
-        ceiling.busy_begin(cached);
+        let _mark = ceiling.busy_begin(cached).expect("an entry");
         let admission = ceiling.set_neighbors(
             &HashSet::from([testing::endpoint_id(1), testing::endpoint_id(2)]),
             at(start, 200),
@@ -1640,7 +1684,7 @@ mod tests {
         let mut ceiling = Ceiling::new(1);
         let unit = testing::endpoint_id(1);
         ceiling.register_quic(unit, start);
-        ceiling.busy_begin(unit);
+        let _mark = ceiling.busy_begin(unit).expect("an entry");
         let extra = testing::endpoint_id(2);
         ceiling.register_quic(extra, at(start, 10));
         let pinned = testing::endpoint_id(3);
