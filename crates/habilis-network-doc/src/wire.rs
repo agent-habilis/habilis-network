@@ -147,7 +147,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(512).check(|input| {
             let raw = String::from_utf8_lossy(&bytes(input, 0..=120)?).into_owned();
-            let data = String::from_utf8_lossy(&bytes(input, 0..=60)?).into_owned();
+            // Base58 text, so that the decode passes and the seal is what refuses.
+            let data = bs58::encode(bytes(input, 0..=60)?).into_string();
             let sealed = serde_json::to_string(&SealedBody::Enc { data }).expect("serializes");
             assert_eq!(decrypt_body(&sealed, None), None, "no key, no plain text");
             assert_eq!(
@@ -180,12 +181,12 @@ mod tests {
                 assert_eq!(opened, plain.as_str(), "{edited}");
             }
             with_the_key.record(decrypt_body(&edited, Some(&key(1))).is_some());
-            // Space around the JSON changes no sealed byte, so this body opens.
+            // Space around the JSON changes no sealed byte, so this body opens. Its result is
+            // known before, so it is not recorded.
             let space = text(input, 0..=4, " \t\r\n")?;
             let padded = format!("{space}{}{space}", sealed.as_str());
             let opened = decrypt_body(&padded, Some(&key(1)));
             assert_eq!(opened.as_deref(), Some(plain.as_str()), "a padded body");
-            with_the_key.record(opened.is_some());
             let passed = decrypt_body(&edited, None);
             if let Some(passed) = &passed {
                 assert_eq!(passed.as_str(), edited, "a plain body passes as it is");
@@ -193,7 +194,10 @@ mod tests {
             without_a_key.record(passed.is_some());
             Ok(())
         });
-        with_the_key.assert_both("decrypt_body with the key");
+        // The seal covers each byte of the body, so almost no edit opens. The accepted side is the
+        // padded body above, in each case, and `enc_body_round_trips_and_hides_the_value`: the property is red
+        // if the key opens nothing.
+        with_the_key.assert_refused("decrypt_body with the key");
         without_a_key.assert_both("decrypt_body without a key");
     }
 

@@ -1741,16 +1741,45 @@ mod tests {
     }
 
     /// A frame of another member holds any body. The store takes a slice and shows the value of
-    /// that body, or it refuses the frame and shows nothing.
+    /// that body, or it refuses the frame and shows nothing. The property covers 1 frame on an
+    /// empty store: no rule between 2 frames of a store is in it.
     #[test]
     fn prop_a_mutated_slice_body_shows_its_own_value_or_nothing() {
         let _guard = ::habilis_network_test_tracing::init();
         let valid = json!({"version": 1, "value": {"a": [1, "b", null]}}).to_string();
         let mut paths = Paths::default();
+        let (mut reserved, mut too_large, mut value_too_large) = (0, 0, 0);
         Property::new(256).check(|input| {
             let edited = mutated(input, valid.as_bytes())?;
             let raw = bytes(input, 0..=80)?;
-            for body in [valid.clone().into_bytes(), edited, raw] {
+            // Another version and another value, in the form of a slice body.
+            let version = input.int_in_range(0..=3_u8)?;
+            let letters = "v".repeat(input.int_in_range(0..=200_usize)?);
+            let other_value = input
+                .choose(&[
+                    json!({"a": letters}),
+                    json!({"$chunks": letters, "a": 1}),
+                    json!(letters),
+                    Value::Null,
+                ])?
+                .clone();
+            let other = json!({"version": version, "value": other_value}).to_string();
+            let limits = SliceLimits {
+                slice_bytes: input.int_in_range(200..=800)?,
+                max_value_bytes: input.int_in_range(16..=256)?,
+                ..SliceLimits::default()
+            };
+            match apply(&mut small_store(limits), &frame_with_body(key(1), &other)) {
+                SliceIngest::Refused(SliceError::Reserved) => reserved += 1,
+                SliceIngest::Refused(SliceError::TooLarge { .. }) => too_large += 1,
+                SliceIngest::Refused(SliceError::ValueTooLarge { .. }) => value_too_large += 1,
+                SliceIngest::Applied
+                | SliceIngest::Duplicate
+                | SliceIngest::Stale
+                | SliceIngest::Conflict
+                | SliceIngest::Refused(_) => {}
+            }
+            for body in [valid.clone().into_bytes(), edited, raw, other.into_bytes()] {
                 let text = String::from_utf8_lossy(&body).into_owned();
                 if MessageBody::try_new(&text).is_err() {
                     continue;
@@ -1758,7 +1787,7 @@ mod tests {
                 let mut store = store();
                 let applied =
                     apply(&mut store, &frame_with_body(key(1), &text)) == SliceIngest::Applied;
-                let shown: Vec<Value> = store.view().into_iter().map(|(_, value)| value).collect();
+                let shown: Vec<Value> = store.view().into_iter().map(|(_, entry)| entry).collect();
                 let expected: Vec<Value> = if applied {
                     let sent: Value = serde_json::from_str(&text).expect("an applied body is JSON");
                     let value = sent["value"].clone();
@@ -1778,6 +1807,10 @@ mod tests {
             Ok(())
         });
         paths.assert_both("SliceBody");
+        assert!(
+            reserved > 0 && too_large > 0 && value_too_large > 0,
+            "reserved {reserved}, too large {too_large}, value too large {value_too_large}"
+        );
     }
 
     /// A frame of `key` with `version` and `value`, carrying the slice body.

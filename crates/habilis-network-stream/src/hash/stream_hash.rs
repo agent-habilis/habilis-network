@@ -299,7 +299,7 @@ mod parser_properties {
     use std::path::Path;
 
     use habilis_network::protocol::base58check;
-    use habilis_network_property::{Paths, Property, bytes, mutated};
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
 
     use super::StreamHash;
 
@@ -316,14 +316,19 @@ mod parser_properties {
     fn prop_a_stream_hash_has_one_text() {
         let _guard = ::habilis_network_test_tracing::init();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
-        let text = fs::read_to_string(path).expect("the fixture is there");
-        let framed = base58check::decode(text.trim_end(), "fixture").expect("a fixture is a hash");
-        assert!(assert_one_text(text.trim_end()), "the fixture decodes");
+        let token = fs::read_to_string(path).expect("the fixture is there");
+        let framed = base58check::decode(token.trim_end(), "fixture").expect("a fixture is a hash");
+        assert!(assert_one_text(token.trim_end()), "the fixture decodes");
         let mut paths = Paths::default();
         Property::new(1024).check(|input| {
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &framed)?;
             paths.record(assert_one_text(&base58check::encode(&edited)));
+            let other = overwritten(input, &framed)?;
+            paths.record(assert_one_text(&base58check::encode(&other)));
+            let space = text(input, 1..=4, " \t\r\n")?;
+            let padded = format!("{space}{}{space}", token.trim_end());
+            assert!(assert_one_text(&padded), "a padded text decodes");
             // An edit rarely hits the byte of the kind, so it gets its own input.
             let mut retagged = framed.clone();
             if let Some(kind) = retagged.get_mut(1) {

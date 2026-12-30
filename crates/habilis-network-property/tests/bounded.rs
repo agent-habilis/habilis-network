@@ -116,10 +116,23 @@ fn mutated_takes_an_empty_value() {
 }
 
 #[test]
-#[should_panic(expected = "a parser: accepted 1, refused 0")]
-fn a_parser_that_no_input_refuses_fails() {
+#[should_panic(expected = "a parser: accepted 16, refused 15")]
+fn a_path_under_the_floor_fails() {
     let _guard = ::habilis_network_test_tracing::init();
     let mut paths = habilis_network_property::Paths::default();
-    paths.record(true);
+    for at in 0..31 {
+        paths.record(at < 16);
+    }
     paths.assert_both("a parser");
+}
+
+#[test]
+#[should_panic(expected = "a seal: accepted 1, refused 15")]
+fn a_refused_path_under_the_floor_fails() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let mut paths = habilis_network_property::Paths::default();
+    for at in 0..16 {
+        paths.record(at == 0);
+    }
+    paths.assert_refused("a seal");
 }

@@ -589,7 +589,7 @@ mod tests {
 #[cfg(test)]
 mod parser_properties {
     use arbitrary::{Result, Unstructured};
-    use habilis_network_property::{Paths, Property, bytes, collection, mutated, text};
+    use habilis_network_property::{Paths, Property, bytes, collection, mutated, overwritten};
 
     use super::{DigestEntry, DigestPage, page_hash};
     use crate::digest::DigestRoot;
@@ -647,6 +647,41 @@ mod parser_properties {
         Ok(DigestPage::build(&entries, rows, index, total).expect("sorted rows make a page"))
     }
 
+    /// `written` with 1 edit of its rows, its index or its total, under the hash of the rows as
+    /// they are then: the parser gets to the rules on the rows.
+    fn rehashed_page(input: &mut Unstructured<'_>, written: &[u8]) -> Result<Vec<u8>> {
+        let mut page: serde_json::Value = serde_json::from_slice(written).expect("a page is JSON");
+        let rows = page["entries"].as_array_mut().expect("rows");
+        let at = input.int_in_range(0..=rows.len() - 1)?;
+        match input.int_in_range(0..=4_u8)? {
+            0 => rows[at][1] = serde_json::Value::from(input.int_in_range(1..=9_u8)?),
+            1 => {
+                let first: u8 = input.arbitrary()?;
+                let key = AuthorKey::from([first; 32]);
+                rows[at][0] = serde_json::to_value(key).expect("a key serializes");
+            }
+            2 => {
+                let row = rows[at].clone();
+                rows.push(row);
+            }
+            3 => page["total"] = serde_json::Value::from(input.int_in_range(0..=4_u8)?),
+            _ => page["index"] = serde_json::Value::from(input.int_in_range(0..=4_u8)?),
+        }
+        let entries: Vec<DigestEntry> = page["entries"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                let key = row[0].as_str().and_then(AuthorKey::decode_hex);
+                let hash = row[2].as_str().and_then(ContentHash::decode_hex);
+                let version = row[1].as_u64().expect("a version");
+                DigestEntry::new(key.expect("a key"), version, hash.expect("a hash"))
+            })
+            .collect();
+        page["hash"] = serde_json::to_value(page_hash(&entries)).expect("a hash serializes");
+        Ok(serde_json::to_vec(&page).expect("a value serializes"))
+    }
+
     #[test]
     fn prop_a_digest_is_valid() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -656,13 +691,10 @@ mod parser_properties {
             let written = serde_json::to_vec(&page(input)?).expect("a page serializes");
             assert!(assert_valid_page(&written), "a built page parses");
             pages.record(assert_valid_page(&mutated(input, &written)?));
-            // Each edit of a row or of a hash is refused, so space around the JSON is the
-            // second input that parses, for a page and for a root.
-            let space = text(input, 1..=4, " \t\r\n")?;
-            let mut padded = space.clone().into_bytes();
-            padded.extend_from_slice(&written);
-            padded.extend_from_slice(space.as_bytes());
-            pages.record(assert_valid_page(&padded));
+            // The page hash covers the entries, so the bytes above are almost all refused. A new
+            // hash after an edit of the rows takes the edit past it.
+            let edited = rehashed_page(input, &written)?;
+            pages.record(assert_valid_page(&edited));
             let counts: Vec<u8> = collection(input, 2..=2, |input| input.int_in_range(1..=9))?;
             let root = format!(
                 r#"{{"root":"{}","total":{}}}"#,
@@ -671,8 +703,23 @@ mod parser_properties {
             );
             assert!(assert_valid_root(root.as_bytes()), "a written root parses");
             roots.record(assert_valid_root(&mutated(input, root.as_bytes())?));
-            let padded_root = format!("{space}{root}{space}");
-            roots.record(assert_valid_root(padded_root.as_bytes()));
+            let other = overwritten(input, root.as_bytes())?;
+            roots.record(assert_valid_root(&other));
+            // Another digit at 1 place of the hash keeps the form of a root.
+            let at = r#"{"root":""#.len() + input.int_in_range(0..=63_usize)?;
+            let mut redigited = root.clone().into_bytes();
+            redigited[at] = *input.choose(b"0123456789abcdefg")?;
+            roots.record(assert_valid_root(&redigited));
+            let total = input.int_in_range(0..=9_u8)?;
+            let retotaled = root.replace(
+                &format!(r#""total":{}"#, counts[0]),
+                &format!(r#""total":{total}"#),
+            );
+            assert_eq!(
+                assert_valid_root(retotaled.as_bytes()),
+                total != 0,
+                "a root of {total} pages"
+            );
             let raw = bytes(input, 0..=120)?;
             pages.record(assert_valid_page(&raw));
             roots.record(assert_valid_root(&raw));

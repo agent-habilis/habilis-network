@@ -6,7 +6,9 @@ use arbitrary::{Result, Unstructured};
 use habilis_network_property::{collection, unicode_char};
 
 use crate::identifier::{MAX_CHARS, MIN_CHARS, is_forbidden, is_forbidden_mesh_name};
+use crate::meshes::{LookupOpts, RelayChoice};
 use crate::{MeshConfig, MeshName, MessageBody, Nickname, Seed};
+use iroh_base::RelayUrl;
 
 /// What stands in for a character that a type refuses.
 const PLAIN: char = 'a';
@@ -81,16 +83,34 @@ pub fn seed(input: &mut Unstructured<'_>) -> Result<Seed> {
     Ok(Seed::new(input.arbitrary()?))
 }
 
-/// The public preset or the loopback config, with or without a password verifier.
+/// The public preset, the loopback config or named relays, with or without a password verifier and
+/// an issuer key.
 ///
 /// # Errors
 /// The error of the input.
+///
+/// # Panics
+/// If `RelayUrl` refuses a written URL.
 pub fn mesh_config(input: &mut Unstructured<'_>) -> Result<MeshConfig> {
-    let mut config = if input.arbitrary()? {
-        MeshConfig::public_preset()
-    } else {
-        MeshConfig::loopback()
+    let mut config = match input.int_in_range(0..=2_u8)? {
+        0 => MeshConfig::public_preset(),
+        1 => MeshConfig::loopback(),
+        _ => {
+            let relays: Vec<RelayUrl> = collection(input, 1..=3, |input| {
+                let host = input.int_in_range(0..=9_u8)?;
+                let url = format!("https://relay{host}.example.com./");
+                Ok(url.parse().expect("a relay URL"))
+            })?;
+            let lookups = LookupOpts {
+                mdns: input.arbitrary()?,
+                dht: input.arbitrary()?,
+                relay_lookup: RelayChoice::Custom(relays),
+            };
+            let transport = MeshConfig::default_transport(&lookups);
+            MeshConfig::new(lookups, None, None, transport)
+        }
     };
     config.password = input.arbitrary()?;
+    config.issuer_pubkey = input.arbitrary()?;
     Ok(config)
 }

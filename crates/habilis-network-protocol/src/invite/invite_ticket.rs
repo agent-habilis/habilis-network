@@ -795,12 +795,12 @@ mod tests {
 
 #[cfg(test)]
 mod parser_properties {
-    use habilis_network_property::{Paths, Property, bytes, mutated};
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
 
     use super::{InviteTicket, mint};
     use crate::crypto::Seed;
     use crate::meshes::{Mesh, MeshConfig};
-    use crate::{JoinTarget, base58check, generate};
+    use crate::{JoinTarget, base58check};
 
     /// A ticket that decodes has one spelling, and a join takes it as an invite.
     fn assert_one_spelling(token: &str) -> bool {
@@ -835,8 +835,11 @@ mod parser_properties {
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &framed)?;
             paths.record(assert_one_spelling(&base58check::encode(&edited)));
-            let padded = format!(" {} ", generate::plain_text(input, 4)?);
-            assert_one_spelling(&format!("{token}{}", padded.trim()));
+            let other = overwritten(input, &framed)?;
+            paths.record(assert_one_spelling(&base58check::encode(&other)));
+            let space = text(input, 1..=4, " \t\r\n")?;
+            let padded = format!("{space}{token}{space}");
+            assert!(assert_one_spelling(&padded), "a padded invite decodes");
             let raw = bytes(input, 0..=200)?;
             paths.record(assert_one_spelling(&base58check::encode(&raw)));
             paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));

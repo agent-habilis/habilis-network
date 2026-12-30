@@ -632,6 +632,7 @@ mod prop {
         Nickname, VERSION,
     };
     use crate::generate::{message_body, nickname};
+    use crate::identity::Identity;
 
     /// The controls that a body refuses: each C0 one but tab, newline and carriage return, then DEL
     /// and each C1 one.
@@ -707,7 +708,6 @@ mod prop {
         };
         let written = match parsed.serialize() {
             Ok(written) => written,
-            Err(MessageError::Oversize { .. }) => return true,
             Err(other) => panic!("a parsed message does not serialize: {other}"),
         };
         let again = Message::parse(&written).expect("what the writer wrote parses");
@@ -730,8 +730,10 @@ mod prop {
         let mut paths = Paths::default();
         Property::new(512).check(|input| {
             let author = nickname(input)?;
-            let message = app_message(&author, message_body(input, 20)?);
-            let valid = message.serialize().expect("a small message serializes");
+            let message =
+                app_message(&author, message_body(input, 20)?).sign(&Identity::generate());
+            let frame = message.serialize().expect("a small message serializes");
+            let valid = frame.as_bytes().to_vec();
             let parsed = Message::parse(&valid).expect("a written frame parses");
             assert_eq!(
                 parsed.serialize().expect("it serialized before"),
@@ -739,6 +741,22 @@ mod prop {
                 "the frame that was written"
             );
             paths.record(assert_stable(&mutated(input, &valid)?));
+            // Another value in 1 field of the JSON keeps the form of the frame.
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&valid).expect("a frame is JSON");
+            let object = json.as_object().expect("a frame is an object");
+            let fields: Vec<String> = object.keys().cloned().collect();
+            let field = input.choose(&fields)?.clone();
+            json[field] = match input.int_in_range(0..=2_u8)? {
+                0 => serde_json::Value::from(text(input, 0..=40, "abc019 -_")?),
+                1 => {
+                    let number: u32 = input.arbitrary()?;
+                    serde_json::Value::from(number)
+                }
+                _ => serde_json::Value::Null,
+            };
+            let other = serde_json::to_vec(&json).expect("a value serializes");
+            paths.record(assert_stable(&other));
             paths.record(assert_stable(&bytes(input, 0..=200)?));
 
             Ok(())

@@ -693,7 +693,7 @@ fn mesh_id_round_trips_max_byte_name() {
 
 mod prop {
     use arbitrary::Error;
-    use habilis_network_property::{Paths, Property, bytes, mutated};
+    use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
 
     use super::{LockedMesh, Mesh, MeshConfig, MeshName};
     use crate::base58check;
@@ -748,6 +748,8 @@ mod prop {
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &valid)?;
             paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            let other = overwritten(input, &valid)?;
+            paths.record(assert_one_spelling(&base58check::encode(&other)));
             // An edit rarely hits the byte of the version, so it gets its own input.
             let mut retagged = valid.clone();
             if let Some(version) = retagged.first_mut() {
@@ -768,7 +770,11 @@ mod prop {
         let Ok(config) = MeshConfig::try_from(raw) else {
             return false;
         };
-        assert_eq!(config.to_bytes(), raw, "one encoding of a config");
+        // The secrets of the config close the bytes, the password verifier first.
+        let mut tail = Vec::new();
+        tail.extend(config.password.iter().flatten());
+        tail.extend(config.issuer_pubkey.iter().flatten());
+        assert!(raw.ends_with(&tail), "the secrets of {raw:?}");
         true
     }
 
@@ -779,12 +785,31 @@ mod prop {
         Property::new(1024).check(|input| {
             let valid = mesh_config(input)?.to_bytes();
             assert!(assert_canonical(&valid), "a written config decodes");
+            // 2 byte strings that decode are 2 configs.
+            let edited = overwritten(input, &valid)?;
+            let decoded = MeshConfig::try_from(edited.as_slice()).ok();
+            if edited != valid {
+                let original = MeshConfig::try_from(valid.as_slice()).ok();
+                assert_ne!(decoded, original, "{valid:?} and {edited:?}");
+            }
+            paths.record(assert_canonical(&edited));
             paths.record(assert_canonical(&mutated(input, &valid)?));
             paths.record(assert_canonical(&bytes(input, 0..=80)?));
 
             Ok(())
         });
         paths.assert_both("MeshConfig::try_from");
+    }
+
+    /// The id is a whole token: unlike the ticket decoders, the parser trims nothing.
+    #[test]
+    fn a_mesh_id_with_space_around_it_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let name = MeshName::try_new("a").expect("one letter is a mesh name");
+        let id = open_id(Seed::new([0; 32]), name);
+        assert!(assert_one_spelling(&id), "the id parses");
+        assert!(!assert_one_spelling(&format!(" {id}")), "a space before");
+        assert!(!assert_one_spelling(&format!("{id}\n")), "a line end after");
     }
 
     #[test]
