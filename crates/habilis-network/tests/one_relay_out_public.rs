@@ -107,18 +107,22 @@ impl Member {
 
     /// Wait until the member names a home and `first` is not in it. A member is at home on the
     /// first relay of its list when it joins, by design (optimistic rung 0), so the move away from
-    /// it is the proof that the member met the outage.
-    async fn moves_away_from(&self, first: &RelayUrl) {
+    /// it is the proof that the member met the outage. An endpoint with no relay connection names
+    /// no relay, so an empty list does not count.
+    ///
+    /// The error says what the member named last.
+    async fn moves_away_from(&self, first: &RelayUrl) -> Result<(), String> {
         let end = Instant::now() + HOME_DEADLINE;
         loop {
             let homes = self.home_relays().await;
             if !homes.is_empty() && !homes.contains(first) {
-                return;
+                return Ok(());
             }
-            assert!(
-                Instant::now() < end,
-                "late named no home other than {first} within {HOME_DEADLINE:?}: {homes:?}"
-            );
+            if Instant::now() >= end {
+                return Err(format!(
+                    "late named no home other than {first} within {HOME_DEADLINE:?}: {homes:?}"
+                ));
+            }
             time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -408,9 +412,11 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
     time::sleep(QUIET).await;
     let beacons = beacons_up();
     // No warning proves these outages. A full relay has one, and can still be the home.
-    if !matches!(outage, Outage::Full) {
-        late.moves_away_from(&first_relay).await;
-    }
+    let home_moved: Result<(), String> = if matches!(outage, Outage::Full) {
+        Ok(())
+    } else {
+        late.moves_away_from(&first_relay).await
+    };
     let rosters = (
         creator.roster_size().await,
         early.roster_size().await,
@@ -442,6 +448,7 @@ async fn a_joiner_with_the_first_relay_out(outage: Outage) {
         assert!(!moved, "the beacon moved before the joiner linked");
     }
     assert_eq!(beacons, 1, "1 member holds the rendezvous");
+    assert_eq!(home_moved, Ok(()), "the joiner left the relay that is out");
 }
 
 fn run(outage: Outage) {
