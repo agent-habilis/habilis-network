@@ -143,8 +143,9 @@ export function ffiOpener(wire: WireOpts, deps: OpenerDeps = {}): Opener {
       stateMerge: async (json) => (await request({ t: 'stateMerge', json })) as string,
       close: closeEngine,
       // A process has no page to unload: it leaves as `leave()` does, and nobody waits.
+      // A rejection with no handler ends a Node process, so a close that fails is dropped here.
       goodbye: () => {
-        void closeEngine()
+        closeEngine().catch(() => {})
       },
     }
 
