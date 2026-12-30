@@ -1,5 +1,7 @@
 use crate::member_role::MemberRole;
 use crate::{beacon, transport};
+#[cfg(feature = "multihop")]
+use habilis_network_iroh_multihop_transport::Topology;
 use iroh_gossip as api;
 use iroh_gossip as net;
 use iroh_gossip as proto;
@@ -745,6 +747,14 @@ fn refuse_observer_create(kind: &SetupKind, role: MemberRole) -> Result<()> {
         return Err(SetupError::ObserverCreate.into());
     }
     Ok(())
+}
+
+/// The link-state table of an observer on a mesh with multihop, with the age of the vectors that a
+/// member uses.
+#[cfg(feature = "multihop")]
+fn observed_links(role: MemberRole, carries_multihop: bool) -> Option<Topology> {
+    let observes = role.is_observer() && carries_multihop;
+    observes.then(|| Topology::with_max_age(tuning::LINKSTATE_MAX_AGE))
 }
 
 /// The co-host policy of a node of `role` whose setup chose `policy`.
@@ -2053,6 +2063,11 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     let (unicast_rx, unicast_acceptor) = unicast_inbox(relay_transport, admission.clone());
     let (chunk_rx, chunk_acceptor) = chunk_inbox(relay_transport, admission.clone());
 
+    // The mesh policy's `multihop`, on a node that has a direct path for its underlay to
+    // forward over: UDP, or a WebRTC data channel when IP is cleared. With neither there is
+    // no direct path, and no handle.
+    let carries_multihop =
+        mesh_config.transport.allows(Transport::Multihop) && (transports.udp || transports.webrtc);
     let build = SetupBuild {
         author: &author,
         sink: sink.as_ref(),
@@ -2061,14 +2076,9 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         unicast_acceptor: &unicast_acceptor,
         chunk_acceptor: &chunk_acceptor,
         admission: &admission,
-        // The mesh policy's `multihop`, on a node that has a direct path for its underlay to
-        // forward over: UDP, or a WebRTC data channel when IP is cleared. With neither there is
-        // no direct path, and no handle.
-        // An observer has none either: with no handle it sends no link vector and forwards no
-        // cell, so no route goes through it.
-        multihop: role.is_member()
-            && mesh_config.transport.allows(Transport::Multihop)
-            && (transports.udp || transports.webrtc),
+        // An observer has no handle: it sends no link vector and forwards no cell, so no route
+        // goes through it. It keeps the bare table instead.
+        multihop: role.is_member() && carries_multihop,
         transports,
         protocols: sync::Mutex::new(protocols),
         rung_tx: &rung_tx,
@@ -2197,6 +2207,8 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             sink,
             max_connections,
             role,
+            #[cfg(feature = "multihop")]
+            observed_links: observed_links(role, carries_multihop),
             runtime_base,
             state_file,
             live_count,

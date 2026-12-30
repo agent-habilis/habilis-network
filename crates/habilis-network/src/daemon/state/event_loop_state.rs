@@ -20,6 +20,8 @@ use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
+#[cfg(feature = "multihop")]
+use habilis_network_iroh_multihop_transport::{AppId, LinkVector, Topology};
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -867,6 +869,11 @@ pub struct EventLoopState {
     /// [`crate::transport::underlay_webrtc`].
     #[cfg(feature = "multihop")]
     pub(crate) underlay_webrtc: Option<underlay_webrtc::UnderlayWebRtc>,
+    /// The link-state table of an observer on a mesh with multihop: it takes the vectors of the
+    /// members and routes nothing. A member holds its table in `multihop`, so only one of the two
+    /// is ever set.
+    #[cfg(feature = "multihop")]
+    pub(crate) observed_links: Option<Topology>,
     /// The link vectors whose author has no endpoint bound in the roster yet, until the binding
     /// is written (see `bind_peer_endpoint`).
     #[cfg(feature = "multihop")]
@@ -1237,6 +1244,8 @@ impl EventLoopState {
             multihop: None,
             #[cfg(feature = "multihop")]
             underlay_webrtc: None,
+            #[cfg(feature = "multihop")]
+            observed_links: None,
             #[cfg(feature = "multihop")]
             parked_link_states: ParkedLinkStates::default(),
             #[cfg(feature = "multihop")]
@@ -3247,10 +3256,7 @@ impl EventLoopState {
             );
             return;
         }
-        let Some(handle) = self.multihop.as_ref() else {
-            return;
-        };
-        let updated = handle.feed_topology(vector);
+        let updated = self.feed_link_vector(vector);
         tracing::debug!(target: "habilis_network::gossip",
             updated,
             "multihop link-state received after its binding"
@@ -3258,6 +3264,61 @@ impl EventLoopState {
         if updated {
             underlay_webrtc::tick_now(self);
         }
+    }
+
+    /// Whether this node keeps a link-state table: the transport of a member, or the table of an
+    /// observer.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn takes_link_vectors(&self) -> bool {
+        self.multihop.is_some() || self.observed_links.is_some()
+    }
+
+    /// Give `vector` to the link-state table, which checks its signature, its age and its
+    /// sequence. Returns whether the routes of this node can be other now: never for an observer,
+    /// which routes nothing.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn feed_link_vector(&mut self, vector: LinkVector) -> bool {
+        if let Some(handle) = self.multihop.as_ref() {
+            return handle.feed_topology(vector);
+        }
+        if let Some(table) = self.observed_links.as_mut() {
+            table.ingest(vector);
+        }
+        false
+    }
+
+    /// Drop the vectors that are too old.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn expire_link_vectors(&mut self) {
+        if let Some(handle) = self.multihop.as_ref() {
+            let _ = handle.expire_stale();
+        }
+        if let Some(table) = self.observed_links.as_mut() {
+            table.expire_stale();
+        }
+    }
+
+    /// Drop the vector of a member that left. Returns whether the routes of this node can be other
+    /// now.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn drop_link_origin(&mut self, endpoint: EndpointId) -> bool {
+        let origin = AppId::new(endpoint);
+        if let Some(handle) = self.multihop.as_ref() {
+            let _ = handle.remove_origin(origin);
+            return true;
+        }
+        if let Some(table) = self.observed_links.as_mut() {
+            table.remove(origin);
+        }
+        false
+    }
+
+    /// Whether the signer that proved `endpoint` named itself an observer.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn is_observer_endpoint(&self, endpoint: EndpointId) -> bool {
+        self.proven_endpoints
+            .trusted_signer(endpoint)
+            .is_some_and(|key| self.observers.holds(&key))
     }
 
     /// Mark the gossip topic closed without a real stream end — how the

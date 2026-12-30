@@ -1237,9 +1237,9 @@ fn handle_link_state(message: &Verified, state: &mut EventLoopState) -> bool {
     }
     #[cfg(feature = "multihop")]
     {
-        let Some(handle) = state.multihop.as_ref() else {
+        if !state.takes_link_vectors() {
             return false; // multihop off: nothing consumes the routing table
-        };
+        }
         let decoded: serde_json::Result<habilis_network_iroh_multihop_transport::LinkVector> =
             serde_json::from_str(message.body.as_str());
         match decoded {
@@ -1271,7 +1271,7 @@ fn handle_link_state(message: &Verified, state: &mut EventLoopState) -> bool {
                     );
                     return false;
                 }
-                let updated = handle.feed_topology(vector);
+                let updated = state.feed_link_vector(vector);
                 // A vector that waited for this author is older than the one just fed.
                 state.parked_link_states.take(&signer);
                 tracing::debug!(target: "habilis_network::gossip",
@@ -2681,6 +2681,64 @@ mod first_contact_tests {
                     "the mark of one key dropped the slice of another: {view}"
                 );
             }
+            node.endpoint.close().await;
+        });
+    }
+
+    /// An observer takes a link vector by the same path as a member: it waits for the endpoint that its signer proved,
+    /// a vector that names another origin is refused, and it never says that a route can be other.
+    #[cfg(feature = "multihop")]
+    #[test]
+    fn an_observer_takes_a_link_vector_only_for_the_endpoint_that_its_signer_proved() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::util::clock;
+            use habilis_network_iroh_multihop_transport::{AppId, LinkVector, Topology};
+
+            let node = Node::spawn().await;
+            let signer = Identity::generate();
+            let origin = iroh::SecretKey::from_bytes(&[5; 32]);
+            let stranger = iroh::SecretKey::from_bytes(&[6; 32]);
+            let seq = JsUint::saturating(clock::unix_millis());
+            let message = |secret: &iroh::SecretKey| {
+                let vector = LinkVector::signed(
+                    secret,
+                    seq,
+                    iroh::EndpointAddr::new(secret.public()),
+                    vec![(AppId::new(node.endpoint.id()), 1)],
+                );
+                let body = serde_json::to_string(&vector).expect("a vector serializes");
+                Message::new_link_state(
+                    &node.mesh,
+                    &nick("writer"),
+                    MessageBody::from(body.as_str()),
+                )
+                .sign(&signer)
+            };
+            let mut state = fresh_state();
+            state.observed_links = Some(Topology::default());
+            state.peers.insert(signer.author_key());
+            let edges = |held: &EventLoopState| {
+                let table = held.observed_links.as_ref().expect("an observer");
+                table.view(AppId::new(node.endpoint.id())).edges.len()
+            };
+
+            assert!(
+                !super::handle_link_state(&message(&origin), &mut state),
+                "an observer routes nothing, so no route changed"
+            );
+            assert_eq!(edges(&state), 0, "a vector of an unproven signer waits");
+            state.note_proven_endpoint(signer.author_key(), origin.public(), UnixSecs::from(1));
+            assert_eq!(edges(&state), 1, "the proof feeds the vector that waited");
+
+            assert!(
+                !super::handle_link_state(&message(&stranger), &mut state),
+                "an observer routes nothing, so no route changed"
+            );
+            assert_eq!(
+                edges(&state),
+                1,
+                "a vector of an endpoint that the signer did not prove is refused"
+            );
             node.endpoint.close().await;
         });
     }

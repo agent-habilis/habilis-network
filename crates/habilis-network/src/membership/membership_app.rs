@@ -467,6 +467,11 @@ pub struct PairReading {
 #[non_exhaustive]
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub enum InspectTest {
+    /// Tests only: the view of the `meta` channel as JSON.
+    MetaJson {
+        /// Gets the text of the answer.
+        reply: oneshot::Sender<String>,
+    },
     /// Tests only: the endpoint id of this node. A test that needs the order of two
     /// ids (the lower id offers a session) reads them here.
     EndpointId {
@@ -1234,6 +1239,10 @@ impl MembershipApp {
         context: &HandlerCtx<'_>,
     ) -> bool {
         match request {
+            InspectTest::MetaJson { reply } => {
+                let _ = reply.send(state.docs.to_json(Channel::Meta).to_string());
+                false
+            }
             InspectTest::EndpointId { reply } => {
                 let _ = reply.send(context.endpoint.id());
                 false

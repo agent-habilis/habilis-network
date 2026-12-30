@@ -846,6 +846,10 @@ fn wire_transports(
     state.unicast_pool.set_tally(state.idle.wire_out.clone());
     // Before the first write, so the initial advertisement carries a real count.
     state.live_count = runtime.live_count.take();
+    #[cfg(feature = "multihop")]
+    {
+        state.observed_links = runtime.observed_links.take();
+    }
     state.role = runtime.role;
     state.relay_transport = transports.relay_transport;
     if webrtc::session_policy::node_graft_needs_session(
@@ -1075,9 +1079,7 @@ async fn advertise_links(
     // Before the early return, and before our own vector goes in: a peer that has
     // stopped advertising must not keep its edges in the graph, and a node that is
     // not meshed yet keeps hearing vectors it will route over once it is.
-    if let Some(handle) = state.multihop.as_ref() {
-        let _ = handle.expire_stale();
-    }
+    state.expire_link_vectors();
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     {
         if state.test_holds.contains(&TestHold::LinkState) {
@@ -1099,7 +1101,9 @@ async fn advertise_links(
         .map(|underlay| underlay_webrtc::held_members(state, underlay))
         .unwrap_or_default();
     let stuck: HashSet<EndpointId> = handle.stuck_hops().map(AppId::get).collect();
-    let members = advertised_members(&state.linked_endpoints, &held, &stuck);
+    let mut members = advertised_members(&state.linked_endpoints, &held, &stuck);
+    // An observer advertises no link, so no route uses the edge to it.
+    members.retain(|member| !state.is_observer_endpoint(*member));
     // The tick measures each link again; a vector between two ticks keeps the costs that went
     // out, so that a measure that moves does not send a broadcast of its own.
     let refresh = if only_if_changed {
@@ -1220,7 +1224,7 @@ fn linkstate_due_at(_state: &EventLoopState) -> Option<TokioInstant> {
 /// for a tick that has nothing to send.
 #[cfg(feature = "multihop")]
 fn multihop_on(state: &EventLoopState) -> bool {
-    state.multihop.is_some()
+    state.takes_link_vectors()
 }
 
 /// Without the `multihop` feature there is no multihop transport.

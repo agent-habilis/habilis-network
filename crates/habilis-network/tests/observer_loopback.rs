@@ -80,6 +80,13 @@ impl Member {
         request.await.expect("the loop answers")
     }
 
+    async fn meta(&self) -> String {
+        let request = self
+            .membership
+            .request(|reply| Request::InspectTest(InspectTest::MetaJson { reply }));
+        request.await.expect("the loop answers")
+    }
+
     async fn snapshot(&self) -> TopologySnapshot {
         let request = self
             .membership
@@ -99,6 +106,17 @@ impl Member {
         let snapshot: TopologySnapshot = self.snapshot().await;
         let links = snapshot.peers.iter().filter(|peer| peer.neighbor);
         links.filter_map(|peer| peer.nickname.clone()).collect()
+    }
+
+    /// Whether the graph of this member has vectors, and no edge from or to `endpoint`.
+    async fn has_no_edge_of(&self, endpoint: &str) -> bool {
+        let snapshot: TopologySnapshot = self.snapshot().await;
+        let graph = snapshot.graph.expect("a member has a graph");
+        let clear = graph
+            .edges
+            .iter()
+            .all(|edge| edge.from != endpoint && edge.to != endpoint);
+        !graph.edges.is_empty() && clear
     }
 
     async fn write(&self, merge: serde_json::Value) -> Result<(), SendError> {
@@ -194,6 +212,10 @@ async fn forced_writes_are_dropped(watch: &Member, members: [&Member; 3]) {
         .write(serde_json::json!({"note": "from-bob"}))
         .await
         .expect("a member writes");
+    members[1]
+        .force(Channel::Meta, serde_json::json!({"note": "meta-of-bob"}))
+        .await
+        .expect("a member writes");
     for member in members {
         until("the write of bob never arrived", async || {
             member.state().await.contains("from-bob")
@@ -203,6 +225,15 @@ async fn forced_writes_are_dropped(watch: &Member, members: [&Member; 3]) {
         assert!(
             state.contains("from-alice") && !state.contains("forced-"),
             "the observer changed the state: {state}"
+        );
+        until("the meta write of bob never arrived", async || {
+            member.meta().await.contains("meta-of-bob")
+        })
+        .await;
+        let meta = member.meta().await;
+        assert!(
+            !meta.contains("forced-"),
+            "the observer changed the meta: {meta}"
         );
     }
 }
@@ -216,6 +247,11 @@ async fn no_link_is_lost_and_no_route_passes(watch: &Member, members: [&Member; 
         (bob, ["alice", "carol"]),
         (carol, ["alice", "bob"]),
     ] {
+        // A vector of before the member knew the observer leaves with the next one.
+        until("a member kept an edge of the observer", async || {
+            member.has_no_edge_of(&observer).await
+        })
+        .await;
         let snapshot: TopologySnapshot = member.snapshot().await;
         for nick in others {
             assert!(
@@ -233,16 +269,41 @@ async fn no_link_is_lost_and_no_route_passes(watch: &Member, members: [&Member; 
                 .all(|peer| peer.via.as_deref() != Some(observer.as_str())),
             "a route goes through the observer: {snapshot:?}"
         );
-        let graph = snapshot.graph.as_ref().expect("a member has a graph");
-        assert!(
-            !graph.edges.is_empty(),
-            "the member has no link vector at all: {graph:?}"
-        );
-        assert!(
-            graph.edges.iter().all(|edge| edge.from != observer),
-            "the observer advertised a link: {graph:?}"
-        );
     }
+}
+
+/// The graph of the observer has each edge between the members, both ways, and none of its own.
+async fn observer_reads_the_graph(watch: &Member, members: [&Member; 3]) {
+    let observer: String = watch.endpoint().await;
+    let mut ids: Vec<String> = Vec::new();
+    for member in members {
+        ids.push(member.endpoint().await);
+    }
+    until(
+        "the observer never held every edge of the members",
+        async || {
+            let snapshot: TopologySnapshot = watch.snapshot().await;
+            let Some(graph) = snapshot.graph else {
+                return false;
+            };
+            let edges: BTreeSet<(String, String)> = graph
+                .edges
+                .into_iter()
+                .map(|edge| (edge.from, edge.to))
+                .collect();
+            pairs(&ids).all(|pair| edges.contains(&pair))
+                && edges.iter().all(|(from, _)| *from != observer)
+        },
+    )
+    .await;
+}
+
+/// Each ordered pair of two other ids.
+fn pairs(ids: &[String]) -> impl Iterator<Item = (String, String)> + '_ {
+    ids.iter().flat_map(move |from| {
+        let others = ids.iter().filter(move |to| *to != from);
+        others.map(move |to| (from.clone(), to.clone()))
+    })
 }
 
 /// The observer reads the key, the paths and the round trip of each member.
@@ -251,15 +312,14 @@ async fn reads_how_it_reaches_each_member(watch: &Member) {
         "the observer never read a key, a path and a round trip",
         async || {
             let snapshot: TopologySnapshot = watch.snapshot().await;
-            snapshot.graph.is_none()
-                && snapshot
-                    .peers
-                    .iter()
-                    .filter(|peer| {
-                        peer.key.is_some() && !peer.paths.is_empty() && peer.rtt_ms.is_some()
-                    })
-                    .count()
-                    >= 3
+            snapshot
+                .peers
+                .iter()
+                .filter(|peer| {
+                    peer.key.is_some() && !peer.paths.is_empty() && peer.rtt_ms.is_some()
+                })
+                .count()
+                >= 3
         },
     )
     .await;
@@ -310,6 +370,7 @@ fn an_observer_reads_the_mesh_and_changes_nothing() {
         forced_writes_are_dropped(&watch, [&alice, &bob, &carol]).await;
         no_link_is_lost_and_no_route_passes(&watch, [&alice, &bob, &carol]).await;
         reads_how_it_reaches_each_member(&watch).await;
+        observer_reads_the_graph(&watch, [&alice, &bob, &carol]).await;
 
         for member in [watch, alice, bob, carol] {
             let _ = member.membership.node.leave().await;

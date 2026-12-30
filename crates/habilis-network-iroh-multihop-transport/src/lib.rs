@@ -96,7 +96,7 @@ use iroh::address_lookup::AddressLookup;
 use iroh::endpoint::transports::{CustomTransport, PathSelector};
 use iroh::{Endpoint, EndpointAddr, SecretKey, Watcher as _};
 use n0_future::boxed::BoxStream;
-use n0_future::time::{Duration, Instant};
+use n0_future::time::Duration;
 
 pub use handle_error::HandleError;
 
@@ -802,7 +802,7 @@ impl MultihopHandle {
             .topology
             .write()
             .expect("topology lock poisoned")
-            .expire_older_than(Instant::now(), topology::wall_clock_ms())
+            .expire_stale()
     }
 
     /// A JSON-serializable snapshot of the routing graph from this node's point of
