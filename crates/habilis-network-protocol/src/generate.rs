@@ -126,7 +126,7 @@ mod tests {
     /// A property over a generator that makes 1 kind of value only still passes, so the kinds are
     /// counted here.
     #[test]
-    fn a_run_makes_text_beyond_the_stand_in_and_each_kind_of_config() {
+    fn prop_a_run_makes_text_beyond_the_stand_in_and_each_kind_of_config() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut text, mut public, mut loopback, mut named) = (false, false, false, false);
         Property::new(1024).check(|input| {
