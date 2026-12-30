@@ -14,6 +14,7 @@
 //! or ICE never leaves `new`. A runner that gets all four right is the
 //! difference between a suite anyone can run and one only its author can.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ mod mutants;
 mod scope;
 mod selection;
 mod util;
+mod warm;
 mod wasm;
 
 use scope::Scope;
@@ -147,6 +149,12 @@ enum Task {
     },
     /// Remove build artifacts.
     Clean,
+    /// Give a new checkout of this repository a copy of this target folder without the builds of
+    /// the crates of the repository, so that it builds no dependency again.
+    Warm {
+        /// The top folder of the new checkout. It must have no target folder.
+        checkout: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -179,7 +187,8 @@ fn main() -> ExitCode {
         | Task::E2e(_)
         | Task::Benchmark(_)
         | Task::Matrix { .. } => Some(Claim::Keep),
-        Task::Fmt { .. } | Task::Clean => None,
+        // `warm` takes the lock itself, alone.
+        Task::Fmt { .. } | Task::Clean | Task::Warm { .. } => None,
     };
     let _target = claim.and_then(|claim| util::claim_target(&sh, claim));
 
@@ -191,6 +200,7 @@ fn main() -> ExitCode {
 
 fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
     match task {
+        Task::Warm { checkout } => warm::run(sh, &checkout),
         Task::Ci { scope } => scoped(sh, &scope, dev::ci),
         Task::Fmt { check, scope } => {
             let Some(scope) = scope.resolve(sh)? else {

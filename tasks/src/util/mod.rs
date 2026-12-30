@@ -21,7 +21,9 @@ mod reexec;
 mod skip;
 mod wait;
 
-pub(crate) use claim::{Claim, claim_target};
+pub(crate) use claim::{
+    Claim, claim_target, local_crates, lock_alone, remove_crates, target_folder_with_the_builds,
+};
 pub(crate) use json::json_to_string;
 pub(crate) use metadata::{Metadata, metadata, target_dir};
 pub(crate) use paths::repo_root;

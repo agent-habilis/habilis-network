@@ -233,7 +233,7 @@ fn members(sh: &Shell) -> Result<Vec<String>, Box<dyn error::Error>> {
 
 /// A `git` command that reads the repository of its folder. `GIT_DIR` and its kind, which a
 /// git hook sets, win over the folder, and the run is then narrow or empty with no error.
-fn git(sh: &Shell) -> Cmd<'_> {
+pub(crate) fn git(sh: &Shell) -> Cmd<'_> {
     let mut command = cmd!(sh, "git");
     for (name, _) in env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
