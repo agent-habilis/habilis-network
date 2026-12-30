@@ -320,6 +320,77 @@ mod tests {
         check_turn_aways(&[(0, 0), (1, 30), (400, 0), (401, 30)]);
     }
 
+    /// **The record of a refusal goes a longest wait after its wait ended.** The wait outlives the
+    /// link of the peer, so only this trim bounds the records.
+    #[test]
+    fn a_refusal_drops_the_records_whose_wait_ended_a_longest_wait_ago() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let newcomer = peer(99);
+        let limit = tuning::CAP_REFUSAL_COOLDOWN + tuning::CAP_REFUSAL_COOLDOWN_MAX;
+        let rows = [
+            (
+                "just before the limit",
+                limit.saturating_sub(Duration::from_millis(1)),
+                21,
+            ),
+            ("at the limit", limit, 1),
+            ("long after the limit", limit * 2, 1),
+        ];
+        for (name, elapsed, kept) in rows {
+            let mut backoff = RefusalBackoff::default();
+            for byte in 1..=20 {
+                backoff.note(peer(byte), start);
+            }
+
+            backoff.note(newcomer, start + elapsed);
+
+            assert_eq!(backoff.by_peer.len(), kept, "{name}");
+            assert!(
+                backoff.by_peer.contains_key(&newcomer),
+                "{name}: the new refusal"
+            );
+        }
+    }
+
+    /// **The record of a turn-away goes after the longest wait.**
+    #[test]
+    fn a_turn_away_drops_the_records_older_than_the_longest_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let newcomer = peer(99);
+        let limit = tuning::CAP_REFUSAL_COOLDOWN_MAX;
+        let rows = [
+            (
+                "just before the limit",
+                limit.saturating_sub(Duration::from_millis(1)),
+                21,
+            ),
+            ("at the limit", limit, 1),
+            ("long after the limit", limit * 2, 1),
+        ];
+        for (name, elapsed, kept) in rows {
+            let mut backoff = RefusalBackoff::default();
+            for byte in 1..=20 {
+                assert!(
+                    backoff.note_stranger(peer(byte), start),
+                    "{name}: a first turn-away"
+                );
+            }
+
+            assert!(
+                backoff.note_stranger(newcomer, start + elapsed),
+                "{name}: a first turn-away of the newcomer"
+            );
+
+            assert_eq!(backoff.strangers.len(), kept, "{name}");
+            assert!(
+                backoff.strangers.contains_key(&newcomer),
+                "{name}: the new turn-away"
+            );
+        }
+    }
+
     /// A refusal at the cap and a turn-away are two reasons, so neither makes the wait of the other longer.
     #[test]
     fn a_refusal_and_a_turn_away_do_not_double_the_wait_of_each_other() {
