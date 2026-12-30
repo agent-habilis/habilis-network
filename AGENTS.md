@@ -16,7 +16,7 @@ After each edit, run the smallest check that can fail. Run the full gate 1 time,
 
 A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
 
-A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. Steps 3 and 4 can build the dependencies with other features than the full gate, so only step 5 is the proof. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
+A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 
