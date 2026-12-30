@@ -409,6 +409,7 @@ That is no guarantee of a link: until iroh 1.6, a relay of the list that refuses
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
 A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at once and 1 more each second.
 An answer that names a holder outside the mesh of the joiner holds its claim of the rendezvous back for 30 s, once for each holder, so that no second group forms.
+The start of a hold ends the claim under way, as a new holder in the mesh does: the kept free reading, the turn to claim and the probe that is out count for nothing after it.
 The hold ends at a link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the claim window opens at once.
 What a knock made, its address and its dial, is taken back when no link comes in 30 s.
 A knock keeps to the limits of the `WebRTC` lanes of the members and evicts nobody, neither at its start nor when its round ends: with no room left by then, the new session is given up.

@@ -280,6 +280,7 @@ fn note_door_answer(
     }
     let held = state.door_links.hold_claim_for(holder, Instant::now());
     if held {
+        state.end_claim_for_a_holder();
         tracing::info!(
             target: "habilis_network::beacon",
             node = %node.fmt_short(),

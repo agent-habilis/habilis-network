@@ -2387,6 +2387,14 @@ impl EventLoopState {
         self.refresh_link_count();
     }
 
+    /// Another node holds the rendezvous now, in the mesh or outside of it: what we read before counts for nothing. The
+    /// free reading goes, our turn to claim goes, and the loop ends the probe that is out. A claim then needs two new free
+    /// readings.
+    pub(crate) fn end_claim_for_a_holder(&mut self) {
+        self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.takeover.holder_came();
+    }
+
     /// A member's `PeerInfo` read: `flag.held` says it holds the rendezvous. A flag from a
     /// proven sender is remembered whether we hold the rendezvous or not. When we hold it too and
     /// the sender has a lower id, our next ask of who serves the rendezvous comes now
@@ -2410,8 +2418,7 @@ impl EventLoopState {
         if self.rival_holders.insert(signer, sender) != Some(sender) {
             // What was read before this holder came says nothing once it leaves. A flag repeats
             // with each `PeerInfo`, so only the first one counts.
-            self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
-            self.takeover.holder_came();
+            self.end_claim_for_a_holder();
         }
         // It is in the mesh: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&sender);
