@@ -2267,7 +2267,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     }
 
     async fn beacon_closed(&mut self) {
-        // Each beacon that was shed (a yield to a rival, or a rehome) is closed: the id is free of
+        // Each endpoint with the id that was let go of is closed: a beacon that was shed (a yield
+        // to a rival, or a rehome), a dead beacon, or a bind that came too late. The id is free of
         // our own corpse, so the re-probe starts now. The reclaim tick below stays as the net.
         self.state.beacon_closing = None;
         self.state.idle.reclaim += 1;

@@ -42,7 +42,7 @@ pub(crate) async fn claim_after_probe(
 /// Whether the beacon slot is free to (re)claim: empty, or holding a
 /// rendezvous whose co-host task has ended.
 ///
-/// A dead one is [`Rendezvous::shed_then`], never dropped: the co-host *task*
+/// A dead one is [`super::Rendezvous::shed_then`], never dropped: the co-host *task*
 /// ending says nothing about the endpoint, which is still open and still
 /// registered under `rendezvous_id`. Dropping it there abandons a live socket
 /// — iroh logs `Endpoint dropped without calling Endpoint::close` and joiners
