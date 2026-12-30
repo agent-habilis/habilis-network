@@ -1,5 +1,4 @@
-use std::env;
-use std::panic::{self, AssertUnwindSafe};
+use std::{env, thread};
 
 use arbitrary::Unstructured;
 
@@ -19,7 +18,7 @@ enum Plan {
 
 impl Plan {
     /// The plan that the values of `PROPERTY_SEED` and `PROPERTY_REPLAY` name, if they name one.
-    fn from_values(base_seed: Option<&str>, replay: Option<&str>) -> Option<Self> {
+    fn of_values(base_seed: Option<&str>, replay: Option<&str>) -> Option<Self> {
         if let Some(text) = replay {
             return Some(Plan::Replay {
                 case_seed: parse_seed(text),
@@ -80,7 +79,7 @@ impl Property {
             plan: Plan::Run {
                 base_seed: BASE_SEED,
             },
-            forced: Plan::from_values(base_seed.as_deref(), replay.as_deref()),
+            forced: Plan::of_values(base_seed.as_deref(), replay.as_deref()),
         }
     }
 
@@ -115,7 +114,12 @@ impl Property {
         match self.forced.unwrap_or(self.plan) {
             Plan::Replay { case_seed } => {
                 self.case(case_seed, &mut property, &mut tally);
-                panic!("the replayed case passed (or was skipped), unset PROPERTY_REPLAY");
+                let outcome = if tally.skipped == 0 {
+                    "passed"
+                } else {
+                    "was skipped"
+                };
+                panic!("the replayed case {outcome}, unset PROPERTY_REPLAY");
             }
             Plan::Run { base_seed } => {
                 let mut seeds = base_seed;
@@ -148,20 +152,25 @@ impl Property {
     ) {
         let bytes = bytes_of(seed, self.bytes);
         let mut input = Unstructured::new(&bytes);
-        match panic::catch_unwind(AssertUnwindSafe(|| property(&mut input))) {
-            Ok(Ok(())) => {
+        let _note = SeedNote(seed);
+        match property(&mut input) {
+            Ok(()) => {
                 tally.ran += 1;
                 tally.exhausted += u32::from(input.is_empty());
             }
-            Ok(Err(_)) => tally.skipped += 1,
-            Err(payload) => {
-                let message = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("a panic with no text");
-                panic!("{message}\nreplay this case with PROPERTY_REPLAY={seed:#018x}");
-            }
+            Err(_) => tally.skipped += 1,
+        }
+    }
+}
+
+/// Names the seed of a case when its property panics. It prints from `drop`, so the runner does
+/// not catch the panic, and the panic keeps its own message and backtrace.
+struct SeedNote(u64);
+
+impl Drop for SeedNote {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("replay this case with PROPERTY_REPLAY={:#018x}", self.0);
         }
     }
 }
@@ -173,14 +182,16 @@ mod tests {
     #[test]
     fn the_variables_choose_the_plan() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(Plan::from_values(None, None), None);
+        assert_eq!(Plan::of_values(None, None), None, "no variable, no plan");
         assert_eq!(
-            Plan::from_values(Some("0"), None),
-            Some(Plan::Run { base_seed: 0 })
+            Plan::of_values(Some("0"), None),
+            Some(Plan::Run { base_seed: 0 }),
+            "the seed variable"
         );
         assert_eq!(
-            Plan::from_values(Some("9"), Some("0x1f")),
-            Some(Plan::Replay { case_seed: 31 })
+            Plan::of_values(Some("9"), Some("0x1f")),
+            Some(Plan::Replay { case_seed: 31 }),
+            "the replay variable wins"
         );
     }
 
@@ -188,7 +199,7 @@ mod tests {
     #[should_panic(expected = "is no seed")]
     fn text_that_is_no_seed_fails() {
         let _guard = ::habilis_network_test_tracing::init();
-        let _ = Plan::from_values(Some("seven"), None);
+        let _ = Plan::of_values(Some("seven"), None);
     }
 
     /// The first 2 outputs of `SplitMix64` for seed 0, from its reference code.
@@ -196,7 +207,7 @@ mod tests {
     fn the_mix_is_splitmix64() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = 0;
-        assert_eq!(mix(&mut state), 0xe220_a839_7b1d_cdaf);
-        assert_eq!(mix(&mut state), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(mix(&mut state), 0xe220_a839_7b1d_cdaf, "output 1");
+        assert_eq!(mix(&mut state), 0x6e78_9e6a_a1b9_65f4, "output 2");
     }
 }

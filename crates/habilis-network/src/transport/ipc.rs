@@ -160,7 +160,8 @@ mod tests {
         const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
         fn printable(input: &mut Unstructured<'_>) -> Result<String> {
-            let bytes = collection(input, 0..=199, |input| input.int_in_range(0x20_u8..=0x7d))?;
+            let bytes: Vec<u8> =
+                collection(input, 0..=199, |input| input.int_in_range(0x20_u8..=0x7d))?;
             Ok(bytes.into_iter().map(char::from).collect())
         }
 
@@ -174,14 +175,14 @@ mod tests {
 
         fn assert_ok_reply(id: &str) {
             let reply = parsed(&json_reply::json_ok(id));
-            assert_eq!(reply["ok"], true);
-            assert_eq!(reply["id"], id);
+            assert_eq!(reply["ok"], true, "{id:?}");
+            assert_eq!(reply["id"], id, "the id of the reply");
         }
 
         fn assert_error_reply(message: &str) {
             let reply = parsed(&json_reply::json_error(message));
-            assert_eq!(reply["ok"], false);
-            assert_eq!(reply["error"], message);
+            assert_eq!(reply["ok"], false, "{message:?}");
+            assert_eq!(reply["error"], message, "the error of the reply");
         }
 
         // ── JSON response validity ────────────────────────────

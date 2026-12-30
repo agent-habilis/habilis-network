@@ -11,21 +11,21 @@ fn a_collection_takes_each_length_of_its_range() {
     let _guard = ::habilis_network_test_tracing::init();
     let mut lengths = BTreeSet::new();
     Property::new(64).check(|input| {
-        let items = collection(input, 0..=5, |input| input.int_in_range(0_u8..=9))?;
+        let items: Vec<u8> = collection(input, 0..=5, |input| input.int_in_range(0_u8..=9))?;
         lengths.insert(items.len());
         Ok(())
     });
-    assert_eq!(lengths, BTreeSet::from([0, 1, 2, 3, 4, 5]));
+    assert_eq!(lengths, BTreeSet::from([0, 1, 2, 3, 4, 5]), "lengths");
 }
 
 #[test]
 fn a_length_of_0_gives_an_empty_value() {
     let _guard = ::habilis_network_test_tracing::init();
     Property::new(16).check(|input| {
-        let items = collection(input, 0..=0, |input| input.int_in_range(0_u8..=9))?;
-        assert_eq!(items, Vec::new());
-        assert_eq!(text(input, 0..=0, "ab")?, "");
-        assert_eq!(unicode_text(input, 0..=0)?, "");
+        let items: Vec<u8> = collection(input, 0..=0, |input| input.int_in_range(0_u8..=9))?;
+        assert_eq!(items, Vec::new(), "no item");
+        assert_eq!(text(input, 0..=0, "ab")?, "", "no character");
+        assert_eq!(unicode_text(input, 0..=0)?, "", "no character");
         let _: u8 = input.arbitrary()?;
         Ok(())
     });
@@ -41,7 +41,7 @@ fn text_takes_only_the_characters_of_its_set() {
         seen.extend(value.chars());
         Ok(())
     });
-    assert_eq!(seen, BTreeSet::from(['a', 'é', '☃']));
+    assert_eq!(seen, BTreeSet::from(['a', 'é', '☃']), "characters");
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn unicode_text_holds_each_utf8_width() {
         widths.extend(value.chars().map(char::len_utf8));
         Ok(())
     });
-    assert_eq!(widths, BTreeSet::from([1, 2, 3, 4]));
+    assert_eq!(widths, BTreeSet::from([1, 2, 3, 4]), "widths");
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn a_unicode_character_skips_no_case() {
         }
         Ok(())
     });
-    assert_eq!(tally.skipped(), 0);
+    assert_eq!(tally.skipped(), 0, "each number is a character");
     assert!(above_the_surrogates, "no character from 0xE000 to 0xFFFF");
 }
 
@@ -81,6 +81,7 @@ fn the_numbers_jump_the_surrogates() {
         // The first number past the range of width 3 starts the range again.
         ([2, 0xf0, 0x00], '\u{800}'),
     ] {
-        assert_eq!(unicode_char(&mut Unstructured::new(&bytes)), Ok(expected));
+        let character = unicode_char(&mut Unstructured::new(&bytes));
+        assert_eq!(character, Ok(expected), "{bytes:?}");
     }
 }

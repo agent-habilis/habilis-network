@@ -707,9 +707,9 @@ mod prop {
             config: config.clone(),
         };
         let decoded: LockedMesh = locked.to_string().parse().expect("decode failed");
-        assert_eq!(decoded.seed(), &seed);
-        assert_eq!(decoded.name(), name);
-        assert_eq!(decoded.config(), config);
+        assert_eq!(decoded.seed(), &seed, "the seed of the decoded id");
+        assert_eq!(decoded.name(), name, "the name of the decoded id");
+        assert_eq!(decoded.config(), config, "the config of the decoded id");
     }
 
     fn open_id(seed: Seed, name: MeshName) -> String {
@@ -757,7 +757,7 @@ mod prop {
                 name: mesh_name(input)?,
                 config: mesh_config(input)?,
             };
-            assert_eq!(locked.to_string(), locked.to_string());
+            assert_eq!(locked.to_string(), locked.to_string(), "1 mesh, 2 ids");
             Ok(())
         });
     }
@@ -771,7 +771,7 @@ mod prop {
                 return Err(Error::IncorrectFormat);
             }
             let name = mesh_name(input)?;
-            assert_ne!(open_id(one, name.clone()), open_id(two, name));
+            assert_ne!(open_id(one, name.clone()), open_id(two, name), "2 seeds");
             Ok(())
         });
     }

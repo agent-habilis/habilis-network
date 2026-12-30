@@ -36,7 +36,7 @@ pub fn mesh_name(input: &mut Unstructured<'_>) -> Result<MeshName> {
 }
 
 fn identifier(input: &mut Unstructured<'_>, forbidden: fn(char) -> bool) -> Result<String> {
-    let characters = collection(input, MIN_CHARS..=MAX_CHARS, |input| {
+    let characters: Vec<char> = collection(input, MIN_CHARS..=MAX_CHARS, |input| {
         let character = unicode_char(input)?;
         Ok(if forbidden(character) {
             PLAIN
@@ -53,7 +53,7 @@ fn identifier(input: &mut Unstructured<'_>, forbidden: fn(char) -> bool) -> Resu
 /// # Errors
 /// The error of the input.
 pub fn plain_text(input: &mut Unstructured<'_>, max_chars: usize) -> Result<String> {
-    let characters = collection(input, 0..=max_chars, |input| {
+    let characters: Vec<char> = collection(input, 0..=max_chars, |input| {
         let character = unicode_char(input)?;
         let refused = character.is_control() && !matches!(character, '\n' | '\t' | '\r');
         Ok(if refused { PLAIN } else { character })

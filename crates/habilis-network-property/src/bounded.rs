@@ -1,26 +1,23 @@
+use std::iter;
 use std::ops::RangeInclusive;
 
 use arbitrary::{Error, Result, Unstructured};
 
-/// A vector whose length is in `length`. Each length of the range can occur. When the size of the
-/// range is no power of 2, the lengths in the low part of the range come more often.
+/// A collection whose count of items is in `length`. Each count of the range can occur. When the
+/// size of the range is no power of 2, the counts in the low part of the range come more often.
 ///
 /// # Errors
-/// The error of `item`.
+/// The first error of `item`.
 ///
 /// # Panics
 /// If `length` is empty.
-pub fn collection<T>(
+pub fn collection<T, I: FromIterator<T>>(
     input: &mut Unstructured<'_>,
     length: RangeInclusive<usize>,
     mut item: impl FnMut(&mut Unstructured<'_>) -> Result<T>,
-) -> Result<Vec<T>> {
+) -> Result<I> {
     let count = input.int_in_range(length)?;
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        items.push(item(input)?);
-    }
-    Ok(items)
+    iter::repeat_with(|| item(input)).take(count).collect()
 }
 
 /// Text of the characters of `charset`, with a count of characters in `length`.
@@ -36,8 +33,7 @@ pub fn text(
     charset: &str,
 ) -> Result<String> {
     let characters: Vec<char> = charset.chars().collect();
-    let chosen = collection(input, length, |input| input.choose(&characters).copied())?;
-    Ok(chosen.into_iter().collect())
+    collection(input, length, |input| input.choose(&characters).copied())
 }
 
 /// A character whose UTF-8 width is 1, 2, 3 or 4 bytes, each width as likely as the others.
@@ -70,7 +66,5 @@ pub fn unicode_char(input: &mut Unstructured<'_>) -> Result<char> {
 /// # Panics
 /// If `length` is empty.
 pub fn unicode_text(input: &mut Unstructured<'_>, length: RangeInclusive<usize>) -> Result<String> {
-    Ok(collection(input, length, unicode_char)?
-        .into_iter()
-        .collect())
+    collection(input, length, unicode_char)
 }
