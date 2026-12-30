@@ -34,7 +34,9 @@ pub(crate) enum Packages<'names> {
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
     ///
-    /// Cargo builds this crate only, with the features that it has in the whole workspace.
+    /// Cargo builds this crate only, with the features that it has in the whole workspace. It is
+    /// the fast loop: the members that the crate depends on can have fewer features, so
+    /// `--changed` or the full run decides.
     /// The task keeps the steps that concern the named crates and drops the
     /// rest, so `-p habilis-network` still runs the `blob` feature pass and
     /// `-p habilis-network-util` runs neither that nor any wasm pass.
@@ -72,6 +74,11 @@ impl Scope {
             packages: names,
             ..self.clone()
         }
+    }
+
+    /// Whether cargo builds less than the whole workspace, so that a test file can compile empty.
+    pub(crate) fn builds_less(&self) -> bool {
+        matches!(self.selection(), Packages::Named { .. })
     }
 
     pub(crate) fn selection(&self) -> Packages<'_> {
@@ -647,6 +654,20 @@ mod tests {
             !has("habilis-network-iroh-webrtc-transport/web"),
             "{features:?}"
         );
+    }
+
+    #[test]
+    fn only_the_names_of_a_person_build_less_than_the_workspace() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+        let by_hand = Scope {
+            packages: names.clone(),
+            ..Scope::default()
+        };
+
+        assert!(by_hand.builds_less());
+        assert!(!Scope::of_changed().of_selected(names).builds_less());
+        assert!(!Scope::default().builds_less());
     }
 
     /// With `--in-diff`, a change that selects the workspace but touches no line of a crate

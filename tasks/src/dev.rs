@@ -8,7 +8,7 @@ use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
 use crate::gate::{self, Kind, ParallelTest};
-use crate::scope::{Packages, Scope};
+use crate::scope::Scope;
 use crate::util::output;
 
 use crate::wasm;
@@ -100,8 +100,7 @@ pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
         // A test row runs its binaries concurrently; the rows that name libtest arguments or
         // `--no-run` stay one cargo call.
         if kind == Kind::Test && ParallelTest::applies_to(&argv) {
-            let narrowed = !matches!(scope.selection(), Packages::Workspace);
-            ParallelTest::new(argv, only, narrowed).run()?;
+            ParallelTest::new(argv, only, scope.builds_less()).run()?;
             continue;
         }
         cmd!(sh, "cargo {argv...}").quiet().run()?;

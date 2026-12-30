@@ -20,6 +20,8 @@ A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 
+A `cargo task` run with `-p` is the fast loop: the members that the crate depends on can have fewer features, so `--changed` or the full run decides.
+
 These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
 
 If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
