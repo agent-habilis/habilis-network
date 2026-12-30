@@ -116,6 +116,7 @@ impl Forwarder {
                 allow_relay,
                 stuck_after,
                 close_after: DEFAULT_REFUSED_CLOSE_AFTER,
+                close_gap_limit: stuck_after,
             },
             topology,
             next_hops: Mutex::new(NextHopCache::default()),

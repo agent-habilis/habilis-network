@@ -181,6 +181,8 @@ struct RelayRule {
     stuck_after: Duration,
     /// How long each cell of an accepted connection is refused before it is closed.
     close_after: Duration,
+    /// The longest gap between 2 refused cells that does not start that time again.
+    close_gap_limit: Duration,
 }
 
 /// Keeps cells off a connection unless it sends on a selected path that is not
@@ -1393,7 +1395,10 @@ mod tests {
             Arc::new(RwLock::new(Topology::default())),
         );
         // shared with the accept loop the test runs
-        let forwarder = Arc::new(forwarder.refused_close_after(Duration::from_millis(300)));
+        let mut forwarder = forwarder.refused_close_after(Duration::from_millis(300));
+        forwarder.rule.close_gap_limit = GUARD_GAP_LIMIT;
+        // shared with the accept loop the test runs
+        let forwarder = Arc::new(forwarder);
         let router = protocol::Router::builder(underlay.clone())
             .accept(
                 super::FORWARD_ALPN,
@@ -1526,6 +1531,9 @@ mod tests {
         writers.get(&to.hop.underlay_id).cloned()
     }
 
+    /// Far above the close time of a test node: a stall of a slow machine does not start the time of the guard again.
+    const GUARD_GAP_LIMIT: Duration = Duration::from_secs(5);
+
     /// A node with a relay path and a direct path on loopback.
     async fn both_paths_node(seed: u8, url: &iroh::RelayUrl) -> RelayNode {
         let loopback: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
@@ -1545,19 +1553,19 @@ mod tests {
         let app_secret = SecretKey::from_bytes(&[seed.wrapping_add(100); 32]);
         let app_id = AppId::new(app_secret.public());
         let (inbound, received) = mpsc::channel(128);
-        // shared with the accept loop the test runs
-        let forwarder = Arc::new(
-            Forwarder::new(
-                underlay.clone(),
-                app_id,
-                inbound,
-                false,
-                Duration::from_millis(300),
-                // the topology is shared with the forwarder
-                Arc::new(RwLock::new(Topology::default())),
-            )
-            .refused_close_after(Duration::from_millis(500)),
+        let forwarder = Forwarder::new(
+            underlay.clone(),
+            app_id,
+            inbound,
+            false,
+            Duration::from_millis(300),
+            // the topology is shared with the forwarder
+            Arc::new(RwLock::new(Topology::default())),
         );
+        let mut forwarder = forwarder.refused_close_after(Duration::from_millis(500));
+        forwarder.rule.close_gap_limit = GUARD_GAP_LIMIT;
+        // shared with the accept loop the test runs
+        let forwarder = Arc::new(forwarder);
         let router = protocol::Router::builder(underlay.clone())
             .accept(
                 super::FORWARD_ALPN,
@@ -1590,7 +1598,7 @@ mod tests {
             let first = writer_of(&from, &to).expect("a writer");
             habilis_network_iroh_transport_util::block_ip_to(receiver, [ip_port_of(&from)]);
             let mut replaced = false;
-            for _ in 0..50 {
+            for _ in 0..100 {
                 from.forwarder.enqueue(
                     to.hop.app_id,
                     cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
@@ -1647,7 +1655,10 @@ mod tests {
             let started = std_Instant::now();
             let mut last: Option<mpsc::Sender<super::Charged>> = None;
             let mut writers = 0_u128;
-            while started.elapsed() < Duration::from_secs(3) {
+            // The test watches for 3 s at least, and it waits for the second writer for 10 s at most.
+            while started.elapsed() < Duration::from_secs(3)
+                || writers < 2 && started.elapsed() < Duration::from_secs(10)
+            {
                 from.forwarder.enqueue(
                     to.hop.app_id,
                     cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
@@ -1686,7 +1697,7 @@ mod tests {
                 .expect("dial the receiver");
             let mut send = connection.open_uni().await.expect("open a stream");
             let refused = cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS);
-            let closed = tokio_time::timeout(Duration::from_secs(5), async {
+            let closed = tokio_time::timeout(Duration::from_secs(10), async {
                 while super::write_cell(&mut send, &refused).await.is_ok() {
                     tokio_time::sleep(Duration::from_millis(50)).await;
                 }

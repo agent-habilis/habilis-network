@@ -70,8 +70,9 @@ impl ForwardAcceptor {
                 self.forwarder.note_inbound_refusal(upstream, &connection);
             }
             if let Verdict::Close { refused, lasted } = verdict {
-                tracing::debug!(
-                    target: LOG_TARGET,
+                // A release build shows this line: it says how often a connection needs this repair.
+                tracing::info!(
+                    target: "habilis_network::lookup",
                     neighbor = ?upstream,
                     refused,
                     ?lasted,
@@ -99,7 +100,7 @@ impl ProtocolHandler for ForwardAcceptor {
             ),
             guard: InboundGuard::new(
                 self.forwarder.rule.close_after,
-                self.forwarder.rule.stuck_after,
+                self.forwarder.rule.close_gap_limit,
             ),
         }));
         // Loop ends when the upstream hop closes the connection: normal teardown.
