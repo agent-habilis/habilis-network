@@ -6,12 +6,14 @@
 
 use crate::transport::{self, webrtc};
 use iroh::protocol::{ProtocolHandler, RouterBuilder};
+use iroh_gossip::net::Gossip;
 use std::array;
 #[cfg(feature = "host")]
 use std::net;
 use std::time::Duration;
 #[cfg(feature = "host")]
 use tokio::runtime;
+use tokio::time;
 mod lane_node;
 mod log_capture;
 mod wire_counter;
@@ -63,6 +65,23 @@ pub(crate) fn free_rung_port() -> u16 {
     let is_free = |port: &u16| net::UdpSocket::bind((net::Ipv4Addr::LOCALHOST, *port)).is_ok();
     let free = (from..from + PORTS).map(port_at).find(is_free);
     free.expect("a free loopback port")
+}
+
+/// Stops `gossip`, and returns when `sender` refuses a request.
+///
+/// `Gossip::shutdown` answers before the actor drops the receiver of the sender. On a runtime with more
+/// than one worker, a request in that moment is still taken, and nobody reads it.
+/// Call it with a running clock: under a paused clock, its limit can pass before the actor stops.
+pub(crate) async fn stop_gossip(gossip: &Gossip, sender: &transport::MeshSender) {
+    gossip.shutdown().await.expect("the gossip actor stops");
+    let refused = async {
+        while sender.join_peers(Vec::new()).await.is_ok() {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    time::timeout(Duration::from_secs(10), refused)
+        .await
+        .expect("a stopped gossip refuses a request");
 }
 
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer

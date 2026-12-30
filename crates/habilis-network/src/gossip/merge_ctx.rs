@@ -894,7 +894,8 @@ mod tests {
         Channel, MeshId, Message, MessageBody, Nickname, SymmetricKey, seal_to_body,
     };
     use crate::testing::{
-        endpoint_id, fresh_state, fresh_state_with_mesh_key, longest_mesh_id, nick, test_key,
+        endpoint_id, fresh_state, fresh_state_with_mesh_key, longest_mesh_id, nick, stop_gossip,
+        test_key,
     };
     use crate::transport::probe::PathKind;
     use crate::transport::{PayloadPath, SendError, deliver_in_background};
@@ -1223,7 +1224,7 @@ mod tests {
             let (gossip_sender, receiver) = topic.split();
             let sender = MeshSender::new(gossip_sender);
             // The topic is closed: its sender refuses a broadcast.
-            gossip.shutdown().await.expect("shut gossip down");
+            stop_gossip(&gossip, &sender).await;
             drop(receiver);
 
             let mut state = fresh_state();
