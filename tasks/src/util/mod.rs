@@ -1,6 +1,7 @@
 //! Shared helpers for the tasks in this runner.
 
 pub(crate) mod cdp;
+mod claim;
 #[cfg(any(feature = "mesh", feature = "bench"))]
 pub(crate) mod evaluate;
 pub(crate) mod output;
@@ -20,6 +21,7 @@ mod reexec;
 mod skip;
 mod wait;
 
+pub(crate) use claim::{Claim, claim_target};
 pub(crate) use json::json_to_string;
 pub(crate) use metadata::{Metadata, metadata, target_dir};
 pub(crate) use paths::repo_root;
