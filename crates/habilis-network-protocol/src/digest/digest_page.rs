@@ -404,6 +404,17 @@ mod tests {
         assert!(last.covers(&key(255)), "the last page has no end");
     }
 
+    /// The end key is the first key of the next page, and the last page has none.
+    #[test]
+    fn a_page_ends_at_the_first_key_of_the_next_page() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let rows = vec![entry(1), entry(2)];
+        let first = DigestPage::build(&rows, 1, 0, 2).expect("the first page");
+        assert_eq!(first.end_key(), Some(key(2)), "where page 1 starts");
+        let last = DigestPage::build(&rows, 1, 1, 2).expect("the last page");
+        assert_eq!(last.end_key(), None, "no page after the last");
+    }
+
     /// A page that `build` returns is a page its own wire parser accepts.
     #[test]
     fn a_built_page_survives_the_wire_round_trip() {

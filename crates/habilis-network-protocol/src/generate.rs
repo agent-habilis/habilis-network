@@ -114,3 +114,32 @@ pub fn mesh_config(input: &mut Unstructured<'_>) -> Result<MeshConfig> {
     config.issuer_pubkey = input.arbitrary()?;
     Ok(config)
 }
+
+#[cfg(test)]
+mod tests {
+    use habilis_network_property::Property;
+
+    use super::{PLAIN, mesh_config, plain_text};
+    use crate::MeshConfig;
+    use crate::meshes::RelayChoice;
+
+    /// A property over a generator that makes 1 kind of value only still passes, so the kinds are
+    /// counted here.
+    #[test]
+    fn a_run_makes_text_beyond_the_stand_in_and_each_kind_of_config() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut text, mut public, mut loopback, mut named) = (false, false, false, false);
+        Property::new(1024).check(|input| {
+            text |= plain_text(input, 64)?.chars().any(|c| c != PLAIN);
+            let lookups = mesh_config(input)?.lookups;
+            public |= lookups == MeshConfig::public_preset().lookups;
+            loopback |= lookups == MeshConfig::loopback().lookups;
+            named |= matches!(lookups.relay_lookup, RelayChoice::Custom(_));
+            Ok(())
+        });
+        assert!(text, "no text with a character of its own");
+        assert!(public, "no public preset");
+        assert!(loopback, "no loopback config");
+        assert!(named, "no config with named relays");
+    }
+}
