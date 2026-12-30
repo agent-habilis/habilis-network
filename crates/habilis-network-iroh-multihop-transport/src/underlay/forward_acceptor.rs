@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
@@ -21,6 +22,18 @@ const REFUSED_CELLS: u32 = 1;
 struct InboundGate {
     gate: RelayGate,
     guard: InboundGuard,
+}
+
+/// The line of a close. It says how often a connection needs this repair, so a release build must show it. The
+/// release filter shows the pinned subsystems of the engine only, and `lookup` is the one of the connection lines.
+pub(super) fn log_close(upstream: UnderlayId, refused: u64, lasted: Duration) {
+    tracing::info!(
+        target: "habilis_network::lookup",
+        neighbor = ?upstream,
+        refused,
+        ?lasted,
+        "multihop forwarder closes a connection: it refused each cell of it"
+    );
 }
 
 /// The `FORWARD_ALPN` accept side: read cells off each incoming uni-stream and
@@ -70,14 +83,7 @@ impl ForwardAcceptor {
                 self.forwarder.note_inbound_refusal(upstream, &connection);
             }
             if let Verdict::Close { refused, lasted } = verdict {
-                // A release build shows this line: it says how often a connection needs this repair.
-                tracing::info!(
-                    target: "habilis_network::lookup",
-                    neighbor = ?upstream,
-                    refused,
-                    ?lasted,
-                    "multihop forwarder closes a connection: it refused each cell of it"
-                );
+                log_close(upstream, refused, lasted);
                 connection.close(REFUSED_CELLS.into(), b"multihop: cells refused");
                 break;
             }

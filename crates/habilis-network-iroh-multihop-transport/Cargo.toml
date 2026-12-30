@@ -52,6 +52,8 @@ test-hooks = []
 habilis-network-test-tracing = { path = "../habilis-network-test-tracing" }
 habilis-network-property = { path = "../habilis-network-property" }
 tokio.workspace = true
+# A subscriber of its own, for the test of the level and the target of a log line.
+tracing-subscriber.workspace = true
 # The vectors of the wire read and write JSON.
 serde_json.workspace = true
 # A local relay server, for the tests that put a connection on the relay.

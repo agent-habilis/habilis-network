@@ -732,7 +732,9 @@ async fn dial_with_retry(underlay: &Endpoint, dst: &EndpointAddr) -> Option<Conn
 mod tests {
     use habilis_network_util::js_number::JsUint;
 
-    use super::{Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr};
+    use super::{
+        Arc, Delivered, Duration, Forwarder, MAX_WRITERS, Ordering, TransportAddr, forward_acceptor,
+    };
     use crate::app_id::{AppId, UnderlayId};
     use crate::cell::{Cell, MAX_CELL_HOPS};
     use crate::destination::Destination;
@@ -743,14 +745,16 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::endpoint::transports::{PathSelection, PathSelectionContext, PathSelector};
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+    use std::io;
     use std::net::SocketAddr;
-    use std::sync::RwLock;
+    use std::sync::{Mutex, RwLock};
     use tokio::sync::mpsc;
 
     use crate::topology;
     use iroh::protocol;
     use std::time::Instant as std_Instant;
     use tokio::{sync, time, time as tokio_time};
+    use tracing::subscriber;
 
     /// The two ids that name a node: the application id that cells name, and the underlay id of its connection.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1713,6 +1717,38 @@ mod tests {
                 "the code and reason of this close"
             );
         });
+    }
+
+    /// The writer of a log line into a buffer.
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_close_is_logged_at_info_under_the_lookup_subsystem() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // shared with the writer of the subscriber
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let builder = tracing_subscriber::fmt().with_ansi(false);
+        let subscriber = builder
+            .with_writer(move || Lines(Arc::clone(&sink)))
+            .finish();
+        let upstream = UnderlayId::new(SecretKey::from_bytes(&[179; 32]).public());
+        subscriber::with_default(subscriber, || {
+            forward_acceptor::log_close(upstream, 3, Duration::from_secs(5));
+        });
+        let text: String = String::from_utf8(lines.lock().expect("lines").clone()).expect("UTF-8");
+        assert!(text.contains("INFO habilis_network::lookup:"), "{text}");
     }
 
     /// The port of the IP address that `node` advertises, which a test blocks to cut the direct path to it.
