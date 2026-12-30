@@ -22,8 +22,9 @@ pub(super) struct RungSpeed<Rung> {
 /// - A rung that answered comes before one that did not.
 /// - A direct rung comes before a tunnel rung.
 /// - Then the fastest comes first.
-/// - The current home stays first when it is direct and the fastest rung is not clearly faster: by
-///   a third, as iroh asks, and by [`MIN_GAIN`].
+/// - The current home stays first when it is of the same kind (direct or tunnel) as the fastest
+///   rung and that rung is not clearly faster: by a third, as iroh asks, and by [`MIN_GAIN`].
+/// - A tunnel home gives way to a direct rung that answered, whatever their times are.
 ///
 /// The rungs that did not answer keep the order of the list. If none answered, the order is the
 /// list.
@@ -190,6 +191,14 @@ mod tests {
             ["direct", "tunnel"],
             "a direct rung comes before a faster tunnel"
         );
+    }
+
+    #[test]
+    fn a_tunnel_home_stays_against_a_tunnel_that_is_a_little_faster() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let speeds = [tunnel("other", Some(100)), tunnel("home", Some(110))];
+        let order = by_speed(&speeds, &"home");
+        assert_eq!(order, ["home", "other"], "10 ms less can be noise");
     }
 
     #[test]

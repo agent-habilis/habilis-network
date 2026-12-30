@@ -60,6 +60,7 @@ impl Probe {
 /// Every rung is in the order once. A silent rung never comes before one that answered, and a tunnel never before a
 /// direct rung, whatever the home is. In one class the faster rung comes first, and equal rungs keep the order of the
 /// list. Only the home can come before a faster rung, and it does so exactly when that rung is not clearly faster.
+/// Out of its range: a home that is not in the list, and a list that holds a rung twice.
 #[kani::proof]
 #[kani::unwind(5)]
 fn the_order_puts_a_better_class_first_and_keeps_a_home_that_is_fast_enough() {

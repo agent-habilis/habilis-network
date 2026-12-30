@@ -293,7 +293,8 @@ A periodic measurement is served by another full one only, kept or running: a sh
 The other two take either kept result, and they do not wait for a running full one.
 Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
 A tunnel rung comes later because it answers no QAD.
-The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+Inside the group of its home, the member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+A member on a tunnel rung moves to a direct rung that answered, whatever their times are.
 A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
 A custom list works the same way.
