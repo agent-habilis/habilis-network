@@ -608,9 +608,9 @@ jobs:
         run: cargo test -p tasks --features bench,mesh
 
       # The `test-shard` job compiles the tests with the features that other members turn on.
-      # This step gives each test program `iroh-test-utils` alone.
+      # This step gives each target of the package `iroh-test-utils` alone.
       - name: Check (tests compile with the feature alone)
-        run: cargo check -p habilis-network --features iroh-test-utils --tests
+        run: cargo check -p habilis-network --features iroh-test-utils --all-targets
 
   # The TypeScript half of the workspace — `packages/*` and `examples/chat/*`.
   # Nothing ran it before: the only other Bun steps live in `light-cycles (web)`

@@ -93,11 +93,11 @@ pub(crate) const STEPS: &[Step] = &[
         args: &["--features", "iroh-test-utils"],
     },
     // The workspace rows compile the tests with the features that other members turn on. This
-    // row gives each test program `iroh-test-utils` alone.
+    // row gives each target of the package `iroh-test-utils` alone.
     Step {
         kind: Kind::Check,
         scope: Scope::Crate("habilis-network"),
-        args: &["--features", "iroh-test-utils", "--tests"],
+        args: &["--features", "iroh-test-utils", "--all-targets"],
     },
     Step {
         kind: Kind::Check,
@@ -662,13 +662,17 @@ mod tests {
         let workflow = include_str!("../../.github/workflows/ci.yml");
         let row = STEPS
             .iter()
-            .find(|step| step.kind == Kind::Check && step.args.ends_with(&["--tests"]))
-            .expect("a check row for the tests");
+            .find(|step| {
+                step.kind == Kind::Check
+                    && matches!(step.scope, Scope::Crate("habilis-network"))
+                    && step.args == ["--features", "iroh-test-utils", "--all-targets"]
+            })
+            .expect("a check row for each target with the feature alone");
         let command = format!("cargo {}", row.command(Packages::Workspace).join(" "));
 
         assert_eq!(
             command,
-            "cargo check -p habilis-network --features iroh-test-utils --tests"
+            "cargo check -p habilis-network --features iroh-test-utils --all-targets"
         );
         assert!(!row.skipped_in_ci(), "no other row does its work");
         assert!(
