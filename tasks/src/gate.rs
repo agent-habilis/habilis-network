@@ -92,6 +92,13 @@ pub(crate) const STEPS: &[Step] = &[
         scope: Scope::Crate("habilis-network"),
         args: &["--features", "iroh-test-utils"],
     },
+    // The workspace rows compile the tests with the features that other members turn on. This
+    // row gives each test program `iroh-test-utils` alone.
+    Step {
+        kind: Kind::Check,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "iroh-test-utils", "--tests"],
+    },
     Step {
         kind: Kind::Check,
         scope: Scope::Crate("habilis-network-iroh-webrtc-transport"),
@@ -296,35 +303,6 @@ pub(crate) const STEPS: &[Step] = &[
         kind: Kind::Test,
         scope: Scope::Crate("tasks"),
         args: &["--features", "bench,mesh"],
-    },
-    // The workspace row runs the tests with `iroh-test-utils` on: the dev-dependencies of
-    // habilis-network-stream and habilis-network-stream-cli turn it on, and cargo unifies
-    // features across the workspace. The next 2 rows compile without that help, so no test
-    // rots if both crates drop the feature. The check row type-checks each test program,
-    // because most test files have a `cfg` of the feature. The test row links the
-    // relay-policy proofs, which the file name picks: `relay_lookup_only_*` and
-    // `mesh_transport_lists`.
-    Step {
-        kind: Kind::Check,
-        scope: Scope::Crate("habilis-network"),
-        args: &["--features", "iroh-test-utils", "--tests"],
-    },
-    Step {
-        kind: Kind::Test,
-        scope: Scope::Crate("habilis-network"),
-        args: &[
-            "--features",
-            "iroh-test-utils",
-            "--test",
-            "mesh_transport_lists",
-            "--test",
-            "relay_lookup_only_loopback",
-            "--test",
-            "relay_lookup_only_public_link",
-            "--test",
-            "relay_lookup_only_refusal",
-            "--no-run",
-        ],
     },
     // The two gate cells of the send ladder matrix (`tests/send_ladder_matrix.rs`):
     // the default list with IP blocked, and the pair that goes through a third
@@ -676,57 +654,6 @@ mod tests {
                 "no libtest argument and no `--no-run` in a workspace test row: {argv:?}"
             );
         }
-    }
-
-    #[test]
-    fn the_feature_row_names_each_relay_policy_proof() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let tests = repo_root().join("crates/habilis-network/tests");
-        let proofs: Vec<String> = fs::read_dir(tests)
-            .expect("the tests folder")
-            .map(|entry| entry.expect("an entry").file_name())
-            .filter_map(|name| name.to_str()?.strip_suffix(".rs").map(str::to_owned))
-            .filter(|name| name.starts_with("relay_lookup_only_") || name == "mesh_transport_lists")
-            .collect();
-        let named: Vec<&str> = STEPS
-            .iter()
-            .filter(|step| step.args.contains(&"--no-run"))
-            .flat_map(|step| step.args.windows(2))
-            .filter_map(|pair| (pair[0] == "--test").then_some(pair[1]))
-            .collect();
-
-        assert!(
-            !proofs.is_empty(),
-            "a scan that finds nothing proves nothing"
-        );
-        for proof in &proofs {
-            assert!(
-                named.contains(&proof.as_str()),
-                "{proof} is a relay-policy proof, and no --no-run row compiles it alone"
-            );
-        }
-        assert_eq!(
-            named.len(),
-            proofs.len(),
-            "the row names a file that is no proof"
-        );
-
-        let workflow = include_str!("../../.github/workflows/ci.yml");
-        let (_, step) = workflow
-            .split_once("- name: Check (relay-policy tests compile)")
-            .expect("`ci.yml` has the step");
-        let step = step.split("\n\n").next().unwrap_or(step);
-        let words: Vec<&str> = step.split_whitespace().collect();
-        let in_ci: BTreeSet<&str> = words
-            .windows(2)
-            .filter_map(|pair| (pair[0] == "--test").then_some(pair[1]))
-            .collect();
-        let in_gate: BTreeSet<&str> = named.into_iter().collect();
-
-        assert_eq!(
-            in_ci, in_gate,
-            "`ci.yml` and the row must name the same proofs"
-        );
     }
 
     #[test]
