@@ -5,10 +5,13 @@
 //! modules that had no reason to know about it. One home instead.
 
 use crate::transport;
+use iroh_gossip::Gossip;
 #[cfg(feature = "host")]
 use std::net;
+use std::time::Duration;
 #[cfg(feature = "host")]
 use tokio::runtime;
+use tokio::time;
 mod lane_node;
 mod log_capture;
 mod wire_counter;
@@ -40,6 +43,23 @@ pub(crate) use lane_node::LaneNode;
 #[cfg(feature = "multihop")]
 pub(crate) use log_capture::LogCapture;
 pub(crate) use wire_counter::{FrameClass, WireCounter};
+
+/// Stops `gossip`, and returns when `sender` refuses a request.
+///
+/// `Gossip::shutdown` answers before the actor drops the receiver of the sender. On a runtime with more
+/// than one worker, a request in that moment is still taken, and nobody reads it.
+/// Call it with a running clock: under a paused clock, its limit can pass before the actor stops.
+pub(crate) async fn stop_gossip(gossip: &Gossip, sender: &transport::MeshSender) {
+    gossip.shutdown().await.expect("the gossip actor stops");
+    let refused = async {
+        while sender.join_peers(Vec::new()).await.is_ok() {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    time::timeout(Duration::from_secs(10), refused)
+        .await
+        .expect("a stopped gossip refuses a request");
+}
 
 /// A bare state with a fresh identity: no state file, no secrets, no per-peer
 /// gate. The starting point for a test that only cares about one field.
