@@ -234,7 +234,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // Glare: when the lower id offers while our own offer to it runs, ours is given up and the
         // offer of the lower id is answered. The lower id always wins; it refuses a crossed offer
         // of the higher id, as the lower id has always done.
-        if remote < self.local && self.admission.preempt_offer(remote) {
+        // Not when we hold a session with it: our round has attached and only has to register, and
+        // the admission below refuses the offer.
+        if remote < self.local
+            && !self.handle.has_session(&remote)
+            && self.admission.preempt_offer(remote)
+        {
             tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
         }
         self.admission.note_offer_of(remote);

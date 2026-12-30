@@ -1551,9 +1551,8 @@ mod tests {
     /// The state of this test, a held session and an open offer round of ours to the same peer,
     /// has one source in production: `offer::spawn_offer_round`. The round holds its admission
     /// guard until its task ends. The task ends after the session is attached, and after the
-    /// `nudge_session` dial that it awaits for the offers `UdpRace`, `AfterLoss` and
-    /// `RendezvousLinked`. A fresh offer of the peer in that time finds a session and an open
-    /// round. The admission of a new offer refuses a peer that holds a session (`HaveSession`), so
+    /// `nudge_session` dial that it awaits for the offers `UdpRace` and `AfterLoss`. A fresh offer
+    /// of the peer in that time finds a session and an open round. The admission of a new offer refuses a peer that holds a session (`HaveSession`), so
     /// no other path makes the pair. The test builds the pair with a hub that holds no session,
     /// because the real admission refuses to open the round on it.
     ///
@@ -1572,6 +1571,61 @@ mod tests {
                 !shown.old_session_ended,
                 "the first session must stay: a crossing offer is a glare, not a dead half"
             );
+        });
+    }
+
+    /// A round of ours that has attached its session holds its guard while it awaits its nudge, and
+    /// registers the session after that. An offer of the lower id in that time must not give the
+    /// round up: the hub would keep a session that the ledger does not know.
+    #[test]
+    fn a_crossing_offer_of_the_lower_id_leaves_a_round_that_has_attached() {
+        let guard = habilis_network_test_tracing::init();
+        habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let (server, server_hub) = endpoint_with_lookup().await;
+            let admission = SignalAdmission::new(MAX_CONNECTIONS);
+            let router = serve(&server, &server_hub, &admission);
+            let (client, client_hub) = loop {
+                let (client, client_hub) = endpoint_with_lookup().await;
+                if client.id() < server.id() {
+                    break (client, client_hub);
+                }
+                client.close().await;
+            };
+            let book = lookup::address_book(&client);
+            let dial = || async {
+                dial_signal::dial_signal_with(
+                    &client,
+                    &book,
+                    server.addr(),
+                    &client_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .is_ok()
+            };
+            assert!(dial().await, "the first round must attach a session");
+            assert!(
+                until(|| server_hub.has_session(&client.id())).await,
+                "the first round must leave a session on the server"
+            );
+            let round = admission
+                .try_admit_offer(client.id(), &NoSessions)
+                .expect("an offer round of the server to the client");
+
+            let answered = dial().await;
+            let still_offering = admission.is_offering_to(client.id());
+            let registered = admission.note_success_of_round(client.id(), round.epoch());
+            let held = server_hub.has_session(&client.id());
+            drop(round);
+            router.shutdown().await.expect("shutdown");
+            server.close().await;
+            client.close().await;
+
+            assert!(!answered, "the crossing offer is refused");
+            assert!(still_offering, "our round goes on");
+            assert!(registered, "our round registers its session");
+            assert!(held, "the session stays");
         });
     }
 
