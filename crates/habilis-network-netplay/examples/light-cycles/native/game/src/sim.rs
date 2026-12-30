@@ -113,6 +113,7 @@ mod tests {
     use super::{Outcome, World, outcome, step};
     use crate::cycle::Cycle;
     use crate::dir::Dir;
+    use crate::grid::ROUND_MAX_TICKS;
     use crate::input::Input;
     use crate::round_descriptor::RoundDescriptor;
     use arbitrary::Unstructured;
@@ -232,7 +233,7 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(512).check(|input| {
             let (player_count, desc) = round(input)?;
-            let script = collection(input, 1..=79, |input| collection(input, 2..=4, steer))?;
+            let script: Vec<Vec<Option<Dir>>> = collection(input, 1..=79, frame)?;
 
             let run = || {
                 let mut world = World::spawn(&desc);
@@ -246,20 +247,50 @@ mod tests {
                 }
                 world
             };
-            assert_eq!(run().checksum(), run().checksum());
+            assert_eq!(run().checksum(), run().checksum(), "1 script, 2 runs");
             Ok(())
         });
     }
 
+    /// A frame of generated input, for up to 4 players.
+    fn frame(input: &mut Unstructured<'_>) -> arbitrary::Result<Vec<Option<Dir>>> {
+        collection(input, 2..=4, steer)
+    }
+
+    fn advance(world: &mut World, player_count: usize, frame: &[Option<Dir>]) {
+        let inputs: Vec<Input> = (0..player_count)
+            .map(|i| Input {
+                steer: frame.get(i).copied().flatten(),
+            })
+            .collect();
+        step(world, &inputs);
+    }
+
+    /// A decided round is a fixed point: a peer keeps advancing it, and its outcome stays.
     #[test]
     fn prop_a_finished_outcome_never_reverts_to_in_progress() {
         let _guard = ::habilis_network_test_tracing::init();
-        Property::new(32).check(|input| {
-            let (_, desc) = round(input)?;
+        Property::new(1024).check(|input| {
+            let (player_count, desc) = round(input)?;
+            let before: Vec<Vec<Option<Dir>>> = collection(input, 0..=79, frame)?;
+            let after: Vec<Vec<Option<Dir>>> = collection(input, 1..=20, frame)?;
 
-            let at_100 = coast(&desc, 100);
-            if outcome(&at_100) != Outcome::InProgress {
-                assert_eq!(outcome(&at_100), outcome(&coast(&desc, 200)));
+            let mut world = World::spawn(&desc);
+            for frame in &before {
+                advance(&mut world, player_count, frame);
+            }
+            for _ in 0..ROUND_MAX_TICKS {
+                advance(&mut world, player_count, &[]);
+            }
+            let finished = outcome(&world);
+            assert_ne!(
+                finished,
+                Outcome::InProgress,
+                "the round ends by the tick cap"
+            );
+            for frame in &after {
+                advance(&mut world, player_count, frame);
+                assert_eq!(outcome(&world), finished, "a finished round");
             }
             Ok(())
         });
