@@ -1915,6 +1915,11 @@ async fn restore_lost_proof(
 
 /// Marks the author of a `PeerInfo` that names itself an observer. The signature of the body binds
 /// the role to its author alone.
+///
+/// It runs before the checks that bind an endpoint, and needs none of them: the role is a fact of the
+/// session key, not of a node id. That key is new at each start and signs the frame, so no other
+/// member can mark it, and a replay of an old `PeerInfo` marks only the key of a run that wrote it,
+/// never a later run.
 async fn note_role(message: &Verified, body: &serde_json::Value, state: &mut EventLoopState) {
     if peer_info_is_observer(body) && state.note_observer(message.key()) {
         chunk_fetch::keep_held(state).await;
