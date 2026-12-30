@@ -2457,6 +2457,113 @@ fn a_rung_that_was_released_is_not_read_as_ours_from_its_cache() {
     });
 }
 
+/// Puts an ask for `port` in flight with no probe task, and returns its generation.
+fn put_ask_out(rungs: &mut super::RungWatch, port: u16) -> u64 {
+    let generation = rungs.next_generation;
+    rungs.next_generation += 1;
+    let since = Instant::now();
+    rungs
+        .in_flight
+        .insert(port, super::rung_watch::InFlight { generation, since });
+    generation
+}
+
+/// The report of `answer` to the ask `generation` of `port` arrives now.
+fn answer_ask(
+    rungs: &mut super::RungWatch,
+    port: u16,
+    generation: u64,
+    answer: lookup::ProbeAnswer,
+) {
+    let report = super::RungReport {
+        port,
+        answer,
+        generation,
+    };
+    rungs.note(report, Instant::now());
+}
+
+/// A probe that was out when the rung was released read the beacon that this member then shed. Its
+/// late report must not bring the rung back as ours.
+#[test]
+fn a_late_report_of_an_ask_from_before_the_release_does_not_count() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungRead;
+        use crate::lookup::ProbeAnswer;
+
+        let rung = 40_006;
+        let mut rungs = super::RungWatch::detached();
+        rungs.clear_foreign(rung);
+        let asked = put_ask_out(&mut rungs, rung);
+
+        rungs.release_rung(rung);
+        answer_ask(&mut rungs, rung, asked, ProbeAnswer::Ours);
+
+        assert_eq!(
+            rungs.reading(rung, Instant::now()),
+            RungRead::Unknown,
+            "the released rung has a reading again"
+        );
+        assert_eq!(
+            rungs.offered_rungs(),
+            Vec::<u16>::new(),
+            "the released rung is offered"
+        );
+    });
+}
+
+/// A release voids the asks of its own rung only: the ask of another rung and a new ask of the
+/// released rung count.
+#[test]
+fn a_release_voids_no_other_ask() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use super::RungRead;
+        use crate::lookup::ProbeAnswer;
+
+        let (released, other) = (40_007, 40_008);
+        let mut rungs = super::RungWatch::detached();
+        let before = put_ask_out(&mut rungs, other);
+
+        rungs.release_rung(released);
+        answer_ask(&mut rungs, other, before, ProbeAnswer::Ours);
+        let after = put_ask_out(&mut rungs, released);
+        answer_ask(&mut rungs, released, after, ProbeAnswer::Ours);
+
+        let now = Instant::now();
+        assert_eq!(
+            rungs.reading(other, now),
+            RungRead::Ours,
+            "the ask of another rung"
+        );
+        assert_eq!(
+            rungs.reading(released, now),
+            RungRead::Ours,
+            "a new ask of the released rung"
+        );
+    });
+}
+
+/// A rung whose probe answered as foreign is not offered, also before a walk reads that answer.
+#[test]
+fn a_rung_that_answers_as_foreign_is_not_offered() {
+    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        use crate::lookup::ProbeAnswer;
+
+        let rung = 40_009;
+        let mut rungs = super::RungWatch::detached();
+        rungs.clear_foreign(rung);
+        let asked = put_ask_out(&mut rungs, rung);
+
+        answer_ask(&mut rungs, rung, asked, ProbeAnswer::Foreign);
+
+        assert_eq!(
+            rungs.offered_rungs(),
+            Vec::<u16>::new(),
+            "a rung that answered as foreign is offered"
+        );
+    });
+}
+
 /// The holder of the beacon asks for a reading of its own rung every heal tick, and the answer
 /// comes after the tick that asked. While the check is out, the rung is still the one that the
 /// holder bound, so it stays offered: without a reading to stamp it, the rung left the offered
