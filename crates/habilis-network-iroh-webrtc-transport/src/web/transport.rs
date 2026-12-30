@@ -101,9 +101,8 @@ fn phase_of(state: RtcPeerConnectionState) -> ConnectionPhase {
 /// The `connectionstatechange` hook for one session.
 ///
 /// `failed`/`closed` evict at once. `disconnected` gets `DISCONNECT_GRACE_MS`
-/// to recover: the state is re-read after the grace rather than remembered,
-/// so a recovery cancels the eviction with no bookkeeping, and a second
-/// `disconnected` inside the window only re-reads again.
+/// to recover: a change of the state inside the grace ends the wait, so a recovery cancels the
+/// eviction, and a second `disconnected` gets a whole grace of its own.
 fn watch_connection_state(
     sessions: SessionMap,
     remote: EndpointId,
@@ -111,7 +110,7 @@ fn watch_connection_state(
     peer_connection: &RtcPeerConnection,
 ) -> Closure<dyn FnMut()> {
     let watched = peer_connection.clone();
-    let watch = Rc::new(DisconnectWatch);
+    let watch = Rc::new(DisconnectWatch::default());
     Closure::new(move || {
         let now = watched.connection_state();
         match watch.on_change(phase_of(now)) {
