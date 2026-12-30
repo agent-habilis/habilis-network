@@ -1,7 +1,7 @@
 //! Kani proofs of the arithmetic of the ceiling, for every cap.
 
 use crate::transport::ceiling::standing::{Links, Place, Standing, Step};
-use crate::transport::ceiling::{self, Entry};
+use crate::transport::ceiling::{self, Entry, EntryNumber};
 
 /// The target of a batch is ninety percent of the cap rounded up, and it never passes the cap and never overflows. The
 /// round-up is stated without a division: the target is the least number whose ten times is at least nine times the
@@ -39,6 +39,7 @@ fn the_batch_target_is_ninety_percent_rounded_up_and_never_overflows() {
 /// A symbolic entry with no time: the rules under proof read only its flags.
 fn any_entry() -> Entry {
     Entry {
+        number: EntryNumber::default(),
         opened_at: None,
         last_use: None,
         standing: kani::any(),

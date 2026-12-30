@@ -1537,6 +1537,110 @@ mod tests {
         );
     }
 
+    /// **A send in flight keeps its peer in the ledger, whatever an older send of that peer does.** The connection of
+    /// the older send closed, and the peer came back before that send ended.
+    #[test]
+    fn a_peer_with_a_send_in_flight_is_not_evicted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let admission = SignalAdmission::new(1);
+        admission.lock().ceiling.register_quic(peer(1), start);
+        let old = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission.lock().ceiling.register_quic(peer(1), start);
+        let send = admission.busy(peer(1));
+        drop(old);
+
+        let beside = admission.lock().ceiling.register_quic(peer(2), start);
+        assert!(
+            beside.evict.is_empty(),
+            "a peer with a send in flight is not evicted: {beside:?}"
+        );
+
+        admission.lock().ceiling.unregister_quic(peer(2));
+        drop(send);
+        let after = admission.lock().ceiling.register_quic(peer(3), start);
+        assert_eq!(after.evict, vec![peer(1)], "a peer with no send can go");
+    }
+
+    /// A send that starts when the ledger has no entry of the peer has no mark, so its end takes back none.
+    #[test]
+    fn a_send_with_no_mark_ends_no_mark() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let early = admission.busy(peer(1));
+        admission
+            .lock()
+            .ceiling
+            .register_quic(peer(1), Instant::now());
+        let send = admission.busy(peer(1));
+        drop(early);
+        assert!(
+            admission.is_busy(peer(1)),
+            "the send that has a mark is still in flight"
+        );
+        drop(send);
+        assert!(!admission.is_busy(peer(1)), "no send is in flight");
+    }
+
+    #[test]
+    fn the_end_of_an_old_send_is_no_use_of_the_next_connection() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let opened = start + Duration::from_secs(5);
+        let admission = SignalAdmission::new(1);
+        admission.lock().ceiling.register_quic(peer(1), start);
+        let old = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission.lock().ceiling.register_quic(peer(1), opened);
+        drop(old);
+        assert_eq!(
+            admission.last_use(peer(1)),
+            Some(opened),
+            "the next connection was not used since it opened"
+        );
+    }
+
+    /// The session of the peer keeps its place in the ledger while its connection closes and opens again, so the end of
+    /// the send finds the mark.
+    #[test]
+    fn a_send_that_outlives_its_connection_beside_a_session_ends_its_mark() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let admission = SignalAdmission::new(1);
+        admission.lock().ceiling.register_quic(peer(1), start);
+        admission.lock().ceiling.register_session(peer(1), start);
+        let send = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission.lock().ceiling.register_quic(peer(1), start);
+        assert!(admission.is_busy(peer(1)), "the send is in flight");
+        drop(send);
+        let admitted = admission.lock().ceiling.register_quic(peer(2), start);
+        assert_eq!(
+            admitted.evict,
+            vec![peer(1)],
+            "a peer whose send ended can go"
+        );
+    }
+
+    #[test]
+    fn a_guard_ends_its_mark_one_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        admission
+            .lock()
+            .ceiling
+            .register_quic(peer(1), Instant::now());
+        let (first, second) = (admission.busy(peer(1)), admission.busy(peer(1)));
+        drop(first);
+        assert!(
+            admission.is_busy(peer(1)),
+            "the second send is still in flight"
+        );
+        drop(second);
+        assert!(!admission.is_busy(peer(1)), "both sends ended");
+    }
+
     /// One source of truth for idle: the ledger's last use. A session goes a window after the last
     /// use of its peer, not a window after the first look of the sweep, and not a window after
     /// its connection closed, which would add a second window to the idle close of the connection.
@@ -2230,6 +2334,35 @@ mod tests {
                 assert!(
                     evicted.is_empty(),
                     "a fifth dial at three units evicts nobody: {evicted:?}"
+                );
+                fixture.shutdown().await;
+            },
+        );
+    }
+
+    /// The ledger has an entry for each open connection. So a send that starts with no entry is on a connection that is
+    /// closed, and it cannot need a mark.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn a_connection_of_a_peer_with_no_entry_is_closed() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let mut fixture = Fixture::new(1).await;
+                let (first, connection) = fixture.dial().await;
+                assert!(
+                    fixture.admission.last_use(first).is_some(),
+                    "an open connection has an entry"
+                );
+                let _second = fixture.dial().await;
+                assert!(
+                    fixture.admission.last_use(first).is_none(),
+                    "the eviction takes the entry"
+                );
+                assert!(
+                    connection.open_bi().await.is_err(),
+                    "no send goes out on the connection of a peer with no entry"
                 );
                 fixture.shutdown().await;
             },
