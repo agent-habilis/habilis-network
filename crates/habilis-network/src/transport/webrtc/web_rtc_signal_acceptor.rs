@@ -21,7 +21,7 @@ use crate::lookup::EndpointError;
 
 #[cfg(any(feature = "multihop", test))]
 use super::close_code;
-use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_FAILED};
+use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED};
 
 use crate::lookup;
 use iroh::endpoint::ConnectionError;
@@ -104,6 +104,15 @@ pub(crate) fn refused_not_a_neighbor(connection: &Connection) -> bool {
     )
 }
 
+/// Whether the peer closed `conn` because its own offer to us runs and wins.
+fn refused_as_crossed(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(ref close))
+            if close.error_code.into_inner() == u64::from(SIGNAL_CROSSED)
+    )
+}
+
 /// The error of a failed exchange: the refusal that the close reason of `conn` names, or the
 /// exchange's own cause.
 pub(crate) fn with_refusal(
@@ -113,6 +122,12 @@ pub(crate) fn with_refusal(
 ) -> EndpointError {
     if refused_at_cap(connection) {
         return EndpointError::CapRefused {
+            remote,
+            source: error.into(),
+        };
+    }
+    if refused_as_crossed(connection) {
+        return EndpointError::Crossed {
             remote,
             source: error.into(),
         };
@@ -236,15 +251,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // offer of the lower id is answered. The lower id always wins; it refuses a crossed offer
         // of the higher id, as the lower id has always done.
         // Not when we hold a session with it: our round has attached and only has to register, and
-        // the admission below refuses the offer.
-        if remote < self.local
-            && !self.handle.has_session(&remote)
-            && self.admission.preempt_offer(remote)
-        {
-            tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
-        }
-        self.admission.note_offer_of(remote);
-        let guard = match self.admission.try_admit(remote, &self.handle) {
+        // the admission refuses the offer.
+        let peer_wins = remote < self.local;
+        let admitted = self
+            .admission
+            .try_admit_answer(remote, &self.handle, peer_wins);
+        let guard = match admitted {
             Ok(guard) => guard,
             Err(reason) => {
                 let (code, why): (u32, &[u8]) = match reason {
@@ -253,6 +265,9 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     Refusal::Denied => (SIGNAL_ABORTED, b"denied"),
                     Refusal::AtCapacity => (CAP_REFUSED, b"at capacity"),
                     Refusal::Pinned => (CAP_REFUSED, b"pinned to multihop"),
+                    Refusal::InFlight if self.admission.is_offering_to(remote) => {
+                        (SIGNAL_CROSSED, b"our offer runs")
+                    }
                     Refusal::InFlight | Refusal::HaveSession | Refusal::Cooling => {
                         (SIGNAL_FAILED, b"already negotiating")
                     }

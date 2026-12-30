@@ -3,7 +3,7 @@
 use super::consts::MESH_WEBRTC_SIGNAL_ALPN;
 use super::ice_profile::IceProfile;
 use super::signal_deadlines::SignalDeadlines;
-use super::{nudge_acceptor, web_rtc_signal_acceptor};
+use super::web_rtc_signal_acceptor;
 
 use anyhow::Result;
 use habilis_network_iroh_webrtc_transport::{SignalEnvelope, WebRtcHandle};
@@ -14,48 +14,30 @@ use crate::transport::LOG_TARGET;
 
 use crate::lookup::EndpointError;
 
-use n0_future::{task, time};
-/// Offer a session to `peer` and attach it. The caller decides *whether* to
-/// dial (see the role rule in `lifecycle`); this only performs the exchange.
-///
-/// After the attach it nudges the peer, so that a connection that the endpoint
-/// holds moves onto the session. The nudge runs in the background.
-///
-/// # Errors
-/// The signalling dial fails, the peer refuses, or the negotiation does not
-/// complete before the deadline.
-///
-/// # Examples
-///
-/// It dials a peer over the signal to open a `WebRTC` session with it. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::iroh::{Endpoint, EndpointAddr};
-/// use habilis_network::net::{EndpointError, address_book};
-/// use habilis_network::net::direct::{IceProfile, dial_signal};
-/// use habilis_network::net::direct::WebRtcHandle;
-///
-/// # async fn demo(endpoint: &Endpoint, peer: EndpointAddr, handle: &WebRtcHandle, ice: IceProfile) -> Result<(), EndpointError> {
-/// let book = address_book(endpoint);
-/// dial_signal(endpoint, &book, peer, handle, ice).await
-/// # }
-/// ```
-pub async fn dial_signal(
+use n0_future::time;
+/// Tests only: [`offer_session`] with the nudge, by a node that asks no admission table.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) async fn dial_signal(
     endpoint: &Endpoint,
     book: &MemoryLookup,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
     ice: IceProfile,
 ) -> Result<(), EndpointError> {
+    use n0_future::task;
+
     let remote = peer.id;
     Box::pin(offer_session(endpoint, book, peer, handle, ice)).await?;
     let endpoint = endpoint.clone();
-    task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, remote).await });
+    task::spawn(async move { super::nudge_acceptor::nudge_session(&endpoint, remote).await });
     Ok(())
 }
 
-/// [`dial_signal`] without the nudge, for the mesh and the underlay: they nudge
-/// at their own point, after the graft.
+/// Offer a session to `peer` and attach it. The caller decides whether to offer, holds the slot of the pair, and nudges
+/// the peer after the attach.
+///
+/// # Errors
+/// The signalling dial fails, the peer refuses, or the negotiation does not complete before the deadline.
 pub(crate) async fn offer_session(
     endpoint: &Endpoint,
     book: &MemoryLookup,
@@ -74,10 +56,10 @@ pub(crate) async fn offer_session(
     .await
 }
 
-/// [`dial_signal`] with the deadlines spelled out, so tests need not wait them.
+/// [`offer_session`] with the deadlines spelled out, so tests need not wait them.
 ///
 /// # Errors
-/// As [`dial_signal`].
+/// As [`offer_session`].
 pub(crate) async fn dial_signal_with(
     endpoint: &Endpoint,
     book: &MemoryLookup,

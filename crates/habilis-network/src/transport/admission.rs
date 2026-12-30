@@ -36,7 +36,7 @@
 //! attached all 24 — eight over a ceiling whose own comment claimed to be
 //! enforced. The header rendered `24/16`.
 //!
-//! **In-flight rounds do not count against the ceiling.** `Self::try_admit` keeps one round
+//! **In-flight rounds do not count against the ceiling.** The table keeps one round
 //! per peer, and the ceiling counts attached units only: it acts when a session attaches, and
 //! evicts then (see [`super::ceiling`]). So a pass of the retry tick may admit a round for every
 //! peer, and the count can pass the ceiling by the rounds that attach together. That is by
@@ -59,6 +59,7 @@
 mod admission_guard;
 mod beacon_begun;
 mod busy_guard;
+mod claim;
 mod connection_hook;
 mod inner;
 mod ledger_view;
@@ -77,6 +78,7 @@ mod victims;
 pub(crate) use admission_guard::AdmissionGuard;
 pub(crate) use beacon_begun::BeaconBegun;
 pub(crate) use busy_guard::BusyGuard;
+pub(crate) use claim::Claim;
 pub(crate) use connection_hook::ConnectionHook;
 pub(crate) use inner::Inner;
 pub(crate) use ledger_view::LedgerView;
@@ -136,6 +138,8 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::any;
     use std::future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
     #[cfg(feature = "iroh-test-utils")]
@@ -804,6 +808,122 @@ mod tests {
             0,
             "no slot is in flight after the preempted offer is released"
         );
+    }
+
+    /// **The slot of an offer that is given up goes to the answer, and to no other offer.** A caller that waits for the
+    /// end of its offer wakes after the answer holds the slot.
+    #[test]
+    fn an_offer_that_gives_way_is_replaced_by_the_answer_in_one_step() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        let offer = admission.try_admit_open(peer(1), &hub).expect("offer");
+        let mut given_up = pin!(offer.given_up());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            given_up.as_mut().poll(&mut context).is_pending(),
+            "the offer holds the slot"
+        );
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        let _answer = answer.expect("the answer takes the slot of the offer");
+        assert!(
+            given_up.as_mut().poll(&mut context).is_ready(),
+            "the caller of the offer does not learn that it gave way"
+        );
+        assert_eq!(
+            admission.try_admit_open(peer(1), &hub).err(),
+            Some(Refusal::InFlight),
+            "a second offer runs beside the answer"
+        );
+    }
+
+    /// The offer of the higher id is refused while the offer of this node runs, and that offer goes on. An offer that
+    /// has made its session is not given up either.
+    #[test]
+    fn an_offer_that_wins_or_has_its_session_is_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        let _offer = admission.try_admit_open(peer(1), &hub).expect("offer");
+        assert_eq!(
+            admission.try_admit_answer(peer(1), &hub, false).err(),
+            Some(Refusal::InFlight),
+            "the offer of this node wins"
+        );
+        assert!(
+            admission.is_offering_to(peer(1)),
+            "the offer that won goes on"
+        );
+
+        hub.attach(peer(1));
+        assert_eq!(
+            admission.try_admit_answer(peer(1), &hub, true).err(),
+            Some(Refusal::InFlight),
+            "the offer has its session"
+        );
+        assert!(
+            admission.is_offering_to(peer(1)),
+            "the offer only has to register"
+        );
+    }
+
+    /// An offer that wins over the offer of this node and is refused for another reason leaves that offer as it is: it is
+    /// the only round of the pair.
+    #[test]
+    fn an_offer_of_this_node_goes_on_when_the_winning_offer_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let pins = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        pins.note_success(peer(1));
+        assert_eq!(
+            pins.plan_dial(peer(2), true, DialReason::Demand),
+            DialPlan::Multihop,
+            "pinned"
+        );
+        let evicts = SignalAdmission::new(1);
+        for byte in [2, 1] {
+            drop(evicts.try_admit(peer(byte), &hub).expect("admit"));
+            hub.attach(peer(byte));
+            evicts.note_success(peer(byte));
+        }
+        assert!(!hub.has_session(&peer(2)), "the first session was evicted");
+
+        for (admission, reason) in [(pins, Refusal::Pinned), (evicts, Refusal::Evicted)] {
+            let _offer = admission.try_admit_open(peer(2), &hub).expect("our offer");
+
+            let answer = admission.try_admit_answer(peer(2), &hub, true);
+
+            assert_eq!(answer.err(), Some(reason), "the offer of the peer");
+            assert!(
+                admission.is_offering_to(peer(2)),
+                "{reason:?}: the pair has no round"
+            );
+        }
+    }
+
+    /// The answer that takes the slot of an offer needs no more room than the offer did.
+    #[test]
+    fn an_answer_takes_the_slot_of_an_offer_in_a_full_table() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new_route_table(1);
+        let hub = FakeHub::default();
+        let _offer = admission.try_admit_open(peer(1), &hub).expect("our offer");
+        assert_eq!(
+            admission.try_admit(peer(2), &hub).err(),
+            Some(Refusal::AtCapacity),
+            "the table is full"
+        );
+        assert_eq!(admission.in_flight(), 1, "our offer is the one round");
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        assert!(
+            answer.is_ok(),
+            "the offer of the peer is refused: {answer:?}"
+        );
+        assert_eq!(admission.in_flight(), 1, "one round for the pair");
     }
 
     /// A round that answers an offer is never given up for another offer of the same peer.

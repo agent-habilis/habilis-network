@@ -41,6 +41,7 @@ pub(crate) mod negotiate_session;
 pub(crate) mod nudge_acceptor;
 pub(crate) mod nudge_gate;
 pub(crate) mod offer;
+pub(crate) mod open_session;
 pub(crate) mod rendezvous;
 pub(crate) mod retry;
 pub(crate) mod session_policy;
@@ -51,9 +52,9 @@ pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
 pub use consts::{MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN};
-pub use dial_signal::dial_signal;
 pub use ice_profile::IceProfile;
 pub use nudge_acceptor::NudgeAcceptor;
+pub use open_session::open_session;
 pub use session_policy::pair_needs_lane;
 pub use udp_transport::UdpTransport;
 pub use web_rtc_signal_acceptor::WebRtcSignalAcceptor;
@@ -62,6 +63,8 @@ pub use web_rtc_signal_acceptor::WebRtcSignalAcceptor;
 use backend_native::{build_answer, build_offer};
 #[cfg(target_arch = "wasm32")]
 use backend_web::{build_answer, build_offer};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use dial_signal::dial_signal;
 
 // Host-only: two real loopback endpoints and a tokio runtime. The logic under
 // test is written once for both targets, but a browser cannot bind an endpoint.
@@ -91,8 +94,8 @@ mod tests {
     use super::signal_deadlines::SignalDeadlines;
     use super::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, dial_signal, lane_needs, negotiate_session, rendezvous, retry,
-        session_policy, web_rtc_signal_acceptor,
+        WebRtcSignalAcceptor, close_code, dial_signal, lane_needs, negotiate_session, open_session,
+        rendezvous, retry, session_policy, web_rtc_signal_acceptor,
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
@@ -4912,6 +4915,196 @@ mod tests {
         assert!(
             !rendezvous::rendezvous_graftable(&state),
             "the rendezvous is not graftable while the fallback holds"
+        );
+    }
+
+    /// An answerer that closes the first `refusals` offers with `code`, and gives each later one to `acceptor`.
+    #[derive(Debug, Clone)]
+    struct RefusesFirst {
+        refusals: usize,
+        code: u32,
+        // Arc: the router and the test read one count.
+        offers: Arc<AtomicUsize>,
+        acceptor: WebRtcSignalAcceptor,
+    }
+
+    impl ProtocolHandler for RefusesFirst {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            if self.offers.fetch_add(1, Ordering::Relaxed) < self.refusals {
+                connection.close(self.code.into(), b"refused by the test");
+                return Ok(());
+            }
+            self.acceptor.accept(connection).await
+        }
+    }
+
+    /// Open a session with a node that closes the first `refusals` offers with `code`. The result, and how many offers
+    /// the node got.
+    async fn open_after_refusals(
+        refusals: usize,
+        code: u32,
+        round: Duration,
+    ) -> (Result<(), EndpointError>, usize) {
+        let (server, server_hub) = endpoint().await;
+        let (client, client_hub) = endpoint().await;
+        let ice = IceProfile { host_only: true };
+        let handler = RefusesFirst {
+            refusals,
+            code,
+            // Arc: the router and the test read one count.
+            offers: Arc::new(AtomicUsize::new(0)),
+            acceptor: WebRtcSignalAcceptor::new(
+                server_hub.clone(),
+                server.clone(),
+                lookup::address_book(&server),
+                server.id(),
+                SignalAdmission::new(MAX_CONNECTIONS),
+                ice,
+            ),
+        };
+        let offers = Arc::clone(&handler.offers);
+        let router = Router::builder(server.clone())
+            .accept(NUDGE_ALPN, NudgeAcceptor)
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, handler)
+            .spawn();
+        let deadlines = SignalDeadlines {
+            exchange: Duration::from_millis(400),
+            round,
+        };
+        let opened = Box::pin(open_session::open_session_within(
+            &client,
+            &lookup::address_book(&client),
+            server.addr(),
+            &client_hub,
+            &SignalAdmission::new(MAX_CONNECTIONS),
+            ice,
+            deadlines,
+        ))
+        .await;
+        router.shutdown().await.expect("shutdown");
+        client.close().await;
+        (opened, offers.load(Ordering::Relaxed))
+    }
+
+    /// **A node that gave way does not wait for ever for the offer that won.** The peer says that its own offer runs, and
+    /// that offer never comes: after the wait of one exchange this node offers again, and has the session.
+    #[test]
+    fn a_node_that_gave_way_offers_again_when_the_winning_offer_dies() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (opened, offers) =
+                    open_after_refusals(1, close_code::SIGNAL_CROSSED, Duration::from_secs(20))
+                        .await;
+                opened.expect("the second offer is answered");
+                assert_eq!(offers, 2, "1 offer that gave way, and 1 new one");
+            },
+        );
+    }
+
+    /// A peer that says each time that its own offer runs, and never sends one, costs one offer for each wait, and the
+    /// call ends with an error at the deadline of the round.
+    #[test]
+    fn a_node_that_gives_way_each_time_stops_at_the_deadline() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (opened, offers) = open_after_refusals(
+                    usize::MAX,
+                    close_code::SIGNAL_CROSSED,
+                    Duration::from_secs(1),
+                )
+                .await;
+                let error = format!("{:?}", opened.expect_err("no session was made"));
+                assert!(
+                    error.contains("no webrtc session with"),
+                    "the call ended before its deadline: {error}"
+                );
+                assert!((1..=3).contains(&offers), "{offers} offers in 1 s");
+            },
+        );
+    }
+
+    /// A close code that this node does not know, and the one that a node of 0.12 closes a crossed offer with, end the
+    /// call as a failed offer: 1 offer and an error at once, and no wait for an offer of the peer.
+    #[test]
+    fn a_refusal_that_does_not_say_crossed_ends_the_call() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for code in [close_code::SIGNAL_FAILED, 9_999] {
+                    let (opened, offers) =
+                        open_after_refusals(1, code, Duration::from_secs(20)).await;
+                    let error = opened.expect_err("the offer was refused");
+                    assert!(
+                        matches!(error, EndpointError::Internal(_)),
+                        "code {code}: {error:?}"
+                    );
+                    assert_eq!(offers, 1, "code {code}");
+                }
+            },
+        );
+    }
+
+    /// **2 nodes that open a session with each other at one time both have one.** The offer of the lower id wins, and the
+    /// node that gives its offer up takes the session of the other one.
+    #[test]
+    fn two_nodes_that_open_a_session_with_each_other_at_one_time_have_one() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (first, first_hub) = endpoint().await;
+                let (second, second_hub) = endpoint().await;
+                let first_table = SignalAdmission::new(MAX_CONNECTIONS);
+                let second_table = SignalAdmission::new(MAX_CONNECTIONS);
+                let first_router = serve(&first, &first_hub, &first_table);
+                let second_router = serve(&second, &second_hub, &second_table);
+                let first_book = lookup::address_book(&first);
+                let second_book = lookup::address_book(&second);
+                let ice = IceProfile { host_only: true };
+
+                for round in 0..10 {
+                    let (one, two) = tokio::join!(
+                        Box::pin(open_session(
+                            &first,
+                            &first_book,
+                            second.addr(),
+                            &first_hub,
+                            &first_table,
+                            ice,
+                        )),
+                        Box::pin(open_session(
+                            &second,
+                            &second_book,
+                            first.addr(),
+                            &second_hub,
+                            &second_table,
+                            ice,
+                        )),
+                    );
+                    one.expect("the first dial");
+                    two.expect("the second dial");
+                    time::sleep(Duration::from_secs(1)).await;
+                    assert!(
+                        first_hub.has_session(&second.id()) && second_hub.has_session(&first.id()),
+                        "round {round}: first {}, second {}",
+                        first_hub.has_session(&second.id()),
+                        second_hub.has_session(&first.id()),
+                    );
+                    let _ = first_hub.detach(&second.id());
+                    let _ = second_hub.detach(&first.id());
+                    time::sleep(Duration::from_millis(200)).await;
+                }
+
+                first_router.shutdown().await.expect("shutdown");
+                second_router.shutdown().await.expect("shutdown");
+                first.close().await;
+                second.close().await;
+            },
         );
     }
 }

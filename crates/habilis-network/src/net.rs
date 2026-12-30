@@ -50,7 +50,7 @@ pub mod direct {
     };
     pub use crate::transport::webrtc::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, dial_signal, pair_needs_lane,
+        WebRtcSignalAcceptor, open_session, pair_needs_lane,
     };
     pub use crate::util::tuning::MAX_CONNECTIONS;
     pub use habilis_network_iroh_webrtc_transport::WebRtcHandle;

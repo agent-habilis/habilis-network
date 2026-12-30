@@ -12,7 +12,7 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
+use super::{BeaconBegun, Preempted, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -155,6 +155,22 @@ impl Inner {
     }
 
     /// Remember the last round that was admitted to the slot of `peer` as given up.
+    /// Give the offer of this node to `peer` up and cancel its task. Whether an offer held the slot.
+    pub(crate) fn give_up_offer(&mut self, peer: EndpointId) -> bool {
+        let preempted = self
+            .slots
+            .get_mut(&peer)
+            .map_or(Preempted::Kept, Slot::preempt_offer);
+        let Preempted::GivenUp(task) = preempted else {
+            return false;
+        };
+        if let Some(abort) = task {
+            abort.abort();
+        }
+        self.give_up_admitted(peer);
+        true
+    }
+
     pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
         if let Some(slot) = self.slots.get(&peer) {
             self.given_up.insert((peer, slot.admitted));
