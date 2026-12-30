@@ -594,6 +594,12 @@ impl SignalAdmission {
         }
     }
 
+    /// `peer` is gone: ids are free, so the record of its failed round goes with it. The wait after a
+    /// refusal stays, because a peer that comes back in the same process has the same id.
+    pub(crate) fn forget_failed_round(&self, peer: &EndpointId) {
+        self.lock().failed_rounds.remove(peer);
+    }
+
     /// Whether a `WebRTC` negotiation round with `peer` has failed since its last success.
     pub(crate) fn has_failed_round(&self, peer: &EndpointId) -> bool {
         self.lock().failed_rounds.contains(peer)

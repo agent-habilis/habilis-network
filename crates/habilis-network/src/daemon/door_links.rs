@@ -1856,4 +1856,37 @@ mod tests {
             holder.endpoint.close().await;
         });
     }
+
+    /// Ids are free: a record that no sweep finds again grows with each peer that failed and left.
+    #[test]
+    fn a_forgotten_endpoint_leaves_no_record_of_a_failed_round() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let peer = endpoint_id(3);
+        state.webrtc_admission.note_round_failed(peer);
+
+        state.forget_endpoint_state(peer);
+
+        assert!(
+            !state.webrtc_admission.has_failed_round(&peer),
+            "the record of a peer that is gone stays"
+        );
+    }
+
+    /// Control: a peer that comes back in the same process has the same id, so the wait after its
+    /// refusal holds.
+    #[test]
+    fn control_a_forgotten_endpoint_keeps_its_wait_after_a_refusal() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let peer = endpoint_id(3);
+        state.webrtc_admission.note_refused(peer);
+
+        state.forget_endpoint_state(peer);
+
+        assert!(
+            state.webrtc_admission.on_refusal_cooldown(&peer),
+            "the wait after a refusal ended with the departure"
+        );
+    }
 }

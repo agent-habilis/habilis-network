@@ -1930,11 +1930,12 @@ impl EventLoopState {
         self.drop_endpoint_state(endpoint);
     }
 
-    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, direct path, path
-    /// watch and kind, and its address in the pool. It queues no teardown of the pool.
+    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, failed round, direct path,
+    /// path watch and kind, and its address in the pool. It queues no teardown of the pool.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.address_book.remove_endpoint_info(endpoint);
         self.webrtc_admission.forget_pace(endpoint);
+        self.webrtc_admission.forget_failed_round(&endpoint);
         self.nudges.forget(&endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
