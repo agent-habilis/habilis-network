@@ -4,6 +4,28 @@ habilis-network is a serverless gossip-network engine. It moves, signs, routes, 
 
 This file guides work on the code. The README of each crate describes what that crate does. `docs/architecture.md` describes the whole system.
 
+## Fast feedback loop
+
+After each edit, run the smallest check that can fail. Run the full gate 1 time, before the push.
+
+1. 1 unit test, for a change that the test covers: `cargo test -p habilis-network --lib <name>`. After a 1-line edit in `habilis-network` it takes about 5 s.
+2. 1 test file, for a change of behavior between members: `cargo test -p habilis-network --test creator_state_write_loopback`. It is the smallest mesh test: 1 test. After a 1-line edit in `habilis-network` it takes about 4 s. For a file that needs `iroh-test-utils`, add `--features iroh-test-utils`.
+3. Lint of the crates that your uncommitted edit selects: `cargo task lint --changed --base HEAD`. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
+4. Tests of those crates: `cargo task test --changed --base HEAD`. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
+5. The full gate, before the push: `cargo task ci`.
+
+A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
+
+A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
+
+A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
+
+These make the next build slow: a `cargo` call with other `--features`, another profile or other `RUSTFLAGS`, a new target folder, and `cargo clean`. A `cargo` call with `-p` can also build a dependency a second time, because cargo selects its features for the named crates only.
+
+If a test is red, run only that test again: `cargo test -p habilis-network --test <file> <test name>`, with the features of the file.
+
+The slowest test files are `door_joins_public`, `webrtc_full_roster_loopback` and `underlay_above_cap_loopback`: each takes 3 to 6 minutes. Run them when you change how members join, how the roster works or how the relay path works. `cargo task test` runs them.
+
 ## Concept Glossary
 
 One concept has one word. Each layer of the code owns some words and never lends them to another layer. Keep the words apart when you read or change code.
