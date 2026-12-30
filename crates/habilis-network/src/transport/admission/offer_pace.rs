@@ -36,9 +36,20 @@ pub(crate) struct OfferPace {
     attached: HashMap<EndpointId, Instant>,
 }
 
+/// Whether a session that attached at `at` worked, when it is lost at `now`.
+fn has_worked(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) >= WORKED
+}
+
 impl OfferPace {
     pub(crate) fn waits(&self, peer: &EndpointId, now: Instant) -> bool {
         self.by_peer.get(peer).is_some_and(|row| now < row.until)
+    }
+
+    /// What [`Self::waits`] says after [`Self::lose`], with no change: the question of a pass that only plans.
+    pub(crate) fn would_wait(&self, peer: &EndpointId, now: Instant) -> bool {
+        let attached = self.attached.get(peer);
+        self.waits(peer, now) && !attached.is_some_and(|at| has_worked(*at, now))
     }
 
     pub(crate) fn attach(&mut self, peer: EndpointId, now: Instant) {
@@ -50,7 +61,7 @@ impl OfferPace {
     /// The session with `peer` is gone. One that lived for [`WORKED`] ends the row.
     pub(crate) fn lose(&mut self, peer: &EndpointId, now: Instant) {
         if let Some(at) = self.attached.remove(peer)
-            && now.saturating_duration_since(at) >= WORKED
+            && has_worked(at, now)
         {
             self.by_peer.remove(peer);
         }
@@ -167,6 +178,39 @@ mod tests {
             Duration::from_secs(2),
             "the wait of the second offer"
         );
+    }
+
+    /// **The question of a plan has the answer of the admission**, which takes the loss of the session first, in each
+    /// state of a row.
+    #[test]
+    fn the_question_of_a_plan_agrees_with_the_admission() {
+        let peer = iroh::SecretKey::generate().public();
+        let started = Instant::now();
+        for (state, offers, attached, seconds, expected) in [
+            ("no row", 0, false, 0, false),
+            ("the wait runs", 6, false, 25, true),
+            ("the wait is over", 6, false, 30, false),
+            ("a session that did not work yet", 6, true, 19, true),
+            ("a session that worked", 6, true, 20, false),
+        ] {
+            let mut pace = OfferPace::default();
+            for _ in 0..offers {
+                pace.note(peer, started);
+            }
+            if attached {
+                pace.attach(peer, started);
+            }
+            let now = started + Duration::from_secs(seconds);
+            let mut admission = pace.clone();
+            admission.lose(&peer, now);
+
+            assert_eq!(pace.would_wait(&peer, now), expected, "{state}: the plan");
+            assert_eq!(
+                admission.waits(&peer, now),
+                expected,
+                "{state}: the admission"
+            );
+        }
     }
 
     /// The row of a peer that left is gone, and an offer of before does not bring it back.

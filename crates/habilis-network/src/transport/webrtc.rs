@@ -4810,6 +4810,9 @@ mod tests {
                     state.webrtc_admission.preempt_offer(offered),
                     "a round to end"
                 );
+                // Its wait is longer than a stall of the machine.
+                let admission = &state.webrtc_admission;
+                admission.wait_longest_since(offered, clock::Instant::now());
                 probe::top_up_lane_offers(&mut state, &context).await;
                 assert_eq!(
                     touched(&state),
@@ -4820,6 +4823,79 @@ mod tests {
                     state.webrtc_admission.in_flight(),
                     LANE_OFFERS_IN_FLIGHT,
                     "the budget is spent again"
+                );
+
+                state.webrtc_admission.close();
+                endpoint.close().await;
+            },
+        );
+    }
+
+    /// **A free place goes to a member whose offer can go out.** The offer to a member that waits is refused, so a pass
+    /// that picks it gives the place to nobody. 200 members wait here, and 1 does not.
+    #[test]
+    fn no_place_goes_to_a_member_that_waits_while_another_is_ready() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+
+                let (endpoint, handle) = endpoint().await;
+                let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+                let topic = gossip
+                    .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                    .await
+                    .expect("subscribe to a peerless topic");
+                let (gossip_sender, _receiver) = topic.split();
+                let sender = transport::MeshSender::new(gossip_sender);
+                let mesh = MeshId::from("test");
+                let identity = Identity::generate();
+                let our_pubkey = identity.author_key();
+                let author = testing::nick("alice");
+                let sink = event::SilentSink;
+                let context = handler_ctx::HandlerCtx {
+                    sender: &sender,
+                    endpoint: &endpoint,
+                    mesh: &mesh,
+                    author: &author,
+                    identity: &identity,
+                    our_pubkey,
+                    max_connections: 16,
+                    rendezvous_id: testing::endpoint_id(250),
+                    external_msg_tx: None,
+                    sink: &sink,
+                };
+                let mut state = testing::fresh_state();
+                state.webrtc = Some(handle);
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                state.unicast_pool = transport::UnicastPool::new(endpoint.clone(), false);
+                let ready = testing::endpoint_id(201);
+                let waiting: Vec<EndpointId> = (1..=200).map(testing::endpoint_id).collect();
+                for id in &waiting {
+                    let admission = &state.webrtc_admission;
+                    admission.wait_longest_since(*id, clock::Instant::now());
+                }
+                let members: Vec<&EndpointId> = waiting.iter().chain([&ready]).collect();
+                for id in members {
+                    let address = EndpointAddr::new(*id)
+                        .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+                    let name = testing::nick(&format!("m{}", id.fmt_short()));
+                    state.peer_endpoints.insert(name, address);
+                }
+
+                probe::top_up_lane_offers(&mut state, &context).await;
+
+                assert!(
+                    state.webrtc_admission.holds_round(ready),
+                    "the member that is ready got no offer"
+                );
+                assert_eq!(
+                    state.webrtc_admission.in_flight(),
+                    1,
+                    "the offers that went out"
                 );
 
                 state.webrtc_admission.close();

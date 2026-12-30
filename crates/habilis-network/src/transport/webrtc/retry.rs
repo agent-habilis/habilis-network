@@ -73,8 +73,7 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     let (lane, rest): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let pick = probe::lane_pick();
-    let lane = probe::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick);
+    let lane = probe::plan_lane_offers(lane, &state.webrtc_admission);
     let mut offers: Vec<EndpointAddr> = rest;
     offers.extend(lane);
     for address in offers {

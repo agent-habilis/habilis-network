@@ -5,25 +5,35 @@ use crate::util::tuning;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
+use crate::transport::admission::SignalAdmission;
 use crate::transport::webrtc;
 
 /// The members of `lane` that a pass offers a session to: at most
-/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the `in_flight`
-/// rounds. The natives come before every browser and each group is ordered by id, as in
-/// `next_fill`; `pick` is the random start in each group, so that the members of a mesh do not
-/// all offer to the same few. The others are left as they are: no mark, no want.
+/// [`LANE_OFFERS_IN_FLIGHT`](crate::util::tuning::LANE_OFFERS_IN_FLIGHT) less the rounds in flight. A member whose
+/// wait runs comes last: its offer is refused, and the place would go to nobody. It stays in the pass, because the
+/// pass also takes a stale proof of a direct path back and moves a connection off the relay. The natives come before every browser
+/// and each group is ordered by id, as in `next_fill`, from a random start, so that the members of a mesh do not all
+/// offer to the same few. The others are left as they are: no mark, no want.
 pub(crate) fn plan_lane_offers(
     lane: Vec<iroh::EndpointAddr>,
-    in_flight: usize,
-    pick: usize,
+    admission: &SignalAdmission,
 ) -> Vec<iroh::EndpointAddr> {
-    order_offers(
-        lane,
-        webrtc::lane_needs::needs_webrtc_lane,
-        |address| address.id,
-        tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(in_flight),
-        pick,
-    )
+    let budget = tuning::LANE_OFFERS_IN_FLIGHT.saturating_sub(admission.in_flight());
+    let pick = lane_pick();
+    let (waiting, ready): (Vec<_>, Vec<_>) = lane
+        .into_iter()
+        .partition(|address| admission.offer_waits(&address.id));
+    let mut offers = Vec::new();
+    for group in [ready, waiting] {
+        offers.extend(order_offers(
+            group,
+            webrtc::lane_needs::needs_webrtc_lane,
+            |address| address.id,
+            budget.saturating_sub(offers.len()),
+            pick,
+        ));
+    }
+    offers
 }
 
 /// The first `budget` members of `lane` in the order of an offer: the members that are not `is_browser` first, then
@@ -49,7 +59,7 @@ fn order_offers<Member, Rank: Ord>(
 }
 
 /// The random start of a pass over the lane members.
-pub(crate) fn lane_pick() -> usize {
+fn lane_pick() -> usize {
     let start: u32 = rand::random();
     usize::try_from(start).unwrap_or_default()
 }
@@ -93,8 +103,7 @@ pub(crate) async fn top_up_lane_offers(state: &mut EventLoopState, context: &Han
             .into_iter()
             .filter(|address| is_lane_offer(state, address))
             .collect();
-    let pick = lane_pick();
-    for address in plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
+    for address in plan_lane_offers(lane, &state.webrtc_admission) {
         retry_one(state, context, address, false).await;
     }
 }

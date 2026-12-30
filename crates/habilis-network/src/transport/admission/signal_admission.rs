@@ -462,6 +462,15 @@ impl SignalAdmission {
         self.lock().pace.forget(&peer);
     }
 
+    /// Whether an offer to `peer`, which has no session, is refused now because its wait runs. The admission refuses an
+    /// offer by time for these 2 reasons only. A peer that evicted this node lately is not one of them: its wait is a gate
+    /// of the caller, see [`Self::evicted_recently`].
+    pub(crate) fn offer_waits(&self, peer: &EndpointId) -> bool {
+        let now = Instant::now();
+        let inner = self.lock();
+        inner.refused.on_cooldown(peer, now) || inner.pace.would_wait(peer, now)
+    }
+
     /// Tests only: the wait for the next offer to `peer` is the longest one, and it began at `began`.
     #[cfg(test)]
     pub(crate) fn wait_longest_since(&self, peer: EndpointId, began: Instant) {
