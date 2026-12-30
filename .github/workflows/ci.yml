@@ -615,14 +615,10 @@ jobs:
       - name: Test (tasks, bench, mesh)
         run: cargo test -p tasks --features bench,mesh
 
-      # The `test-shard` job already runs the relay-policy proofs
-      # (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
-      # habilis-network-stream's dev-dependency on habilis-network
-      # (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
-      # unifies features across the workspace. This step compiles them without
-      # that help, so they cannot rot if habilis-network-stream drops the feature.
-      - name: Check (relay-policy tests compile)
-        run: cargo test -p habilis-network --features iroh-test-utils --all-targets --no-run
+      # The `test-shard` job compiles the tests with the features that other members turn on.
+      # This step gives each target of the package `iroh-test-utils` alone.
+      - name: Check (tests compile with the feature alone)
+        run: cargo check -p habilis-network --features iroh-test-utils --all-targets
 
   # The TypeScript half of the workspace — `packages/*` and `examples/chat/*`.
   # Nothing ran it before: the only other Bun steps live in `light-cycles (web)`
