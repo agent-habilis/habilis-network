@@ -400,7 +400,7 @@ fn run_binary(executable: &Executable) -> Finished {
         .env("CARGO_MANIFEST_DIR", &executable.package_dir)
         .output();
     let mut finished = finish(executable.name(), started, result);
-    finished.empty_file = executable.test_file && ran_no_test(&finished.output);
+    finished.empty_file = executable.test_file && has_no_test(&finished.output);
     finished
 }
 
@@ -442,7 +442,7 @@ fn finish(name: String, started: Instant, result: io::Result<Output>) -> Finishe
 }
 
 /// Whether a test binary has no test at all. An ignored test is one that it has.
-fn ran_no_test(text: &str) -> bool {
+fn has_no_test(text: &str) -> bool {
     text.lines().any(|line| line == "running 0 tests")
 }
 
@@ -510,8 +510,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Executable, Finished, Package, ParallelTest, Target, count_tests, empty_files, in_dirs,
-        package_dirs, ran_no_test, selects_a_library,
+        Executable, Finished, Package, ParallelTest, Target, count_tests, empty_files, has_no_test,
+        in_dirs, package_dirs, ran_no_test, selects_a_library,
     };
 
     fn package(name: &str, kinds: &[&str]) -> Package {
@@ -549,8 +549,8 @@ mod tests {
         ];
 
         assert_eq!(empty_files(&finished), ["gated"]);
-        assert!(ran_no_test("\nrunning 0 tests\n"));
-        assert!(!ran_no_test(
+        assert!(has_no_test("\nrunning 0 tests\n"));
+        assert!(!has_no_test(
             "running 2 tests\ntest result: ok. 0 passed; 2 ignored"
         ));
     }
@@ -580,6 +580,7 @@ mod tests {
             elapsed: Duration::ZERO,
             tests,
             output: String::new(),
+            empty_file: false,
         }
     }
 
