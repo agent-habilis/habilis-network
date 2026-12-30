@@ -100,11 +100,37 @@ impl Package {
     }
 }
 
+/// Whether the row names the targets that it tests. Cargo then runs no doctest, and it refuses
+/// `--doc` beside such a flag.
+fn names_targets(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        let flag = argument
+            .split_once('=')
+            .map_or(argument.as_str(), |(flag, _)| flag);
+        matches!(
+            flag,
+            "--lib"
+                | "--bin"
+                | "--bins"
+                | "--test"
+                | "--tests"
+                | "--example"
+                | "--examples"
+                | "--bench"
+                | "--benches"
+                | "--all-targets"
+        )
+    })
+}
+
 /// Whether any package that the row selects has a library target. With no name
 /// the row selects every member (`--workspace`), `-p`/`--package` names some, and `--exclude`
 /// drops some. A name that matches no member is left to cargo to refuse, so it counts as a library
 /// here.
 fn selects_a_library(arguments: &[String], packages: &[Package]) -> bool {
+    if names_targets(arguments) {
+        return false;
+    }
     let mut named: Vec<&str> = Vec::new();
     let mut excluded: Vec<&str> = Vec::new();
     let mut words = arguments.iter().map(String::as_str);
@@ -497,6 +523,22 @@ mod tests {
             "test", "-p", "x", "--no-run"
         ])));
         assert!(!ParallelTest::applies_to(&arguments(&["clippy"])));
+    }
+
+    #[test]
+    fn a_row_that_names_targets_runs_no_doctest() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![package("lib-crate", &["lib"])];
+
+        for target in [&["--test", "one"][..], &["--test=one"], &["--lib"]] {
+            let mut words = vec!["test", "-p", "lib-crate"];
+            words.extend(target);
+
+            assert!(
+                !selects_a_library(&arguments(&words), &packages),
+                "cargo refuses `--doc` beside {target:?}"
+            );
+        }
     }
 
     #[test]

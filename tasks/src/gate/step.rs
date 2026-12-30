@@ -1,5 +1,12 @@
 use super::{Kind, Scope};
 
+/// Not in `.cargo/config.toml`, so that a plain `cargo` call keeps the default of cargo.
+const UNIFY_FEATURES: [&str; 3] = [
+    "-Zfeature-unification",
+    "--config",
+    "resolver.feature-unification=\"workspace\"",
+];
+
 pub(crate) struct Step {
     pub(crate) kind: Kind,
     pub(crate) scope: Scope,
@@ -21,11 +28,16 @@ impl Step {
             // A scoped run replaces the whole workspace with the named crates;
             // an unscoped one keeps `--workspace`.
             Scope::Workspace if packages.is_empty() => argv.push("--workspace".to_owned()),
-            Scope::Workspace => argv.extend(
-                packages
-                    .iter()
-                    .flat_map(|name| ["-p".to_owned(), name.clone()]),
-            ),
+            Scope::Workspace => {
+                // With `-p`, cargo selects the features of the dependencies for the named
+                // crates only, and builds them a second time.
+                argv.extend(UNIFY_FEATURES.map(str::to_owned));
+                argv.extend(
+                    packages
+                        .iter()
+                        .flat_map(|name| ["-p".to_owned(), name.clone()]),
+                );
+            }
             Scope::Crate(name) => {
                 argv.push("-p".to_owned());
                 argv.push(name.to_owned());

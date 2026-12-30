@@ -504,7 +504,7 @@ jobs:
       # tasks/src/gate/parallel_test.rs). The hosted runner has 4 vCPUs. Test failed in 2 of 3 warm
       # runs at 4 before the flaky-test fixes (#84), and passed 5 of 5 at 4 with them (wall 9.0-10.1 min,
       # Test 8.1-9.7 min; at 2 Test took about 15 min), so CI uses 4. Without those fixes, set 2. The runner is
-      # the composite action `.github/actions/run-test-binaries`, shared with `Test (blob)`; keep its
+      # the composite action `.github/actions/run-test-binaries`, shared with no other job; keep its
       # `heavy` names and the START_FIRST names of the two in step. (It is an action and not a script
       # file because `scripts/script-language` refuses shell files.)
       #
@@ -544,28 +544,23 @@ jobs:
           shared-key: test-blob
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Only the tests that exist with `blob`, as the `blob` rows of `tasks/src/gate.rs`: the
+      # `test-shard` job runs all other tests.
       # `RUST_LOG` is one filter for the whole test binary, and a test that fails prints the lines it
       # captured. The beacon and relay lines are the trace of the `Another endpoint connected with
       # the same endpoint id` WARN, which failed a test of this row once and did not come back in 130
-      # local runs. A passing test prints nothing, and the suite takes the same time (measured, 2 runs
-      # each: 77.2 to 78.1 s without, 77.6 and 77.7 s with).
-      # The binaries run `TEST_JOBS` (4) at a time with the runner of the `test-shard` job, as the `blob`
-      # row of `tasks/src/gate.rs` does through `cargo task test`; one at a time the step took
-      # 289 s.
+      # local runs.
       # Drift with `tasks/src/gate.rs`, left as it is until the owner decides (it changes which
-      # tests a gate runs): the `RUST_LOG` here is set here and not in the `blob` row of
+      # tests a gate runs): the `RUST_LOG` here is set here and not in the `blob` rows of
       # `STEPS`; the relay rung follower step of `Test (features)` has no row there; and the
       # `send_ladder_matrix` row there (two `--include-ignored` cells) has no step in this file.
-      - name: Test (blob build)
-        run: cargo test -p habilis-network --features blob --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-blob.json"
-
       - name: Test (blob)
-        uses: ./.github/actions/run-test-binaries
-        with:
-          build-json: ${{ runner.temp }}/build-blob.json
-          selection: -p habilis-network --features blob
-          test-jobs: 4
-          rust-log: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
+        env:
+          RUST_LOG: habilis_network::beacon=debug,iroh::socket::transports::relay=debug,iroh_relay=debug
+        run: |
+          cargo test -p habilis-network --features blob --lib -- blob:: lookup::relay::tests::blob_tickets::
+          cargo test -p habilis-network --features blob --test blob_constructors
+          cargo test -p habilis-network --features blob --doc -- blob::
 
   test-features:
     name: Test (features)

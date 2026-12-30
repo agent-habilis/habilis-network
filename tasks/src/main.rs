@@ -35,6 +35,7 @@ mod util;
 mod wasm;
 
 use scope::Scope;
+use util::Claim;
 
 /// Task result; any `Err` is printed and turns into a non-zero exit.
 pub(crate) type TaskOutcome = Result<(), Box<dyn error::Error>>;
@@ -162,6 +163,25 @@ fn main() -> ExitCode {
     // would otherwise resolve `--workspace` and the config the same way but
     // print paths relative to wherever you happened to stand.
     sh.change_dir(util::repo_root());
+
+    // `cargo task` can clean only here, before it starts a build. Each other task that starts
+    // cargo needs files of the target folder while cargo holds no lock of its own.
+    let claim = match cli.task {
+        Task::Test { .. } | Task::Ci { .. } => Some(Claim::CleanFirst),
+        Task::Lint { .. }
+        | Task::Check { .. }
+        | Task::Doc { .. }
+        | Task::Wasm { .. }
+        | Task::Kani { .. }
+        | Task::Mutants { .. }
+        | Task::Ffi
+        | Task::BuildWasm
+        | Task::E2e(_)
+        | Task::Benchmark(_)
+        | Task::Matrix { .. } => Some(Claim::Keep),
+        Task::Fmt { .. } | Task::Clean => None,
+    };
+    let _target = claim.and_then(|claim| util::claim_target(&sh, claim));
 
     match dispatch(&sh, cli.task) {
         Ok(()) => ExitCode::SUCCESS,

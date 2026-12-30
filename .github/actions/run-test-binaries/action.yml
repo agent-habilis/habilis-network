@@ -1,8 +1,8 @@
 name: Run test binaries
 description: >-
   Run the test binaries of one `cargo test` row concurrently, `test-jobs` at a time, then the
-  doctests of the row. The two `ci.yml` rows that run tests (`Test` and `Test (blob)`) use this
-  action, and `cargo task test` does the same in Rust (`tasks/src/gate/parallel_test.rs`): keep the
+  doctests of the row. The `Test` row of `ci.yml` uses this action, and `cargo task test` does the
+  same in Rust (`tasks/src/gate/parallel_test.rs`): keep the
   `heavy` names of the two in step. It is an action and not a `.sh` file because the repo refuses
   shell script files (`scripts/script-language`); inline shell is allowed.
 inputs:
@@ -13,7 +13,7 @@ inputs:
     required: true
   selection:
     description: >-
-      The selection of the row, such as `--workspace` or `-p habilis-network --features blob`; the
+      The selection of the row, such as `--workspace` or `-p habilis-network`; the
       doctests run with the same. It is split on spaces into cargo arguments.
     required: true
   test-jobs:
