@@ -264,7 +264,8 @@ fn remove_incremental(folder: &Path, depth: u8) -> Outcome<()> {
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        if entry.file_name() == "incremental" {
+        let of_a_profile = folder.ends_with("debug") || folder.ends_with("release");
+        if of_a_profile && entry.file_name() == "incremental" {
             fs::remove_dir_all(entry.path())?;
         } else if depth > 0 {
             remove_incremental(&entry.path(), depth - 1)?;

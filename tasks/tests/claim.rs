@@ -237,6 +237,9 @@ fn with_incremental(name: &str) -> Fake {
 #[test]
 fn a_folder_that_is_small_enough_without_incremental_keeps_its_builds() {
     let fake = with_incremental("lean");
+    // A folder of this name that is not the one of a profile.
+    let other = fake.dir.join("target/doc/app/incremental");
+    fs::create_dir_all(&other).expect("the new folder is writable");
     let mut command = fake.command("test", PAST);
     let output = command.env("FAKE_LEAN_KIB", "26214400").output();
     let printed = String::from_utf8_lossy(&output.expect("the runner starts").stdout).into_owned();
@@ -244,6 +247,7 @@ fn a_folder_that_is_small_enough_without_incremental_keeps_its_builds() {
     for folder in INCREMENTAL {
         assert!(!fake.dir.join(folder).exists(), "{folder}: {printed}");
     }
+    assert!(other.is_dir(), "{printed}");
     assert!(
         printed.contains("40.0 GiB before, 25.0 GiB after"),
         "{printed}"
