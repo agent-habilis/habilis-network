@@ -64,7 +64,7 @@ pub(crate) fn ensure_watchers(
         .map(|address| address.id)
         .collect();
     for peer in peers {
-        let Some(connection) = state.unicast_pool.used_connection(peer) else {
+        let Some(connection) = state.unicast_pool.carrying_connection(peer) else {
             // Nothing to watch: the pair was never sent to, or the pool closed
             // its connection, and the watcher went with it. The last path kind it
             // reported must go too, or every alive tick connects to the peer

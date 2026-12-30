@@ -162,9 +162,9 @@ pub(crate) fn negotiate_session_from(
     Some(round)
 }
 
-/// Whether the session of an offer to `peer` may evict at the ceiling: a send asked for it, or a link
-/// or a connection of the peer is in use.
-fn offer_reason(state: &state::EventLoopState, peer: EndpointId) -> DialReason {
+/// Whether the session of an offer to `peer` may evict at the ceiling: a send asked for it or uses a
+/// connection of the peer, or the peer is a gossip neighbor. An answer to the peer is no such send.
+pub(crate) fn offer_reason(state: &state::EventLoopState, peer: EndpointId) -> DialReason {
     let asked: bool = state.lane_session_demanded(peer, clock::Instant::now())
         || state.unicast_pool.used_connection(peer).is_some()
         || state.linked_endpoints.contains(&peer);

@@ -1441,7 +1441,7 @@ impl MembershipApp {
                         .webrtc
                         .as_ref()
                         .is_some_and(|hub| hub.has_session(&id));
-                    let pooled = state.unicast_pool.used_connection(id).is_some();
+                    let pooled = state.unicast_pool.carrying_connection(id).is_some();
                     state.redials.quic.observe(now, id, quic);
                     state.redials.session.observe(now, id, session);
                     state.redials.pool.observe(now, id, pooled);

@@ -770,6 +770,96 @@ mod tests {
         );
     }
 
+    /// **An answer is no use of a connection by this node.** This node answers a peer by a dial back, and then an idle
+    /// member has the only unit. 2 passes of the offers leave the peer alone, so nothing goes for it. After a send of
+    /// this node on the same connection, the next pass offers a session, as one that a send asked for. Such a session
+    /// evicts an idle peer: `a_session_evicts_a_cached_peer_when_one_can_go`.
+    #[test]
+    fn a_connection_that_only_answered_asks_for_no_session_at_the_ceiling() {
+        use crate::testing::LaneNode;
+        use crate::transport::admission::SignalAdmission;
+        use crate::transport::ceiling::DialReason;
+        use crate::transport::webrtc::{negotiate_session, retry};
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (frames, mut received) = mpsc::unbounded_channel();
+                let (server, _server_sender) = loopback_node().await;
+                let router = Router::builder(server.clone())
+                    .accept(transport::UNICAST_ALPN, Collect(frames))
+                    .spawn();
+                let node = LaneNode::start().await;
+                let peer = server.id();
+                let mut state = node.state();
+                state.overlay = Overlay::Meshed;
+                state.direct.insert(peer, DirectState::Direct);
+                lookup::add_peer_addr(&lookup::address_book(&node.endpoint), server.addr());
+                // The peer reads as a browser, so the pair needs a session. The book has its UDP address for the frames.
+                let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+                let browser = iroh::EndpointAddr::new(peer).with_relay_url(relay);
+                state.bind_peer_endpoint(test_key("bob"), nick("bob"), browser);
+                let admission = SignalAdmission::new(1);
+                state.webrtc_admission = admission.clone();
+                state.unicast_pool.set_admission(admission.clone());
+                let mut arrived = async || {
+                    let frame =
+                        tokio_time::timeout(std_Duration::from_secs(10), received.recv()).await;
+                    assert!(frame.is_ok_and(|bytes| bytes.is_some()), "a frame arrives");
+                };
+
+                let answer = directed_msg().serialize().expect("serialize");
+                assert!(
+                    transport::send_dialing_back(peer, answer, &state).await,
+                    "the answer goes out by a dial back"
+                );
+                arrived().await;
+                admission.note_success(endpoint_id(7));
+
+                for _pass in 0..2 {
+                    retry::retry_sessions(&mut state, &node.context());
+                    assert_eq!(
+                        negotiate_session::offer_reason(&state, peer),
+                        DialReason::Unprompted,
+                        "an answer counted as a send, so the session of the peer could evict"
+                    );
+                    assert_eq!(
+                        admission.in_flight(),
+                        0,
+                        "an answer asked for a session at the ceiling"
+                    );
+                }
+
+                let message = directed_msg();
+                let bytes = message.serialize().expect("serialize");
+                let sent = deliver(&message, bytes, &state, &node.sender).await;
+                assert!(sent.is_ok(), "the send of this node goes out: {sent:?}");
+                arrived().await;
+                assert_eq!(
+                    state.unicast_pool.dials_to(peer),
+                    1,
+                    "the send took the connection of the answer"
+                );
+
+                retry::retry_sessions(&mut state, &node.context());
+                assert_eq!(
+                    negotiate_session::offer_reason(&state, peer),
+                    DialReason::Demand,
+                    "a send of this node asks for the session"
+                );
+                assert_eq!(
+                    admission.in_flight(),
+                    1,
+                    "a send of this node waits at the ceiling"
+                );
+                admission.close();
+                router.shutdown().await.expect("shutdown");
+                node.endpoint.close().await;
+            },
+        );
+    }
+
     /// **A send on a warm connection that reads relay replaces it once, then fails.**
     ///
     /// A connection that is young reads relay until its direct path is selected, so the check of

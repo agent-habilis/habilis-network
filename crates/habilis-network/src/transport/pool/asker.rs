@@ -16,10 +16,11 @@ pub(super) enum Asker {
 }
 
 impl Asker {
-    /// The hold under which the caller takes a connection.
+    /// The hold of a connection that the caller dialed.
     pub(super) fn hold(self) -> Hold {
         match self {
-            Self::Send | Self::Courtesy => Hold::Used,
+            Self::Send => Hold::Used,
+            Self::Courtesy => Hold::Answered,
             Self::Probe => Hold::Probing,
         }
     }

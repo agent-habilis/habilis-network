@@ -26,7 +26,7 @@ use iroh::endpoint::{Connection, ReadError, ReadExactError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time::Instant as PoolInstant;
 
-use super::hold::{Hold, Stamps};
+use super::hold::{Hold, HoldStep, Stamps};
 use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
@@ -505,7 +505,7 @@ impl UnicastPool {
     }
 
     async fn warm_send_for(&self, asker: Asker, eid: EndpointId, bytes: Bytes) -> WarmSend {
-        let Some(connection) = self.warm(eid).await else {
+        let Some(connection) = self.open_pooled(eid, asker).await else {
             return WarmSend::Cold;
         };
         // A frame written with no path would only run out its deadline. The cold send replaces
@@ -631,12 +631,22 @@ impl UnicastPool {
         })
     }
 
-    /// The open pooled connection to `eid` that a send opened or used. A
-    /// connection that only a direct-path probe opened is not one: the pair was
-    /// never sent to. A contended lock reads as none.
+    /// The open pooled connection to `eid` that a send of this node opened or used. A connection that
+    /// only answered the peer is not one: the peer caused it. Neither is one that only a direct-path
+    /// probe opened. A contended lock reads as none.
     pub(crate) fn used_connection(&self, eid: EndpointId) -> Option<Connection> {
+        self.open_connection_of(eid, Hold::is_sent)
+    }
+
+    /// The open pooled connection to `eid` that carried a frame of this node, a send or an answer. A
+    /// contended lock reads as none.
+    pub(crate) fn carrying_connection(&self, eid: EndpointId) -> Option<Connection> {
+        self.open_connection_of(eid, Hold::has_carried)
+    }
+
+    fn open_connection_of(&self, eid: EndpointId, of: fn(Hold) -> bool) -> Option<Connection> {
         self.inner.conns.try_lock().ok().and_then(|conns| {
-            let used = conns.get(&eid).filter(|pooled| pooled.hold == Hold::Used);
+            let used = conns.get(&eid).filter(|pooled| of(pooled.hold));
             let pooled_connection = used.map(|pooled| &pooled.connection);
             let open = pooled_connection.filter(|connection| connection.close_reason().is_none());
             open.cloned()
@@ -669,15 +679,10 @@ impl UnicastPool {
         })
     }
 
-    /// The pooled connection to `eid`, if one is open. Taking it counts as
-    /// using it: every caller is about to send or probe on it.
+    /// Tests and test hooks only: the pooled connection to `eid` for a send, if one is open.
+    #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     pub(in crate::transport::pool) async fn warm(&self, eid: EndpointId) -> Option<Connection> {
-        let mut conns = self.inner.conns.lock().await;
-        let slot = conns.get_mut(&eid);
-        let pooled = slot.filter(|pooled| pooled.connection.close_reason().is_none())?;
-        pooled.last_used = PoolInstant::now();
-        pooled.hold = Hold::Used;
-        Some(pooled.connection.clone())
+        self.open_pooled(eid, Asker::Send).await
     }
 
     /// Drop the pooled connection of `eid`, but only if it is still `connection`. A write that
@@ -908,7 +913,7 @@ impl UnicastPool {
         if matches!(registration, Registration::Dialer(_)) {
             self.inner.dial_attempts.fetch_add(1, Ordering::Relaxed);
         }
-        let pooled_before = self.open_pooled(eid, asker.hold()).await;
+        let pooled_before = self.open_pooled(eid, asker).await;
         let connection = self.connection_through(registration, eid, asker).await?;
         // Only a connection that was pooled before this call is replaced: one that it dialed, or
         // waited for, is new, and a second dial would read no better.
@@ -1061,11 +1066,10 @@ impl UnicastPool {
         eid: EndpointId,
         asker: Asker,
     ) -> Result<Connection> {
-        let hold = asker.hold();
         loop {
             match registration {
                 Registration::Dialer(in_flight) => {
-                    let dialed = self.dial_now(eid, hold).await;
+                    let dialed = self.dial_now(eid, asker).await;
                     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                     self.wait_outcome_hold(eid).await;
                     in_flight.publish(match &dialed {
@@ -1083,7 +1087,7 @@ impl UnicastPool {
                     if let DialEnd::Failed(error) = ended {
                         bail!(error);
                     }
-                    if let Some(connection) = self.open_pooled(eid, hold).await {
+                    if let Some(connection) = self.open_pooled(eid, asker).await {
                         return Ok(connection);
                     }
                     registration = self.place_again(eid, asker)?;
@@ -1280,40 +1284,39 @@ impl UnicastPool {
     /// the probe opened now closes after the probe hold, unless a send takes it
     /// first. A connection that a send opened is left alone.
     pub(crate) async fn probe_done(&self, eid: EndpointId) {
-        if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid)
-            && pooled.hold == Hold::Probing
-        {
-            pooled.hold = pooled.hold.probe_ended(PoolInstant::now());
+        if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid) {
+            pooled.hold = pooled.hold.after(HoldStep::ProbeEnded(PoolInstant::now()));
         }
     }
 
-    /// The open pooled connection of `eid`, if there is one. A caller that sends with it (`hold` is `Used`) takes it as
-    /// [`warm`](Self::warm) does: the hold of the connection becomes `Used`. A probe leaves the hold the connection has, so a probe
+    /// The open pooled connection of `eid`, if there is one. A caller that sends a frame counts as a
+    /// use of it now, and [`Hold::after`] gives its hold. A probe leaves the hold the connection has, so a probe
     /// dial that finds a connection of a send does not turn it into a probe hold.
     ///
     /// The `Probing` hold matters here: the sweeper closes a connection that is `Probed` for longer than the probe
     /// hold, and a connection is `Probed` only if its hold was `Probing` when the probe ended. A send that takes a
     /// `Probing` connection without marking it `Used` would let the sweeper close a connection in use.
-    async fn open_pooled(&self, eid: EndpointId, hold: Hold) -> Option<Connection> {
+    async fn open_pooled(&self, eid: EndpointId, asker: Asker) -> Option<Connection> {
         let mut conns = self.inner.conns.lock().await;
         let pooled: &mut Pooled = conns
             .get_mut(&eid)
             .filter(|pooled| pooled.connection.close_reason().is_none())?;
-        if matches!(hold, Hold::Used) {
-            pooled.last_used = PoolInstant::now();
-            pooled.hold = Hold::Used;
+        pooled.hold = pooled.hold.after(HoldStep::Taken(asker));
+        match asker {
+            Asker::Send | Asker::Courtesy => pooled.last_used = PoolInstant::now(),
+            Asker::Probe => {}
         }
         Some(pooled.connection.clone())
     }
 
-    /// Dial `eid` and pool the connection under `hold`. Only the dialer of the peer calls this, from
+    /// Dial `eid` and pool the connection under the hold of `asker`. Only the dialer of the peer calls this, from
     /// [`Self::connection_through`], so one dial runs for each peer at a time and a dial starts only when no
     /// connection of the peer is open: an insert never replaces a live connection. A replaced
     /// connection must be closed with `close()`, not dropped: an unacknowledged frame on a dropped
     /// connection is lost.
-    async fn dial_now(&self, eid: EndpointId, hold: Hold) -> Result<Connection> {
+    async fn dial_now(&self, eid: EndpointId, asker: Asker) -> Result<Connection> {
         let planned = self.inner.routes.lock().remove(&eid);
-        if let Some(connection) = self.open_pooled(eid, hold).await {
+        if let Some(connection) = self.open_pooled(eid, asker).await {
             if !self.route_replaces(eid, planned.as_ref()) {
                 self.release_plan(eid);
                 return Ok(connection);
@@ -1366,7 +1369,7 @@ impl UnicastPool {
                     Pooled {
                         connection: connection.clone(),
                         last_used: PoolInstant::now(),
-                        hold,
+                        hold: asker.hold(),
                     },
                 );
                 drop(conns);
