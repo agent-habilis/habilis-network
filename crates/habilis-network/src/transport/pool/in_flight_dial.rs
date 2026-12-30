@@ -42,6 +42,10 @@ impl InFlightDial {
     /// dial that has not published releases: after the outcome, the plan was released with the
     /// entry, and the plan of a later dial of the peer is not ours. The caller holds the lock of
     /// `dialing`, as the plan of a dial is made under it (`register_planned_dial`).
+    ///
+    /// The ledger must register a connection before its dial publishes, because the entry says
+    /// whether the connection may evict. It does: the `after_handshake` hook of the endpoint
+    /// registers it, and the dial awaits that hook.
     fn release_plan_once(&self) {
         if self.outcome_tx.borrow().is_none() {
             self.pool.release_plan(self.eid);

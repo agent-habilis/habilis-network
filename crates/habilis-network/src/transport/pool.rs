@@ -3329,4 +3329,81 @@ mod tests {
             },
         );
     }
+
+    /// **A replaced connection takes no place for a courtesy reply.** The unit of the refused
+    /// connection goes to another peer while the reply dials again.
+    #[test]
+    fn a_courtesy_reply_that_replaces_a_refused_connection_evicts_nobody() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                use iroh::endpoint::Connection;
+                use iroh::protocol::Router;
+
+                let bind_server = || async {
+                    let builder = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled);
+                    builder.bind().await.expect("server")
+                };
+                let admission = SignalAdmission::new(1);
+                let victim_server: iroh::Endpoint = bind_server().await;
+                let victim_router = Router::builder(victim_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let target_server: iroh::Endpoint = bind_server().await;
+                let target_router = Router::builder(target_server.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                let client_builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = client_builder.bind().await.expect("client");
+                let book = lookup::address_book(&client);
+                lookup::add_peer_addr(&book, victim_server.addr());
+                lookup::add_peer_addr(&book, target_server.addr());
+
+                let pool = super::UnicastPool::new(client.clone(), false);
+                pool.set_admission(admission.clone());
+                let target = target_server.id();
+                let stale: Connection = pool.warm_or_dial(target).await.expect("a connection");
+                let units_before = admission.direct_units();
+                if let Ok(mut lost) = pool.inner.lost.lock() {
+                    lost.refused.insert(stale.stable_id());
+                }
+
+                let gate = pool.hold_next_dial();
+                let started: bool = pool
+                    .dial_and_send_in_background(target, bytes::Bytes::from_static(b"hi"), || None)
+                    .await;
+                wait_until(|| pool.inner.dial_gate.lock().is_ok_and(|slot| slot.is_none())).await;
+                wait_until(|| admission.direct_units() == 0).await;
+                let victim: Connection = pool
+                    .warm_or_dial(victim_server.id())
+                    .await
+                    .expect("another peer takes the unit");
+
+                gate.notify_one();
+                wait_until(|| !pool.is_dialing(target)).await;
+
+                let dials = pool.dials_to(target);
+                let victim_closed = victim.close_reason();
+                let is_extra = admission.is_extra(target);
+
+                victim_router.shutdown().await.expect("shutdown victim");
+                target_router.shutdown().await.expect("shutdown target");
+                client.close().await;
+
+                assert!(started, "the reply starts: the target holds the unit");
+                assert_eq!(units_before, 1, "the target holds the only unit");
+                assert_eq!(dials, 2, "the refused connection is replaced");
+                assert!(
+                    victim_closed.is_none(),
+                    "the replacement for a courtesy reply evicted a peer: {victim_closed:?}"
+                );
+                assert!(is_extra, "the new connection takes an extra");
+            },
+        );
+    }
 }

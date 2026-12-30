@@ -115,6 +115,7 @@ mod tests {
     use iroh_gossip as proto;
     use iroh_gossip::{Event, Gossip as irohgossip_Gossip};
     use n0_future::time::Instant as n0future_Instant;
+    use std::collections::HashSet;
     use std::future;
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
@@ -2200,6 +2201,167 @@ mod tests {
 
         state.want_lane_session(peer, clock::Instant::now());
         assert!(!retry::held_back(&state, &pair), "a held frame is a send");
+    }
+
+    /// The offer that no send asked for waits at a full ceiling, and never the one that a send asks
+    /// for. A peer that evicted us is left alone unless a send asks. The row of a pair whose probe
+    /// failed and the row of an unprompted want are the 2 that a full ceiling holds back.
+    #[test]
+    fn at_a_full_ceiling_only_a_pair_that_a_send_or_a_link_asks_for_is_offered_a_session() {
+        use crate::daemon::state::DirectState;
+        use DialReason::{Demand, Unprompted};
+
+        #[derive(Debug, Clone, Copy)]
+        struct Row {
+            want: Option<DialReason>,
+            probe_failed: bool,
+            linked: bool,
+            evicted_us: bool,
+            /// Whether the offer waits with a free unit, and at a full ceiling.
+            waits: (bool, bool),
+        }
+        let case = |want, probe_failed, linked, evicted_us, waits| Row {
+            want,
+            probe_failed,
+            linked,
+            evicted_us,
+            waits,
+        };
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let (peer, holder) = (testing::endpoint_id(7), testing::endpoint_id(8));
+        let pair = EndpointAddr::new(peer).with_ip_addr("127.0.0.1:4000".parse().expect("addr"));
+        for row in [
+            case(None, false, false, false, (true, true)),
+            case(None, true, false, false, (false, true)),
+            case(Some(Unprompted), false, false, false, (false, true)),
+            case(Some(Unprompted), true, false, false, (false, true)),
+            case(Some(Demand), false, false, false, (false, false)),
+            case(Some(Demand), true, false, false, (false, false)),
+            case(None, false, true, false, (false, false)),
+            case(None, true, true, false, (false, false)),
+            case(None, false, false, true, (true, true)),
+            case(None, true, false, true, (true, true)),
+            case(Some(Unprompted), false, false, true, (true, true)),
+            case(Some(Demand), false, false, true, (false, false)),
+            case(None, false, true, true, (false, false)),
+        ] {
+            for (is_full, waits) in [(false, row.waits.0), (true, row.waits.1)] {
+                let mut state = testing::fresh_state();
+                state.local_udp_transport = UdpTransport::Present;
+                state.relay_transport = PayloadPath::DirectOnly;
+                state.webrtc_admission = SignalAdmission::new(1);
+                if is_full {
+                    state
+                        .webrtc_admission
+                        .set_neighbors(&HashSet::from([holder]));
+                }
+                if let Some(reason) = row.want {
+                    state.want_lane_session_for(peer, reason, clock::Instant::now());
+                }
+                if row.probe_failed {
+                    state.direct.insert(peer, DirectState::RelayOnly);
+                }
+                if row.linked {
+                    state.linked_endpoints.insert(peer);
+                }
+                if row.evicted_us {
+                    state.webrtc_admission.note_evicted(peer);
+                }
+                assert_eq!(
+                    retry::held_back(&state, &pair),
+                    waits,
+                    "full {is_full}, {row:?}"
+                );
+            }
+        }
+    }
+
+    /// What ends the wait of a pair whose probe failed at a full ceiling.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WayOut {
+        SendAsks,
+        UnitIsFree,
+    }
+
+    /// **A pair whose probe failed gets its session after the ceiling was full.** The retry pass
+    /// offers nothing at the ceiling. The next pass offers after a send asks, and after a unit is
+    /// free.
+    #[test]
+    fn a_pair_that_waits_at_the_ceiling_is_offered_a_session_after_a_send_or_a_free_unit() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use crate::daemon::state::DirectState;
+                use crate::protocol::MeshId;
+                use crate::protocol::identity::Identity;
+
+                for way_out in [WayOut::SendAsks, WayOut::UnitIsFree] {
+                    let (endpoint, handle) = endpoint().await;
+                    // Only the lower id offers, so the id of the peer must be above ours.
+                    let peer = (1u16..=u16::MAX)
+                        .map(|seed| {
+                            let mut bytes = [0u8; 32];
+                            bytes[..2].copy_from_slice(&seed.to_le_bytes());
+                            SecretKey::from_bytes(&bytes).public()
+                        })
+                        .find(|id| *id > endpoint.id())
+                        .expect("a key above ours");
+                    let gossip = irohgossip_Gossip::builder().spawn(endpoint.clone());
+                    let topic = gossip
+                        .subscribe(proto::TopicId::from_bytes([7u8; 32]), vec![])
+                        .await
+                        .expect("subscribe to a peerless topic");
+                    let (gossip_sender, _receiver) = topic.split();
+                    let sender = transport::MeshSender::new(gossip_sender);
+                    let mesh = MeshId::from("test");
+                    let identity = Identity::generate();
+                    let our_pubkey = identity.author_key();
+                    let author = testing::nick("alice");
+                    let sink = event::SilentSink;
+                    let context = handler_ctx::HandlerCtx {
+                        sender: &sender,
+                        endpoint: &endpoint,
+                        mesh: &mesh,
+                        author: &author,
+                        identity: &identity,
+                        our_pubkey,
+                        max_connections: 1,
+                        rendezvous_id: testing::endpoint_id(9),
+                        external_msg_tx: None,
+                        sink: &sink,
+                    };
+                    let mut state = testing::fresh_state();
+                    state.webrtc = Some(handle);
+                    state.local_udp_transport = UdpTransport::Present;
+                    state.relay_transport = PayloadPath::DirectOnly;
+                    state.webrtc_admission = SignalAdmission::new(1);
+                    state
+                        .webrtc_admission
+                        .set_neighbors(&HashSet::from([testing::endpoint_id(8)]));
+                    state.direct.insert(peer, DirectState::RelayOnly);
+                    let address =
+                        EndpointAddr::new(peer).with_ip_addr("127.0.0.1:9".parse().expect("addr"));
+                    state.peer_endpoints.insert(testing::nick("bob"), address);
+
+                    retry::retry_sessions(&mut state, &context);
+                    let at_the_ceiling = state.webrtc_admission.in_flight();
+                    match way_out {
+                        WayOut::SendAsks => state.want_lane_session(peer, clock::Instant::now()),
+                        WayOut::UnitIsFree => state.webrtc_admission.set_neighbors(&HashSet::new()),
+                    }
+                    retry::retry_sessions(&mut state, &context);
+                    let after = state.webrtc_admission.in_flight();
+
+                    // The dial to a closed signal port would hold its slot for a long deadline.
+                    state.webrtc_admission.close();
+                    endpoint.close().await;
+                    assert_eq!(at_the_ceiling, 0, "{way_out:?}: an offer at the ceiling");
+                    assert_eq!(after, 1, "{way_out:?}: the pair still waits");
+                }
+            },
+        );
     }
 
     /// A session nothing uses is detached once the idle window has passed, and

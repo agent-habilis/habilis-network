@@ -11,6 +11,7 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
+use crate::transport::ceiling::DialReason;
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc::offer::Origin;
 use crate::transport::{RoundEpoch, webrtc};
@@ -168,7 +169,7 @@ pub(crate) fn ensure_direct_from(
             // for ever, and no member would link to another.
             state.direct.entry(peer).or_insert(DirectState::Pending);
             if want_session {
-                state.want_unprompted_lane_session(peer, Instant::now());
+                state.want_lane_session_for(peer, DialReason::Unprompted, Instant::now());
                 let admitted = webrtc::negotiate_session::negotiate_session_from(
                     state,
                     context,

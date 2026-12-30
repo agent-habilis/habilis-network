@@ -24,6 +24,7 @@ use crate::daemon::takeover::Takeover;
 use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
+use crate::transport::ceiling::DialReason;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -459,10 +460,9 @@ impl ChannelDocs {
 #[derive(Debug, Clone, Copy)]
 struct LaneWant {
     since: Instant,
-    /// Whether a send (or link-loss recovery) asked for the session, so it may evict at the
-    /// ceiling. An unprompted pass (graft or routed-pair sweep) sets `false` and never downgrades
-    /// `true`.
-    demand: bool,
+    /// Whether the session may evict at the ceiling. An unprompted pass (graft or routed-pair
+    /// sweep) never downgrades [`DialReason::Demand`].
+    reason: DialReason,
 }
 
 /// What the receive path remembers about frames it handled or refused. Each set is bounded.
@@ -1550,34 +1550,25 @@ impl EventLoopState {
 
     /// A frame is held for the lane peer `peer` at `now`: its session is wanted on demand.
     pub(crate) fn want_lane_session(&mut self, peer: EndpointId, now: Instant) {
-        let window = LANE_WANTED;
-        self.lane_wanted
-            .retain(|_, want| now.saturating_duration_since(want.since) < window);
-        self.lane_wanted.insert(
-            peer,
-            LaneWant {
-                since: now,
-                demand: true,
-            },
-        );
+        self.want_lane_session_for(peer, DialReason::Demand, now);
     }
 
-    /// An unprompted pass (graft or routed-pair sweep) wants a lane session for `peer` at `now`.
-    /// Never downgrades or renews an unexpired demand want for `peer`.
-    pub(crate) fn want_unprompted_lane_session(&mut self, peer: EndpointId, now: Instant) {
+    /// A lane session is wanted for `peer` at `now`, for `reason`. An unprompted want never
+    /// downgrades or renews an unexpired demand want for `peer`.
+    pub(crate) fn want_lane_session_for(
+        &mut self,
+        peer: EndpointId,
+        reason: DialReason,
+        now: Instant,
+    ) {
         let window = LANE_WANTED;
         self.lane_wanted
             .retain(|_, want| now.saturating_duration_since(want.since) < window);
-        if self.lane_wanted.get(&peer).is_some_and(|want| want.demand) {
+        if reason == DialReason::Unprompted && self.lane_session_demanded(peer, now) {
             return;
         }
-        self.lane_wanted.insert(
-            peer,
-            LaneWant {
-                since: now,
-                demand: false,
-            },
-        );
+        self.lane_wanted
+            .insert(peer, LaneWant { since: now, reason });
     }
 
     /// Whether a lane session is wanted for `peer` within the last `LANE_WANTED`.
@@ -1591,7 +1582,8 @@ impl EventLoopState {
     /// `LANE_WANTED`. Only a demanded session may evict at the ceiling.
     pub(crate) fn lane_session_demanded(&self, peer: EndpointId, now: Instant) -> bool {
         self.lane_wanted.get(&peer).is_some_and(|want| {
-            want.demand && now.saturating_duration_since(want.since) < LANE_WANTED
+            want.reason == DialReason::Demand
+                && now.saturating_duration_since(want.since) < LANE_WANTED
         })
     }
 

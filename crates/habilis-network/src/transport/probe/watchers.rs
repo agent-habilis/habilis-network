@@ -15,6 +15,7 @@ use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::{DirectState, EventLoopState};
+use crate::transport::ceiling::DialReason;
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
@@ -413,16 +414,16 @@ pub(crate) fn open_lane_after_proof(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
 ) {
-    open_lane(state, context, peer, true);
+    open_lane(state, context, peer, DialReason::Demand);
 }
 
-fn open_lane(state: &mut EventLoopState, context: &HandlerCtx<'_>, peer: EndpointId, demand: bool) {
-    let now = Instant::now();
-    if demand {
-        state.want_lane_session(peer, now);
-    } else {
-        state.want_unprompted_lane_session(peer, now);
-    }
+fn open_lane(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    reason: DialReason,
+) {
+    state.want_lane_session_for(peer, reason, Instant::now());
     let has_session = state
         .webrtc
         .as_ref()
@@ -476,6 +477,6 @@ pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCt
             );
             continue;
         }
-        open_lane(state, context, peer, false);
+        open_lane(state, context, peer, DialReason::Unprompted);
     }
 }

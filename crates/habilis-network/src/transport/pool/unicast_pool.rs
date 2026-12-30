@@ -1484,7 +1484,8 @@ impl UnicastPool {
     /// re-dials cold). The connection is closed explicitly — `Connection` is a
     /// cheap clone handle, and in-flight spawned writers hold clones, so just
     /// dropping the map entry would leave the QUIC connection open until every
-    /// clone drops. A dial in flight keeps its entry until it ends.
+    /// clone drops. A dial in flight keeps its entry until it ends, at most `DIAL_TIMEOUT`, and so do
+    /// the unit and the pin that it planned.
     pub(crate) async fn forget(&self, eid: EndpointId) {
         if let Some(pooled) = self.inner.conns.lock().await.remove(&eid) {
             pooled.connection.close(0u32.into(), b"peer left");
