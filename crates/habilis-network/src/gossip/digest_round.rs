@@ -259,7 +259,8 @@ fn next_page(index: usize, total: usize) -> Option<usize> {
 
 impl DigestRound {
     /// The keys of `page` that this node wants and keeps, for the one pull of the page. A key that the store keeps
-    /// no slice of is not pulled: the store would hold its slice only as a pending one.
+    /// no slice of is not pulled: the store would hold its slice only as a pending one. A marked observer is not
+    /// pulled either, because its slice is dropped on arrival and the next page would list it again.
     pub(crate) fn pull_plan(
         state: &EventLoopState,
         channel: Channel,
@@ -268,7 +269,7 @@ impl DigestRound {
         let listed: Vec<AuthorKey> = state.docs.wanted(channel, page);
         listed
             .into_iter()
-            .filter(|key| state.keeps_slice(key))
+            .filter(|key| state.keeps_slice(key) && !state.observers.holds(key))
             .collect()
     }
 }
