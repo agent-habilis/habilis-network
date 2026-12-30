@@ -6,7 +6,9 @@ use iroh::EndpointId;
 use iroh_gossip::{Error as ApiError, GossipSender};
 
 use crate::daemon::state::WireOutTally;
+use crate::member_role::MemberRole;
 use crate::protocol::messages::WireFrame;
+use crate::transport::SendError;
 
 /// The mesh's outbound broadcast plane: a thin wrapper over the gossip sender
 /// that survives a topic resubscribe (`gossip::heal`) via `MeshSender::replace_gossip`,
@@ -34,6 +36,7 @@ pub struct MeshSender {
     /// Where the sent frames are counted: the tally of the loop that owns this sender. A sender
     /// that no loop owns counts into a tally that nobody reads.
     tally: WireOutTally,
+    role: MemberRole,
     /// The bytes of every broadcast frame, in order, so a test can count what a node puts on the
     /// wire.
     #[cfg(test)]
@@ -46,6 +49,7 @@ impl MeshSender {
             // the sender is shared by the mesh handles, which swap the gossip under it
             gossip: Arc::new(RwLock::new(gossip)),
             tally: WireOutTally::default(),
+            role: MemberRole::default(),
             #[cfg(test)]
             tap: Arc::default(),
         }
@@ -70,15 +74,29 @@ impl MeshSender {
         self.gossip.read().expect("gossip sender lock").clone()
     }
 
-    /// Broadcast over gossip. Same signature as [`GossipSender::broadcast`], so
-    /// call sites are unchanged.
+    /// The sender of a node with `role`: the sender of an observer refuses every write.
+    #[must_use]
+    pub(crate) fn acting_as(mut self, role: MemberRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Broadcast over gossip.
+    ///
     /// # Errors
-    /// The gossip topic has been closed, or the send buffer is full.
-    pub async fn broadcast(&self, message: WireFrame) -> Result<(), ApiError> {
+    /// [`SendError::Observer`] for a write of an observer. Else the gossip topic has been closed,
+    /// or the send buffer is full.
+    pub async fn broadcast(&self, message: WireFrame) -> Result<(), SendError> {
+        if self.role.refuses(message.effect()) {
+            return Err(SendError::Observer);
+        }
         let bytes = message.into_bytes();
         #[cfg(test)]
         let recorded = bytes.to_vec();
-        self.current().broadcast(bytes.clone()).await?;
+        self.current()
+            .broadcast(bytes.clone())
+            .await
+            .map_err(|error| SendError::internal(error.into()))?;
         self.tally.note(&bytes);
         // The tap holds only the frames that were sent, or a test counts bytes that never left.
         #[cfg(test)]

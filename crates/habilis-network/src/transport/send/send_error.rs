@@ -32,6 +32,9 @@ pub enum SendError {
     /// A send to one key of a frame that is directed to another key. Its body is sealed to that
     /// key, and the first key cannot open it.
     OtherAddressee,
+    /// A write of an observer: a broadcast, or a `state` or `meta` change. See
+    /// [`MemberRole::Observer`](crate::member_role::MemberRole::Observer).
+    Observer,
     /// The addressee is not a valid nickname.
     InvalidAddressee(String),
     /// The mesh event loop has stopped, so nothing can carry the message.
@@ -66,6 +69,9 @@ impl fmt::Display for SendError {
                 f.write_str("send to one key refused: the frame is directed to another key")
             }
             Self::Stopped => f.write_str("mesh event loop has stopped"),
+            Self::Observer => f.write_str(
+                "an observer does not write: it sends no broadcast and changes no state or meta",
+            ),
             Self::EventLoop(_) => f.write_str("the mesh event loop failed"),
             Self::State(error) => fmt::Display::fmt(error, f),
             Self::Internal(error) => {
@@ -94,6 +100,7 @@ impl error::Error for SendError {
             | Self::InvalidAddressee(_)
             | Self::ForeignFrame
             | Self::OtherAddressee
+            | Self::Observer
             | Self::Stopped => None,
         }
     }

@@ -222,6 +222,7 @@ async fn run_checked<Driver: NodeDriver>(
     // The shared files of the run are made and its socket is bound: a start can take the locks folder again.
     #[cfg(feature = "host")]
     drop(entry.claim.hold);
+    state.role = runtime.role;
     let fetch_rx = wire_fetches(&mut state, mesh.mint_mesh.take());
     let (direct_rx, path_rx, send_started_rx) = wire_transports(
         &mut state,
@@ -964,7 +965,9 @@ fn join_gossip(
     let (gossip_sender, receiver) = topic;
     let receiver = gossip::split::spawn_split(receiver);
 
-    let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
+    let sender = MeshSender::new(gossip_sender)
+        .counting(state.idle.wire_out.clone())
+        .acting_as(state.role);
     (sender, receiver)
 }
 

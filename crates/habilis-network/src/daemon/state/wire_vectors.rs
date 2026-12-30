@@ -10,6 +10,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{Reach, RosterEntry, RosterSnapshot, Syncing};
+use crate::member_role::MemberRole;
 use crate::protocol::{AuthorKey, Nickname};
 use crate::transport::Lane;
 use crate::util::js_number::JsUint;
@@ -37,6 +38,7 @@ fn roster() -> RosterSnapshot {
                 quiet: false,
                 reach: Reach::Direct,
                 transport: Lane::Unicast,
+                role: MemberRole::Member,
             },
             RosterEntry {
                 key: key(0x0c),
@@ -46,6 +48,7 @@ fn roster() -> RosterSnapshot {
                 quiet: true,
                 reach: Reach::Gossip,
                 transport: Lane::Multihop,
+                role: MemberRole::Member,
             },
             RosterEntry {
                 key: key(0x0d),
@@ -55,6 +58,7 @@ fn roster() -> RosterSnapshot {
                 quiet: false,
                 reach: Reach::Gossip,
                 transport: Lane::RelayOnly,
+                role: MemberRole::Member,
             },
             RosterEntry {
                 key: key(0x0e),
@@ -64,6 +68,7 @@ fn roster() -> RosterSnapshot {
                 quiet: false,
                 reach: Reach::Direct,
                 transport: Lane::Unreachable,
+                role: MemberRole::Member,
             },
         ],
         count: JsUint::from(5),
@@ -90,6 +95,33 @@ fn lane_text(lane: Lane) -> &'static str {
     }
 }
 
+/// The text of a role in a row: a full match, so a new variant has no way past this function until it is written here.
+fn role_text(role: MemberRole) -> Option<&'static str> {
+    match role {
+        MemberRole::Member => None,
+        MemberRole::Observer => Some("observer"),
+    }
+}
+
+/// A roster of one observer.
+fn observer_roster() -> RosterSnapshot {
+    RosterSnapshot {
+        peers: vec![RosterEntry {
+            key: key(0x0a),
+            nickname: Nickname::try_new("watch").expect("a nickname"),
+            member: None,
+            last_seen_secs_ago: Some(JsUint::from(1)),
+            quiet: false,
+            reach: Reach::Direct,
+            transport: Lane::Unicast,
+            role: MemberRole::Observer,
+        }],
+        count: JsUint::from(2),
+        own_member: None,
+        live: Vec::new(),
+    }
+}
+
 /// The JSON that a roster is, written out from its fields and not from its `Serialize`: the `live` list is the engine's and is not written.
 fn roster_json(roster: &RosterSnapshot) -> Value {
     let RosterSnapshot {
@@ -108,8 +140,9 @@ fn roster_json(roster: &RosterSnapshot) -> Value {
             quiet,
             reach,
             transport,
+            role,
         } = peer;
-        rows.push(json!({
+        let mut row = json!({
             "key": key.to_string(),
             "nickname": nickname.as_str(),
             "member": member.as_ref().map(ToString::to_string),
@@ -117,7 +150,12 @@ fn roster_json(roster: &RosterSnapshot) -> Value {
             "quiet": quiet,
             "reach": reach_text(*reach),
             "transport": lane_text(*transport),
-        }));
+        });
+        // Only an observer says its role.
+        if let Some(text) = role_text(*role) {
+            row["role"] = json!(text);
+        }
+        rows.push(row);
     }
     json!({
         "peers": rows,
@@ -151,6 +189,7 @@ fn syncing() -> [Syncing; 2] {
 }
 
 const ROSTER: &str = include_str!("../../../wire-vectors/roster-snapshot.json");
+const ROSTER_OBSERVER: &str = include_str!("../../../wire-vectors/roster-snapshot-observer.json");
 const ROSTER_EMPTY: &str = include_str!("../../../wire-vectors/roster-snapshot-empty.json");
 const SYNCING: &str = include_str!("../../../wire-vectors/roster-syncing.json");
 const SYNCING_REFUSED: &str = include_str!("../../../wire-vectors/roster-syncing-refused.json");
@@ -171,7 +210,11 @@ fn each_roster_encodes_to_its_fixture_and_parses_to_its_fields() {
         own_member: None,
         live: Vec::new(),
     };
-    for (text, value) in [(ROSTER, roster()), (ROSTER_EMPTY, empty)] {
+    for (text, value) in [
+        (ROSTER, roster()),
+        (ROSTER_EMPTY, empty),
+        (ROSTER_OBSERVER, observer_roster()),
+    ] {
         let json = serde_json::to_string(&value).expect("a roster serializes");
         assert_eq!(json, text_of(text), "a roster encodes to another text");
         let parsed: Value = serde_json::from_str(text).expect("the fixture parses");
@@ -222,6 +265,7 @@ fn the_folder_and_the_table_name_the_same_files() {
         files,
         [
             "roster-snapshot-empty.json",
+            "roster-snapshot-observer.json",
             "roster-snapshot.json",
             "roster-syncing-refused.json",
             "roster-syncing.json",

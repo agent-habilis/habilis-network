@@ -45,6 +45,9 @@ pub enum SetupError {
     Resolve(ResolveError),
     /// The config refuses the mesh.
     Config(ConfigError),
+    /// A node was asked to create a mesh as an observer. An observer never serves the rendezvous,
+    /// so nobody could join that mesh.
+    ObserverCreate,
     /// Both a mesh id and a topic were given.
     MeshAndTopic,
     /// The topic string is empty or whitespace.
@@ -111,6 +114,9 @@ impl fmt::Display for SetupError {
             Self::Resolve(error) => fmt::Display::fmt(error, formatter),
             Self::Config(error) => fmt::Display::fmt(error, formatter),
             Self::MeshAndTopic => formatter.write_str("pass only one of mesh / topic"),
+            Self::ObserverCreate => {
+                formatter.write_str("an observer cannot create a mesh: join one")
+            }
             Self::EmptyTopic => formatter.write_str("topic string must not be empty"),
             Self::MaxConnectionsBelowMinimum { value, minimum } => write!(
                 formatter,
@@ -160,6 +166,7 @@ impl Error for SetupError {
             Self::PasswordRequired
             | Self::InviteNoPassword
             | Self::MeshAndTopic
+            | Self::ObserverCreate
             | Self::EmptyTopic
             | Self::MaxConnectionsBelowMinimum { .. }
             | Self::DaemonRuns { .. }

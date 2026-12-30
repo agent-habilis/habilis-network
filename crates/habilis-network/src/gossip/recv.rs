@@ -39,7 +39,9 @@ use n0_future::task as n0future_task;
 use n0_future::time::Instant as TokioInstant;
 
 use super::app::{AppClass, InboundApp, NodeApp};
-use super::merge_ctx::{announce_arrival, broadcast_peer_info, peer_info_seal_key};
+use super::merge_ctx::{
+    announce_arrival, broadcast_peer_info, peer_info_is_observer, peer_info_seal_key,
+};
 use super::{backfill, digest_round};
 use crate::net;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
@@ -1503,6 +1505,12 @@ fn dispatch_channel(
         tracing::debug!(target: "habilis_network::gossip", "a slice of a key that said goodbye is dropped");
         return None;
     }
+    if state.observers.holds(&message.key()) {
+        if state.observers.report_due(&message.key()) {
+            tracing::info!(target: "habilis_network::gossip", author = %message.author, "a write of an observer is dropped, and so is each later one");
+        }
+        return None;
+    }
     if !state.keeps_slice(&message.key()) {
         // The slice waits until its author joins or returns, so a stranger cannot fill the store.
         if let Err(error) = state.docs.hold(channel, message, Instant::now()) {
@@ -1925,6 +1933,11 @@ async fn handle_peer_info(
     };
     if peer_id == context.endpoint.id() {
         return;
+    }
+    // The signature of the body binds the role to its author alone.
+    if peer_info_is_observer(&parsed) && state.note_observer(message.key()) {
+        chunk_fetch::keep_held(state).await;
+        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "peer is an observer");
     }
     // This `PeerInfo` is signed by `message.author` and carries that author's
     // own endpoint — the one binding from a nickname to a node id. Record it

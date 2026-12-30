@@ -17,7 +17,8 @@ use crate::doc::wire;
 use crate::gossip::app::{AppFrameError, NodeApp};
 use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::event::{NodeEvent, NodeSink};
-use crate::protocol::messages::{AppFrameParams, Verified, WireFrame, sole_addressee};
+use crate::member_role::MemberRole;
+use crate::protocol::messages::{AppFrameParams, FrameEffect, Verified, WireFrame, sole_addressee};
 use crate::protocol::{Channel, MeshId, Message, MessageBody, Nickname};
 use crate::util::consts::MAX_MESSAGE_SIZE;
 use habilis_network_doc::{ChunkPointer, SliceError};
@@ -59,7 +60,7 @@ use tokio::sync::oneshot;
 /// dial runs on a task, and the caller awaits the handle off its event loop.
 ///
 /// # Errors
-/// Refuses a body too large for one frame, propagates a serialize/deliver
+/// Refuses a broadcast of an observer ([`transport::SendError::Observer`]) and a body too large for one frame, propagates a serialize/deliver
 /// failure, and errors if the unmeshed buffer is full. A directed frame names its recipient by
 /// author key, so two live peers that use one nickname are two addressees, and neither send is
 /// refused. A caller that holds only a nickname asks `EventLoopState::key_of` first. A directed
@@ -87,6 +88,9 @@ pub async fn send_app(
     context: &HandlerCtx<'_>,
     frame: Verified,
 ) -> Result<transport::Delivered, transport::SendError> {
+    if state.role.refuses(FrameEffect::of(&frame.kind)) {
+        return Err(transport::SendError::Observer);
+    }
     if frame.wire_len() > MAX_MESSAGE_SIZE {
         return Err(transport::SendError::Oversize(format!(
             "app frame too large: {} bytes exceeds the {MAX_MESSAGE_SIZE}-byte single-frame limit",
@@ -485,7 +489,7 @@ pub enum Farewell {
 /// "you changed shared state" event (nor race into a `fetch_messages` long-poll).
 ///
 /// # Errors
-/// Unrepresentable merge, a slice too large for one frame, or a write past the rate
+/// A write of an observer ([`transport::SendError::Observer`]), unrepresentable merge, a slice too large for one frame, or a write past the rate
 /// limit. A write that is committed is `Ok`: a frame that gossip refuses waits in the outbound buffer, and
 /// when that buffer is full the call answers `Ok` too, because the slice is kept and the digest round carries
 /// it to the peers that missed it.
@@ -513,6 +517,9 @@ pub async fn broadcast_state_merge(
         surface,
         farewell,
     } = params;
+    if state.role.is_observer() {
+        return Err(transport::SendError::Observer);
+    }
 
     // 1. The own slice with the merge patch applied (RFC 7386). A merge that changes nothing is a
     //    silent success.
@@ -666,6 +673,10 @@ pub(crate) async fn commit_and_send(
 /// then by unicast to each live peer, so a peer that misses the `Left` still drops this node's slice. It goes after the
 /// `Left`, which is the first frame of a departure.
 pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeCtx<'_>) {
+    // An observer wrote no slice, so it has none to end.
+    if state.role.is_observer() {
+        return;
+    }
     let own = state.identity.author_key();
     for channel in [Channel::State, Channel::Meta] {
         let draft = match state
@@ -725,6 +736,10 @@ pub(crate) async fn send_tombstones(state: &mut EventLoopState, context: &MergeC
 /// # }
 /// ```
 pub fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
+    if state.role.refuses(bytes.effect()) {
+        tracing::debug!(target: "habilis_network::gossip", "an observer sends no write");
+        return;
+    }
     for endpoint_id in farewell_targets(state) {
         let pool = state.unicast_pool.clone();
         let bytes = bytes.clone();
@@ -762,6 +777,7 @@ pub(crate) fn peer_info_json(
     proof: String,
     holds_beacon: bool,
     seal: &x25519_dalek::PublicKey,
+    role: MemberRole,
 ) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     json["proof"] = serde_json::Value::String(proof);
@@ -769,7 +785,15 @@ pub(crate) fn peer_info_json(
     if holds_beacon {
         json["beacon"] = serde_json::Value::Bool(true);
     }
+    if role.is_observer() {
+        json["observer"] = serde_json::Value::Bool(true);
+    }
     json
+}
+
+/// Whether a `PeerInfo` body says that its author is an observer.
+pub(crate) fn peer_info_is_observer(json: &serde_json::Value) -> bool {
+    json["observer"].as_bool() == Some(true)
 }
 
 /// The seal key that a `PeerInfo` body names, or `None` when the body names none or the text is
@@ -818,6 +842,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
             .rendezvous_flags
             .contains(&RendezvousFlag::HostsRendezvous),
         &seal,
+        state.role,
     );
     let addr_data = serde_json::to_string(&addr_json)
         .expect("endpoint_addr_to_json produces a Value that always serializes");
@@ -901,6 +926,7 @@ fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
 mod tests {
     use super::{farewell_targets, peer_info_json, wire};
     use crate::daemon::state::{DirectState, EventLoopState, Overlay};
+    use crate::member_role::MemberRole;
     use crate::protocol::identity::Identity;
     use crate::protocol::seal_error::SEAL_SYMMETRIC_OVERHEAD;
     use crate::protocol::{
@@ -1280,8 +1306,20 @@ mod tests {
         let address = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
 
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
-        let holding = peer_info_json(&address, "proof".to_owned(), true, &seal);
-        let idle = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let holding = peer_info_json(
+            &address,
+            "proof".to_owned(),
+            true,
+            &seal,
+            MemberRole::Member,
+        );
+        let idle = peer_info_json(
+            &address,
+            "proof".to_owned(),
+            false,
+            &seal,
+            MemberRole::Member,
+        );
 
         assert_eq!(
             holding["beacon"],
@@ -1308,7 +1346,13 @@ mod tests {
         let address = iroh::EndpointAddr::new(id);
         let seal = x25519_dalek::PublicKey::from([7u8; 32]);
 
-        let json = peer_info_json(&address, "proof".to_owned(), false, &seal);
+        let json = peer_info_json(
+            &address,
+            "proof".to_owned(),
+            false,
+            &seal,
+            MemberRole::Member,
+        );
 
         assert_eq!(
             json["seal"], "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
@@ -1356,7 +1400,7 @@ mod tests {
         }
         let proof = "1".repeat(100);
         let seal = x25519_dalek::PublicKey::from([255u8; 32]);
-        let json = peer_info_json(&address, proof, true, &seal);
+        let json = peer_info_json(&address, proof, true, &seal, MemberRole::Member);
         let body = MessageBody::try_new(&json.to_string()).expect("a body");
 
         let frame = Message::new_peer_info(&mesh, &nickname, body).sign(&Identity::generate());
@@ -1431,6 +1475,7 @@ mod tests {
             "proof".to_owned(),
             true,
             &seal,
+            MemberRole::Member,
         );
 
         let (read, _) = peer_addr_error::endpoint_addr_from_json(&json).expect("the address reads");

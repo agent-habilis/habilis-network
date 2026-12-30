@@ -1,3 +1,4 @@
+use crate::member_role::MemberRole;
 use crate::{beacon, transport};
 use iroh_gossip as api;
 use iroh_gossip as net;
@@ -738,6 +739,23 @@ async fn refuse_twin(
 
 /// The mesh config the setup runs with. Create mints it from the caller's choices; join decodes
 /// it from the id, so one source of truth either way.
+/// An observer never serves the rendezvous, so a mesh that it created would have none.
+fn refuse_observer_create(kind: &SetupKind, role: MemberRole) -> Result<()> {
+    if role.is_observer() && matches!(kind, SetupKind::Create { .. }) {
+        return Err(SetupError::ObserverCreate.into());
+    }
+    Ok(())
+}
+
+/// The co-host policy of a node of `role` whose setup chose `policy`.
+fn cohost_of(role: MemberRole, policy: CoHostPolicy) -> CoHostPolicy {
+    if role.is_observer() {
+        CoHostPolicy::Never
+    } else {
+        policy
+    }
+}
+
 fn validated_mesh_config(kind: &SetupKind) -> Result<&MeshConfig> {
     let mesh_config = match kind {
         SetupKind::Create { config, .. } => config,
@@ -1972,6 +1990,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         keys_in_default_state,
         sink,
         cohost: cohost_override,
+        role,
         live_count,
         endpoint: injected,
         protocols,
@@ -2000,6 +2019,7 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
     )?;
     let key_lock = hold_member_key(early_state.as_deref())?;
     tracing::info!(target: "habilis_network::lifecycle", phase = "member_key_lock", "startup phase completed");
+    refuse_observer_create(&kind, role)?;
     let endpoint_owner = owner_of(injected.as_ref());
     // The localhost binding is owned + bound by the caller; the engine only needs
     // the resolved port for the `ready` event. `Some(0)` (ephemeral) is resolved
@@ -2044,7 +2064,10 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
         // The mesh policy's `multihop`, on a node that has a direct path for its underlay to
         // forward over: UDP, or a WebRTC data channel when IP is cleared. With neither there is
         // no direct path, and no handle.
-        multihop: mesh_config.transport.allows(Transport::Multihop)
+        // An observer has none either: with no handle it sends no link vector and forwards no
+        // cell, so no route goes through it.
+        multihop: role.is_member()
+            && mesh_config.transport.allows(Transport::Multihop)
             && (transports.udp || transports.webrtc),
         transports,
         protocols: sync::Mutex::new(protocols),
@@ -2168,11 +2191,12 @@ async fn setup_mesh_inner(kind: SetupKind, params: SetupParams) -> Result<EventL
             // background (covers a joiner, which has no beacon self-monitor of its own).
             rung_probe: spawn_startup_rung_confirmation(list, rung_tx),
             prober_closes,
-            cohost: cohost_override.unwrap_or(cohost),
+            cohost: cohost_of(role, cohost_override.unwrap_or(cohost)),
         },
         runtime: RuntimeConfig {
             sink,
             max_connections,
+            role,
             runtime_base,
             state_file,
             live_count,

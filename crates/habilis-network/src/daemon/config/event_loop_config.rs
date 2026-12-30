@@ -3,11 +3,12 @@
 use super::co_host_policy::CoHostPolicy;
 use super::driver_mode::DriverMode;
 use super::endpoint_owner::EndpointOwner;
-#[cfg(feature = "host")]
 use crate::daemon::daemon_lock::DaemonLock;
 use crate::daemon::setup::LiveCount;
 #[cfg(feature = "host")]
 use crate::daemon::shutdown::{Owner, OwnerPidError};
+#[cfg(feature = "host")]
+use crate::member_role::MemberRole;
 
 use crate::transport::{ChunkAsk, UdpTransport, UnicastFrame};
 use std::path::PathBuf;
@@ -208,6 +209,8 @@ pub(crate) struct RuntimeConfig {
     /// never race a shared global.
     pub(crate) sink: sync::Arc<dyn NodeSink>,
     pub(crate) max_connections: usize,
+    /// What this node does in the mesh.
+    pub(crate) role: MemberRole,
     /// The consumer's per-user runtime base — the root the control socket, the
     /// default state file, and the default log dir live under. Carried from
     /// [`SetupParams`](crate::daemon::setup::SetupParams) rather than derived here; see
