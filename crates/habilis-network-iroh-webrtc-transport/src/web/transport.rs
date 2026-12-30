@@ -16,6 +16,7 @@ mod session_counters;
 
 use std::collections::HashMap;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
@@ -32,8 +33,9 @@ use web_sys::{MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnection
 
 use super::jsep::{now_ms, sleep_ms};
 use crate::connection_phase::ConnectionPhase;
+use crate::disconnect_watch::DisconnectWatch;
 use crate::registry::Registry;
-use crate::verdict::{DISCONNECT_GRACE_MS, Verdict, WatchStep, judge_state, watch_step};
+use crate::verdict::Verdict;
 
 pub use browser_hub_transport::BrowserHubTransport;
 pub use browser_rtc_transport::BrowserRtcTransport;
@@ -82,14 +84,6 @@ impl Drop for SessionKeepalive {
 // the session map is shared by the hub and its sessions
 type SessionMap = Arc<Registry<SessionHandle>>;
 
-/// [`DISCONNECT_GRACE_MS`] for `sleep_ms`, which takes the browser's `i32`
-/// milliseconds. Written out rather than cast so the two cannot drift.
-const DISCONNECT_GRACE_MS_I32: i32 = 10_000;
-const _: () = assert!(
-    DISCONNECT_GRACE_MS_I32 as f64 == DISCONNECT_GRACE_MS,
-    "the i32 disconnect grace constant matches the f64 one"
-);
-
 fn phase_of(state: RtcPeerConnectionState) -> ConnectionPhase {
     match state {
         RtcPeerConnectionState::Failed | RtcPeerConnectionState::Closed => ConnectionPhase::Dead,
@@ -106,7 +100,7 @@ fn phase_of(state: RtcPeerConnectionState) -> ConnectionPhase {
 
 /// The `connectionstatechange` hook for one session.
 ///
-/// `failed`/`closed` evict at once. `disconnected` gets [`DISCONNECT_GRACE_MS`]
+/// `failed`/`closed` evict at once. `disconnected` gets `DISCONNECT_GRACE_MS`
 /// to recover: the state is re-read after the grace rather than remembered,
 /// so a recovery cancels the eviction with no bookkeeping, and a second
 /// `disconnected` inside the window only re-reads again.
@@ -117,9 +111,10 @@ fn watch_connection_state(
     peer_connection: &RtcPeerConnection,
 ) -> Closure<dyn FnMut()> {
     let watched = peer_connection.clone();
+    let watch = Rc::new(DisconnectWatch);
     Closure::new(move || {
         let now = watched.connection_state();
-        match judge_state(phase_of(now), None) {
+        match watch.on_change(phase_of(now)) {
             Verdict::Keep => {}
             Verdict::Remove => {
                 let sessions = Arc::clone(&sessions);
@@ -130,25 +125,13 @@ fn watch_connection_state(
             Verdict::Wait => {
                 let sessions = Arc::clone(&sessions);
                 let watched = watched.clone();
+                let watch = Rc::clone(&watch);
                 wasm_bindgen_futures::spawn_local(async move {
-                    let since = now_ms();
-                    // The state is re-read after each grace until it is `Keep` or `Remove`: a
-                    // timer that fires early leaves the session waiting, and nothing else would
-                    // look at it again, since `connectionstatechange` fires on a change only. A timer that
-                    // fires early sleeps what is left of the grace, not a whole one.
-                    let mut wait = DISCONNECT_GRACE_MS_I32;
-                    loop {
-                        sleep_ms(wait).await;
-                        let after = watched.connection_state();
-                        let elapsed = now_ms() - since;
-                        match watch_step(phase_of(after), elapsed) {
-                            WatchStep::Keep => return,
-                            WatchStep::Remove => {
-                                evict_if_generation(&sessions, remote, generation, after, elapsed);
-                                return;
-                            }
-                            WatchStep::SleepAgain(rest) => wait = rest,
-                        }
+                    let ended = watch
+                        .run(|| watched.connection_state(), phase_of, now_ms, sleep_ms)
+                        .await;
+                    if let Some((after, elapsed)) = ended {
+                        evict_if_generation(&sessions, remote, generation, after, elapsed);
                     }
                 });
             }

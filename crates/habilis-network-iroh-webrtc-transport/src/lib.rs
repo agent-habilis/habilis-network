@@ -102,6 +102,9 @@ mod gather;
     )
 )]
 mod verdict;
+// DOM-free, so that its tests run on the host. Only the browser backend runs it.
+#[cfg(any(feature = "web", test))]
+mod disconnect_watch;
 // The browser hub's counter snapshot, with no DOM type in it so that its tests and proofs run on the
 // host.
 mod session_counts;
