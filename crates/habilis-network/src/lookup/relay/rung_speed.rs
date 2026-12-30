@@ -77,6 +77,9 @@ fn clearly_faster(then: Duration, now: Duration) -> bool {
     then * 3 <= now * 2 && then + MIN_GAIN <= now
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
