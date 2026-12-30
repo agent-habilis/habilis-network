@@ -130,7 +130,9 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut text, mut public, mut loopback, mut named) = (false, false, false, false);
         Property::new(1024).check(|input| {
-            text |= plain_text(input, 64)?.chars().any(|c| c != PLAIN);
+            text |= plain_text(input, 64)?
+                .chars()
+                .any(|character| character != PLAIN);
             let lookups = mesh_config(input)?.lookups;
             public |= lookups == MeshConfig::public_preset().lookups;
             loopback |= lookups == MeshConfig::loopback().lookups;
