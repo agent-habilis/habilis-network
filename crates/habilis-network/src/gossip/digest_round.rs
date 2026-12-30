@@ -269,7 +269,7 @@ impl DigestRound {
         let listed: Vec<AuthorKey> = state.docs.wanted(channel, page);
         listed
             .into_iter()
-            .filter(|key| state.keeps_slice(key))
+            .filter(|key| state.keeps_slice(key) && !state.observers.holds(key))
             .collect()
     }
 }
