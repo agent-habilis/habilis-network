@@ -7,7 +7,7 @@
 use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
-use crate::gate::{self, Kind, ParallelTest};
+use crate::gate::{self, Kind, ParallelTest, Step};
 use crate::scope::Scope;
 use crate::util::output;
 
@@ -42,7 +42,10 @@ pub(crate) fn test(sh: &Shell, scope: &Scope) -> TaskOutcome {
 pub(crate) fn doc(sh: &Shell, scope: &Scope) -> TaskOutcome {
     let packages = scope.flags();
     let args: &[&str] = &["--no-deps", "--all-features"];
-    output::status("Documenting", &subject(scope, args));
+    output::status(
+        "Documenting",
+        &[&packages.join(" "), " ", &args.join(" ")].concat(),
+    );
     // Scoped to this `Shell`, so it cannot leak into a later step. `RUSTFLAGS`
     // could not be set this way — see `wasm::run`.
     let _restore = sh.push_env("RUSTDOCFLAGS", "-D rustdoc::broken_intra_doc_links");
@@ -64,7 +67,9 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
     fmt(sh, scope, true)?;
     lint(sh, scope)?;
     doc(sh, scope)?;
-    check(sh, scope)?;
+    let checks = gate::select(Kind::Check, scope.packages());
+    let checks = checks.into_iter().filter(|step| !step.skipped_in_ci());
+    run_steps(sh, Kind::Check, scope, checks.collect())?;
     wasm::run(sh, scope)?;
     test(sh, scope)?;
     output::status("Finished", "the gate is green");
@@ -73,8 +78,11 @@ pub(crate) fn ci(sh: &Shell, scope: &Scope) -> TaskOutcome {
 
 /// Run every table row of `kind` that survives the scope filter.
 pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
+    run_steps(sh, kind, scope, gate::select(kind, scope.packages()))
+}
+
+fn run_steps(sh: &Shell, kind: Kind, scope: &Scope, steps: Vec<&Step>) -> TaskOutcome {
     let packages = scope.packages();
-    let steps = gate::select(kind, packages);
     if steps.is_empty() {
         // Never silent: a scoped run that had nothing to do and said nothing is
         // indistinguishable from one that passed.
@@ -85,13 +93,19 @@ pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
         return Ok(());
     }
     for step in steps {
-        let (verb, subject) = step.describe(packages);
-        output::status(verb, &subject);
-        let argv = step.command(packages);
+        let (verb, subject) = step.describe(scope.selection());
+        let only = step.runs_only(scope.selection());
+        let note = only
+            .filter(|_| kind == Kind::Test)
+            .map_or_else(String::new, |names| {
+                format!(" — only the test programs of {} start", names.join(", "))
+            });
+        output::status(verb, &[subject, note].concat());
+        let argv = step.command(scope.selection());
         // A test row runs its binaries concurrently; the rows that name libtest arguments or
         // `--no-run` stay one cargo call.
         if kind == Kind::Test && ParallelTest::applies_to(&argv) {
-            ParallelTest::new(argv).run()?;
+            ParallelTest::new(argv, only, scope.builds_less()).run()?;
             continue;
         }
         cmd!(sh, "cargo {argv...}").quiet().run()?;
