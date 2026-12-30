@@ -1600,7 +1600,7 @@ mod tests {
             assert!(cell_arrives(&from, &mut to).await, "the hop admits first");
             let receiver = to.forwarder.underlay.id();
             let first = writer_of(&from, &to).expect("a writer");
-            habilis_network_iroh_transport_util::block_ip_to(receiver, [ip_port_of(&from)]);
+            habilis_network_iroh_transport_util::block_udp_to(receiver, [ip_port_of(&from)]);
             let mut replaced = false;
             for _ in 0..100 {
                 from.forwarder.enqueue(
@@ -1617,7 +1617,7 @@ mod tests {
                 replaced,
                 "only refused cells: the writer kept its connection"
             );
-            habilis_network_iroh_transport_util::block_ip_to(receiver, []);
+            habilis_network_iroh_transport_util::block_udp_to(receiver, []);
             while to.received.try_recv().is_ok() {}
             assert!(
                 cell_arrives(&from, &mut to).await,
