@@ -309,7 +309,7 @@ Issue #29 records each decision.
 - No `for` loop header holds a combinator chain: a `git grep` for `for … in … .iter()/.into_iter()/.chars()/.lines()/.split() .method(` finds 0 lines (2026-10-27). The reviewer keeps it that way. (P16)
 - `arc_reason` in `scripts/style-check/style-check.ts` (Z28): an `Arc<` type or an `Arc::new(` needs a one-line `//` reason on its line or the line above, saying why the handle is shared (the owners that hold it, or the trait object). `Arc::clone` is not flagged. A site without a reason fails the gate. Where a borrow works, remove the `Arc` instead of commenting it.
 - Avoid `unsafe`. Use safe code if it exists, even if it costs a new line or a small loss of detail. If no safe way exists, use `unsafe` and give the reason as a `///` doc comment on the item that holds it. The doc says why no safe way exists. The `#[expect(unsafe_code, reason = "...")]` and the `// SAFETY:` comment stay as well. A new `unsafe` needs a row in the `#[expect]` table below.
-- Every `unsafe fn` has a `# Safety` section: the 4 in `habilis-network-ffi/src/ffi.rs` each carry one. `unsafe_code` is denied everywhere else, and 9 `expect(unsafe_code)` sites remain. (D4)
+- Every `unsafe fn` has a `# Safety` section: the 4 in `habilis-network-ffi/src/ffi.rs` each carry one. `unsafe_code` is denied everywhere else, and 10 `expect(unsafe_code)` sites remain. (D4)
 - The docs follow the rustdoc rules: the `Doc links` step of `ci.yml` runs `cargo doc --workspace --no-deps --all-features` with `RUSTDOCFLAGS=-D rustdoc::broken_intra_doc_links`. (D10)
 - `clippy::doc_markdown` (in `pedantic`) refuses an identifier in a doc comment that has no backticks. `clippy.toml` extends its list of domain terms. It does not check the rest of the Markdown, so the reviewer does. (D11)
 - `clippy::new_without_default` (default group, not silenced) refuses a `pub fn new() -> Self` with no `Default` impl. A probe with `-D clippy::new_without_default` fails on the bare type and passes once `impl Default` is added (2026-10-28). A `Default` for a type with public fields is still the reviewer's call. (R17)
@@ -359,13 +359,14 @@ Issue #29 records each decision.
 
 ### Remaining `#[expect]` attributes
 
-Twenty-two `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, nine that suppress a `clippy` lint, and three that suppress `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
+Twenty-four `#[expect(...)]` attributes stay: ten that suppress `unsafe_code` (the C ABI of the ffi crate and its test, libc calls that have no safe wrapper, and a test hook between a fork and its exec), one that suppresses `deprecated`, ten that suppress a `clippy` lint, and three that suppress `dead_code`. Each one names the lint it suppresses and the reason it cannot go. A new `#[expect]` needs a row here. The iroh trait impls that do no async work return a ready future, so they need no `clippy::unused_async_trait_impl` expect.
 
 | File | Lint | Reason |
 | --- | --- | --- |
 | `habilis-network-stream-cli/src/main.rs` | `unsafe_code` | `libc::sigaction` read: std has no way to query a signal's disposition |
 | `habilis-network-test-tracing/src/guard.rs` | `unsafe_code` | `libc::atexit` and `libc::_exit` are FFI calls |
-| `habilis-network-util/src/process.rs` | `unsafe_code` | `libc::proc_pidinfo` FFI: no safe wrapper exists |
+| `habilis-network-util/src/process.rs` (`bsdinfo_of`) | `unsafe_code` | `libc::proc_pidinfo` FFI: no safe wrapper exists |
+| `habilis-network-util/src/process.rs` (`ignores_signal`) | `unsafe_code` | `libc::sigaction` FFI: neither std nor rustix reads a signal action |
 | `habilis-network-util/src/resident_memory.rs` (task info) | `unsafe_code` | `libc` `task_info` FFI: no safe wrapper for the task's resident size |
 | `habilis-network-util/src/resident_memory.rs` (mach call) | `deprecated` | `libc` points to the `mach2` crate for the mach calls; one read does not warrant a dependency |
 | `habilis-network-util/src/resident_memory.rs` (getrusage) | `unsafe_code` | `libc` `getrusage` FFI: no safe wrapper for `RUSAGE_SELF` maxrss |
@@ -381,6 +382,7 @@ Twenty-two `#[expect(...)]` attributes stay: nine that suppress `unsafe_code` (t
 | `habilis-network/src/daemon/setup.rs` (`next_run`) | `clippy::unnecessary_wraps` | the same signature as the file-backed version, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`member_key`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with files |
 | `habilis-network/src/daemon/event_loop.rs` (`quit_channel`, no `host`) | `clippy::unnecessary_wraps` | the same signature as the version for a target with signals, so the caller is one call |
+| `habilis-network/src/daemon/event_loop.rs` (`open_run_control_socket`, no `host`) | `clippy::unused_async` | the same signature as the version for a target with a socket, so the caller is one call |
 | `habilis-network/src/daemon/setup.rs` (`setup_mesh_inner`) | `clippy::too_many_lines` | the setup is one assembly of the mesh, in the order that its parts need |
 | `habilis-network/src/daemon/state/event_loop_state.rs` (field `key_lock`) | `dead_code` | the field is held for the lock it carries, and it is never read |
 | `habilis-network-chunks/src/chunk_map/proofs.rs` (`any_hash`) | `dead_code` | only a `kani::stub` attribute names the function, and rustc counts no attribute as a use |
