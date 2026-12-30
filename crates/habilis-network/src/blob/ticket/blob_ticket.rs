@@ -257,6 +257,8 @@ mod parser_properties {
 
     use super::BlobTicket;
     use crate::protocol::base58check;
+    use crate::protocol::meshes::RelayChoice;
+    use iroh::RelayUrl;
 
     /// A ticket that decodes has one text.
     fn assert_one_text(text: &str) -> bool {
@@ -265,6 +267,51 @@ mod parser_properties {
         };
         assert_eq!(ticket.encode(), text.trim(), "one text");
         true
+    }
+
+    /// A writer holds a parsed URL, so the text of the user does not reach the ticket.
+    #[test]
+    fn a_ticket_of_a_relay_url_without_its_last_slash_reads_back() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let token = fs::read_to_string(path).expect("the fixture is there");
+        let mut ticket = BlobTicket::decode(token.trim_end()).expect("the fixture decodes");
+        let url: RelayUrl = "https://relay.example".parse().expect("a relay URL");
+        ticket.lookups.relay_lookup = RelayChoice::Custom(vec![url]);
+
+        let read = BlobTicket::decode(&ticket.encode()).expect("a written ticket decodes");
+
+        assert_eq!(read.lookups, ticket.lookups, "the lookups");
+    }
+
+    #[test]
+    fn a_relay_url_in_another_spelling_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
+        let token = fs::read_to_string(path).expect("the fixture is there");
+        let framed =
+            base58check::decode(token.trim_end(), "fixture").expect("a fixture is a ticket");
+        let json_at = framed
+            .iter()
+            .position(|&byte| byte == b'{')
+            .expect("the address JSON starts with a brace");
+        // The fixture has no custom relay, so its lookups are the 1 byte before the address.
+        let with_relay = |url: &str| {
+            let mut spelled = framed[..json_at - 1].to_vec();
+            let length = u8::try_from(url.len()).expect("a short URL");
+            spelled.extend_from_slice(&[0b1100, 1, length, 0]);
+            spelled.extend_from_slice(url.as_bytes());
+            spelled.extend_from_slice(&framed[json_at..]);
+            base58check::encode(&spelled)
+        };
+
+        let canonical = with_relay("https://relay.example/");
+        assert!(
+            assert_one_text(&canonical),
+            "the canonical spelling decodes"
+        );
+        let other = with_relay("https://relay.example");
+        assert!(!assert_one_text(&other), "another spelling of the URL");
     }
 
     #[test]
@@ -291,6 +338,11 @@ mod parser_properties {
                 *kind = input.arbitrary()?;
             }
             paths.record(assert_one_text(&base58check::encode(&retagged)));
+            let mut reversioned = framed.clone();
+            if let Some(version) = reversioned.first_mut() {
+                *version = input.arbitrary()?;
+            }
+            paths.record(assert_one_text(&base58check::encode(&reversioned)));
             let raw = bytes(input, 0..=200)?;
             paths.record(assert_one_text(&base58check::encode(&raw)));
             paths.record(assert_one_text(&String::from_utf8_lossy(&raw)));
