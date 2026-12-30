@@ -11,8 +11,8 @@ use tokio::sync::oneshot;
 
 use super::rung_ladder::{forget_rungs, settle_on_rung};
 use super::{
-    Rendezvous, RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, claim,
-    releasable, rendezvous, rung_is_busy, spawn_rival_probe,
+    RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, Seat, claim, releasable,
+    rendezvous, rung_is_busy, spawn_rival_probe,
 };
 
 use n0_future::task;
@@ -178,12 +178,12 @@ pub(crate) async fn walk_ladder(
     params: &RendezvousParams,
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
-    current: &mut Option<Rendezvous>,
+    mut seat: Seat<'_>,
     probe_first: bool,
     probe: &mut Option<RivalProbe>,
     rungs: &mut RungWatch,
 ) -> Held {
-    if !releasable(current) {
+    if !releasable(&mut seat) {
         return Held::Idle;
     }
     // Public probe-before-claim. Skipped for the eager origin
@@ -196,5 +196,5 @@ pub(crate) async fn walk_ladder(
         }
         return Held::Idle;
     }
-    claim::claim_holder(params, peer, peer_book, current, rungs).await
+    claim::claim_holder(params, peer, peer_book, seat.current, rungs).await
 }

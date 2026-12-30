@@ -36,7 +36,7 @@ use crate::util::tuning;
 /// every departure, which in a public mesh is every member.
 ///
 /// A graceful close is not just quieter: it is the same courtesy
-/// [`beacon::Rendezvous::shed`] pays mid-run, so peers holding a link to our
+/// [`beacon::Rendezvous::shed_then`] pays mid-run, so peers holding a link to our
 /// beacon see an immediate `NeighborDown` rather than waiting out the QUIC
 /// idle timeout on a corpse.
 ///
@@ -273,7 +273,10 @@ async fn maybe_cohost_inner(
                 && !probes_before_claim(arm.policy)
                 && let Some(slot) = pending_bind
             {
-                if beacon::releasable(current) {
+                if beacon::releasable(&mut beacon::Seat {
+                    current,
+                    closing: &mut state.beacon_closing,
+                }) {
                     *slot = Some(beacon::spawn_public_bind(
                         arm.params,
                         context.endpoint.id(),
@@ -286,7 +289,10 @@ async fn maybe_cohost_inner(
                     arm.params,
                     context.endpoint,
                     &state.address_book,
-                    current,
+                    beacon::Seat {
+                        current,
+                        closing: &mut state.beacon_closing,
+                    },
                     probes_before_claim(arm.policy),
                     probe,
                     &mut state.rungs,
@@ -396,7 +402,10 @@ pub(super) async fn maybe_reclaim(
     if claims {
         let held = if may_probe_to_claim(state) {
             if arm.params.answers_jsep() && !probes_before_claim(arm.policy) {
-                if beacon::releasable(current) {
+                if beacon::releasable(&mut beacon::Seat {
+                    current,
+                    closing: &mut state.beacon_closing,
+                }) {
                     *pending_bind = Some(beacon::spawn_public_bind(
                         arm.params,
                         context.endpoint.id(),
@@ -409,7 +418,10 @@ pub(super) async fn maybe_reclaim(
                     arm.params,
                     context.endpoint,
                     &state.address_book,
-                    current,
+                    beacon::Seat {
+                        current,
+                        closing: &mut state.beacon_closing,
+                    },
                     probes_before_claim(arm.policy),
                     probe,
                     &mut state.rungs,
@@ -900,7 +912,6 @@ pub(super) fn apply_bind_outcome(
     context: &HandlerCtx<'_>,
     arm: &CohostArm<'_>,
     rendezvous: &mut Option<beacon::Rendezvous>,
-    prober_closes: &mut Vec<oneshot::Receiver<()>>,
     outcome: beacon::BindOutcome,
 ) {
     let node = context.endpoint.id();
@@ -908,7 +919,11 @@ pub(super) fn apply_bind_outcome(
         || state.claims_are_held()
         || match outcome.kind {
             beacon::BindKind::Claim => {
-                state.door_links.holds_claim(Instant::now()) || !beacon::releasable(rendezvous)
+                state.door_links.holds_claim(Instant::now())
+                    || !beacon::releasable(&mut beacon::Seat {
+                        current: rendezvous,
+                        closing: &mut state.beacon_closing,
+                    })
             }
             beacon::BindKind::Rebind => rendezvous.is_none(),
         };
@@ -919,7 +934,10 @@ pub(super) fn apply_bind_outcome(
         return;
     };
     if discarded {
-        prober_closes.push(beacon::spawn_bounded_endpoint_close(endpoint));
+        beacon::keep_close(
+            &mut state.beacon_closing,
+            beacon::spawn_bounded_endpoint_close(endpoint),
+        );
         return;
     }
     let doors = match outcome.kind {
@@ -1011,7 +1029,7 @@ fn release_to_rival(
     arm: &CohostArm<'_>,
     rendezvous: &mut Option<beacon::Rendezvous>,
 ) {
-    // `shed`, not a plain drop: the graceful endpoint close turns the
+    // `shed_then`, not a plain drop: the graceful endpoint close turns the
     // peer's link to its own dead beacon into an immediate
     // `NeighborDown` instead of a zombie that only dies at the QUIC idle
     // timeout — the zombie both stalls the post-shed re-graft and leaves
@@ -1447,11 +1465,7 @@ mod tests {
         }
 
         /// The end of a bind off the loop, given as the loop gives it.
-        async fn finish_bind(
-            &mut self,
-            params: &beacon::RendezvousParams,
-            outcome: beacon::BindOutcome,
-        ) {
+        fn finish_bind(&mut self, params: &beacon::RendezvousParams, outcome: beacon::BindOutcome) {
             let context = HandlerCtx {
                 sender: &self.sender,
                 endpoint: &self.endpoint,
@@ -1469,16 +1483,13 @@ mod tests {
                 params,
                 started: clock::Instant::now(),
             };
-            let mut closes = Vec::new();
             super::apply_bind_outcome(
                 &mut self.state,
                 &context,
                 &arm,
                 &mut self.rendezvous,
-                &mut closes,
                 outcome,
             );
-            super::wait_for_prober_closes(closes).await;
         }
 
         fn sockets(&self) -> Vec<net::SocketAddr> {
@@ -1657,7 +1668,7 @@ mod tests {
                 built,
                 stale: false,
             };
-            holder.finish_bind(&params, outcome).await;
+            holder.finish_bind(&params, outcome);
 
             assert_ne!(before, holder.sockets(), "the beacon is a new one");
             super::wait_for_shed_close(&mut holder.state).await;
@@ -4107,8 +4118,6 @@ mod tests {
         member.claim(&params).await;
         let (done, pending) = oneshot::channel();
         member.state.beacon_closing = Some(pending);
-        // Alive to the end, as the list of the loop is: a close that goes there is still waited for.
-        let mut prober_closes = Vec::new();
 
         match way {
             ShedWay::LowerRung => {
@@ -4148,7 +4157,6 @@ mod tests {
                     &context,
                     &arm,
                     &mut member.rendezvous,
-                    &mut prober_closes,
                     beacon::BindOutcome {
                         kind: beacon::BindKind::Rebind,
                         built: Some(built),
@@ -4180,6 +4188,123 @@ mod tests {
             held.shed_and_wait().await;
         }
         member.endpoint.close().await;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Closer {
+        Rehome,
+        DeadBeacon,
+        DiscardedBind,
+    }
+
+    /// Let go of an endpoint that has the rendezvous id in `closer`, and assert that the slot waits
+    /// for its close: the early probe of the id starts on that answer, and a quit waits for it.
+    async fn assert_the_close_goes_to_the_slot(closer: Closer) {
+        let mut params = public_params();
+        let mut member = Member::new(&params).await;
+        member.claim(&params).await;
+
+        match closer {
+            Closer::Rehome => {
+                let decision = lookup::RungDecision {
+                    from: None,
+                    rung: Some("https://moved.example/".parse().expect("a test URL")),
+                    change: lookup::RungChange::Rehome,
+                };
+                super::super::heal::apply_rung_change(
+                    &mut member.state,
+                    &mut params,
+                    &mut member.rendezvous,
+                    decision,
+                );
+            }
+            Closer::DeadBeacon => {
+                let held = member.rendezvous.as_ref().expect("the premise: a beacon");
+                held.task.abort();
+                while !held.task.is_finished() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    beacon::releasable(&mut beacon::Seat {
+                        current: &mut member.rendezvous,
+                        closing: &mut member.state.beacon_closing,
+                    }),
+                    "a dead beacon frees the slot"
+                );
+            }
+            Closer::DiscardedBind => {
+                let built = beacon::build_public_rendezvous_endpoint(&params, member.endpoint.id())
+                    .await
+                    .expect("the second endpoint binds");
+                let arm = super::CohostArm {
+                    policy: CoHostPolicy::EagerProbed,
+                    params: &params,
+                    started: clock::Instant::now(),
+                };
+                let context = HandlerCtx {
+                    sender: &member.sender,
+                    endpoint: &member.endpoint,
+                    mesh: &member.mesh,
+                    author: &member.author,
+                    identity: &member.identity,
+                    our_pubkey: member.identity.author_key(),
+                    max_connections: 16,
+                    rendezvous_id: params.id,
+                    external_msg_tx: None,
+                    sink: &member.sink,
+                };
+                super::apply_bind_outcome(
+                    &mut member.state,
+                    &context,
+                    &arm,
+                    &mut member.rendezvous,
+                    beacon::BindOutcome {
+                        kind: beacon::BindKind::Claim,
+                        built: Some(built),
+                        stale: true,
+                    },
+                );
+            }
+        }
+
+        let ended = member
+            .state
+            .beacon_closing
+            .take()
+            .expect("nobody waits for the close");
+        time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the close ends")
+            .expect("the slot says that it ended");
+
+        if let Some(held) = member.rendezvous.take() {
+            held.shed_and_wait().await;
+        }
+        member.endpoint.close().await;
+    }
+
+    #[test]
+    fn a_rehome_leaves_the_close_in_the_slot() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_close_goes_to_the_slot(Closer::Rehome),
+        );
+    }
+
+    #[test]
+    fn a_dead_beacon_leaves_its_close_in_the_slot() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_close_goes_to_the_slot(Closer::DeadBeacon),
+        );
+    }
+
+    #[test]
+    fn a_discarded_bind_leaves_its_close_in_the_slot() {
+        ::habilis_network_test_tracing::run(
+            ::habilis_network_test_tracing::init(),
+            assert_the_close_goes_to_the_slot(Closer::DiscardedBind),
+        );
     }
 
     #[derive(Debug, Clone, Copy)]

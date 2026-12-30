@@ -40,7 +40,10 @@ pub(crate) async fn ensure_holder(
             params,
             peer,
             peer_book,
-            current,
+            super::Seat {
+                current: &mut *current,
+                closing: &mut None,
+            },
             probe_first,
             probe,
             &mut rungs,

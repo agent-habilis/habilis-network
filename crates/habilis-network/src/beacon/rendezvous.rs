@@ -45,7 +45,7 @@ pub(crate) struct Rendezvous {
     /// The relay-rung liveness/discovery monitor (`spawn_relay_monitor`).
     /// `None` for private / relay-disabled meshes (nothing to monitor).
     pub(crate) monitor: Option<lookup::StoppableTask>,
-    /// The co-hosted endpoint itself, retained so [`Self::shed`] and
+    /// The co-hosted endpoint itself, retained so [`Self::shed_then`] and
     /// [`Self::shed_and_wait`] can close it gracefully — a plain drop (task
     /// abort) skips the orderly QUIC close, and the peer's link to its own
     /// dead beacon lingers as a zombie until the idle timeout, stalling the
@@ -156,14 +156,6 @@ impl Rendezvous {
         }
     }
 
-    /// Release the beacon *gracefully*: abort the tasks, then close the
-    /// endpoint off-loop so every peer holding a link to it (including our
-    /// own peer) sees an immediate `NeighborDown` instead of a
-    /// zombie link that only dies at the QUIC idle timeout.
-    pub(crate) fn shed(self) {
-        drop(self.shed_then());
-    }
-
     /// Close the doors on a task of their own, bounded, with a receiver that resolves when it is
     /// done. `None` when there are none. A relay that does not answer holds this close and not
     /// the one of the endpoint, whose id is free without the doors.
@@ -172,9 +164,10 @@ impl Rendezvous {
         Some(spawn_bounded_close(RENDEZVOUS_CLOSE, doors.close()))
     }
 
-    /// [`Self::shed`], and a receiver that resolves when the close of the endpoint is done. The
-    /// event loop waits on it to re-probe the id at once: the wait is the close, and the close is
-    /// an event, not a time.
+    /// Release the beacon *gracefully*: abort the tasks, then close the endpoint off-loop so every
+    /// peer holding a link to it (including our own peer) sees an immediate `NeighborDown` instead
+    /// of a zombie link that only dies at the QUIC idle timeout. The receiver resolves when that
+    /// close is done: the event loop waits on it to re-probe the id at once.
     pub(crate) fn shed_then(mut self) -> oneshot::Receiver<()> {
         self.released = true;
         let endpoint = self.endpoint.clone();
@@ -198,7 +191,7 @@ impl Rendezvous {
 
     /// The same graceful release, *awaited* — for the event loop's teardown.
     ///
-    /// [`Self::shed`] hands the close to a spawned task, which is right
+    /// [`Self::shed_then`] hands the close to a spawned task, which is right
     /// mid-run and useless on the way out: the runtime is about to go away, so
     /// a detached close is never polled and the endpoint reaches its `Drop`
     /// still open. iroh says so — `Endpoint dropped without calling
@@ -242,7 +235,7 @@ async fn close_doors(doors: Option<Doors>) {
 
 /// Aborts the co-host task and stops the monitor (dropping it signals the
 /// stop, and the monitor then closes any probe endpoint of its own). A beacon
-/// that was not released through [`Rendezvous::shed`] or
+/// that was not released through [`Rendezvous::shed_then`] or
 /// [`Rendezvous::shed_and_wait`] hands its endpoint to a detached close, because
 /// closing is async and `Drop` is not.
 ///

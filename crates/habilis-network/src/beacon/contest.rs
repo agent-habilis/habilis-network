@@ -1,7 +1,7 @@
 use iroh::address_lookup::memory;
 use iroh::{Endpoint, EndpointId};
 
-use super::{Miss, Rendezvous, RendezvousParams, RungWatch, claim};
+use super::{Miss, RendezvousParams, RungWatch, Seat, claim, keep_close};
 
 /// Two holders of one beacon: this node and a rival that it has read. One struct for the pair,
 /// because both are an `EndpointId` and a swap compiles and flips the answer.
@@ -29,34 +29,35 @@ pub(crate) async fn claim_after_probe(
     params: &RendezvousParams,
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
-    current: &mut Option<Rendezvous>,
+    mut seat: Seat<'_>,
     rungs: &mut RungWatch,
 ) -> Result<(), Miss> {
-    if !releasable(current) {
+    if !releasable(&mut seat) {
         return Err(Miss::SlotTaken);
     }
-    let held = claim::claim_holder(params, peer, peer_book, current, rungs).await;
+    let held = claim::claim_holder(params, peer, peer_book, seat.current, rungs).await;
     Miss::of(held).map_or(Ok(()), Err)
 }
 
 /// Whether the beacon slot is free to (re)claim: empty, or holding a
 /// rendezvous whose co-host task has ended.
 ///
-/// A dead one is [`Rendezvous::shed`], never dropped: the co-host *task*
+/// A dead one is [`Rendezvous::shed_then`], never dropped: the co-host *task*
 /// ending says nothing about the endpoint, which is still open and still
 /// registered under `rendezvous_id`. Dropping it there abandons a live socket
 /// — iroh logs `Endpoint dropped without calling Endpoint::close` and joiners
 /// keep resolving to a corpse until the QUIC idle timeout.
-pub(crate) fn releasable(current: &mut Option<Rendezvous>) -> bool {
-    if current
+pub(crate) fn releasable(seat: &mut Seat<'_>) -> bool {
+    if seat
+        .current
         .as_ref()
         .is_some_and(|rendezvous| !rendezvous.task.is_finished())
     {
         return false;
     }
-    if let Some(dead) = current.take() {
+    if let Some(dead) = seat.current.take() {
         tracing::info!(target: "habilis_network::beacon", "beacon released (co-host task ended); attempting re-stand-up");
-        dead.shed();
+        keep_close(seat.closing, dead.shed_then());
     }
     true
 }

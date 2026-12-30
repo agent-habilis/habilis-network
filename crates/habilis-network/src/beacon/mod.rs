@@ -61,6 +61,7 @@ mod rival_probe;
 mod rung_ladder;
 mod rung_probe;
 mod rung_watch;
+mod seat;
 #[cfg(test)]
 mod wire_vectors;
 pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
@@ -103,6 +104,7 @@ pub(crate) use rung_ladder::{
 pub(crate) use rung_probe::set_blind_rung_probes;
 pub(crate) use rung_probe::{rung_answer, rung_is_busy, rung_probes_are_blind};
 pub(crate) use rung_watch::{RungRead, RungReport, RungWatch};
+pub(crate) use seat::Seat;
 
 #[cfg(test)]
 mod tests;

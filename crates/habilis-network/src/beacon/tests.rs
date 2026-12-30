@@ -241,7 +241,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -257,7 +260,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -270,7 +276,10 @@ fn a_rung_that_stays_silent_for_the_whole_window_is_bound_at_a_later_walk() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -328,7 +337,10 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -351,7 +363,10 @@ fn two_silent_rungs_are_asked_at_once_and_passed_and_the_free_one_after_them_is_
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -696,7 +711,10 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -714,7 +732,10 @@ fn a_fresh_reading_in_the_map_is_read_without_asking_again() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -774,7 +795,10 @@ fn a_walk_that_reads_every_rung_as_taken_says_so() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -815,7 +839,10 @@ fn the_walk_of_a_claim_tick_returns_at_once_on_a_rung_that_says_nothing() {
             &params,
             &peer,
             &book,
-            &mut beacon,
+            super::Seat {
+                current: &mut beacon,
+                closing: &mut None,
+            },
             false,
             &mut probe,
             &mut rungs,
@@ -3449,10 +3476,13 @@ fn shedding_a_beacon_closes_its_endpoint() {
         let endpoint = loopback_endpoint().await;
         let beacon = dead_beacon(endpoint.clone()).await;
 
-        beacon.shed();
+        drop(beacon.shed_then());
 
         settle(&endpoint).await;
-        assert!(endpoint.is_closed(), "`shed` must close, not just abort");
+        assert!(
+            endpoint.is_closed(),
+            "`shed_then` must close, not just abort"
+        );
     });
 }
 
@@ -3547,7 +3577,13 @@ fn clearing_a_dead_beacon_closes_its_endpoint() {
         let endpoint = loopback_endpoint().await;
         let mut slot = Some(dead_beacon(endpoint.clone()).await);
 
-        assert!(releasable(&mut slot), "a dead beacon frees the slot");
+        assert!(
+            releasable(&mut super::Seat {
+                current: &mut slot,
+                closing: &mut None,
+            }),
+            "a dead beacon frees the slot"
+        );
         assert!(slot.is_none(), "and is cleared out of it");
 
         settle(&endpoint).await;
@@ -3573,7 +3609,13 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             doors: None,
         });
 
-        assert!(!releasable(&mut slot), "a live beacon is not releasable");
+        assert!(
+            !releasable(&mut super::Seat {
+                current: &mut slot,
+                closing: &mut None,
+            }),
+            "a live beacon is not releasable"
+        );
         assert!(slot.is_some(), "and is left alone");
         assert!(!endpoint.is_closed(), "its endpoint stays open");
         endpoint.close().await;
