@@ -277,7 +277,7 @@ mod parser_properties {
         let token = fs::read_to_string(path).expect("the fixture is there");
         let mut ticket = BlobTicket::decode(token.trim_end()).expect("the fixture decodes");
         let url: RelayUrl = "https://relay.example".parse().expect("a relay URL");
-        ticket.lookups.relay_lookup = RelayChoice::Custom(vec![url]);
+        ticket.lookups.relay_lookup = RelayChoice::Custom(vec![url.into()]);
 
         let read = BlobTicket::decode(&ticket.encode()).expect("a written ticket decodes");
 
