@@ -1,11 +1,5 @@
 use super::{Kind, Scope};
-
-/// Not in `.cargo/config.toml`, so that a plain `cargo` call keeps the default of cargo.
-const UNIFY_FEATURES: [&str; 3] = [
-    "-Zfeature-unification",
-    "--config",
-    "resolver.feature-unification=\"workspace\"",
-];
+use crate::scope::Packages;
 
 pub(crate) struct Step {
     pub(crate) kind: Kind,
@@ -16,7 +10,7 @@ pub(crate) struct Step {
 
 impl Step {
     /// The full argument list, ready to hand to cargo.
-    pub(crate) fn command(&self, packages: &[String]) -> Vec<String> {
+    pub(crate) fn command(&self, selection: Packages<'_>) -> Vec<String> {
         let mut argv = vec![self.kind.subcommand().to_owned()];
 
         if self.kind.is_wasm() {
@@ -25,19 +19,14 @@ impl Step {
         }
 
         match self.scope {
-            // A scoped run replaces the whole workspace with the named crates;
-            // an unscoped one keeps `--workspace`.
-            Scope::Workspace if packages.is_empty() => argv.push("--workspace".to_owned()),
-            Scope::Workspace => {
-                // With `-p`, cargo selects the features of the dependencies for the named
-                // crates only, and builds them a second time.
-                argv.extend(UNIFY_FEATURES.map(str::to_owned));
-                argv.extend(
-                    packages
+            Scope::Workspace => match selection {
+                Packages::Workspace | Packages::Changed(_) => argv.push("--workspace".to_owned()),
+                Packages::Named(names) => argv.extend(
+                    names
                         .iter()
                         .flat_map(|name| ["-p".to_owned(), name.clone()]),
-                );
-            }
+                ),
+            },
             Scope::Crate(name) => {
                 argv.push("-p".to_owned());
                 argv.push(name.to_owned());
@@ -61,11 +50,21 @@ impl Step {
         argv
     }
 
+    /// The crates whose test programs this row runs, when it builds more than them.
+    pub(crate) fn runs_only<'a>(&self, selection: Packages<'a>) -> Option<&'a [String]> {
+        match (self.scope, selection) {
+            (Scope::Workspace, Packages::Changed(names)) => Some(names),
+            (Scope::Workspace, Packages::Workspace | Packages::Named(_)) | (Scope::Crate(_), _) => {
+                None
+            }
+        }
+    }
+
     /// The status line: the participle cargo would use, then the part of the
     /// invocation that says which slice of the workspace this row is.
-    pub(crate) fn describe(&self, packages: &[String]) -> (&'static str, String) {
+    pub(crate) fn describe(&self, selection: Packages<'_>) -> (&'static str, String) {
         let subject = self
-            .command(packages)
+            .command(selection)
             .into_iter()
             .skip(1)
             .collect::<Vec<_>>()

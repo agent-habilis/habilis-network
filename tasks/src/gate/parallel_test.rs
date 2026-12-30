@@ -80,6 +80,7 @@ struct Metadata {
 #[derive(serde::Deserialize)]
 struct Package {
     name: String,
+    manifest_path: PathBuf,
     targets: Vec<Target>,
 }
 
@@ -159,6 +160,30 @@ fn selects_a_library(arguments: &[String], packages: &[Package]) -> bool {
     })
 }
 
+/// The folder of each named package. A name with no package is an error, so that no run drops
+/// its tests in silence.
+fn package_dirs(names: &[String], packages: &[Package]) -> Result<Vec<PathBuf>, String> {
+    names
+        .iter()
+        .map(|name| {
+            packages
+                .iter()
+                .find(|package| package.name == *name)
+                .and_then(|package| package.manifest_path.parent())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("no workspace package {name}"))
+        })
+        .collect()
+}
+
+/// The test programs of the packages in `dirs`. The others are built and do not start.
+fn in_dirs(executables: Vec<Executable>, dirs: &[PathBuf]) -> Vec<Executable> {
+    executables
+        .into_iter()
+        .filter(|executable| dirs.contains(&executable.package_dir))
+        .collect()
+}
+
 /// The members of the workspace. `None` when cargo cannot say, in which case the doctests run and
 /// every failure of them counts.
 fn workspace_packages() -> Option<Vec<Package>> {
@@ -192,11 +217,16 @@ struct Profile {
 pub(crate) struct ParallelTest {
     /// The arguments after `cargo`, as [`super::Step::command`] builds them.
     arguments: Vec<String>,
+    /// The crates whose test programs run. `None`: each program that the row builds.
+    only: Option<Vec<String>>,
 }
 
 impl ParallelTest {
-    pub(crate) fn new(arguments: Vec<String>) -> Self {
-        Self { arguments }
+    pub(crate) fn new(arguments: Vec<String>, only: Option<&[String]>) -> Self {
+        Self {
+            arguments,
+            only: only.map(<[String]>::to_vec),
+        }
     }
 
     /// Whether the row can be split by binary: it must not name libtest arguments (after `--`) or
@@ -276,6 +306,10 @@ impl ParallelTest {
             if is_test && !executables.iter().any(|known| known.path == path) {
                 executables.push(Executable { path, package_dir });
             }
+        }
+        if let Some(only) = &self.only {
+            let packages = workspace_packages().ok_or("cargo metadata failed")?;
+            executables = in_dirs(executables, &package_dirs(only, &packages)?);
         }
         if executables.is_empty() {
             return Err("cargo built no test binaries".into());
@@ -423,11 +457,15 @@ fn summary(finished: &[Finished], wall: Duration) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Executable, Package, ParallelTest, Target, count_tests, selects_a_library};
+    use super::{
+        Executable, Package, ParallelTest, Target, count_tests, in_dirs, package_dirs,
+        selects_a_library,
+    };
 
     fn package(name: &str, kinds: &[&str]) -> Package {
         Package {
             name: name.to_owned(),
+            manifest_path: PathBuf::from(format!("/crates/{name}/Cargo.toml")),
             targets: kinds
                 .iter()
                 .map(|kind| Target {
@@ -485,6 +523,38 @@ mod tests {
             "test", "-p", "x", "--no-run"
         ])));
         assert!(!ParallelTest::applies_to(&arguments(&["clippy"])));
+    }
+
+    #[test]
+    fn the_selected_packages_name_the_folders_of_their_test_programs() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![package("one", &["lib"]), package("two", &["lib"])];
+
+        assert_eq!(
+            package_dirs(&arguments(&["two"]), &packages),
+            Ok(vec![PathBuf::from("/crates/two")])
+        );
+        assert!(
+            package_dirs(&arguments(&["absent"]), &packages).is_err(),
+            "a lost name must not drop tests in silence"
+        );
+    }
+
+    #[test]
+    fn no_test_program_of_an_unselected_package_starts() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let packages = vec![package("one", &["lib"]), package("two", &["lib"])];
+        let built = ["one", "two"]
+            .map(|name| Executable {
+                path: PathBuf::from(format!("/target/{name}_suite-0123")),
+                package_dir: PathBuf::from(format!("/crates/{name}")),
+            })
+            .into();
+        let dirs = package_dirs(&arguments(&["two"]), &packages).expect("a workspace package");
+
+        let started: Vec<String> = in_dirs(built, &dirs).iter().map(Executable::name).collect();
+
+        assert_eq!(started, ["two_suite"], "the other package is not selected");
     }
 
     #[test]

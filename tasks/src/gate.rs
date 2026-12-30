@@ -355,6 +355,7 @@ mod tests {
     use xshell::Shell;
 
     use super::{Kind, STEPS, Scope, Step};
+    use crate::scope::Packages;
     use crate::util::{metadata, repo_root};
 
     /// Workspace members that never build for wasm32, each with its reason. Every other member
@@ -532,7 +533,7 @@ mod tests {
             .filter(|line| line.starts_with("cargo test") && line.contains("--features blob "))
             .collect();
         let in_gate: Vec<String> = blob_test_rows()
-            .map(|step| format!("cargo {}", step.command(&[]).join(" ")))
+            .map(|step| format!("cargo {}", step.command(Packages::Workspace).join(" ")))
             .collect();
 
         assert_eq!(
@@ -542,24 +543,31 @@ mod tests {
     }
 
     #[test]
-    fn a_scoped_workspace_row_has_the_features_of_the_workspace_run() {
+    fn only_the_names_of_a_person_narrow_the_build_of_a_workspace_row() {
         let _guard = ::habilis_network_test_tracing::init();
-        let scoped = [String::from("habilis-network-util")];
+        let names = [String::from("habilis-network-util")];
         for step in STEPS {
-            let unifies = |packages: &[String]| {
-                let argv = step.command(packages);
-                argv.iter().any(|arg| arg == "-Zfeature-unification")
-            };
-            let replaced = matches!(step.scope, Scope::Workspace);
-
-            assert!(!unifies(&[]), "the whole workspace needs no flag");
-            assert_eq!(
-                unifies(&scoped),
-                replaced,
-                "only a row that -p replaces gets the flag, so a row for 1 crate keeps its own \
-                 features: {:?}",
-                step.command(&scoped)
-            );
+            let whole = step.command(Packages::Workspace);
+            let changed = step.command(Packages::Changed(&names));
+            let by_hand = step.command(Packages::Named(&names));
+            match step.scope {
+                Scope::Workspace => {
+                    assert_eq!(changed, whole, "--changed builds what the full run builds");
+                    assert!(
+                        !by_hand.iter().any(|arg| arg == "--workspace"),
+                        "-p builds no dependent: {by_hand:?}"
+                    );
+                    assert_eq!(
+                        step.runs_only(Packages::Changed(&names)),
+                        Some(&names[..]),
+                        "--changed runs the tests of its crates only"
+                    );
+                }
+                Scope::Crate(_) => {
+                    assert_eq!(changed, whole, "a row for 1 crate keeps its command");
+                    assert_eq!(by_hand, whole, "a row for 1 crate keeps its command");
+                }
+            }
         }
     }
 

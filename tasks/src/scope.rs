@@ -13,6 +13,17 @@ use crate::util::{Metadata, metadata, output};
 use xshell::cmd;
 
 use std::{env, error};
+/// What a task covers, after [`Scope::resolve`].
+#[derive(Clone, Copy)]
+pub(crate) enum Packages<'names> {
+    Workspace,
+    /// The `-p` names: cargo builds these crates only.
+    Named(&'names [String]),
+    /// The crates that `--changed` selects. A `-p` build of them would compile their
+    /// dependencies with other features than a run of the whole workspace does.
+    Changed(&'names [String]),
+}
+
 #[derive(Args, Clone, Default)]
 pub(crate) struct Scope {
     /// Only this crate. Repeatable; omit for the whole workspace.
@@ -23,6 +34,8 @@ pub(crate) struct Scope {
     #[arg(short = 'p', long = "package", value_name = "CRATE")]
     packages: Vec<String>,
     /// Only the crates that the diff touches, the crates that depend on them, and `tasks`.
+    /// Cargo still builds the whole workspace, which compiles only what the diff made stale,
+    /// and the task runs the tests of those crates.
     ///
     /// The diff is the one against the merge base with `--base`, plus the staged, unstaged
     /// and untracked files. A Rust file below `crates/` selects its crate. Markdown, `LICENSE`,
@@ -40,6 +53,23 @@ pub(crate) struct Scope {
 impl Scope {
     pub(crate) fn packages(&self) -> &[String] {
         &self.packages
+    }
+
+    /// The scope with the crates that `--changed` selected. It stays a `--changed` scope, so
+    /// that cargo does not build these crates alone.
+    fn of_selected(&self, names: Vec<String>) -> Self {
+        Self {
+            packages: names,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn selection(&self) -> Packages<'_> {
+        match (self.packages.is_empty(), self.changed) {
+            (true, _) => Packages::Workspace,
+            (false, true) => Packages::Changed(&self.packages),
+            (false, false) => Packages::Named(&self.packages),
+        }
     }
 
     /// The scope of `--changed` with no `--base`.
@@ -104,10 +134,7 @@ impl Scope {
                     "Changed",
                     &format!("{} files select {}", files.len(), names.join(", ")),
                 );
-                Ok(Some(Self {
-                    packages: names,
-                    ..Self::default()
-                }))
+                Ok(Some(self.of_selected(names)))
             }
             Selection::Nothing => {
                 output::caution(
@@ -266,7 +293,7 @@ mod tests {
 
     use xshell::Shell;
 
-    use super::{Scope, changed_files, diff_text, selection_members};
+    use super::{Packages, Scope, changed_files, diff_text, selection_members};
     use crate::selection::{Member, Selection, owner};
     use crate::util::{metadata, repo_root};
 
@@ -504,6 +531,19 @@ mod tests {
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", tag]);
         git(dir, &["tag", tag]);
+    }
+
+    #[test]
+    fn the_crates_of_a_changed_scope_are_not_the_names_of_a_person() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let names = vec!["habilis-network-util".to_owned()];
+
+        let resolved = Scope::of_changed().of_selected(names.clone());
+
+        assert!(
+            matches!(resolved.selection(), Packages::Changed(selected) if selected == names),
+            "a `-p` selection would build the crates alone"
+        );
     }
 
     /// With `--in-diff`, a change that selects the workspace but touches no line of a crate

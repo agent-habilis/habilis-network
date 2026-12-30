@@ -85,13 +85,13 @@ pub(crate) fn run(sh: &Shell, kind: Kind, scope: &Scope) -> TaskOutcome {
         return Ok(());
     }
     for step in steps {
-        let (verb, subject) = step.describe(packages);
+        let (verb, subject) = step.describe(scope.selection());
         output::status(verb, &subject);
-        let argv = step.command(packages);
+        let argv = step.command(scope.selection());
         // A test row runs its binaries concurrently; the rows that name libtest arguments or
         // `--no-run` stay one cargo call.
         if kind == Kind::Test && ParallelTest::applies_to(&argv) {
-            ParallelTest::new(argv).run()?;
+            ParallelTest::new(argv, step.runs_only(scope.selection())).run()?;
             continue;
         }
         cmd!(sh, "cargo {argv...}").quiet().run()?;
