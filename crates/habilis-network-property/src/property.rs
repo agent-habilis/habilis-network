@@ -129,15 +129,12 @@ impl Property {
                     self.case(mix(&mut seeds), &mut property, &mut tally);
                 }
                 let limit = CASES / LOSS_DIVISOR;
+                let lost = tally.skipped + tally.exhausted;
                 assert!(
-                    tally.skipped <= limit,
-                    "{} of {CASES} cases were skipped, the limit is {limit}",
-                    tally.skipped
-                );
-                assert!(
-                    tally.exhausted <= limit,
-                    "{} of {CASES} cases ran out of bytes, the limit is {limit}: give the \
-                     property more than {} bytes",
+                    lost <= limit,
+                    "{} of {CASES} cases were skipped and {} ran out of bytes, the limit of the 2 \
+                     together is {limit} (the property has {} bytes)",
+                    tally.skipped,
                     tally.exhausted,
                     self.bytes
                 );

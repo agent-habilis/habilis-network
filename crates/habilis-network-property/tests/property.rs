@@ -19,6 +19,17 @@ fn values(property: &Property) -> Vec<u64> {
     seen.into_inner()
 }
 
+/// Whether `test` runs here. With a variable of the runner set, it runs in a child process without it, because
+/// the variable wins over the builder that the test checks.
+fn runs_here(test: &str) -> bool {
+    let set = env::var_os("PROPERTY_SEED").is_some() || env::var_os("PROPERTY_REPLAY").is_some();
+    if set {
+        let (passed, printed) = child(test, &[]);
+        assert!(passed, "{printed}");
+    }
+    !set
+}
+
 /// The panic text of `run`, which must panic.
 fn failure(run: impl FnOnce() + Send + 'static) -> String {
     let payload = thread::spawn(run).join().expect_err("the run fails");
@@ -49,6 +60,9 @@ fn one_base_seed_gives_the_same_cases() {
 #[test]
 fn another_base_seed_gives_other_cases() {
     let _guard = ::habilis_network_test_tracing::init();
+    if !runs_here("another_base_seed_gives_other_cases") {
+        return;
+    }
     assert_ne!(
         values(&Property::new(16).base_seed(1)),
         values(&Property::new(16).base_seed(2)),
@@ -59,6 +73,9 @@ fn another_base_seed_gives_other_cases() {
 #[test]
 fn seed_0_gives_different_cases() {
     let _guard = ::habilis_network_test_tracing::init();
+    if !runs_here("seed_0_gives_different_cases") {
+        return;
+    }
     let mut seen = values(&Property::new(16).base_seed(0));
     seen.sort_unstable();
     seen.dedup();
@@ -96,6 +113,28 @@ fn too_many_skipped_cases_fail() {
 }
 
 #[test]
+fn skipped_and_exhausted_cases_share_one_limit() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let text = failure(|| {
+        let mut case = 0_u32;
+        Property::new(16).check(|input| {
+            case += 1;
+            if case <= 25 {
+                return Err(Error::IncorrectFormat);
+            }
+            if case == 26 {
+                let _: [u8; 16] = input.arbitrary()?;
+            }
+            Ok(())
+        });
+    });
+    assert!(
+        text.contains("25 of 256 cases were skipped and 1 ran out of bytes"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_few_skipped_cases_pass() {
     let _guard = ::habilis_network_test_tracing::init();
     let case = Cell::new(0_u32);
@@ -129,6 +168,9 @@ fn fail_in_a_child_process() {
 #[test]
 fn the_failure_of_a_property_names_a_seed_that_replays_it() {
     let _guard = ::habilis_network_test_tracing::init();
+    if !runs_here("the_failure_of_a_property_names_a_seed_that_replays_it") {
+        return;
+    }
     let (passed, printed) = child("fail_in_a_child_process", &[(FAILING_CHILD, "1")]);
     assert!(!passed, "the child fails: {printed}");
     let mut words = printed.split("PROPERTY_REPLAY=0x");
@@ -142,6 +184,9 @@ fn the_failure_of_a_property_names_a_seed_that_replays_it() {
 #[test]
 fn a_replay_of_a_case_that_passes_fails() {
     let _guard = ::habilis_network_test_tracing::init();
+    if !runs_here("a_replay_of_a_case_that_passes_fails") {
+        return;
+    }
     let text = failure(|| {
         Property::new(16).replay(1).check(|_| Ok(()));
     });
@@ -151,6 +196,9 @@ fn a_replay_of_a_case_that_passes_fails() {
 #[test]
 fn a_replay_of_a_case_that_is_skipped_fails() {
     let _guard = ::habilis_network_test_tracing::init();
+    if !runs_here("a_replay_of_a_case_that_is_skipped_fails") {
+        return;
+    }
     let text = failure(|| {
         Property::new(16)
             .replay(1)
