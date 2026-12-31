@@ -2,18 +2,21 @@
 
 use super::budget_plan::{self, BudgetPlan, Budgets, Held};
 use super::byte_ledger::ByteLedger;
-use super::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
+use super::group_rules::{self, AskState, GroupFacts, GroupFate, ShardFacts, ShardStep};
 use super::slot_map::{self, SlotFill, SlotMap};
-use super::{RepairTicket, ShardIngest};
+use super::{Reaped, RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
-use std::iter;
+use std::ops::RangeInclusive;
+use std::time::Duration;
+use std::{iter, mem};
 
 use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_RANGES, REASSEMBLY_ASK_MAX_SHARDS,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
     REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
@@ -59,7 +62,74 @@ pub(super) struct PartialGroup {
     /// Birth instant, for the absolute lifetime ceiling.
     created_at: Instant,
     /// When we last asked the author to re-send missing shards, if ever.
-    last_repair: Option<Instant>,
+    ask: Option<Ask>,
+}
+
+/// The last ask of a partial group.
+#[derive(Debug, Clone)]
+struct Ask {
+    at: Instant,
+    /// The ranges that the ask named, in order.
+    ranges: Vec<RangeInclusive<u32>>,
+    size: u32,
+    came: u32,
+    gained: bool,
+    silent: u32,
+}
+
+impl Ask {
+    /// Counts the shard `index` that the group gained after this ask.
+    fn count(&mut self, index: u32) {
+        self.gained = true;
+        let at = self.ranges.partition_point(|range| *range.end() < index);
+        if self
+            .ranges
+            .get(at)
+            .is_some_and(|range| range.contains(&index))
+        {
+            self.came += 1;
+        }
+    }
+}
+
+/// How many shards one range names.
+fn one_range_count(range: &RangeInclusive<u32>) -> u32 {
+    range.end() - range.start() + 1
+}
+
+/// How many shards `ranges` name.
+fn shard_count(ranges: &[RangeInclusive<u32>]) -> u32 {
+    ranges.iter().map(one_range_count).sum()
+}
+
+impl PartialGroup {
+    /// When the group next asks its author.
+    fn due(&self) -> Instant {
+        let held = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        let behind = self
+            .slots
+            .last_key_value()
+            .is_some_and(|(highest, _)| group_rules::holes_behind(held, *highest));
+        let (from, state) = match &self.ask {
+            None if behind => (self.created_at, AskState::NotAsked),
+            None => (self.last_seen, AskState::NotAsked),
+            Some(ask) => (
+                if behind {
+                    ask.at
+                } else {
+                    self.last_seen.max(ask.at)
+                },
+                AskState::Asked {
+                    size: ask.size,
+                    came: ask.came,
+                    gained: ask.gained,
+                    silent: ask.silent,
+                },
+            ),
+        };
+        let delay: Duration = group_rules::ask_delay(state);
+        from + delay
+    }
 }
 
 /// Groups are keyed by `(author key, group)`: only the signer fills its own slots, so a
@@ -89,12 +159,18 @@ const BUDGETS: Budgets = Budgets {
 /// use habilis_network_protocol::reassembly::ReassemblyStore;
 ///
 /// let mut store = ReassemblyStore::default();
-/// assert_eq!(store.sweep_stale(Instant::now()), 0);
+/// assert_eq!(store.sweep_stale(Instant::now()).count(), 0);
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct ReassemblyStore {
     pub(super) groups: HashMap<GroupKey, PartialGroup>,
     pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
+    /// The tickets of the groups that completed, until the next [`Self::take_asks`].
+    completed: Vec<RepairTicket>,
+    /// When each group was last said to be complete once more, for those of the last idle time.
+    told_again: HashMap<GroupKey, Instant>,
+    /// No group is due before this. It can be early, after a group gained or went.
+    wake: Option<Instant>,
 }
 
 impl ReassemblyStore {
@@ -155,7 +231,7 @@ impl ReassemblyStore {
                     bytes: 0,
                     last_seen: now,
                     created_at: now,
-                    last_repair: None,
+                    ask: None,
                 });
         group.last_seen = now;
         group.bytes += charge;
@@ -169,23 +245,44 @@ impl ReassemblyStore {
             group.header = Some(shard_msg.clone());
         }
         self.ledger.charge(key.0, charge);
+        if fill == SlotFill::Buffered
+            && let Some(ask) = group.ask.as_mut()
+        {
+            ask.count(shard.index);
+        }
 
         if fill != SlotFill::Complete {
+            let due = group.due();
+            self.wake_by(due);
             return ShardIngest::Buffered;
         }
         let group_id = &key.1;
         let complete = self.evict(&key).expect("just-completed group is stored");
+        let total = complete.total;
         match synthesize_logical(complete, group_id) {
-            Some(logical) => ShardIngest::Complete(Box::new(logical)),
+            Some(logical) => {
+                self.completed.push(RepairTicket {
+                    author: key.0,
+                    group: group_id.clone(),
+                    held: total,
+                    total,
+                    missing: Vec::new(),
+                });
+                ShardIngest::Complete(Box::new(logical))
+            }
             None => ShardIngest::Dropped,
         }
     }
 
     /// Reap partial groups that made no progress for `REASSEMBLY_STALE`
     /// or outlived `REASSEMBLY_MAX_GROUP_LIFETIME` outright (a trickle
-    /// of one shard per idle window must not pin its bytes forever); returns
-    /// how many were dropped (the prune tick warns when non-zero).
-    pub fn sweep_stale(&mut self, now: Instant) -> usize {
+    /// of one shard per idle window must not pin its bytes forever). It returns
+    /// the groups that it dropped, each with why. A group that stalled gives
+    /// [`Reaped::Stale`], also when it is past the lifetime.
+    pub fn sweep_stale(
+        &mut self,
+        now: Instant,
+    ) -> impl Iterator<Item = (AuthorKey, ShardGroup, Reaped)> + use<> {
         let stale: Vec<(GroupKey, PartialGroup)> = self
             .groups
             .extract_if(|_, group| {
@@ -197,7 +294,16 @@ impl ReassemblyStore {
         for (key, group) in &stale {
             self.release(key.0, group);
         }
-        stale.len()
+        stale.into_iter().map(move |((author, group_id), group)| {
+            let idle = now.duration_since(group.last_seen);
+            let age = now.duration_since(group.created_at);
+            let why = if group_rules::group_fate(idle, age) == GroupFate::Expired {
+                Reaped::Expired
+            } else {
+                Reaped::Stale
+            };
+            (author, group_id, why)
+        })
     }
 
     /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The
@@ -279,26 +385,87 @@ impl ReassemblyStore {
         )
     }
 
-    /// The groups that stalled long enough to ask their author for the missing shards, each at most
-    /// once per `REASSEMBLY_REPAIR_IDLE` window. Every group qualifies, a small one included: no log
-    /// keeps its shards, so the repair is their only heal.
-    pub fn repair_tickets(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
-        let mut tickets = Vec::new();
-        for ((author, group_id), group) in &mut self.groups {
-            let idle = now.duration_since(group.last_seen);
-            let since_last = group.last_repair.map(|at| now.duration_since(at));
-            if !group_rules::repair_due(idle, since_last) {
-                continue;
-            }
-            group.last_repair = Some(now);
-            let missing =
-                slot_map::missing_indexes(&group.slots, group.total, REASSEMBLY_REPAIR_MAX_IDXS);
-            tickets.push(RepairTicket {
-                author: *author,
-                group: group_id.clone(),
-                missing,
-            });
+    fn wake_by(&mut self, due: Instant) {
+        self.wake = Some(self.wake.map_or(due, |wake| wake.min(due)));
+    }
+
+    /// Says once more that the group is complete, in the next [`Self::take_asks`]: its author still
+    /// sends shards of it, so it did not hear. It says so at most once in
+    /// `REASSEMBLY_ASK_IDLE` for a group.
+    pub fn complete_again(
+        &mut self,
+        author: AuthorKey,
+        group: ShardGroup,
+        total: u32,
+        now: Instant,
+    ) {
+        self.told_again
+            .retain(|_, at| now.saturating_duration_since(*at) < REASSEMBLY_ASK_IDLE);
+        let key = (author, group);
+        if self.told_again.contains_key(&key) {
+            return;
         }
+        self.completed.push(RepairTicket {
+            author,
+            group: key.1.clone(),
+            held: total,
+            total,
+            missing: Vec::new(),
+        });
+        self.told_again.insert(key, now);
+    }
+
+    /// When [`Self::take_asks`] may next give the ask of a partial group, or `None` when no partial
+    /// group waits. It costs nothing: the time can be early, and that call then gives nothing.
+    #[must_use]
+    pub fn next_ask_at(&self) -> Option<Instant> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        self.wake
+    }
+
+    /// What is due at `now`: one ticket for each group that completed since the last call, and one
+    /// ask for each partial group whose time has come. A call with nothing due costs nothing, so a
+    /// caller can make one after each arrival.
+    pub fn take_asks(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
+        let mut tickets = mem::take(&mut self.completed);
+        if self.next_ask_at().is_none_or(|due| due > now) {
+            return tickets.into_iter();
+        }
+        let mut wake: Option<Instant> = None;
+        for ((author, group_id), group) in &mut self.groups {
+            if group.due() <= now {
+                let missing = slot_map::missing_ranges(
+                    group.slots.keys().copied(),
+                    group.total,
+                    REASSEMBLY_ASK_MAX_SHARDS,
+                    REASSEMBLY_ASK_MAX_RANGES,
+                );
+                let silent = match &group.ask {
+                    Some(ask) if !ask.gained => ask.silent.saturating_add(1),
+                    Some(_) | None => 0,
+                };
+                group.ask = Some(Ask {
+                    at: now,
+                    size: shard_count(&missing),
+                    ranges: missing.clone(),
+                    came: 0,
+                    gained: false,
+                    silent,
+                });
+                tickets.push(RepairTicket {
+                    author: *author,
+                    group: group_id.clone(),
+                    held: u32::try_from(group.slots.len()).unwrap_or(group.total),
+                    total: group.total,
+                    missing,
+                });
+            }
+            let due = group.due();
+            wake = Some(wake.map_or(due, |other| other.min(due)));
+        }
+        self.wake = wake;
         tickets.into_iter()
     }
 

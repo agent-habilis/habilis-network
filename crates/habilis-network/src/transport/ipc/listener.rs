@@ -1,6 +1,6 @@
 //! The listener side of the IPC socket: bind, serve, and answer each connection.
 
-use super::json_reply;
+use super::{ReplyGate, json_reply};
 use crate::protocol::{MeshId, Nickname};
 use crate::transport::IpcMessage;
 use crate::util::consts::MAX_IPC_COMMAND_BYTES;
@@ -106,6 +106,7 @@ pub(crate) fn bind(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> Res
 pub(crate) async fn serve<Cmd>(
     listener: Listener,
     tx: mpsc::Sender<IpcMessage<Cmd>>,
+    replies: ReplyGate,
     // trait object: the listener and its connections share the sink
     sink: sync::Arc<dyn event::NodeSink>,
 ) where
@@ -127,7 +128,7 @@ pub(crate) async fn serve<Cmd>(
                 backoff = IPC_ACCEPT_BACKOFF_MIN;
                 failing = false;
                 let tx = tx.clone();
-                tokio::spawn(handle_connection(stream, tx));
+                tokio::spawn(handle_connection(stream, tx, replies.clone()));
             }
             Err(error) => {
                 if !failing {
@@ -153,8 +154,11 @@ pub(super) fn next_accept_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(IPC_ACCEPT_BACKOFF_MAX)
 }
 
-async fn handle_connection<Cmd>(stream: Stream, tx: mpsc::Sender<IpcMessage<Cmd>>)
-where
+async fn handle_connection<Cmd>(
+    stream: Stream,
+    tx: mpsc::Sender<IpcMessage<Cmd>>,
+    replies: ReplyGate,
+) where
     Cmd: DeserializeOwned + Send + 'static,
 {
     let (read_half, mut write_half) = io::split(stream);
@@ -187,6 +191,8 @@ where
         }
     };
 
+    // The command is in work from here to the end of the write of its reply.
+    let _in_work = replies.in_work().await;
     let parsed: serde_json::Result<Cmd> = serde_json::from_str(line.trim());
     let response = match parsed {
         Err(error) => json_reply::json_error(&format!("parse error: {error}")),

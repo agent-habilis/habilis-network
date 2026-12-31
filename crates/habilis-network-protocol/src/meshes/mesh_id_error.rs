@@ -1,4 +1,4 @@
-//! [`MeshId`] — the validated bare `Base58Check` mesh string. Raw strings stay
+//! [`MeshId`] — the validated bare `Base64Check` mesh string. Raw strings stay
 //! outside the type until their checksum and complete payload have been
 //! validated.
 
@@ -13,9 +13,9 @@ use std::error;
 const MIN_LEN: usize = 3;
 const MAX_LEN: usize = 512;
 
-/// A mesh identifier — the encoded bare `Base58Check` string.
+/// A mesh identifier — the encoded bare `Base64Check` string.
 ///
-/// Construction validates the length, Base58 charset, checksum, version, and
+/// Construction validates the length, Base64 charset, checksum, version, and
 /// complete payload. Consequently every `MeshId` can be decoded as a [`super::LockedMesh`].
 ///
 /// # Examples
@@ -116,7 +116,7 @@ impl fmt::Display for MeshIdError {
                 )
             }
             MeshIdError::Charset(value) => {
-                write!(formatter, "mesh id has invalid Base58 char(s): {value:?}")
+                write!(formatter, "mesh id has invalid Base64 char(s): {value:?}")
             }
             MeshIdError::InvalidHash => formatter.write_str("invalid gossip hash"),
         }
@@ -125,24 +125,20 @@ impl fmt::Display for MeshIdError {
 
 impl error::Error for MeshIdError {}
 
-fn is_base58_char(ch: char) -> bool {
-    matches!(ch,
-        '1'..='9'
-        | 'A'..='H' | 'J'..='N' | 'P'..='Z'
-        | 'a'..='k' | 'm'..='z'
-    )
+fn is_base64_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')
 }
 
 impl MeshId {
     /// # Errors
-    /// The value is empty, over-long, or not valid base58.
+    /// The value is empty, over-long, or not valid URL-safe Base64.
     pub fn try_new(value: &str) -> Result<Self, MeshIdError> {
         let value: String = value.to_owned();
         let len = value.len();
         if !(MIN_LEN..=MAX_LEN).contains(&len) {
             return Err(MeshIdError::Length(len));
         }
-        if !value.chars().all(is_base58_char) {
+        if !value.chars().all(is_base64_char) {
             return Err(MeshIdError::Charset(value));
         }
         let _: LockedMesh = value.parse().map_err(|_| MeshIdError::InvalidHash)?;
@@ -222,20 +218,14 @@ mod mesh_id_tests {
     }
 
     #[test]
-    fn rejects_invalid_base58_chars() {
+    fn rejects_characters_outside_the_url_safe_alphabet() {
         let _guard = ::habilis_network_test_tracing::init();
-        // `0`, `O`, `I`, `l` are not in the Base58 alphabet.
-        assert!(
-            matches!(MeshId::try_new("AbCdEf0xyz"), Err(MeshIdError::Charset(_))),
-            "a mesh id with non-base58 characters is a charset error"
-        );
-        assert!(
-            matches!(
-                MeshId::try_new("AbCdEf0xyzZZ"),
-                Err(MeshIdError::Charset(_))
-            ),
-            "a longer mesh id with non-base58 characters is a charset error"
-        );
+        for text in ["AbCdEf+xyz", "AbCdEf/xyz", "AbCdEfxyz=", "AbCdEf xyz"] {
+            assert!(
+                matches!(MeshId::try_new(text), Err(MeshIdError::Charset(_))),
+                "{text:?} is a charset error"
+            );
+        }
     }
 
     #[test]

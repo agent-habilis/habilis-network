@@ -105,7 +105,7 @@ fn golden_ticket() -> BlobTicket {
     }
 }
 
-/// The ticket that a producer hands to a consumer: the text of base58check, written by `encode`.
+/// The ticket that a producer hands to a consumer: the text of base64check, written by `encode`.
 const TICKETS: &[Row<BlobTicket>] = &[Row {
     file: "blob-ticket.txt",
     text: include_str!("../../wire-vectors/blob-ticket.txt"),

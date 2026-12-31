@@ -8,7 +8,7 @@ use interprocess::local_socket::tokio::Listener;
 use tokio::task::JoinHandle;
 
 use crate::protocol::{MeshId, Nickname};
-use crate::transport::ipc;
+use crate::transport::ipc::{self, ReplyGate};
 
 /// Spawns the accept loop of a listener, which hands each request to the run.
 pub(crate) type ServeSpawner = Box<dyn Fn(Listener) -> JoinHandle<()> + Send + Sync>;
@@ -24,6 +24,8 @@ pub(crate) struct KeptSocket {
     bound: (u64, u64),
     serve: JoinHandle<()>,
     spawn_serve: ServeSpawner,
+    /// The commands of each listener of this socket whose reply is not written yet.
+    replies: ReplyGate,
 }
 
 impl KeptSocket {
@@ -35,6 +37,7 @@ impl KeptSocket {
         base: &Path,
         mesh: &MeshId,
         author: &Nickname,
+        replies: ReplyGate,
         spawn_serve: ServeSpawner,
     ) -> Result<Self> {
         let path = PathBuf::from(ipc::socket_path(base, mesh, author));
@@ -49,6 +52,7 @@ impl KeptSocket {
             bound,
             serve,
             spawn_serve,
+            replies,
         })
     }
 
@@ -67,6 +71,11 @@ impl KeptSocket {
         self.serve = (self.spawn_serve)(listener);
         tracing::info!(target: "habilis_network::lifecycle", path = %self.path.display(), "the control socket was gone, and the daemon bound it again");
         Ok(())
+    }
+
+    /// The commands whose reply is not written yet.
+    pub(crate) fn replies(&self) -> &ReplyGate {
+        &self.replies
     }
 
     /// The path of the socket file.

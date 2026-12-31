@@ -2,6 +2,7 @@ use super::{AppClass, InboundApp};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::messages::Authored;
+use crate::protocol::reassembly::RepairTicket;
 use crate::protocol::{AppTag, AuthorKey, Nickname};
 
 /// The seam the engine drives for application-payload handling. The engine
@@ -90,6 +91,22 @@ pub trait NodeApp: Send {
         let _ = (state, context);
     }
 
+    /// A gossip link to a peer came up: each link, also a second one to a peer that was linked
+    /// before. The link is in the state, so [`EventLoopState::linked_peers`] counts it, and the
+    /// engine has sent what it held back. On the first link to a peer, [`Self::on_meshed`] runs
+    /// before this.
+    ///
+    /// The rendezvous is no peer and is not counted. Its link gives a call only when
+    /// [`EventLoopState::reaches_a_peer`] is true then: a live member is behind it. A node that
+    /// had no link to a peer yet still holds back its broadcasts then. A member can become live
+    /// behind a rendezvous link that is up already, with no call here: [`Self::on_peer_sync`]
+    /// shows that one.
+    ///
+    /// Defaults to a no-op.
+    async fn on_link_up(&mut self, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+        let _ = (state, context);
+    }
+
     /// A peer broadcast a graceful `Left` and was removed from the roster.
     /// Fired once for every key of the roster that says goodbye, whether or not
     /// the arrival of the peer was shown, and whatever the stamp of the goodbye:
@@ -114,6 +131,29 @@ pub trait NodeApp: Send {
         context: &HandlerCtx<'_>,
     ) {
         let _ = (key, nickname, state, context);
+    }
+
+    /// The engine asks the app to tell authors about their multipart groups: the shards that this
+    /// node lacks of a group that stopped growing, and each group that it now holds whole. The app
+    /// sends each ticket to [`RepairTicket::author`]. The engine times the asks, so the app polls
+    /// nothing. A whole group comes in the loop turn that completed it.
+    ///
+    /// The hook runs inline on the event loop, which waits for it: an app starts its sends and
+    /// returns.
+    ///
+    /// A lost ask needs nothing: the engine asks again. The ticket of a whole group comes once and
+    /// is not repeated. An app whose send of it does not start keeps it and sends it again while the
+    /// author is in the roster. An author that gets no word from this node counts it as not
+    /// reached, so a lost ticket can give a false "not reached", never a false success.
+    ///
+    /// Defaults to a no-op: an app that sends no multipart message leaves it empty.
+    async fn on_shard_asks(
+        &mut self,
+        asks: Vec<RepairTicket>,
+        state: &mut EventLoopState,
+        context: &HandlerCtx<'_>,
+    ) {
+        let _ = (asks, state, context);
     }
 
     /// A roster peer synced with this node, either by sending its unicast

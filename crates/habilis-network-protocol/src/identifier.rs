@@ -14,7 +14,7 @@
 //! per-member filenames (`transport::ipc` builds `<prefix>/<nick>.ipc.sock`,
 //! and the log/state files mirror it), and clients recompute those paths — a
 //! `/` would break the socket. A `MeshName` is never in a path (paths key on
-//! the base58 mesh-id prefix), so it allows `/ \` ([`is_forbidden_mesh_name`])
+//! the Base64 mesh-id prefix), so it allows `/ \` ([`is_forbidden_mesh_name`])
 //! and may be a URL.
 //!
 //! This is not a full confusables/invisibles defense. Other

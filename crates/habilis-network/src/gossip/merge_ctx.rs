@@ -8,6 +8,9 @@
 use crate::daemon::state::{Latch, PeerInfoFlood, RendezvousFlag};
 use std::fmt;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use crate::transport::MeshSender;
 
 use crate::chunk_fetch;
@@ -19,7 +22,7 @@ use crate::gossip::body_seal::{BodySeal, Sealing};
 use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::member_role::MemberRole;
 use crate::protocol::messages::{AppFrameParams, FrameEffect, Verified, WireFrame, sole_addressee};
-use crate::protocol::{Channel, MeshId, Message, MessageBody, Nickname};
+use crate::protocol::{AuthorKey, Channel, MeshId, Message, MessageBody, Nickname};
 use crate::util::consts::MAX_MESSAGE_SIZE;
 use habilis_network_doc::{ChunkPointer, SliceError};
 
@@ -769,7 +772,7 @@ fn farewell_targets(state: &EventLoopState) -> Vec<iroh::EndpointId> {
 }
 
 /// The body of our `PeerInfo`: our address, the proof that we own it, the x25519 key that a peer
-/// seals a directed body to (`seal`, Base58), and, while we hold the rendezvous, a flag that lets
+/// seals a directed body to (`seal`, Base64), and, while we hold the rendezvous, a flag that lets
 /// another holder in the same overlay order itself against us. The `seal` is required: a receiver
 /// refuses a body that has none.
 pub(crate) fn peer_info_json(
@@ -781,7 +784,7 @@ pub(crate) fn peer_info_json(
 ) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     json["proof"] = serde_json::Value::String(proof);
-    json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["seal"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(seal.as_bytes()));
     if holds_beacon {
         json["beacon"] = serde_json::Value::Bool(true);
     }
@@ -797,10 +800,10 @@ pub(crate) fn peer_info_is_observer(json: &serde_json::Value) -> bool {
 }
 
 /// The seal key that a `PeerInfo` body names, or `None` when the body names none or the text is
-/// not the Base58 of 32 bytes.
+/// not the Base64 of 32 bytes.
 pub(crate) fn peer_info_seal_key(json: &serde_json::Value) -> Option<x25519_dalek::PublicKey> {
     let text = json["seal"].as_str()?;
-    let decoded = bs58::decode(text).into_vec().ok()?;
+    let decoded = URL_SAFE_NO_PAD.decode(text).ok()?;
     let bytes: [u8; 32] = decoded.try_into().ok()?;
     Some(x25519_dalek::PublicKey::from(bytes))
 }
@@ -827,6 +830,16 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
         ip_addrs = ?our_ips,
         "peerinfo flooded"
     );
+    let frame = peer_info_frame(&our_addr, state, context);
+    broadcast_msg(context.sender, &frame).await;
+}
+
+/// Our own `PeerInfo` for `our_addr`, signed.
+pub(crate) fn peer_info_frame(
+    our_addr: &iroh::EndpointAddr,
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+) -> Verified {
     let proof = state
         .peer_info_proof
         .get_or_insert_with(|| {
@@ -836,7 +849,7 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
         .clone();
     let seal = state.identity.seal_public();
     let addr_json = peer_info_json(
-        &our_addr,
+        our_addr,
         proof,
         state
             .rendezvous_flags
@@ -848,11 +861,33 @@ pub(crate) async fn broadcast_peer_info(state: &mut EventLoopState, context: &Ha
         .expect("endpoint_addr_to_json produces a Value that always serializes");
     let addr_body =
         MessageBody::try_new(&addr_data).expect("endpoint address JSON has no control characters");
-    broadcast_msg(
-        context.sender,
-        &Message::new_peer_info(context.mesh, context.author, addr_body).sign(context.identity),
-    )
-    .await;
+    Message::new_peer_info(context.mesh, context.author, addr_body).sign(context.identity)
+}
+
+/// Sends our `PeerInfo` to `to` alone, and returns whether the send started. It is for a peer that
+/// shows no sign of having our card, as one that lost the flood: without the card it can seal
+/// nothing to us. It is not a flood, so it moves no window that the next flood reads.
+///
+/// # Examples
+///
+/// It sends the card to one peer. The doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use habilis_network::embed::{EventLoopState, HandlerCtx};
+/// use habilis_network::ops::send_peer_info_to;
+/// use habilis_network::protocol::AuthorKey;
+///
+/// # async fn demo(to: &AuthorKey, state: &mut EventLoopState, context: &HandlerCtx<'_>) -> bool {
+/// send_peer_info_to(to, state, context).await
+/// # }
+/// ```
+pub async fn send_peer_info_to(
+    to: &AuthorKey,
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+) -> bool {
+    let frame = peer_info_frame(&context.endpoint.addr(), state, context);
+    transport::deliver_to_in_background(to, &frame, state).await
 }
 
 /// Announce our arrival: `joined` presence followed by `PeerInfo`.
@@ -940,6 +975,8 @@ mod tests {
     use crate::transport::{PayloadPath, SendError, deliver_in_background};
     use crate::util::consts::MAX_MESSAGE_SIZE;
     use crate::util::tuning::SLICE_VALUE_UNITS_MAX;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use habilis_network_doc::SliceError;
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -1336,7 +1373,7 @@ mod tests {
         );
     }
 
-    /// **Wire pin of the seal key of a `PeerInfo`.** The body names the x25519 key as Base58 under
+    /// **Wire pin of the seal key of a `PeerInfo`.** The body names the x25519 key as Base64 under
     /// `seal`, and the key is required: a body with no `seal` names no key, and a receiver refuses
     /// it (`a_peer_info_with_no_seal_key_binds_nothing`).
     #[test]
@@ -1355,7 +1392,7 @@ mod tests {
         );
 
         assert_eq!(
-            json["seal"], "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
+            json["seal"], "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
             "the golden text of the seal key moved: this is a wire change"
         );
         assert_eq!(
@@ -1438,13 +1475,13 @@ mod tests {
         }
     }
 
-    /// A `seal` that is not the Base58 of 32 bytes names no key: a wrong length, a character out of
+    /// A `seal` that is not the Base64 of 32 bytes names no key: a wrong length, a character out of
     /// the alphabet, and a text that is not a string.
     #[test]
-    fn a_seal_text_that_is_not_32_bytes_of_base58_names_no_key() {
+    fn a_seal_text_that_is_not_32_bytes_of_base64_names_no_key() {
         let _guard = ::habilis_network_test_tracing::init();
-        let short = bs58::encode([7u8; 31]).into_string();
-        let long = bs58::encode([7u8; 33]).into_string();
+        let short = URL_SAFE_NO_PAD.encode([7u8; 31]);
+        let long = URL_SAFE_NO_PAD.encode([7u8; 33]);
         for (bad, why) in [
             (serde_json::json!({ "seal": short }), "31 bytes"),
             (serde_json::json!({ "seal": long }), "33 bytes"),

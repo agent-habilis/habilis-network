@@ -6,11 +6,12 @@
 
 pub use crate::gossip::{
     Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_msg, broadcast_state_merge,
-    seal_broadcast_body, sealed_body_len_bound, send_app, start_ping_round, unicast_farewell,
+    seal_broadcast_body, sealed_body_len_bound, send_app, send_peer_info_to, start_ping_round,
+    unicast_farewell,
 };
 pub use crate::transport::{
-    Delivered, LONGEST_SEND_CALL, MeshSender, PendingSend, SendVerdict, deliver,
-    deliver_in_background, deliver_to, deliver_to_in_background,
+    Delivered, LONGEST_SEND_CALL, MeshSender, PendingSend, SendRoom, SendRoomClosed, SendRoomWatch,
+    SendVerdict, StalledPeer, deliver, deliver_in_background, deliver_to, deliver_to_in_background,
 };
 
 /// Handing a peer a payload too large for a gossip frame: offload it to a

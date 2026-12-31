@@ -30,7 +30,7 @@ use crate::net;
 /// that rate-limiter pruning — its original co-tenant — is gone.
 pub(crate) fn tick_prune(state: &mut EventLoopState, sink: &dyn NodeSink) {
     warn_on_high_resident_memory(state, sink, tuning::RESIDENT_MEMORY_WARN_MB);
-    let evicted = state.reassembly.sweep_stale(Instant::now());
+    let evicted = state.sweep_reassembly(Instant::now());
     if evicted > 0 {
         // A reaped group means a transfer stalled past the TTL — the body is
         // gone for good (a chat surfaces nothing; an RPC ends as its waiter's
@@ -303,6 +303,7 @@ pub(crate) fn tick_collection_census(state: &EventLoopState) {
         col_proofs_bound_refused = sizes.proofs_bound_refused,
         col_proofs_gate_refused = sizes.proofs_gate_refused,
         col_reassembled_groups = sizes.reassembled_groups,
+        col_expired_groups = sizes.expired_groups,
         col_pending_outbound = sizes.pending_outbound,
         col_reassembly = sizes.reassembly,
         col_reassembly_bytes = sizes.reassembly_bytes,

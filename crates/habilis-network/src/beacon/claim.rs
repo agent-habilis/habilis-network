@@ -250,6 +250,9 @@ fn stand_up_rendezvous(
         let _endpoint = endpoint;
         let _router = router;
 
+        // With message bodies, not `lazy_only`: a member of a WebRTC-only mesh offers a session to
+        // a member only once it has that member's `PeerInfo`, and the first one comes through the
+        // beacon. Without bodies such a pair never links.
         let Ok(topic) = gossip.subscribe(topic_id, Vec::new()).await else {
             return;
         };

@@ -2,16 +2,21 @@
 
 use habilis_network_util::clock::Instant;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use super::group_rules::{self, AskState};
 use super::{
-    ReassemblyStore, ShardIngest, escaped_char_len, probe_shard, shard_body_budget, split_body,
+    CacheReach, ReassemblyStore, RepairTicket, ShardIngest, escaped_char_len, probe_shard,
+    shard_body_budget, slot_map, split_body,
 };
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
+use habilis_network_property::{Property, collection};
 use habilis_network_util::consts::{
-    MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES,
-    REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
+    REASSEMBLY_TOTAL_BUDGET_BYTES, SHARD_CACHE_BUDGET_BYTES,
 };
 
 use crate::messages;
@@ -113,7 +118,9 @@ fn the_ledger_matches_the_groups_through_buffering_completion_and_the_stale_swee
     assert_ledger_matches_groups(&store);
 
     assert_eq!(
-        store.sweep_stale(start + REASSEMBLY_STALE + Duration::from_secs(1)),
+        store
+            .sweep_stale(start + REASSEMBLY_STALE + Duration::from_secs(1))
+            .count(),
         1,
         "the group of b is stale"
     );
@@ -728,12 +735,14 @@ fn stale_groups_are_swept_and_release_budget() {
         "a fresh shard after the sweep is accepted"
     );
     assert_eq!(
-        store.sweep_stale(touched + REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1))),
+        store
+            .sweep_stale(touched + REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1)))
+            .count(),
         0,
         "a progressing group survives the sweep"
     );
     assert_eq!(
-        store.sweep_stale(touched + REASSEMBLY_STALE),
+        store.sweep_stale(touched + REASSEMBLY_STALE).count(),
         1,
         "a group with no new slots is reaped at the idle TTL (the dup did not refresh)"
     );
@@ -777,7 +786,9 @@ fn a_trickling_group_is_reaped_at_the_lifetime_ceiling() {
     }
     assert_eq!(store.groups.len(), 1, "the trickle kept the group alive");
     assert_eq!(
-        store.sweep_stale(start + REASSEMBLY_MAX_GROUP_LIFETIME),
+        store
+            .sweep_stale(start + REASSEMBLY_MAX_GROUP_LIFETIME)
+            .count(),
         1,
         "the lifetime ceiling reaps it regardless of progress"
     );
@@ -842,159 +853,412 @@ fn completion_releases_the_budget() {
     );
 }
 
-#[test]
-fn repair_tickets_target_every_stalled_group_once_per_window() {
-    use habilis_network_util::consts::REASSEMBLY_REPAIR_IDLE;
-    let _guard = ::habilis_network_test_tracing::init();
-    let start = Instant::now();
+/// A store that holds the shards `held` of a group of `total`, all ingested at `start`.
+fn partial(uuid: &str, held: &[u32], total: u32, start: Instant) -> ReassemblyStore {
     let mut store = ReassemblyStore::default();
-    // A small group and a big one: both are repaired from the sender's cache.
-    let small = group("00000000-0000-4000-8000-00000000000a");
-    let big = group("00000000-0000-4000-8000-00000000000b");
-    ingest(
-        &mut store,
-        &shard_msg(
-            "s",
-            "a",
-            Shard {
-                group: small,
-                index: 0,
-                total: 2,
-            },
-        ),
-        start,
-    );
-    ingest(
-        &mut store,
-        &shard_msg(
-            "b",
-            "a",
-            Shard {
-                group: big.clone(),
-                index: 0,
-                total: 20,
-            },
-        ),
-        start,
-    );
-    ingest(
-        &mut store,
-        &shard_msg(
-            "b",
-            "a",
-            Shard {
-                group: big.clone(),
-                index: 2,
-                total: 20,
-            },
-        ),
-        start,
-    );
+    for index in held {
+        give(&mut store, uuid, *index, total, start);
+    }
+    store
+}
 
-    // Not stalled yet — no tickets.
-    let early: Vec<_> = store.repair_tickets(start).collect();
-    assert!(
-        early.is_empty(),
-        "no repair ticket is due before the window"
-    );
+fn give(store: &mut ReassemblyStore, uuid: &str, index: u32, total: u32, now: Instant) {
+    let shard = Shard::new(group(uuid), total).index(index);
+    let _ = ingest(store, &shard_msg("x", "a", shard), now);
+}
 
-    // Stalled: only the big group is ticketed, with exactly its gaps.
-    let stalled = start + REASSEMBLY_REPAIR_IDLE;
-    let tickets: Vec<_> = store.repair_tickets(stalled).collect();
+fn just_before(at: Instant) -> Instant {
+    at.checked_sub(Duration::from_millis(1))
+        .expect("a test time is past the start of the clock")
+}
+
+const UUID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+fn asks(store: &mut ReassemblyStore, now: Instant) -> Vec<RepairTicket> {
+    store.take_asks(now).collect()
+}
+
+#[test]
+fn an_ask_is_due_after_the_idle_time_and_not_before() {
+    let start = Instant::now();
+    let mut store = partial(UUID, &[0, 2], 20, start);
     assert_eq!(
-        tickets.len(),
-        2,
-        "every stalled group is ticketed, small ones too"
+        store.next_ask_at(),
+        Some(start + REASSEMBLY_ASK_IDLE),
+        "the store wakes at another time than the ask is due"
     );
-    let big_ticket = tickets
-        .iter()
-        .find(|ticket| ticket.group == big)
-        .expect("the big group is ticketed");
+    let early = just_before(start + REASSEMBLY_ASK_IDLE);
     assert_eq!(
-        big_ticket.group, big,
-        "the repair ticket targets the stalled big group"
+        asks(&mut store, early),
+        Vec::new(),
+        "no ask before the idle time"
     );
+    let tickets = asks(&mut store, start + REASSEMBLY_ASK_IDLE);
+    assert_eq!(tickets.len(), 1, "one ask for one group");
+    assert!(!tickets[0].is_complete(), "a partial group is complete");
     assert_eq!(
-        big_ticket.author,
+        tickets[0].author,
         author_of("a"),
-        "the repair ticket names the key that sent the shards"
+        "the ask goes to the sending key"
     );
-    assert!(
-        !big_ticket.missing.contains(&0),
-        "the repair ticket does not ask for shard 0, which is held"
-    );
-    assert!(
-        !big_ticket.missing.contains(&2),
-        "the repair ticket does not ask for shard 2, which is held"
-    );
-    assert!(
-        big_ticket.missing.contains(&1),
-        "the repair ticket asks for the missing shard 1"
-    );
-
-    // Asked once per window — the immediate re-check yields nothing.
-    let asked_again: Vec<_> = store.repair_tickets(stalled).collect();
-    assert!(
-        asked_again.is_empty(),
-        "the repair ticket is not asked again inside the window"
-    );
-    // The next window asks again.
-    let next = stalled + REASSEMBLY_REPAIR_IDLE;
-    let next_tickets: Vec<_> = store.repair_tickets(next).collect();
     assert_eq!(
-        next_tickets.len(),
-        2,
-        "the next window issues one repair ticket per stalled group"
+        (tickets[0].held, tickets[0].total),
+        (2, 20),
+        "the ticket counts other shards than the store holds"
+    );
+    assert_eq!(
+        tickets[0].missing,
+        vec![1..=1, 3..=19],
+        "the ask names other shards than the lowest missing ones"
     );
 }
 
-/// Two keys use one nickname. Each stalls a big group, and each ticket names the key that sent
-/// the shards, so the repair ask goes to the key that holds them.
 #[test]
-fn a_repair_ticket_of_a_twin_nickname_goes_to_the_key_that_sent_the_shards() {
-    use habilis_network_util::consts::REASSEMBLY_REPAIR_IDLE;
-    let _guard = ::habilis_network_test_tracing::init();
+fn the_next_burst_is_asked_when_three_quarters_of_the_last_one_came() {
+    let start = Instant::now();
+    let mut store = partial(UUID, &[0], 1000, start);
+    let first = start + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, first)[0].missing,
+        vec![1..=256],
+        "the ask names other shards than the lowest missing ones"
+    );
+    let arrival = first + Duration::from_millis(100);
+    for index in 1..=191 {
+        give(&mut store, UUID, index, 1000, arrival);
+    }
+    assert_eq!(
+        asks(&mut store, arrival),
+        Vec::new(),
+        "191 of 256 is under 3/4"
+    );
+    give(&mut store, UUID, 192, 1000, arrival);
+    assert_eq!(
+        store.next_ask_at().map(|at| at <= arrival),
+        Some(true),
+        "the store wakes at another time than the ask is due"
+    );
+    assert_eq!(
+        asks(&mut store, arrival)[0].missing,
+        vec![193..=448],
+        "the ask names other shards than the lowest missing ones"
+    );
+}
+
+#[test]
+fn an_ask_that_brought_part_of_its_burst_is_repeated_after_the_idle_time() {
+    let start = Instant::now();
+    let mut store = partial(UUID, &[0], 1000, start);
+    let first = start + REASSEMBLY_ASK_IDLE;
+    let _ = asks(&mut store, first);
+    let arrival = first + Duration::from_secs(1);
+    give(&mut store, UUID, 1, 1000, arrival);
+    let due = arrival + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, just_before(due)),
+        Vec::new(),
+        "a ticket or a missing range where none is due"
+    );
+    assert_eq!(
+        asks(&mut store, due)[0].missing,
+        vec![2..=257],
+        "the ask names other shards than the lowest missing ones"
+    );
+}
+
+#[test]
+fn asks_with_no_answer_back_off_up_to_the_longest_wait() {
+    let start = Instant::now();
+    let mut store = partial(UUID, &[0], 3, start);
+    let mut at = start + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, at).len(),
+        1,
+        "another count of tickets or ranges than expected"
+    );
+    for seconds in [2, 4, 8, 16, 32, 60, 60] {
+        let due = at + Duration::from_secs(seconds);
+        assert_eq!(
+            asks(&mut store, just_before(due)),
+            Vec::new(),
+            "an ask before the {seconds} s wait ended"
+        );
+        assert_eq!(asks(&mut store, due).len(), 1, "no ask after {seconds} s");
+        at = due;
+    }
+    // A shard ends the back-off.
+    give(&mut store, UUID, 1, 3, at);
+    assert_eq!(
+        asks(&mut store, at + REASSEMBLY_ASK_IDLE).len(),
+        1,
+        "another count of tickets or ranges than expected"
+    );
+}
+
+#[test]
+fn an_ask_names_at_most_256_shards_in_at_most_64_ranges() {
+    let start = Instant::now();
+    let due = start + REASSEMBLY_ASK_IDLE;
+    // Every other shard is held, so each gap is one shard: the range limit ends the ask.
+    let every_other: Vec<u32> = (0..100).map(|index| index * 2).collect();
+    let mut store = partial(UUID, &every_other, 1000, start);
+    let ticket = asks(&mut store, due).remove(0);
+    assert_eq!(
+        ticket.missing.len(),
+        64,
+        "another count of tickets or ranges than expected"
+    );
+    assert_eq!(
+        ticket.missing.first(),
+        Some(&(1..=1)),
+        "the ask names other shards than the lowest missing ones"
+    );
+    assert_eq!(
+        ticket.missing.last(),
+        Some(&(127..=127)),
+        "the ask names other shards than the lowest missing ones"
+    );
+    // Wide gaps: the shard limit ends it inside a range.
+    let mut wide = partial(UUID, &[0, 101, 500], 1000, start);
+    assert_eq!(
+        asks(&mut wide, due)[0].missing,
+        vec![1..=100, 102..=257],
+        "the ask names other shards than the lowest missing ones"
+    );
+}
+
+/// The walk for the gaps ends where the ask is full, so one ask of a large group does not read
+/// every slot that the group holds.
+#[test]
+fn the_walk_for_gaps_ends_where_the_ask_is_full() {
+    let mut read = 0_u32;
+    let held = (0..20_000).step_by(2).inspect(|_| read += 1);
+    let ranges = slot_map::missing_ranges(held, 20_000, 256, 64);
+    assert_eq!(ranges.len(), 64, "another count of ranges than the limit");
+    assert_eq!(read, 66, "the walk read past the end of the ask");
+}
+
+/// An ask that named nothing must not count as answered, or it would be due again at once for ever.
+#[test]
+fn an_ask_that_named_nothing_waits_the_idle_time() {
+    let delay = group_rules::ask_delay(AskState::Asked {
+        size: 0,
+        came: 0,
+        gained: false,
+        silent: 0,
+    });
+    assert_eq!(delay, REASSEMBLY_ASK_IDLE, "an empty ask is due at once");
+}
+
+/// Gives the shards `indexes` of a group of 10000 one each 500 ms, takes what is due after each, and
+/// returns each ask with the time that it came at, counted from `start`.
+fn trickle(
+    store: &mut ReassemblyStore,
+    indexes: &[u32],
+    start: Instant,
+) -> Vec<(u128, RepairTicket)> {
+    let mut told = Vec::new();
+    for (step, index) in (0_u32..).zip(indexes) {
+        let after = Duration::from_millis(500) * step;
+        give(store, UUID, *index, 10_000, start + after);
+        for ticket in asks(store, start + after) {
+            told.push((after.as_millis(), ticket));
+        }
+    }
+    told
+}
+
+/// A group with more holes than one ask holds is asked for while it still gains, 2 s after its
+/// birth and then 2 s after each ask, and only for what lies below its highest shard.
+#[test]
+fn a_gaining_group_with_many_holes_is_asked_every_idle_time() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let indexes: Vec<u32> = (0..9).map(|step| step * 400).collect();
+    let told = trickle(&mut store, &indexes, start);
+    let times: Vec<u128> = told.iter().map(|(at, _)| *at).collect();
+    assert_eq!(times, [2000, 4000], "asks at other times than each 2 s");
+    let highest_at_first = 1600;
+    let above = told[0]
+        .1
+        .missing
+        .iter()
+        .find(|range| *range.end() >= highest_at_first);
+    assert_eq!(above, None, "the ask names a shard above the highest held");
+}
+
+/// A group with no more holes than one ask holds waits until it stops gaining.
+#[test]
+fn a_gaining_group_with_few_holes_is_not_asked() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let indexes: Vec<u32> = (0..9).map(|step| step * 20).collect();
+    let told = trickle(&mut store, &indexes, start);
+    assert_eq!(
+        told.len(),
+        0,
+        "a gaining group with few holes was asked for"
+    );
+}
+
+/// A group that fills its holes while an ask is out is not behind any more, so it waits again
+/// until it stops gaining.
+#[test]
+fn a_group_that_catches_up_while_an_ask_is_out_waits_to_stop_gaining() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    give(&mut store, UUID, 400, 1000, start);
+    let asked = start + REASSEMBLY_ASK_IDLE;
+    let first = asks(&mut store, asked);
+    assert_eq!(
+        first[0].missing,
+        [RangeInclusive::new(0, 255)],
+        "another first ask"
+    );
+
+    let gained = asked + Duration::from_secs(1);
+    for index in 0..=150 {
+        give(&mut store, UUID, index, 1000, gained);
+    }
+    let behind_due = asked + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, behind_due).len(),
+        0,
+        "asked while it gains"
+    );
+    let due = gained + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, just_before(due)).len(),
+        0,
+        "asked too soon"
+    );
+    assert_eq!(asks(&mut store, due).len(), 1, "not asked after it stopped");
+}
+
+#[test]
+fn a_group_that_completes_says_so_once() {
+    let start = Instant::now();
+    let mut store = partial(UUID, &[0, 1], 3, start);
+    assert_eq!(
+        store.take_asks(start).count(),
+        0,
+        "a partial group is not complete"
+    );
+    give(&mut store, UUID, 2, 3, start);
+    let tickets: Vec<_> = store.take_asks(start).collect();
+    assert_eq!(tickets.len(), 1, "another count of tickets than one");
+    assert!(tickets[0].is_complete(), "a whole group is not complete");
+    assert_eq!(
+        (tickets[0].held, tickets[0].total),
+        (3, 3),
+        "the ticket counts other shards than the whole group"
+    );
+    assert_eq!(
+        tickets[0].missing,
+        Vec::new(),
+        "a whole group lacks a shard"
+    );
+    assert_eq!(store.take_asks(start).count(), 0, "complete came twice");
+    assert_eq!(
+        asks(&mut store, start + Duration::from_hours(1)),
+        Vec::new(),
+        "a whole group is asked for"
+    );
+    assert_eq!(
+        store.next_ask_at(),
+        None,
+        "no group waits, so the store sets no timer"
+    );
+}
+
+/// Two keys use one nickname. Each stalls a group, and each ask names the key that sent the
+/// shards, so it goes to the key that holds them.
+#[test]
+fn an_ask_of_a_twin_nickname_goes_to_the_key_that_sent_the_shards() {
     let start = Instant::now();
     let mut store = ReassemblyStore::default();
     let old_group = group("00000000-0000-4000-8000-0000000000a1");
     let new_group = group("00000000-0000-4000-8000-0000000000a2");
     for (key, shard_group) in [("old", &old_group), ("new", &new_group)] {
-        let shard = Shard {
-            group: shard_group.clone(),
-            index: 0,
-            total: 20,
-        };
+        let shard = Shard::new(shard_group.clone(), 20);
         ingest(&mut store, &shard_msg("body", key, shard), start);
     }
 
-    let mut tickets: Vec<_> = store
-        .repair_tickets(start + REASSEMBLY_REPAIR_IDLE)
-        .collect();
+    let mut tickets = asks(&mut store, start + REASSEMBLY_ASK_IDLE);
     tickets.sort_by_key(|ticket| ticket.group.to_string());
 
-    assert_eq!(tickets.len(), 2, "each stalled group has a ticket");
+    let authors: Vec<AuthorKey> = tickets.iter().map(|ticket| ticket.author).collect();
     assert_eq!(
-        tickets[0].author,
-        author_of("old"),
-        "the ticket of the first group names a key other than the one that sent its shards"
+        authors,
+        [author_of("old"), author_of("new")],
+        "an ask names a key other than the one that sent the shards"
+    );
+}
+
+#[test]
+fn complete_is_said_again_at_most_once_in_the_idle_time() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let again = |told: &mut ReassemblyStore, now: Instant| {
+        told.complete_again(author_of("a"), group(UUID), 3, now);
+        asks(told, now).len()
+    };
+    assert_eq!(again(&mut store, start), 1, "the author was not told again");
+    let soon = just_before(start + REASSEMBLY_ASK_IDLE);
+    assert_eq!(
+        again(&mut store, soon),
+        0,
+        "told twice inside the idle time"
+    );
+    let later = start + REASSEMBLY_ASK_IDLE;
+    assert_eq!(again(&mut store, later), 1, "not told after the idle time");
+}
+
+#[test]
+fn a_message_that_is_no_shard_gives_no_ask_and_no_timer() {
+    let mut store = ReassemblyStore::default();
+    let start = Instant::now();
+    let mut plain = Message::new_app(
+        &MeshId::from("test"),
+        &Nickname::from("author"),
+        AppFrameParams {
+            tag: crate::AppTag::try_new("app_msg").expect("a valid app tag"),
+            to: None,
+            corr: None,
+            body: MessageBody::from("hi"),
+        },
+    );
+    plain.shard = None;
+    let _ = ingest(
+        &mut store,
+        &Verified::fixture_unchecked(plain, author_of("a")),
+        start,
     );
     assert_eq!(
-        tickets[1].author,
-        author_of("new"),
-        "the ticket of the second group names a key other than the one that sent its shards"
+        store.next_ask_at(),
+        None,
+        "no group waits, so the store sets no timer"
+    );
+    assert_eq!(
+        asks(&mut store, start + REASSEMBLY_ASK_IDLE),
+        Vec::new(),
+        "a ticket or a missing range where none is due"
     );
 }
 
 #[test]
 fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
-    use habilis_network_util::consts::SHARD_CACHE_BUDGET_BYTES;
     let _guard = ::habilis_network_test_tracing::init();
     let mut cache = super::ShardCache::default();
     let first = group("00000000-0000-4000-8000-0000000000c1");
     let frame =
         |tag: u8, len: usize| messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![tag; len]));
-    cache.insert(first.clone(), vec![frame(1, 10), frame(2, 10)]);
-    let served: Vec<_> = cache.frames(&first, &[1, 7]).collect();
+    cache.insert(
+        first.clone(),
+        CacheReach::Broadcast,
+        vec![frame(1, 10), frame(2, 10)],
+    );
+    let served: Vec<_> = cache.frames(&first, &[1..=1, 7..=7]).collect();
     assert_eq!(served.len(), 1, "out-of-range idx skipped");
     assert_eq!(
         served[0].as_bytes()[0],
@@ -1004,11 +1268,70 @@ fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
 
     // A budget-filling newcomer evicts the oldest group whole.
     let second = group("00000000-0000-4000-8000-0000000000c2");
-    cache.insert(second.clone(), vec![frame(3, SHARD_CACHE_BUDGET_BYTES)]);
-    let evicted: Vec<_> = cache.frames(&first, &[0]).collect();
+    cache.insert(
+        second.clone(),
+        CacheReach::Broadcast,
+        vec![frame(3, SHARD_CACHE_BUDGET_BYTES)],
+    );
+    let evicted: Vec<_> = cache.frames(&first, &[RangeInclusive::new(0, 0)]).collect();
     assert!(evicted.is_empty(), "old group evicted");
-    let kept: Vec<_> = cache.frames(&second, &[0]).collect();
+    let kept: Vec<_> = cache
+        .frames(&second, &[RangeInclusive::new(0, 0)])
+        .collect();
     assert_eq!(kept.len(), 1, "the newest group always stays");
+}
+
+#[test]
+fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_early() {
+    let mut cache = super::ShardCache::default();
+    let shared = group("00000000-0000-4000-8000-0000000000d1");
+    let private = group("00000000-0000-4000-8000-0000000000d2");
+    let frame = |len: usize| messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![0; len]));
+    cache.insert(shared.clone(), CacheReach::Broadcast, vec![frame(10)]);
+    cache.insert(
+        private.clone(),
+        CacheReach::Private,
+        vec![frame(SHARD_CACHE_BUDGET_BYTES)],
+    );
+    let kept = cache.frames(&shared, &[RangeInclusive::new(0, 0)]).count();
+    assert_eq!(kept, 1, "a private group evicted the broadcast group");
+    assert_eq!(
+        cache.size(),
+        (2, SHARD_CACHE_BUDGET_BYTES + 10),
+        "both groups count"
+    );
+
+    assert!(
+        !cache.drop_broadcast(&private),
+        "a private group was dropped as a broadcast one"
+    );
+    assert!(
+        cache.drop_broadcast(&shared),
+        "the broadcast group was not found"
+    );
+    let left = cache.frames(&shared, &[RangeInclusive::new(0, 0)]).count();
+    assert_eq!(left, 0, "a dropped group is still served");
+    assert_eq!(
+        cache.size(),
+        (1, SHARD_CACHE_BUDGET_BYTES),
+        "the dropped bytes still count"
+    );
+}
+
+/// A peer names the ranges, so the cache bounds what one ask reads.
+#[test]
+fn one_ask_of_every_index_gets_the_most_shards_of_an_ask_and_no_more() {
+    let mut cache = super::ShardCache::default();
+    let shared = group("00000000-0000-4000-8000-0000000000e1");
+    let frame = messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![0; 1]));
+    cache.insert(shared.clone(), CacheReach::Broadcast, vec![frame; 1000]);
+    let most = REASSEMBLY_ASK_MAX_SHARDS as usize;
+    let served = cache
+        .frames(&shared, &[RangeInclusive::new(0, u32::MAX)])
+        .count();
+    assert_eq!(served, most, "one ask got more than an ask may");
+    let split = cache.frames(&shared, &[0..=199, 500..=999]).count();
+    assert_eq!(split, most, "the limit counts each range on its own");
 }
 
 #[test]
@@ -1054,51 +1377,18 @@ fn author_budget_never_exceeded_under_random_streams() {
 }
 
 #[test]
-fn a_small_group_that_lost_a_shard_completes_from_its_repair_ticket() {
-    use habilis_network_util::consts::REASSEMBLY_REPAIR_IDLE;
-    let _guard = ::habilis_network_test_tracing::init();
+fn a_small_group_that_lost_a_shard_completes_from_its_ask() {
     let start = Instant::now();
-    let mut store = ReassemblyStore::default();
-    let small = group("00000000-0000-4000-8000-00000000000c");
-    let first = shard_msg(
-        "one",
-        "a",
-        Shard {
-            group: small.clone(),
-            index: 0,
-            total: 2,
-        },
-    );
-    let second = shard_msg(
-        "two",
-        "a",
-        Shard {
-            group: small.clone(),
-            index: 1,
-            total: 2,
-        },
-    );
-    ingest(&mut store, &first, start);
-
-    // The second shard is lost. Once the group stalls, its repair ticket asks for it.
-    let stalled = start + REASSEMBLY_REPAIR_IDLE;
-    let tickets: Vec<_> = store.repair_tickets(stalled).collect();
-    let ticket = tickets
-        .iter()
-        .find(|ticket| ticket.group == small)
-        .expect("a stalled small group is ticketed");
+    let mut store = partial(UUID, &[0], 2, start);
+    let due = start + REASSEMBLY_ASK_IDLE;
     assert_eq!(
-        ticket.missing,
-        vec![1],
-        "the ticket asks for the lost shard"
+        asks(&mut store, due)[0].missing,
+        vec![1..=1],
+        "the ask names the lost shard"
     );
-
-    // The author re-serves that shard, and the body completes.
+    let second = shard_msg("two", "a", Shard::new(group(UUID), 2).index(1));
     assert!(
-        matches!(
-            ingest(&mut store, &second, stalled),
-            ShardIngest::Complete(_)
-        ),
+        matches!(ingest(&mut store, &second, due), ShardIngest::Complete(_)),
         "the re-served shard completes the small group"
     );
 }
@@ -1168,9 +1458,8 @@ fn escaped_len_counts_json_escapes() {
 #[test]
 fn chunks_concatenate_back_and_respect_budget() {
     let body = "0123456789".repeat(6); // 60 ASCII bytes
-    let chunks: Vec<&str> = split_body(&body, 16)
-        .expect("60 bytes at budget 16 fits in MAX shards")
-        .collect();
+    let cut = split_body(&body, 16).expect("60 bytes at budget 16 fits in MAX shards");
+    let chunks: Vec<&str> = cut.chunks(&body).collect();
     assert!(chunks.len() > 1, "the body must actually split");
     assert!(
         chunks.len() <= MAX_SHARD_TOTAL as usize,
@@ -1186,7 +1475,8 @@ fn chunks_concatenate_back_and_respect_budget() {
 #[test]
 fn splits_multibyte_on_char_boundaries() {
     let body = "héllo🌍".repeat(8); // 2-byte é and 4-byte emoji
-    let chunks: Vec<&str> = split_body(&body, 8).expect("fits in MAX shards").collect();
+    let cut = split_body(&body, 8).expect("fits in MAX shards");
+    let chunks: Vec<&str> = cut.chunks(&body).collect();
     assert_eq!(chunks.concat(), body, "no char is split mid-codepoint");
     assert!(
         chunks.iter().all(|chunk| !chunk.is_empty()),
@@ -1229,11 +1519,95 @@ fn a_full_shard_at_the_budget_stays_under_the_wire_cap() {
     );
 }
 
+/// The shards are pinned: a peer counts them and joins them again, so a cut that moves changes the
+/// wire.
+#[test]
+fn a_cut_falls_before_the_character_that_does_not_fit() {
+    // At 4 escaped bytes: a quote that does not fit whole, a newline with a 2-byte char, a 3-byte
+    // char, a 4-byte char and a backslash.
+    let body = "abc\"d\né世🌍\\";
+
+    let cut = split_body(body, 4).expect("the body fits the shard cap");
+
+    let chunks: Vec<&str> = cut.chunks(body).collect();
+    assert_eq!(
+        chunks,
+        ["abc", "\"d", "\né", "世", "🌍", "\\"],
+        "the shards at a budget of 4"
+    );
+    assert_eq!(cut.count(), chunks.len(), "the count of the shards");
+    assert_eq!(cut.range(2), 5..8, "the bytes of the third shard");
+}
+
+/// The shards that a walk of 1 char at a time gives: each takes chars while their escaped length
+/// fits the budget. `None` when a char does not fit a shard of its own.
+fn cut_by_character(body: &str, budget: usize) -> Option<Vec<&str>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (offset, ch) in body.char_indices() {
+        let cost = escaped_char_len(ch);
+        if cost > budget {
+            return None;
+        }
+        if used + cost > budget {
+            chunks.push(&body[start..offset]);
+            start = offset;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < body.len() {
+        chunks.push(&body[start..]);
+    }
+    Some(chunks)
+}
+
+fn assert_cut_by_character(body: &str, budget: usize) {
+    let cut = split_body(body, budget);
+    let chunks: Option<Vec<&str>> = cut.as_ref().map(|cut| cut.chunks(body).collect());
+    let expected = cut_by_character(body, budget).filter(|_| budget > 0);
+    assert_eq!(chunks, expected, "the shards of {body:?} at {budget}");
+}
+
+/// Each kind of cost and of length: plain, the 2-byte escapes, the 6-byte escapes, and chars of 2,
+/// 3 and 4 bytes.
+const CUT_CHARACTERS: [char; 14] = [
+    'a', ' ', '"', '\\', '\n', '\t', '\r', '\0', '\u{1f}', '\u{7f}', 'é', '世', '🌍', '\u{c}',
+];
+
+#[test]
+fn each_character_at_each_place_of_a_word_is_cut_as_by_character() {
+    for character in CUT_CHARACTERS {
+        for before in 0..17 {
+            let body = format!(
+                "{}{character}{character}tail of the body",
+                "a".repeat(before)
+            );
+            for budget in 0..40 {
+                assert_cut_by_character(&body, budget);
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_a_mix_of_characters_is_cut_as_by_character() {
+    Property::new(512).check(|input| {
+        let pattern: Vec<char> =
+            collection(input, 1..=48, |input| Ok(*input.choose(&CUT_CHARACTERS)?))?;
+        let short = String::from_iter(pattern);
+        assert_cut_by_character(&short, input.int_in_range(1..=64)?);
+        // About the budget of a real shard.
+        assert_cut_by_character(&short.repeat(400), input.int_in_range(3300..=3700)?);
+        Ok(())
+    });
+}
+
 /// The shard frames of `body` as the sender builds them: split at `budget`, one frame per chunk.
 fn shards_of(body: &str, budget: usize) -> Vec<Verified> {
-    let chunks: Vec<&str> = split_body(body, budget)
-        .expect("the body fits the shard cap")
-        .collect();
+    let cut = split_body(body, budget).expect("the body fits the shard cap");
+    let chunks: Vec<&str> = cut.chunks(body).collect();
     let total = u32::try_from(chunks.len()).expect("the chunk count is bounded by MAX_SHARD_TOTAL");
     chunks
         .iter()
@@ -1264,7 +1638,8 @@ fn a_split_body_reassembles_through_the_real_store_at_every_budget() {
     // 1-, 2-, 3- and 4-byte chars and the escaped ones, so a shard edge falls on every kind.
     let body = "a é 世 🌍 \" \\ \n".repeat(30);
     for budget in 4..=64 {
-        for chunk in split_body(&body, budget).expect("the body fits the shard cap") {
+        let cut = split_body(&body, budget).expect("the body fits the shard cap");
+        for chunk in cut.chunks(&body) {
             let escaped: usize = chunk.chars().map(escaped_char_len).sum();
             assert!(
                 escaped <= budget,

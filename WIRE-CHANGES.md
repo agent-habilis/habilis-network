@@ -16,3 +16,72 @@ newest last: the date, the file, the reason.
 2026-12-30 crates/habilis-network/wire-vectors/topology-path-labels.json: the label of the direct connection is "udp", not "ip": one word for the transport option and the path it gives. The snapshot goes only to the local application, so no peer is affected.
 2026-12-30 crates/habilis-network/wire-vectors/topology-snapshot.json: the same: `path` of a peer reads "udp". The snapshot goes only to the local application, so no peer is affected.
 2026-12-30 crates/habilis-network/wire-vectors/topology-snapshot-paths.json: the same: `path` and `paths` read "udp". The snapshot goes only to the local application, so no peer is affected.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/directory-ad-v1-body.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/directory-mesh-v1-id.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/invite-v2-fields.txt: a ticket is Base64, the mesh id that it holds and signs is Base64 too.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/invite-v2-signed-password.txt: a ticket is Base64, the mesh id that it holds and signs is Base64 too.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/invite-v2-signed-plain.txt: a ticket is Base64, the mesh id that it holds and signs is Base64 too.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-custom-ladder.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-dht.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-invite-only.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-loopback.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-mdns-dht.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-mdns.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-no-relay-transport.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-passworded.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/mesh-id-v2-public.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-app.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-ext.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-pong.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-presence.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-shard.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-slice-pull.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-signed-state.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-canonical-v18-unsigned-app.hex: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-content-hash-v18-signed-app.txt: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-content-hash-v18-signed-ext.txt: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-content-hash-v18-signed-shard.txt: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-content-hash-v18-unsigned-app.txt: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-app-broadcast.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-app-directed-corr-req.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-app-directed-corr-resp.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-app-directed-uncorrelated.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-link-state.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-meta.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-peer-info.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-ping.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-pong.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-presence-alive.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-presence-joined.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-presence-left.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-proof-request.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-shard.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-app.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-ext.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-pong.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-presence.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-shard.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-slice-pull.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-signed-state.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-slice-page-request.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-slice-page.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-slice-pull.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-slice-root.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-state.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-timestamp-above-bound.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/message-v18-unsigned-app.json: the mesh id in the message is Base64, so the signed bytes, the hash and the signature change with it.
+2026-12-31 crates/habilis-network-stream/wire-vectors/stream-hash.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/blob-ticket.txt: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/daemon-record-escaped-path.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/daemon-record.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/ipc-reply-ok-msg.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/join-options-mesh.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/join-options-observer.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/membership-event-ready.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/peer-info-body-member.json: the seal key is URL-safe Base64, 43 characters.
+2026-12-31 crates/habilis-network/wire-vectors/peer-info-body-observer.json: the seal key is URL-safe Base64, 43 characters.
+2026-12-31 crates/habilis-network/wire-vectors/peerinfo-endpoint-proof-v1-signature.hex: the proof signs the text of the mesh id, which is Base64.
+2026-12-31 crates/habilis-network/wire-vectors/state-file-bare.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network/wire-vectors/state-file-full.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/seal-envelope-v1-directed.json: replaced by seal-envelope-v2-directed.json: the fields of a sealed directed body are URL-safe Base64 with no padding, not Base58, and the envelope version is x25519-chacha20poly1305/2. A member of the old version and one of this version do not open the directed bodies of each other.
+2026-12-31 crates/habilis-network-doc/wire-vectors/doc-sealed-body-v1-enc.json: replaced by doc-sealed-body-v2-enc.json: the `d` of a sealed state or meta body is URL-safe Base64 with no padding, not Base58. A member of the old version and one of this version do not open the sealed bodies of each other.

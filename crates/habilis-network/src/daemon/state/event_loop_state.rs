@@ -16,10 +16,12 @@ use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::DoorLinks;
 use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
-use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
+use crate::daemon::reassembly::{Reaped, ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
+use crate::transport::{People, StalledPeer};
+use crate::util::consts::REASSEMBLY_STALE;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -61,8 +63,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    EXPIRED_GROUPS_CAP, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP,
+    REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED,
+    UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -463,6 +466,10 @@ pub(crate) struct ReceiveMemory {
     /// a group uuid is chosen by its author, so another author may reuse it. A body is surfaced once
     /// even if its shard is served again.
     pub(crate) reassembled_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
+    /// Shard groups that outlived their lifetime while they still gained, each with when. A shard of
+    /// one starts no group for `REASSEMBLY_STALE`: the same send still runs, and a new group would
+    /// ask its author for the whole body again. A group that stalled is not here.
+    pub(crate) expired_groups: HashMap<(AuthorKey, ShardGroup), Instant>,
     /// The protocol versions of frames that did not parse, each one named once in an error line.
     /// The set stops at [`UNSUPPORTED_VERSION_CAP`] and evicts nothing, so a sender that makes up
     /// versions cannot get a line for each frame.
@@ -492,10 +499,18 @@ impl ReceiveMemory {
     }
 }
 
+impl ReceiveMemory {
+    /// Whether no shard of `group` is taken: it completed, or it expired a short time ago.
+    pub(crate) fn group_is_over(&self, group: &(AuthorKey, ShardGroup)) -> bool {
+        self.reassembled_groups.contains(group) || self.expired_groups.contains_key(group)
+    }
+}
+
 impl Default for ReceiveMemory {
     fn default() -> Self {
         Self {
             reassembled_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
+            expired_groups: HashMap::new(),
             refused_versions: HashSet::new(),
             many_versions_told: false,
         }
@@ -689,6 +704,9 @@ pub struct EventLoopState {
     /// the gossip layer and the loop does. The gossip layer has counted it as delivered.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) test_drop: Option<TestDrop>,
+    /// The nickname and the shard index of [`Self::lose_by_gossip`].
+    #[cfg(feature = "iroh-test-utils")]
+    pub(crate) lost_by_gossip: Option<(Nickname, u32)>,
     /// Tests only: how many frames the hook dropped.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) test_drops_fired: u32,
@@ -1197,6 +1215,8 @@ impl EventLoopState {
             regraft_at: HashMap::new(),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drop: None,
+            #[cfg(feature = "iroh-test-utils")]
+            lost_by_gossip: None,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drops_fired: 0,
             peers: HashSet::new(),
@@ -2043,6 +2063,13 @@ impl EventLoopState {
         self.drop_left_from = author;
     }
 
+    /// Makes this node lose what gossip brings from `author`: each `PeerInfo`, and the shard at
+    /// `shard` of each group. What comes by unicast arrives.
+    #[cfg(feature = "iroh-test-utils")]
+    pub fn lose_by_gossip(&mut self, author: Nickname, shard: u32) {
+        self.lost_by_gossip = Some((author, shard));
+    }
+
     /// A quiet key keeps its address, so a peer that returns keeps its route. A key that left the
     /// roster has none. An endpoint that another key proved is not an address of `key`: a process
     /// that restarts keeps its endpoint and makes a new key, and until the old key times out, its
@@ -2114,6 +2141,37 @@ impl EventLoopState {
             .iter()
             .filter(|(nickname, _)| !self.hint_owner.contains_key(*nickname));
         by_key.chain(unowned.map(|(_, address)| address.clone()))
+    }
+
+    /// How many peers have a gossip link to this node now. The rendezvous is not one of them.
+    #[must_use]
+    pub fn linked_peers(&self) -> usize {
+        self.linked_endpoints.len()
+    }
+
+    /// Whether what this node broadcasts reaches a peer: a peer has a gossip link to it, or the
+    /// rendezvous has one and a member is live, which the gossip then reaches through it. The
+    /// rendezvous of a node that is alone reaches nobody.
+    #[must_use]
+    pub fn reaches_a_peer(&self) -> bool {
+        let a_member_is_live = self.live_keys().next().is_some();
+        self.linked_peers() > 0
+            || (a_member_is_live && self.rendezvous_flags.contains(&RendezvousFlag::Linked))
+    }
+
+    /// The member behind each of `endpoints` that has one, for
+    /// [`SendRoom::stalled`](crate::ops::SendRoom::stalled). The rendezvous is no member.
+    pub(crate) fn people_at(&self, endpoints: &[EndpointId]) -> People {
+        let mut people = People::new();
+        for (key, nickname) in &self.names {
+            let Some(id) = self.address_of(key).map(|address| address.id) else {
+                continue;
+            };
+            if endpoints.contains(&id) && self.rendezvous_id != Some(id) {
+                people.insert(id, StalledPeer::new(*key, nickname.clone()));
+            }
+        }
+        people
     }
 
     /// The key that a send by nickname goes to: the one live key that uses `nickname`, as
@@ -2732,7 +2790,7 @@ impl EventLoopState {
         let shard = trigger.shard.as_ref()?;
         let group = (trigger.key(), shard.group.clone());
         // A guard for a caller that did not check the gate in recv.rs: a completed group is not surfaced twice.
-        if self.receive_memory.reassembled_groups.contains(&group) {
+        if self.receive_memory.group_is_over(&group) {
             return None;
         }
         let ShardIngest::Complete(logical) = self.reassembly.ingest(trigger, Instant::now()) else {
@@ -2740,6 +2798,27 @@ impl EventLoopState {
         };
         self.receive_memory.reassembled_groups.insert(group);
         Some(*logical)
+    }
+
+    /// Reaps the partial groups that stalled or grew too old, and returns how many.
+    pub(crate) fn sweep_reassembly(&mut self, now: Instant) -> usize {
+        let expired = &mut self.receive_memory.expired_groups;
+        expired.retain(|_, at| now.saturating_duration_since(*at) < REASSEMBLY_STALE);
+        let mut reaped = 0;
+        for (author, group, why) in self.reassembly.sweep_stale(now) {
+            reaped += 1;
+            if why != Reaped::Expired {
+                continue;
+            }
+            if expired.len() >= EXPIRED_GROUPS_CAP {
+                let first = expired.iter().min_by_key(|(_, at)| **at);
+                if let Some(first) = first.map(|(key, _)| key.clone()) {
+                    expired.remove(&first);
+                }
+            }
+            expired.insert((author, group), now);
+        }
+        reaped
     }
 
     /// Record a `conn_path` reading for `peer`; a reading that proves nothing

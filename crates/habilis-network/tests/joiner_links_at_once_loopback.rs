@@ -171,3 +171,34 @@ fn a_joiner_meets_a_running_beacon_before_the_grace() {
         );
     });
 }
+
+/// Each member of a loopback mesh hears the `joined` of a later one.
+#[test]
+fn the_members_see_the_joined_of_a_later_one() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh");
+        let mesh = Mesh::try_new(
+            fresh_seed(),
+            MeshName::try_new("see-join").expect("a name"),
+            config,
+        )
+        .expect("a mesh");
+        let wait = Duration::from_secs(20);
+        let (origin, origin_saw) = spawn(&mesh, "origin", CoHostPolicy::Eager).await;
+        let (first, first_saw) = spawn(&mesh, "first", CoHostPolicy::Deferred).await;
+        let origin_saw_first = origin_saw.wait_for(&nick("first"), wait).await;
+        let (second, _second_saw) = spawn(&mesh, "second", CoHostPolicy::Deferred).await;
+        let origin_saw_second = origin_saw.wait_for(&nick("second"), wait).await;
+        let first_saw_second = first_saw.wait_for(&nick("second"), wait).await;
+        let _ = second.leave().await;
+        let _ = first.leave().await;
+        let _ = origin.leave().await;
+        assert!(origin_saw_first, "the origin did not see the first joiner");
+        assert!(
+            origin_saw_second,
+            "the origin did not see the second joiner"
+        );
+        assert!(first_saw_second, "the first joiner did not see the second");
+    });
+}

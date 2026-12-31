@@ -7,6 +7,7 @@
 //! `lifecycle::observe` and dispatches by kind.
 
 use crate::daemon::state::{Arrival, FrameShape, Overlay, RendezvousFlag, Standing};
+use crate::protocol::reassembly::RepairTicket;
 use std::mem;
 use std::ops::ControlFlow;
 
@@ -91,6 +92,10 @@ pub(crate) async fn handle_gossip_event(
         // A link that a new subscription names again is not a new link.
         Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
             tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
+            // The rendezvous alone can reach nobody.
+            if node_id != context.rendezvous_id || state.reaches_a_peer() {
+                app.on_link_up(state, context).await;
+            }
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
             let (connection, relay) = net::conn_path(context.endpoint, node_id).await;
@@ -146,6 +151,9 @@ pub(crate) async fn handle_gossip_event(
                 // This link settles the arbitration: someone holds the port
                 // a pending free verdict read as free.
                 state.forget_rendezvous_verdict();
+                if state.reaches_a_peer() {
+                    app.on_link_up(state, context).await;
+                }
             } else {
                 // `NeighborUp`/`NeighborDown` are the only writers of
                 // `linked_endpoints`: it must mirror the *live* overlay
@@ -188,6 +196,7 @@ pub(crate) async fn handle_gossip_event(
                 if !state.overlay.is_meshed() {
                     mesh_on_first_link(state, app, context).await;
                 }
+                app.on_link_up(state, context).await;
                 // The vector names the address of our underlay, and a neighbor that holds it
                 // can offer a session at once: it does not wait for the 15 s tick, which would
                 // leave the first session for the moment that the relay watcher closes the
@@ -220,6 +229,7 @@ pub(crate) async fn handle_gossip_event(
             tracing::warn!(target: "habilis_network::gossip", %error, "gossip error");
         }
         None => {
+            context.sender.topic_down();
             // Terminal: the actor closed this subscription or died. The heal arm re-subscribes; meanwhile
             // IPC msg/poll keep serving the local buffer.
             //
@@ -564,10 +574,19 @@ fn test_hook_drops(state: &EventLoopState, verified: &Verified) -> bool {
                 subtype: PresenceSubtype::Left,
             }
         );
-    if slice || left {
+    let lost = state.unicast_arrival.is_none()
+        && state
+            .lost_by_gossip
+            .as_ref()
+            .is_some_and(|(author, shard)| {
+                let card = matches!(verified.kind, MessageKind::PeerInfo);
+                let slot = verified.shard.as_ref().map(|header| header.index);
+                verified.author == *author && (card || slot == Some(*shard))
+            });
+    if slice || left || lost {
         tracing::debug!(target: "habilis_network::gossip", "test hook: dropped a frame after the dedup gate");
     }
-    slice || left
+    slice || left || lost
 }
 
 /// Counts a frame that the dedup dropped as a repeat, on the plane that it arrived on: the unicast
@@ -587,15 +606,39 @@ fn note_repeat(state: &mut EventLoopState, shape: &FrameShape<'_>) {
 fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
     if let Some(shard) = verified.shard.as_ref() {
         let group = (verified.key(), shard.group.clone());
-        Dedup::Shard {
-            group_done: state.receive_memory.reassembled_groups.contains(&group),
+        let group_done = state.receive_memory.group_is_over(&group);
+        // Only the author itself shows with this shard that it did not hear "complete".
+        let from_author = state.unicast_arrival.is_some_and(|from| {
+            let address = state.address_of(&group.0);
+            address.is_some_and(|address| address.id == from)
+        });
+        if from_author && state.receive_memory.reassembled_groups.contains(&group) {
+            let now = Instant::now();
+            state
+                .reassembly
+                .complete_again(group.0, group.1, shard.total, now);
         }
+        Dedup::Shard { group_done }
     } else if take_pulled_answer(verified, state, Instant::now()) {
         Dedup::Pulled
     } else {
         Dedup::Plain {
             seen: state.mark_seen(verified),
         }
+    }
+}
+
+/// Hands the app the shard asks that are due at `now`. Each turn of the event loop runs this, so an
+/// arrival that makes an ask due needs no timer: a hidden tab gets its timers once a minute.
+pub(crate) async fn tell_shard_asks(
+    state: &mut EventLoopState,
+    app: &mut dyn NodeApp,
+    context: &HandlerCtx<'_>,
+    now: Instant,
+) {
+    let asks: Vec<RepairTicket> = state.reassembly.take_asks(now).collect();
+    if !asks.is_empty() {
+        app.on_shard_asks(asks, state, context).await;
     }
 }
 
@@ -2241,17 +2284,22 @@ mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
+    use crate::protocol::reassembly::RepairTicket;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::transport::UdpTransport;
     use crate::{lifecycle, testing};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use habilis_network_util::js_number::JsUint;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
     use iroh_gossip::{Event, Gossip};
+    use std::ops::RangeInclusive;
 
     use super::{
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
         handle_gossip_event, ingest, maybe_push_inbound, pong_for, promote_pending,
+        tell_shard_asks,
     };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{EventLoopState, PingRound};
@@ -3341,6 +3389,164 @@ mod first_contact_tests {
     /// Feed one gossip event to the handler, as the loop does.
     async fn feed(event: Event, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
         handle_gossip_event(Some(Ok(event)), state, &mut Inert, context).await;
+    }
+
+    /// Each link to a peer is told to the app, the second one of a peer too, and the first one
+    /// after the node is meshed. The rendezvous is no peer: no call, and no count.
+    #[test]
+    fn the_app_hears_of_each_link_to_a_peer_and_not_of_the_rendezvous() {
+        #[derive(Default)]
+        struct Links(Vec<&'static str>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for Links {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::VALID
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _ctx: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+
+            async fn on_meshed(&mut self, _state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
+                self.0.push("meshed");
+            }
+
+            async fn on_link_up(&mut self, state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
+                assert_eq!(state.linked_peers(), 1, "the link is in the state");
+                self.0.push("link up");
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Links::default();
+            let (up, down) = (Event::NeighborUp, Event::NeighborDown);
+            let rendezvous = context.rendezvous_id;
+            let peer = endpoint_id(1);
+            let mut counts = Vec::new();
+            for event in [up(rendezvous), up(peer), down(peer), up(peer)] {
+                handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;
+                counts.push(state.linked_peers());
+            }
+            assert_eq!(counts, [0, 1, 0, 1], "the rendezvous is no peer");
+            assert_eq!(app.0, ["meshed", "link up", "link up"], "each link");
+
+            // A resubscribe: the link waits for the new topic to name it, and its name is news.
+            state.await_link_confirmation(context.rendezvous_id);
+            handle_gossip_event(Some(Ok(up(peer))), &mut state, &mut app, &context).await;
+            assert_eq!(state.linked_peers(), 1, "one link, named again");
+            let told = ["meshed", "link up", "link up", "link up"];
+            assert_eq!(app.0, told, "a confirmed link is news");
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A node with no link to a peer gossips through the rendezvous with a live member. A node
+    /// that is alone does not reach anyone over its own rendezvous.
+    #[test]
+    fn a_live_member_behind_the_rendezvous_is_reached() {
+        use crate::protocol::PresenceSubtype;
+
+        #[derive(Default)]
+        struct Reached(Vec<usize>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for Reached {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::VALID
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _ctx: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+
+            async fn on_link_up(&mut self, state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
+                assert!(
+                    state.reaches_a_peer(),
+                    "the call says that a peer is reached"
+                );
+                self.0.push(state.linked_peers());
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            state.rendezvous_id = Some(context.rendezvous_id);
+            let mut app = Reached::default();
+            let up = || Some(Ok(Event::NeighborUp(context.rendezvous_id)));
+
+            // Alone, also after a resubscribe that names the link again.
+            handle_gossip_event(up(), &mut state, &mut app, &context).await;
+            state.await_link_confirmation(context.rendezvous_id);
+            handle_gossip_event(up(), &mut state, &mut app, &context).await;
+            assert!(!state.reaches_a_peer(), "a lone node");
+            assert!(app.0.is_empty(), "a lone node was told of a link");
+
+            let member = Identity::generate();
+            let name = nick("swift-cedar");
+            state.names.insert(member.author_key(), name.clone());
+            state.peers.insert(member.author_key());
+            assert!(state.reaches_a_peer(), "a live member");
+            handle_gossip_event(up(), &mut state, &mut app, &context).await;
+            state.await_link_confirmation(context.rendezvous_id);
+            handle_gossip_event(up(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                app.0,
+                [0, 0],
+                "a call for each link, with no link to a peer"
+            );
+
+            let left = Message::new_left(&node.mesh, &name).sign(&member);
+            let observed = lifecycle::observe(&left, &mut state, &context);
+            lifecycle::handle_presence(
+                lifecycle::PresenceEvent {
+                    message: &left,
+                    subtype: PresenceSubtype::Left,
+                    observed: &observed,
+                },
+                &mut state,
+                &mut app,
+                &context,
+            )
+            .await;
+            assert!(!state.reaches_a_peer(), "the member said goodbye");
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The end of the subscription is the end of its room, until the next one.
+    #[test]
+    fn a_gossip_stream_that_ends_leaves_no_send_room() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut watch = context.sender.send_room();
+            assert!(watch.current().has_room, "a live topic");
+            // The line that the end of the stream is logged with, and the test asserts that too.
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "gossip stream ended",
+            );
+            handle_gossip_event(None, &mut state, &mut Inert, &context).await;
+            assert!(!watch.current().has_room, "the stream ended");
+            node.endpoint.close().await;
+        });
     }
 
     /// A frame parked while the links were down is sent at the next `NeighborUp`. The
@@ -5887,7 +6093,7 @@ mod first_contact_tests {
                 match seal {
                     Some(seal) => {
                         json["seal"] =
-                            serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+                            serde_json::Value::String(URL_SAFE_NO_PAD.encode(seal.as_bytes()));
                     }
                     None => {
                         json.as_object_mut()
@@ -5962,7 +6168,7 @@ mod first_contact_tests {
                 .expect("a 32-byte key");
             let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(62)));
             json["seal"] =
-                serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
+                serde_json::Value::String(URL_SAFE_NO_PAD.encode(bob.seal_public().as_bytes()));
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 
@@ -7268,10 +7474,283 @@ mod first_contact_tests {
         }
     }
 
-    /// A reaped group completes when its author serves the first shard again. The later shard arrived
+    /// An author that still sends shards of a completed group did not hear that it is complete, so
+    /// it is told once more. A shard by gossip says nothing of the author.
+    #[test]
+    fn a_shard_by_unicast_of_a_completed_group_says_complete_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 2).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+            let told = |receiver: &mut EventLoopState| {
+                let tickets = receiver.reassembly.take_asks(clock::Instant::now());
+                tickets.filter(RepairTicket::is_complete).count()
+            };
+
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 1, "the group did not complete");
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "a shard by gossip told the author");
+
+            let endpoint = node.endpoint.id();
+            state.note_proven_endpoint(author.author_key(), endpoint, UnixSecs::from(1));
+            state.unicast_arrival = Some(endpoint_id(23));
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "another sender told the author");
+
+            state.unicast_arrival = Some(endpoint);
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 1, "the author was not told again");
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "the author was told twice in 2 s");
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A node that lost the flood of an author holds shards of it and can seal no ask. The card
+    /// that the author sends to it alone is enough, also when another peer carries it here.
+    #[test]
+    fn a_directed_peer_info_gives_the_seal_key_of_a_partial_groups_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let receiver = Node::spawn().await;
+            let mut sender = Node::spawn().await;
+            sender.author = nick("bob");
+            let context = receiver.context();
+            let author = sender.identity.author_key();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let mut shard = Message::new_app(
+                &sender.mesh,
+                &sender.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("x"),
+                ),
+            );
+            shard.shard = Some(Shard::new(group, 2).index(0));
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            let shard = shard.sign(&sender.identity);
+            ingest(wire(&shard), &mut state, &mut app, &context).await;
+            assert_eq!(state.reassembly.size().0, 1, "a group waits for a shard");
+            assert!(state.seal_key_of(&author).is_none(), "no card came yet");
+
+            let mut author_state = fresh_state();
+            author_state.identity = Arc::new(sender.identity.clone());
+            let card = merge_ctx::peer_info_frame(
+                &sender.endpoint.addr(),
+                &mut author_state,
+                &sender.context(),
+            );
+            state.unicast_arrival = Some(endpoint_id(23));
+            ingest(wire(&card), &mut state, &mut app, &context).await;
+
+            assert_eq!(
+                state.seal_key_of(&author),
+                Some(&sender.identity.seal_public()),
+                "the ask can be sealed now"
+            );
+            receiver.endpoint.close().await;
+            sender.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_peer_info_for_one_key_is_no_flood() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let mut other = Node::spawn().await;
+            other.author = nick("bob");
+            let context = node.context();
+            let key = other.identity.author_key();
+            let mut state = fresh_state();
+            state.identity = Arc::new(node.identity.clone());
+
+            assert!(
+                !merge_ctx::send_peer_info_to(&key, &mut state, &context).await,
+                "there is no endpoint to send to"
+            );
+            // A member whose address is known.
+            state.peers.insert(key);
+            state.names.insert(key, other.author.clone());
+            state.place_endpoint(key, &other.author, other.endpoint.addr());
+            assert!(
+                merge_ctx::send_peer_info_to(&key, &mut state, &context).await,
+                "the send did not start"
+            );
+            assert!(state.peerinfo_flood.is_none(), "the flood window moved");
+            node.endpoint.close().await;
+            other.endpoint.close().await;
+        });
+    }
+
+    /// An app that keeps the ranges of each ask.
+    struct Asked(Vec<Vec<RangeInclusive<u32>>>);
+
+    #[async_trait::async_trait]
+    impl NodeApp for Asked {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::BEAT.union(AppClass::VALID)
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            true
+        }
+
+        async fn on_shard_asks(
+            &mut self,
+            asks: Vec<RepairTicket>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) {
+            self.0
+                .extend(asks.into_iter().flat_map(|ask| vec![ask.missing]));
+        }
+    }
+
+    /// No timer runs here. The shards of an asked burst arrive, and the turn that takes the last
+    /// needed one asks for the next burst.
+    #[test]
+    fn the_next_burst_is_asked_by_the_arrival_and_needs_no_timer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 1000).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            let later = clock::Instant::now() + consts::REASSEMBLY_ASK_IDLE;
+            tell_shard_asks(&mut state, &mut app, &context, later).await;
+            assert_eq!(
+                app.0,
+                [vec![RangeInclusive::new(1, 256)]],
+                "the first burst was not asked"
+            );
+            for index in 1..=192 {
+                ingest(wire(&shard(index)), &mut state, &mut app, &context).await;
+                // The first ask was taken at `later`, so the turns after it are at that time.
+                tell_shard_asks(&mut state, &mut app, &context, later).await;
+            }
+            assert_eq!(
+                app.0.last(),
+                Some(&vec![RangeInclusive::new(193, 448)]),
+                "the next burst waits for a timer"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A shard that comes again after its group completed starts no group: nothing is asked for it,
+    /// and the group is not said to be complete a second time.
+    #[test]
+    fn a_late_shard_of_a_completed_group_starts_no_group() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32, text: &str| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from(text),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 2).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            // The app and the test share the frames it records.
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut app = Recorded(Arc::clone(&delivered));
+            let mut state = fresh_state();
+
+            let second = shard(1, "world");
+            ingest(wire(&shard(0, "hello ")), &mut state, &mut app, &context).await;
+            ingest(wire(&second), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.reassembly.take_asks(clock::Instant::now()).count(),
+                1,
+                "the group did not complete"
+            );
+            ingest(wire(&second), &mut state, &mut app, &context).await;
+
+            assert_eq!(
+                state.reassembly.size(),
+                (0, 0),
+                "the late shard started the group again"
+            );
+            assert_eq!(state.reassembly.next_ask_at(), None, "an ask waits for it");
+            assert_eq!(
+                state.reassembly.take_asks(clock::Instant::now()).count(),
+                0,
+                "complete came twice"
+            );
+            assert_eq!(
+                *delivered.lock().expect("no poison"),
+                ["hello world".to_owned()],
+                "the body was not surfaced exactly once"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A group that was reaped because it stalled completes when its author sends it again. The later shard arrived
     /// after the reap, and the repeat of the first shard reaches the store, which completes the group.
     #[test]
-    fn a_reaped_shard_group_completes_when_its_first_shard_is_served_again() {
+    fn a_stale_shard_group_completes_when_its_first_shard_is_served_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = Node::spawn().await;
             let context = node.context();
@@ -7303,7 +7782,7 @@ mod first_contact_tests {
             let reaped_at =
                 clock::Instant::now() + consts::REASSEMBLY_STALE + Duration::from_secs(1);
             assert!(
-                state.reassembly.sweep_stale(reaped_at) > 0,
+                state.sweep_reassembly(reaped_at) > 0,
                 "the partial group was not reaped"
             );
             ingest(wire(&shard(1, "world")), &mut state, &mut app, &context).await;
@@ -7313,6 +7792,70 @@ mod first_contact_tests {
                 *delivered.lock().expect("no poison"),
                 ["hello world".to_owned()],
                 "the reaped group did not complete when its first shard was served again"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A group that was reaped because of its age is over for the stale window: it still gains, so
+    /// a late shard would start it again at once. After that window a shard starts it anew.
+    #[test]
+    fn a_shard_of_an_expired_group_starts_none_within_the_stale_window() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 64).index(index));
+                message.sign(&author)
+            };
+            let wire = || shard(0).serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            let born = clock::Instant::now();
+            let step = consts::REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1));
+            // Each step brings a new shard, so the group gains until it expires.
+            let mut at = born;
+            let mut index = 0;
+            while at.duration_since(born) < consts::REASSEMBLY_MAX_GROUP_LIFETIME {
+                state.reassembly.ingest(&shard(index), at);
+                index += 1;
+                at += step;
+            }
+            let reaped_at = born + consts::REASSEMBLY_MAX_GROUP_LIFETIME;
+            assert_eq!(
+                state.sweep_reassembly(reaped_at),
+                1,
+                "the group did not expire"
+            );
+
+            state.sweep_reassembly(reaped_at + step);
+            ingest(wire(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.reassembly.size(),
+                (0, 0),
+                "a shard started the expired group again"
+            );
+
+            state.sweep_reassembly(reaped_at + consts::REASSEMBLY_STALE);
+            ingest(wire(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.reassembly.size().0,
+                1,
+                "the group is refused after the stale window"
             );
             node.endpoint.close().await;
         });

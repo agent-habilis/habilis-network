@@ -19,6 +19,7 @@ pub(crate) struct CollectionSizes {
     pub(crate) proofs_bound_refused: usize,
     pub(crate) proofs_gate_refused: usize,
     pub(crate) reassembled_groups: usize,
+    pub(crate) expired_groups: usize,
     pub(crate) pending_outbound: usize,
     pub(crate) reassembly: usize,
     pub(crate) reassembly_bytes: usize,
@@ -70,6 +71,7 @@ impl CollectionSizes {
         sizes.proofs_bound_refused = counted(state.proofs.bound_refused());
         sizes.proofs_gate_refused = counted(state.proofs.gate_refused());
         sizes.reassembled_groups = state.receive_memory.reassembled_groups.len();
+        sizes.expired_groups = state.receive_memory.expired_groups.len();
         sizes.pending_outbound = state.pending_outbound.len();
         sizes.peers = state.peers.len();
         sizes.last_seen = state.heard.len();

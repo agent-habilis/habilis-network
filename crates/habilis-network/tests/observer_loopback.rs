@@ -156,6 +156,14 @@ impl Member {
         self.membership.node.underlay_id().expect("multihop is on")
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, remote_ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -552,6 +560,8 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.underlay_ports(),
         );
     }
+    first.reselect_underlay().await;
+    second.reselect_underlay().await;
 }
 
 /// A joiner that reaches only the observer gets the whole state and meta of another member, and its

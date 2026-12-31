@@ -15,6 +15,7 @@ use crate::daemon::state::TestHold;
 use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
+use crate::transport::SendRoomWatch;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip as net;
 use n0_future::boxed::BoxStream;
@@ -1378,6 +1379,9 @@ struct Loop<'node, Driver: NodeDriver> {
     parts: CtxParts<'node>,
     sender: MeshSender,
     receiver: gossip::split::MeshReceiver<GossipReceiver>,
+    /// The room of the sender, and the endpoints that it counted as stalled at the last look.
+    room: SendRoomWatch,
+    stalled: Vec<EndpointId>,
     gossip: net::Gossip,
     mesh_name: MeshName,
     leave_label: String,
@@ -1431,6 +1435,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
     /// run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        self.sender.close_room();
         ending("the beacon and the endpoints");
         release_rendezvous(
             &mut self.rendezvous,
@@ -1446,6 +1451,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
         ending("the probe endpoints");
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
+        // The exit below ends the tasks that write the replies of the control socket.
+        #[cfg(feature = "host")]
+        {
+            ending("the replies of the control socket");
+            // A command that the loop did not take gets its reply now.
+            drop(self.ipc_rx.take());
+            self.state.keep_fresh.replies_written().await;
+        }
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
@@ -1476,6 +1489,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The checks of every turn before the loop waits: the beacon's own flags, the arrivals on
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
+        self.shard_asks().await;
         self.end_claim_for_the_new_holder();
         // A round ends at once at a link to a member, and when this node takes the beacon.
         if self.state.has_member_link() || self.rendezvous.is_some() {
@@ -1771,16 +1785,29 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         chunk_fetch::Holder::serve(&mut self.state, ask, Instant::now()).await;
     }
 
+    /// Hands the app the shard asks and completed groups that are due.
+    async fn shard_asks(&mut self) {
+        let context = self.parts.handler_ctx(&self.sender);
+        let now = Instant::now();
+        gossip::tell_shard_asks(&mut self.state, &mut self.app, &context, now).await;
+    }
+
     fn prune(&mut self) {
         self.state.idle.prune += 1;
         timers::tick_prune(&mut self.state, self.parts.sink);
         timers::tick_collection_census(&self.state);
     }
 
-    /// The build of a seed of the state channel is done: sign the chain and send it, root first.
-    /// A node that cannot reach the overlay keeps the frames for when it meshes.
+    /// Tells the sender who its stalled endpoints are.
+    fn name_stalled(&self) {
+        self.sender.name_people(self.state.people_at(&self.stalled));
+    }
+
+    /// The work of the alive tick.
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
+        // A name that came after the stall.
+        self.name_stalled();
         let context = self.parts.handler_ctx(&self.sender);
         alive_arm(&mut self.anchors, &mut self.state, &context).await;
         // Retry WebRTC negotiation for any peer we still have no
@@ -2513,6 +2540,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
+        room: sender.send_room(),
+        stalled: Vec::new(),
         sender,
         receiver,
         gossip,
@@ -2584,6 +2613,8 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            // The turn that follows takes what is due.
+            () = sleep_until_opt(shard_ask_due_at(&lp.state)) => { lp.state.idle.ext.deadlines += 1; },
             () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
@@ -2597,6 +2628,10 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.gossip_event(event).await;
             }
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
+            stalled = lp.room.stalled_changed(&lp.stalled) => {
+                lp.stalled = stalled;
+                lp.name_stalled();
+            },
             () = wakes.slot_freed.notified() => { lp.top_up_lanes().await; },
             () = wakes.underlay_slot_freed.notified() => {
                 lp.state.idle.ext.other += 1;
@@ -2727,21 +2762,30 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
         mpsc::Receiver<IpcMessage<Cmd>>,
     ) = mpsc::channel(32);
     let serve_sink = Arc::clone(sink);
+    let replies = ipc::ReplyGate::default();
+    let serve_replies = replies.clone();
     // Each bind, the first and each one after a cleaner deleted the socket file, serves into the one channel.
     let spawn_serve: ServeSpawner = Box::new(move |listener| {
         tokio::spawn(ipc::serve(
             listener,
             ipc_tx.clone(),
+            serve_replies.clone(),
             Arc::clone(&serve_sink),
         ))
     });
-    let kept = KeptSocket::bind(base, mesh, author, spawn_serve)?;
+    let kept = KeptSocket::bind(base, mesh, author, replies, spawn_serve)?;
     Ok((Some(rx), Some(kept)))
 }
 
 /// When something of the takeover is due, on the clock of the loop's timers.
 fn takeover_due_at(state: &EventLoopState) -> Option<TokioInstant> {
     let due = state.takeover.due_at()?;
+    Some(TokioInstant::now() + due.saturating_duration_since(Instant::now()))
+}
+
+/// When the next shard ask may be due. No partial group, no timer.
+fn shard_ask_due_at(state: &EventLoopState) -> Option<TokioInstant> {
+    let due = state.reassembly.next_ask_at()?;
     Some(TokioInstant::now() + due.saturating_duration_since(Instant::now()))
 }
 

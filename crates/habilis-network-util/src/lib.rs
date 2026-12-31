@@ -175,11 +175,12 @@ mod tests {
     fn stem_is_path_safe_ascii() {
         let _guard = ::habilis_network_test_tracing::init();
         // The stem goes straight into a path, so it must carry no separator
-        // and nothing needing escaping. Fed a *real* id (bare Base58), not the
+        // and nothing needing escaping. Fed a *real* id (bare Base64), not the
         // short labels the cases above use.
-        let stem = mesh_prefix("2UXAThUkdBAbiJNXvCt4YeMGQ9myFg7gJJZSr3pG3MAG");
+        let stem = mesh_prefix("Ag3v-kQ1xYp_Lr9wZd0mJc7TfBnE5HsU2aVoXiNlK8");
         assert!(
-            stem.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+            stem.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
             "{stem}"
         );
     }

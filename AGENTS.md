@@ -76,7 +76,7 @@ Code: `EventLoopState::key_of`, `EventLoopState::addressee_key`, `EventLoopState
 
 Layer: identity. Keyed by seed.
 
-A mesh is a `Mesh` value: a seed, a name, and a config. The mesh id is its Base58Check text. The config is mixed into the gossip topic, so every member shares it.
+A mesh is a `Mesh` value: a seed, a name, and a config. The mesh id is its Base64Check text. The config is mixed into the gossip topic, so every member shares it.
 
 Code: `protocol::meshes` (`Mesh`, `MeshId`, `MeshConfig`).
 

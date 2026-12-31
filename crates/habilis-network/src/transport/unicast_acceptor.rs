@@ -18,15 +18,17 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use n0_future::future::poll_once;
 use n0_future::task::JoinSet;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 use crate::transport::ceiling::EXTRA_IDLE;
-use crate::util::consts::MAX_MESSAGE_SIZE;
+use crate::util::consts::{MAX_MESSAGE_SIZE, UNICAST_INBOX_CAP};
 use crate::util::tuning::DIRECT_IDLE_BACKSTOP;
 
 use super::acknowledgement::Acknowledgement;
 use super::admission::SignalAdmission;
 use super::payload_path::{self, PROBE_DEADLINE, PathGate};
+use super::peer_quotas::{PeerQuota, PeerQuotas};
+use super::pool::SEND_ANSWER_TIMEOUT;
 use super::webrtc::close_code::{IDLE, UNICAST_RELAY_REFUSED};
 use super::{LOG_TARGET, PayloadPath, frame_length};
 
@@ -51,16 +53,49 @@ pub(crate) const DROPPED: u8 = 3;
 /// After it, the sender can commit.
 pub(crate) const HELD: u8 = 1;
 
-/// How many frames of one connection the receiver holds at once. The loop of the connection takes
-/// no new stream while it holds this many, which is back pressure by a rule and not by a timer. A
-/// held frame is up to [`MAX_UNICAST_FRAME`] bytes, so the memory of one connection is at most
-/// this number times that, and it takes this many places of the inbox. A sender that waits for
-/// each frame to be delivered holds one at a time. The idle timeout ends a connection whose held
-/// frames never commit: `SEND_ANSWER_TIMEOUT` (18 s) bounds the wait of a correct sender for the
-/// commit, and the idle timeout (15 min) is far above it. A peer that sends frames and never commits
-/// holds these places for the idle timeout at most, and no other frame of that connection takes
-/// them.
-const MAX_HELD_FRAMES: usize = 16;
+/// How many frames of one peer the receiver holds at once, over all the connections of its
+/// endpoint id. A frame over this waits for a place before [`HELD`], and the loop of a connection
+/// takes no new stream while it works on this many: back pressure and no refusal. It bounds the
+/// rate of a peer too: a frame holds its place for about 1 round trip, so at 100 ms
+/// this number of frames goes each 100 ms. It is under the 100 bidirectional streams that QUIC
+/// lets a peer open at once.
+///
+/// A held frame is [`MAX_UNICAST_FRAME`] bytes at most (a longer length is refused before any
+/// byte of it is taken), so the frames that 1 connection reads are 256 `KiB` at most. QUIC also
+/// buffers what a peer sent and no task read yet, up to the receive window of the connection
+/// (`QUIC_CONNECTION_RECEIVE_WINDOW`, 16 `MiB`), whatever this number is.
+///
+/// Each held frame takes a place of the inbox, from before [`HELD`] until the loop takes it. A
+/// sender that waits for each frame to be delivered holds one at a time. A frame that does not
+/// commit gives its place back after [`COMMIT_TIMEOUT`], whatever else its connection does.
+///
+/// A correct peer has 1 connection, or 2 for a moment at a redial. The frames that its old
+/// connection holds keep their places until they end, which is at once when the receiver knows that
+/// the connection is closed, and after [`COMMIT_TIMEOUT`] at most. If the old connection holds all
+/// of them for longer than [`SEND_ANSWER_TIMEOUT`], a send on the new one is not delivered.
+const MAX_HELD_FRAMES: usize = 64;
+
+/// How long a held frame waits for its commit, from before [`HELD`]. A correct sender commits as
+/// soon as it reads `HELD`, and waits [`SEND_ANSWER_TIMEOUT`] at most for it: the rest is for the
+/// way of the commit. At the limit the frame is dropped and its stream is reset with [`DROPPED`],
+/// so a sender that committed late reads a lost stream and not an end. The wait for the loop after
+/// the commit is not under this limit.
+const COMMIT_TIMEOUT: Duration = SEND_ANSWER_TIMEOUT.saturating_add(Duration::from_secs(2));
+
+const _: () = assert!(
+    COMMIT_TIMEOUT.as_secs() > SEND_ANSWER_TIMEOUT.as_secs(),
+    "a held frame outlives the wait of a correct sender"
+);
+
+/// The peers that must all hold their most frames before the inbox is full. While it is full, each
+/// peer is told that its frame is not taken. So a hostile party needs this many identities in the
+/// mesh to fill it with frames that it never commits.
+const PEERS_OF_A_FULL_INBOX: usize = 16;
+
+const _: () = assert!(
+    UNICAST_INBOX_CAP == PEERS_OF_A_FULL_INBOX * MAX_HELD_FRAMES,
+    "the inbox holds the frames of 16 peers that hold their most"
+);
 
 /// One frame that a peer sent on a unidirectional stream, and the endpoint of the connection that
 /// carried it. The connection is authenticated, so `from` is the peer that opened the stream.
@@ -81,6 +116,8 @@ pub(crate) struct UnicastAcceptor {
     /// The table whose ceiling the accepted connections count against: a stream that is being
     /// read marks its connection busy.
     admission: SignalAdmission,
+    /// The places of each peer, over all its connections.
+    quotas: PeerQuotas,
 }
 
 impl UnicastAcceptor {
@@ -133,19 +170,20 @@ impl UnicastAcceptor {
             relay_transport,
             idle,
             admission,
+            quotas: PeerQuotas::new(MAX_HELD_FRAMES),
         }
     }
 }
 
 /// The receiver's half of one frame, up to the commit. It reads the length and the frame, asks
 /// `reserve` for a place for it, says [`HELD`], and waits for the commit. It gives the frame and the
-/// place after the commit, and nothing on any fault: a reset of the sender, a lost connection, or
-/// bytes after the frame. A frame that is too long, or a full inbox, is reset with [`NOT_TAKEN`]
+/// place after the commit, and nothing on any fault: a reset of the sender, a lost connection,
+/// bytes after the frame, or no commit within [`COMMIT_TIMEOUT`]. A frame that is too long, or a full inbox, is reset with [`NOT_TAKEN`]
 /// before `HELD`.
 async fn receive<Place>(
     acknowledgement: &mut Acknowledgement,
     recv: &mut RecvStream,
-    reserve: impl FnOnce() -> Option<Place>,
+    reserve: impl Future<Output = Option<Place>>,
 ) -> Option<(Vec<u8>, Place)> {
     let mut prefix = [0u8; 4];
     recv.read_exact(&mut prefix).await.ok()?;
@@ -157,17 +195,26 @@ async fn receive<Place>(
     }
     let mut frame = vec![0u8; length];
     recv.read_exact(&mut frame).await.ok()?;
-    let Some(place) = reserve() else {
-        tracing::debug!(target: LOG_TARGET, "unicast inbox full or closed; frame refused");
+    let Some(place) = reserve.await else {
+        tracing::debug!(target: LOG_TARGET, "no place: the inbox is full or closed, or the connection is; frame refused");
         acknowledgement.refuse();
         return None;
     };
-    acknowledgement.hold().await.ok()?;
-    // The commit is the end of the stream with no byte after the frame.
-    if let Err(error) = recv.read_to_end(0).await {
-        tracing::debug!(target: LOG_TARGET, %error, "unicast frame not committed; dropped");
+    // The write of HELD is under the limit too: a peer that gives no flow control holds it open.
+    let commit = async {
+        acknowledgement.hold().await.ok()?;
+        // The commit is the end of the stream with no byte after the frame.
+        if let Err(error) = recv.read_to_end(0).await {
+            tracing::debug!(target: LOG_TARGET, %error, "unicast frame not committed; dropped");
+            return None;
+        }
+        Some(())
+    };
+    let Ok(committed) = n0future_time::timeout(COMMIT_TIMEOUT, commit).await else {
+        tracing::debug!(target: LOG_TARGET, "unicast frame not committed in time; dropped");
         return None;
-    }
+    };
+    committed?;
     Some((frame, place))
 }
 
@@ -179,32 +226,42 @@ pub(crate) async fn receive_for_test(
     mut recv: RecvStream,
 ) -> Option<Vec<u8>> {
     let mut acknowledgement = Acknowledgement::new(acknowledgement);
-    let (frame, ()) = receive(&mut acknowledgement, &mut recv, || Some(())).await?;
+    let (frame, ()) = receive(&mut acknowledgement, &mut recv, async { Some(()) }).await?;
     acknowledgement.deliver();
     Some(frame)
 }
 
 impl UnicastAcceptor {
-    /// One accepted stream: take a place, hold the frame, wait for the commit, and hand the frame to
+    /// One accepted stream: wait for a place of its peer and of the inbox, hold the frame, wait for the commit, and hand the frame to
     /// the loop. The end of the stream is the acknowledgement, and only a frame that the loop took gets it.
     async fn take_frame(
         tx: mpsc::Sender<UnicastFrame>,
-        from: iroh::EndpointId,
+        connection: Connection,
+        place_of_peer: impl Future<Output = Option<OwnedSemaphorePermit>>,
         acknowledgement: SendStream,
         mut recv: RecvStream,
     ) {
         let mut acknowledgement = Acknowledgement::new(acknowledgement);
         // The place is reserved before `HELD`, so a full inbox is known before the commit and the
         // hand-over after it cannot fail.
-        let reserve = || tx.try_reserve_owned().ok();
-        let Some((frame, place)) = receive(&mut acknowledgement, &mut recv, reserve).await else {
+        let reserve = async {
+            // A connection that ends must not wait for a place: its frame can never commit.
+            let of_peer = tokio::select! {
+                of_peer = place_of_peer => of_peer?,
+                _ = connection.closed() => return None,
+            };
+            Some((tx.try_reserve_owned().ok()?, of_peer))
+        };
+        let Some((frame, (place, _of_peer))) =
+            receive(&mut acknowledgement, &mut recv, reserve).await
+        else {
             return;
         };
         // At the shutdown of the node the loop can be gone, and the place then gives the frame to
         // nobody: the sender hears "delivered" for a frame that no loop takes. It is a race at the
         // end of the node, and the frame was not durable before it either.
         place.send(UnicastFrame {
-            from,
+            from: connection.remote_id(),
             bytes: Bytes::from(frame),
         });
         tracing::debug!(target: LOG_TARGET, "unicast frame accepted");
@@ -230,11 +287,14 @@ impl ProtocolHandler for UnicastAcceptor {
         }
         // Each accepted bidirectional stream carries exactly one frame, and its two steps go back
         // and forth on the same stream. The loop works on [`MAX_HELD_FRAMES`] streams at once and
-        // takes no new one beyond that. It ends when the peer closes the connection (`accept_bi`
-        // errors), or when nothing arrives for the idle timeout: a held frame is no traffic, so a
-        // peer that opens streams and never commits is ended by the same rule. Two frames of one
+        // takes no new one beyond that, and the frames of all connections of the peer share that
+        // many places. It ends when the peer closes the connection (`accept_bi`
+        // errors), or when nothing arrives for the idle timeout: a held frame is no traffic. A
+        // frame that never commits ends at [`COMMIT_TIMEOUT`]. Two frames of one
         // sender reach the loop in the order of their commits; a sender that waits for the end of
         // a frame before the next keeps its order.
+        // Declared before the streams, so it outlives them.
+        let quota: PeerQuota = self.quotas.join(connection.remote_id());
         let mut streams: JoinSet<()> = JoinSet::new();
         loop {
             // The browser's `JoinSet` has no `try_join_next`: one poll reaps what is done.
@@ -256,9 +316,11 @@ impl ProtocolHandler for UnicastAcceptor {
                     let remote = connection.remote_id();
                     let busy = self.admission.busy(remote);
                     let tx = self.tx.clone();
+                    let place = quota.place();
+                    let carrier = connection.clone();
                     streams.spawn(async move {
                         let _busy = busy;
-                        Self::take_frame(tx, remote, acknowledgement, recv).await;
+                        Self::take_frame(tx, carrier, place, acknowledgement, recv).await;
                     });
                 }
                 Ok(Err(_closed)) => break,
@@ -279,14 +341,17 @@ impl ProtocolHandler for UnicastAcceptor {
 mod tests {
     use std::time::Duration;
 
-    use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+    use iroh::endpoint::{
+        Connection, ConnectionError, ReadError, ReadToEndError, RecvStream, SendStream,
+    };
     use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 
     use super::super::UNICAST_ALPN;
     use super::super::admission::SignalAdmission;
     use super::super::pool::SEND_ANSWER_TIMEOUT;
     use super::{
-        DIRECT_IDLE_BACKSTOP, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES, PayloadPath, UNCOMMITTED,
+        DIRECT_IDLE_BACKSTOP, DROPPED, EXTRA_IDLE, HELD, IDLE, MAX_HELD_FRAMES,
+        PEERS_OF_A_FULL_INBOX, PayloadPath, PeerQuotas, UNCOMMITTED, UNICAST_INBOX_CAP,
         UnicastAcceptor, UnicastFrame, mpsc,
     };
     use crate::transport::{SendVerdict, UnicastPool};
@@ -298,8 +363,6 @@ mod tests {
     use tokio::sync::Notify;
     use tokio::{task, time, time as tokio_time};
 
-    /// A reply of 16 shards is the largest burst of frames to one peer.
-    const BURST: usize = 16;
     /// A server accepting unicast with the given idle timeout, and a client
     /// connected to it.
     async fn connected(
@@ -716,9 +779,11 @@ mod tests {
                         .accept_bi()
                         .await
                         .map_err(AcceptError::from_err)?;
+                    let quota = PeerQuotas::new(1).join(connection.remote_id());
                     let taking = UnicastAcceptor::take_frame(
                         self.0.clone(),
-                        connection.remote_id(),
+                        connection.clone(),
+                        quota.place(),
                         acknowledgement,
                         recv,
                     );
@@ -922,20 +987,17 @@ mod tests {
 
     /// **The receiver holds as many frames as the bound before any of them commits.** With a loop that
     /// handles one stream at a time, the second sender waits for the commit of the first, and a
-    /// burst of frames costs one round trip for each. The 17th stream waits until one ends.
+    /// burst of frames costs one round trip for each. The stream past the bound waits until one ends.
     #[test]
     fn the_receiver_holds_as_many_frames_as_the_bound_and_no_more_before_any_commit() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (tx, mut frames) = mpsc::channel(64);
+            // Room for more than the bound, so that the bound of the connection is the only one.
+            let (tx, mut frames) = mpsc::channel(2 * MAX_HELD_FRAMES);
             let (connection, router, client) =
                 connected_to(UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)).await;
 
-            assert_eq!(
-                MAX_HELD_FRAMES, BURST,
-                "the bound holds one burst of shards"
-            );
             let mut held = Vec::new();
-            for index in 0..BURST {
+            for index in 0..MAX_HELD_FRAMES {
                 let frame = format!("frame {index}");
                 let both = time::timeout(
                     Duration::from_secs(5),
@@ -961,7 +1023,7 @@ mod tests {
             }
             assert_eq!(
                 frames_taken(&mut frames).await,
-                BURST,
+                MAX_HELD_FRAMES,
                 "every committed frame reached the loop"
             );
             router.shutdown().await.expect("shutdown");
@@ -1035,10 +1097,8 @@ mod tests {
             .map_err(AcceptError::from_err)?;
         let mut acknowledgement = super::Acknowledgement::new(acknowledgement);
         let tx = inner.tx.clone();
-        let taken = super::receive(&mut acknowledgement, &mut recv, || {
-            tx.try_reserve_owned().ok()
-        })
-        .await;
+        let reserve = async { tx.try_reserve_owned().ok() };
+        let taken = super::receive(&mut acknowledgement, &mut recv, reserve).await;
         if let Some((frame, place)) = taken {
             place.send(UnicastFrame {
                 from: connection.remote_id(),
@@ -1213,6 +1273,299 @@ mod tests {
                 "a peer that said no is there: its connection stays and no second send follows"
             );
 
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// Lets the paused clock pass `span`, and then runs the clock again: a paused clock jumps to
+    /// the next timer while a packet is still on its way.
+    async fn pass(span: Duration) {
+        tokio_time::pause();
+        advance_secs(span.as_secs()).await;
+        tokio_time::resume();
+    }
+
+    /// One more connection of `client` to the server of `router`.
+    async fn another_connection(client: &iroh::Endpoint, router: &Router) -> Connection {
+        let server = router.endpoint().id();
+        client.connect(server, UNICAST_ALPN).await.expect("connect")
+    }
+
+    /// A new endpoint, connected to the server of `router`.
+    async fn another_peer(router: &Router) -> (Connection, iroh::Endpoint) {
+        let client = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("bind a loopback endpoint");
+        lookup::add_peer_addr(&lookup::address_book(&client), router.endpoint().addr());
+        let connection = another_connection(&client, router).await;
+        (connection, client)
+    }
+
+    /// Write one frame and do not wait for `HELD`.
+    async fn offer_by_hand(connection: &Connection) -> (SendStream, RecvStream) {
+        let (mut stream, end) = connection.open_bi().await.expect("open a stream");
+        stream.write_all(&1u32.to_be_bytes()).await.expect("length");
+        stream.write_all(b"x").await.expect("frame");
+        (stream, end)
+    }
+
+    /// Whether the receiver says `HELD` for an offered frame within `wait`.
+    async fn held_within(end: &mut RecvStream, wait: Duration) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            time::timeout(wait, end.read_exact(&mut byte)).await,
+            Ok(Ok(()))
+        )
+    }
+
+    /// **Held frames that never commit give their places back.** 16 peers hold all the frames that
+    /// they can, which fills the inbox, and go on opening streams. An honest frame is refused
+    /// then, and gets in after the time limit of a held frame.
+    #[test]
+    fn a_frame_gets_in_after_the_limit_when_held_frames_that_never_commit_filled_the_inbox() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(UNICAST_INBOX_CAP);
+            let (first, router, client) =
+                connected_to(UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)).await;
+            let mut peers = vec![(first, client)];
+            while peers.len() < PEERS_OF_A_FULL_INBOX {
+                peers.push(another_peer(&router).await);
+            }
+            let mut held = Vec::new();
+            let mut waiting = Vec::new();
+            for (connection, _client) in &peers {
+                for _ in 0..MAX_HELD_FRAMES {
+                    let stream = hold_by_hand(connection, b"never committed").await;
+                    held.push(stream.expect("HELD"));
+                }
+                // One more stream, which the receiver takes when a place of this peer ends.
+                waiting.push(offer_by_hand(connection).await);
+            }
+            let (honest, honest_client) = another_peer(&router).await;
+            assert!(
+                hold_by_hand(&honest, b"honest").await.is_none(),
+                "the inbox is full"
+            );
+
+            pass(SEND_ANSWER_TIMEOUT + Duration::from_secs(3)).await;
+
+            assert!(
+                send_by_hand(&honest, b"honest").await,
+                "the places of the frames that never committed are free again"
+            );
+            assert_eq!(frames_taken(&mut frames).await, 1, "only the honest frame");
+            router.shutdown().await.expect("shutdown");
+            honest_client.close().await;
+            for (_connection, endpoint) in peers {
+                endpoint.close().await;
+            }
+        });
+    }
+
+    /// **The bound of held frames is of a peer, not of a connection.** 1 endpoint with 16
+    /// connections holds no more than 1 connection can, and another peer gets in at once.
+    #[test]
+    fn a_peer_with_many_connections_holds_no_more_than_the_bound_and_another_peer_gets_in() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(UNICAST_INBOX_CAP);
+            let (first, router, client) =
+                connected_to(UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)).await;
+            let mut connections = vec![first];
+            while connections.len() < 16 {
+                connections.push(another_connection(&client, &router).await);
+            }
+            let mut offered = Vec::new();
+            for connection in &connections {
+                for _ in 0..MAX_HELD_FRAMES {
+                    offered.push(offer_by_hand(connection).await);
+                }
+            }
+            time::sleep(Duration::from_secs(2)).await;
+            let mut held = 0;
+            for (_stream, end) in &mut offered {
+                held += usize::from(held_within(end, Duration::from_millis(1)).await);
+            }
+            assert_eq!(held, MAX_HELD_FRAMES, "the frames held for 1 peer");
+
+            let (honest, honest_client) = another_peer(&router).await;
+            let sent = time::timeout(Duration::from_secs(5), send_by_hand(&honest, b"honest"));
+            assert!(sent.await.expect("no wait"), "another peer gets in");
+            assert_eq!(frames_taken(&mut frames).await, 1, "only the honest frame");
+            router.shutdown().await.expect("shutdown");
+            honest_client.close().await;
+            client.close().await;
+        });
+    }
+
+    /// **The places of a connection that dies go back to its peer.** A second connection of the
+    /// peer waits for a place, and gets one when the first is closed.
+    #[test]
+    fn a_connection_that_dies_gives_its_places_back_to_its_peer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, _frames) = mpsc::channel(UNICAST_INBOX_CAP);
+            let (first, router, client) =
+                connected_to(UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)).await;
+            let mut held = Vec::new();
+            for _ in 0..MAX_HELD_FRAMES {
+                let stream = hold_by_hand(&first, b"held").await;
+                held.push(stream.expect("HELD"));
+            }
+            let second: Connection = another_connection(&client, &router).await;
+            let (_stream, mut end) = offer_by_hand(&second).await;
+            assert!(
+                !held_within(&mut end, Duration::from_millis(500)).await,
+                "the peer holds its most"
+            );
+
+            first.close(0u32.into(), b"gone");
+
+            assert!(
+                held_within(&mut end, Duration::from_secs(5)).await,
+                "the places of the dead connection are free"
+            );
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **A commit just before the wait of a correct sender ends is taken.**
+    #[test]
+    fn a_frame_that_commits_just_before_the_wait_of_a_sender_ends_is_taken() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (connection, router, client, mut frames) = connected(DIRECT_IDLE_BACKSTOP).await;
+            let (mut stream, mut end) = hold_by_hand(&connection, b"slow").await.expect("HELD");
+
+            pass(SEND_ANSWER_TIMEOUT.saturating_sub(Duration::from_secs(1))).await;
+
+            stream.finish().expect("commit");
+            end.read_to_end(0).await.expect("the end of the frame");
+            assert_eq!(frames_taken(&mut frames).await, 1, "the frame arrives");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// **A commit after the time limit hears a reset, and its frame never reaches the loop.** The
+    /// connection stays open.
+    #[test]
+    fn a_frame_that_commits_after_the_limit_is_reset_and_never_reaches_the_loop() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (connection, router, client, mut frames) = connected(DIRECT_IDLE_BACKSTOP).await;
+            let (mut stream, mut end) = hold_by_hand(&connection, b"late").await.expect("HELD");
+
+            pass(SEND_ANSWER_TIMEOUT + Duration::from_secs(3)).await;
+            let _ = stream.finish();
+
+            let answer = end.read_to_end(0).await;
+            assert!(
+                matches!(&answer, Err(ReadToEndError::Read(ReadError::Reset(code)))
+                    if code.into_inner() == u64::from(DROPPED)),
+                "the answer to a late commit: {answer:?}"
+            );
+            assert_eq!(frames_taken(&mut frames).await, 0, "the frame was let go");
+            assert!(connection.close_reason().is_none(), "the connection stays");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// Lets the first committed frame go without a verdict, as the time limit does for a late
+    /// commit: the loop gets nothing, and the sender hears a reset.
+    #[derive(Debug, Clone)]
+    struct LetGoFirst {
+        inner: UnicastAcceptor,
+        // Shared by every clone of the handler, one for each connection.
+        first: Arc<AtomicBool>,
+    }
+    impl ProtocolHandler for LetGoFirst {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            if !self.first.swap(false, Ordering::SeqCst) {
+                return self.inner.accept(connection).await;
+            }
+            let (acknowledgement, mut recv) = connection
+                .accept_bi()
+                .await
+                .map_err(AcceptError::from_err)?;
+            let mut acknowledgement = super::Acknowledgement::new(acknowledgement);
+            let taken = super::receive(&mut acknowledgement, &mut recv, async { Some(()) }).await;
+            drop((taken, acknowledgement));
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// **A frame that the peer let go after the commit is sent once more, and taken once.**
+    #[test]
+    fn a_frame_that_the_peer_let_go_after_the_commit_is_sent_again_and_taken_once() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, mut frames) = mpsc::channel(8);
+            let handler = LetGoFirst {
+                inner: UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed),
+                // Shared by every clone of the handler, one for each connection.
+                first: Arc::new(AtomicBool::new(true)),
+            };
+            let (pool, server, router, client) = pool_served_by(handler).await;
+            pool.warm_or_dial(server.id())
+                .await
+                .expect("a warm connection");
+
+            let verdict = pool
+                .dial_or_warm_send(server.id(), bytes::Bytes::from_static(b"frame"))
+                .await;
+
+            assert!(verdict.is_ok(), "the second send delivers: {verdict:?}");
+            assert_eq!(frames_taken(&mut frames).await, 1, "the frame arrives once");
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+        });
+    }
+
+    /// Wait in real time until `done` is true.
+    async fn soon(done: impl Fn() -> bool) -> bool {
+        let started = Instant::now();
+        while !done() {
+            if started.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            task::yield_now().await;
+        }
+        true
+    }
+
+    /// **A connection that closes while its frames wait for a place ends at once, and the table of
+    /// the quotas is empty after the last connection.**
+    #[test]
+    fn a_closed_connection_leaves_the_quota_table_also_while_its_frames_wait_for_a_place() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (tx, _frames) = mpsc::channel(UNICAST_INBOX_CAP);
+            let handler = UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed);
+            let quotas = handler.quotas.clone();
+            let (first, router, client) = connected_to(handler).await;
+            let peer = client.id();
+            let mut held = Vec::new();
+            for _ in 0..MAX_HELD_FRAMES {
+                let stream = hold_by_hand(&first, b"held").await;
+                held.push(stream.expect("HELD"));
+            }
+            let second: Connection = another_connection(&client, &router).await;
+            let (_stream, mut end) = offer_by_hand(&second).await;
+            assert!(
+                !held_within(&mut end, Duration::from_millis(500)).await,
+                "the peer holds its most"
+            );
+            assert_eq!(quotas.connections(peer), 2, "both connections count");
+
+            second.close(0u32.into(), b"gone");
+            assert!(
+                soon(|| quotas.connections(peer) == 1).await,
+                "the connection that waited for a place did not end"
+            );
+
+            first.close(0u32.into(), b"gone");
+            assert!(soon(|| quotas.peers() == 0).await, "the peer stayed");
             router.shutdown().await.expect("shutdown");
             client.close().await;
         });

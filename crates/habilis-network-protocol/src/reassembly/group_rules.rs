@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use habilis_network_util::consts::{
-    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_REPAIR_IDLE,
-    REASSEMBLY_STALE,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS, REASSEMBLY_ASK_MAX_WAIT,
+    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
 };
 
 /// What a buffered group says of itself, for the check of a new shard against it.
@@ -84,10 +84,55 @@ pub(super) fn group_fate(idle: Duration, age: Duration) -> GroupFate {
     }
 }
 
-/// Whether a group that made no progress for `idle` asks its author for the missing shards, when it asked `since_last`
-/// ago (`None` if it never did): at most once for each idle window.
-pub(super) fn repair_due(idle: Duration, since_last: Option<Duration>) -> bool {
-    idle >= REASSEMBLY_REPAIR_IDLE && since_last.is_none_or(|ago| ago >= REASSEMBLY_REPAIR_IDLE)
+/// Whether a group that holds `held` shards, the highest of them at `highest`, lacks more below it
+/// than one ask holds. Such a group does not wait to stop gaining: its asks are due from its birth
+/// and from each ask, not from its last gain. An ask of it names only indexes below `highest`,
+/// because the limit of an ask ends it first.
+pub(super) fn holes_behind(held: u32, highest: u32) -> bool {
+    highest.saturating_add(1).saturating_sub(held) > REASSEMBLY_ASK_MAX_SHARDS
+}
+
+/// What became of the last ask of a partial group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskState {
+    /// The group was not asked for yet.
+    NotAsked,
+    /// The group was asked for.
+    Asked {
+        /// The shards that the ask named.
+        size: u32,
+        /// How many of them came.
+        came: u32,
+        /// Whether the group gained any shard since the ask.
+        gained: bool,
+        /// The asks in a row before this one that brought no shard.
+        silent: u32,
+    },
+}
+
+/// How long after its last gain or its last ask, whichever is later, a group with gaps asks its
+/// author for the missing shards. 3/4 of an asked burst is enough to ask for the next one at once.
+/// An ask that brought nothing waits twice as long as the one before it.
+pub(super) fn ask_delay(state: AskState) -> Duration {
+    let AskState::Asked {
+        size,
+        came,
+        gained,
+        silent,
+    } = state
+    else {
+        return REASSEMBLY_ASK_IDLE;
+    };
+    if size > 0 && u64::from(came) * 4 >= u64::from(size) * 3 {
+        Duration::ZERO
+    } else if gained {
+        REASSEMBLY_ASK_IDLE
+    } else {
+        let doubled = 2u32.saturating_pow(silent);
+        REASSEMBLY_ASK_IDLE
+            .saturating_mul(doubled)
+            .min(REASSEMBLY_ASK_MAX_WAIT)
+    }
 }
 
 #[cfg(kani)]

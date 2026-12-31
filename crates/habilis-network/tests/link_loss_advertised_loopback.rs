@@ -96,6 +96,14 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -254,6 +262,8 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.underlay_ports(),
         );
     }
+    first.reselect_underlay().await;
+    second.reselect_underlay().await;
 }
 
 /// For each direction of the link between bob and carol, the time from the moment its end holds

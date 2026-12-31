@@ -73,7 +73,7 @@ pub mod protocol {
         MessageBody, MessageId, MessageKind, NameError, Nickname, NicknameError, OptFlag, Password,
         PresenceSubtype, Proof, RelayChoice, RelayList, RelayListError, RelaySelection, Seed,
         Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
-        TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
+        TransportPolicy, UnixSecs, UnlockError, Verified, base64check, crypto, ct_eq, directory,
         encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages, nickname_error,
         peer_addr_error, reassembly, resolve_lookups, resolver, seal_error, seal_to_body,
         sole_addressee, validate_advertise,

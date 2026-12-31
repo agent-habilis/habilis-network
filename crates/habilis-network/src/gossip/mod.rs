@@ -57,7 +57,8 @@ pub(crate) use json_body::json_body;
 pub(crate) use merge_ctx::peer_info_seal_key;
 pub use merge_ctx::{
     Farewell, MergeCtx, StateMergeParams, app_frame, broadcast_msg, broadcast_state_merge,
-    seal_broadcast_body, sealed_body_len_bound, send_app, start_ping_round, unicast_farewell,
+    seal_broadcast_body, sealed_body_len_bound, send_app, send_peer_info_to, start_ping_round,
+    unicast_farewell,
 };
 pub(crate) use merge_ctx::{
     broadcast_peer_info, directed_send_started, send_second_probe, send_tombstones,
@@ -66,5 +67,5 @@ pub(crate) use path_summary::PathSummary;
 
 pub(crate) use recv::{
     drain_dead_receiver, drain_queued, drop_unconfirmed_links, flush_pending, handle_gossip_event,
-    ingest_from, surface_view,
+    ingest_from, surface_view, tell_shard_asks,
 };

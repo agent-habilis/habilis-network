@@ -26,9 +26,9 @@ use crate::meshes::MeshIdError;
 #[non_exhaustive]
 #[must_use]
 pub enum JoinTargetError {
-    /// Looked like a mesh id (base58) but failed checksum/payload validation.
+    /// Looked like a mesh id (Base64) but failed checksum/payload validation.
     MalformedMeshId(MeshIdError),
-    /// Not a token at all — wrong length or outside the Base58 charset.
+    /// Not a token at all — wrong length or outside the Base64 charset.
     /// Carries the trimmed input to echo back.
     Unrecognized(String),
 }
@@ -39,7 +39,7 @@ impl fmt::Display for JoinTargetError {
             JoinTargetError::MalformedMeshId(error) => error.fmt(formatter),
             JoinTargetError::Unrecognized(input) => write!(
                 formatter,
-                "`{input}` is not a mesh id or invite (expected a base58 mesh id or invite ticket)"
+                "`{input}` is not a mesh id or invite (expected a Base64 mesh id or invite ticket)"
             ),
         }
     }

@@ -56,6 +56,8 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 # The vectors of the wire read and write JSON.
 serde_json.workspace = true
+# 1 of the forms of a key that the Debug output must not show.
+base64.workspace = true
 # A local relay server, for the tests that put a connection on the relay.
 iroh-relay = { workspace = true, features = ["server"] }
 # The tables that take a rung away from one node, for the selector's unit tests.

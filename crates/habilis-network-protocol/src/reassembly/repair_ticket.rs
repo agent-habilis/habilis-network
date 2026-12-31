@@ -1,30 +1,49 @@
-//! The repair ask for one stalled multipart group.
+//! The ask of a receiver for one multipart group.
+
+use std::ops::RangeInclusive;
 
 use crate::{AuthorKey, ShardGroup};
 
-/// One stalled big group's repair ask: which author key to query and which shard
-/// indexes we still lack.
+/// What a receiver tells the author of a multipart group: the shards that it lacks, or that it
+/// holds them all. The engine gives these to `NodeApp::on_shard_asks`.
+///
+/// A group with nothing missing has [`Self::held`] equal to [`Self::total`]: the receiver has the
+/// whole body. That ticket comes once for each group.
 ///
 /// # Examples
 ///
-/// A store with no incomplete group asks for no repair.
+/// The engine builds these; an app reads them.
 ///
 /// ```
-/// use std::time::Instant;
+/// use habilis_network_protocol::reassembly::RepairTicket;
 ///
-/// use habilis_network_protocol::reassembly::{ReassemblyStore, RepairTicket};
-///
-/// let mut store = ReassemblyStore::default();
-/// let tickets: Vec<RepairTicket> = store.repair_tickets(Instant::now()).collect();
-/// assert!(tickets.is_empty());
+/// fn note(ticket: &RepairTicket) -> &'static str {
+///     if ticket.is_complete() {
+///         "whole"
+///     } else {
+///         "asking"
+///     }
+/// }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RepairTicket {
     /// The key that sent the shards. A nickname can name two keys, so the ask goes to this key.
     pub author: AuthorKey,
-    /// The group of the missing shards.
+    /// The group.
     pub group: ShardGroup,
-    /// The positions of the missing shards.
-    pub missing: Vec<u32>,
+    /// How many shards the receiver holds.
+    pub held: u32,
+    /// How many shards the group has.
+    pub total: u32,
+    /// Some of the missing positions, the lowest first, as ranges in order.
+    pub missing: Vec<RangeInclusive<u32>>,
+}
+
+impl RepairTicket {
+    /// Whether the receiver holds the whole group.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.held == self.total
+    }
 }

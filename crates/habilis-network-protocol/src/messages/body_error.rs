@@ -107,6 +107,45 @@ impl fmt::Display for BodyError {
 
 impl error::Error for BodyError {}
 
+/// Whether `text` holds a control character other than tab, line feed and carriage return.
+///
+/// The scan reads 8 bytes at a time and decodes no character: a body can be tens of megabytes, and
+/// the wasm32 build has no SIMD. In UTF-8 the controls are the bytes below 0x20, the byte 0x7F, and
+/// 0xC2 before a byte from 0x80 to 0x9F (U+0080 to U+009F).
+fn holds_control(text: &str) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    const LOW_BITS: u64 = ONES * 0x7f;
+    // 0x80 in each byte of the word that is zero, and 0 in each other byte.
+    let zeros = |word: u64| !(((word & LOW_BITS) + LOW_BITS) | word | LOW_BITS);
+    let bytes: &[u8] = text.as_bytes();
+    let (words, rest): (&[[u8; 8]], &[u8]) = bytes.as_chunks();
+    // The last word is filled with spaces, which are no control.
+    let mut last = [b' '; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let mut found = 0;
+    let chunks = words.iter().chain([&last]);
+    for (index, chunk) in chunks.enumerate() {
+        let word = u64::from_ne_bytes(*chunk);
+        let allowed = zeros(word ^ (ONES * u64::from(b'\t')))
+            | zeros(word ^ (ONES * u64::from(b'\n')))
+            | zeros(word ^ (ONES * u64::from(b'\r')));
+        // A byte below 0x20 has none of its 3 high bits.
+        found |= (zeros(word & (ONES * 0xe0)) & !allowed) | zeros(word ^ (ONES * 0x7f));
+        if zeros(word ^ (ONES * 0xc2)) != 0 && holds_high_control(&bytes[index * 8..]) {
+            return true;
+        }
+    }
+    found != 0
+}
+
+/// Whether a character from U+0080 to U+009F starts in the first 8 bytes of `bytes`.
+fn holds_high_control(bytes: &[u8]) -> bool {
+    bytes
+        .windows(2)
+        .take(8)
+        .any(|pair| pair[0] == 0xc2 && pair[1] < 0xa0)
+}
+
 impl MessageBody {
     /// Construct a body. Accepts any UTF-8 text; the only restriction is
     /// control characters other than `\t`/`\n`/`\r`.
@@ -116,10 +155,7 @@ impl MessageBody {
     /// character (e.g. NUL or other C0/C1 controls).
     pub fn try_new(value: &str) -> Result<Self, BodyError> {
         let value: String = value.to_owned();
-        if value
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
-        {
+        if holds_control(&value) {
             return Err(BodyError(value));
         }
         Ok(Self(value))
@@ -134,7 +170,55 @@ impl AsRef<[u8]> for MessageBody {
 
 #[cfg(test)]
 mod body_tests {
-    use super::MessageBody;
+    use habilis_network_property::{Property, collection};
+
+    use super::{BodyError, MessageBody};
+
+    /// The rule that the byte scan must give: a control character other than tab, line feed and
+    /// carriage return.
+    fn refused_by_character(text: &str) -> bool {
+        text.chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
+    }
+
+    /// The scan and the rule by character agree on `text`, and the error carries the whole text.
+    fn assert_same_rule(text: &str) {
+        let expected = refused_by_character(text).then(|| BodyError(text.to_owned()));
+        assert_eq!(
+            MessageBody::try_new(text).err(),
+            expected,
+            "the scan of {text:?}"
+        );
+    }
+
+    // Controls, their neighbors, and characters whose bytes are near the ones of a control.
+    const CHARACTERS: [char; 20] = [
+        'a', ' ', '~', '\t', '\n', '\r', '\0', '\u{b}', '\u{1f}', '\u{7f}', '\u{80}', '\u{85}',
+        '\u{9f}', '\u{a0}', '\u{bf}', '\u{c2}', 'é', '€', '日', '🎉',
+    ];
+    #[test]
+    fn each_character_at_each_place_of_a_word_follows_the_rule_by_character() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let supplementary = [0x1_0000, 0x1_0080, 0x1_f389, 0x10_ffff];
+        for character in (0..=0xffff).chain(supplementary).filter_map(char::from_u32) {
+            // Past 1 word of 8 bytes, so that a character of 4 bytes also crosses the border.
+            for before in 0..9 {
+                assert_same_rule(&format!("{}{character}", "a".repeat(before)));
+                assert_same_rule(&format!("{}{character}tail of text", "é".repeat(before)));
+            }
+        }
+    }
+
+    #[test]
+    fn prop_a_mix_of_characters_follows_the_rule_by_character() {
+        let _guard = ::habilis_network_test_tracing::init();
+        Property::new(4096).check(|input| {
+            let text: Vec<char> =
+                collection(input, 0..=40, |input| Ok(*input.choose(&CHARACTERS)?))?;
+            assert_same_rule(&String::from_iter(text));
+            Ok(())
+        });
+    }
 
     #[test]
     fn accepts_ascii() {

@@ -14,6 +14,9 @@ use std::sync;
 /// that a repeat of its shards would re-complete is not surfaced again. It stays 1000 as the
 /// count of groups a member keeps.
 pub const REASSEMBLED_GROUPS_CAP: usize = 1000;
+/// How many shard groups that outlived their lifetime a member remembers at once. Past it, the one
+/// that expired first is forgotten.
+pub const EXPIRED_GROUPS_CAP: usize = 64;
 
 /// How many recently-seen message ids are retained for duplicate suppression. Shard frames are
 /// not in this set: the reassembly store dedups their slots. It stays 2000, twice the 1000 that
@@ -783,6 +786,11 @@ pub const IPC_ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// real `msg`/`poll` round-trip, so only a hung client ever hits it.
 #[cfg(feature = "host")]
 pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the end of a daemon waits for the replies of the IPC commands that it took to be
+/// written, so that a client that does not read holds the exit this long at most.
+#[cfg(feature = "host")]
+pub const IPC_REPLY_AT_EXIT: Duration = Duration::from_secs(1);
 
 /// Readiness gate: how long to wait for the daemon's `--state-file` to
 /// report `ready: true` before giving up (the `--timeout-secs` default),

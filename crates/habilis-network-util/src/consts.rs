@@ -15,7 +15,7 @@ use std::time::Duration;
 // read per-member logs.
 
 // Mesh ids and tickets carry no sigil and no `://` separator: both are bare
-// Base58Check, told apart by the kind byte inside the payload (see
+// Base64Check, told apart by the kind byte inside the payload (see
 // `protocol::meshes`, `blob::ticket`, `invite::ticket`). Being pure ASCII, an
 // id drops into a path, a URL, or a shell word verbatim.
 
@@ -56,7 +56,7 @@ pub const MAX_SHARD_TOTAL: u32 = 65_536;
 pub const MAX_LOGICAL_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// Ceiling applied to an already-**sealed** directed body (task legs, RPC).
-/// Sealing base58-encodes the payload (~1.37× inflation), so checking a
+/// Sealing Base64-encodes the payload (~1.34× inflation), so checking a
 /// sealed body against the raw input ceiling would silently shrink the
 /// documented limit to ~46 `MiB` for directed sends only; 1.5× headroom keeps
 /// the caller-facing ceiling uniform at [`MAX_LOGICAL_BODY_BYTES`].
@@ -67,7 +67,7 @@ pub const MAX_SEALED_BODY_BYTES: usize = MAX_LOGICAL_BODY_BYTES + MAX_LOGICAL_BO
 // The reassembly store buffers *partial* multipart bodies until every shard
 // arrives. Its bounds are byte budgets (not shard counts), expressed as
 // multiples of [`MAX_LOGICAL_BODY_BYTES`] so they scale with the input
-// ceiling: sealing (base58) + JSON escaping inflate a body ~1.5×, hence the
+// ceiling: sealing (Base64) + JSON escaping inflate a body ~1.5×, hence the
 // 2× per-group headroom.
 
 /// Ceiling for one partial group's buffered bytes — a sealed max-size body
@@ -140,16 +140,19 @@ pub const REASSEMBLY_SLOT_OVERHEAD_BYTES: usize = 512;
 /// one occupies (envelope clone + map/key overhead).
 pub const REASSEMBLY_SLOT_MIN_CHARGE_BYTES: usize = 2048;
 
-/// How long a big (unlogged) partial group may sit without progress before
-/// the receiver asks the author to re-send its missing shards (`shard/repair`
-/// over the gossip RPC). Checked on the 1-minute prune tick; with the 300s
-/// idle TTL this yields several repair rounds before the group is reaped.
-pub const REASSEMBLY_REPAIR_IDLE: Duration = Duration::from_mins(1);
+/// How long a partial group with gaps gains no shard before the receiver asks the author for the
+/// missing shards (`shard/repair`), and how long after an ask that only brought some of them.
+pub const REASSEMBLY_ASK_IDLE: Duration = Duration::from_secs(2);
 
-/// Max missing indexes one repair request names (and the serve side honors) —
-/// bounds both the request body and the resend burst; a wider gap heals over
-/// successive rounds.
-pub const REASSEMBLY_REPAIR_MAX_IDXS: usize = 64;
+/// The longest wait between 2 asks of a group that no ask brings a shard for. The wait doubles
+/// from [`REASSEMBLY_ASK_IDLE`] up to this.
+pub const REASSEMBLY_ASK_MAX_WAIT: Duration = Duration::from_mins(1);
+
+/// The most shards that one ask names, and that the author sends for it.
+pub const REASSEMBLY_ASK_MAX_SHARDS: u32 = 256;
+
+/// The most ranges of missing shards that one ask holds.
+pub const REASSEMBLY_ASK_MAX_RANGES: usize = 64;
 
 /// Byte budget of the sender-side shard cache: the serialized frames of recent outbound groups,
 /// kept so a receiver's `shard/repair` request can be served. Every group is cached, and this cache
@@ -172,11 +175,11 @@ pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 #[cfg(feature = "host")]
 pub const MAX_BLOB_STORE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
-/// Capacity of the unicast inbound channel — frames the `UNICAST_ALPN` acceptor
-/// forwards to the event loop for `gossip::ingest`. Bounded so a peer flooding a
-/// unicast stream can't back-pressure the loop; over the cap a frame is dropped
-/// (non-blocking `try_send`).
-pub const UNICAST_INBOX_CAP: usize = 256;
+/// The places of the unicast inbox: the frames that the `UNICAST_ALPN` acceptor holds for the
+/// event loop, of all connections together. The acceptor takes a place before it says that it holds
+/// a frame, and refuses the frame when there is none, so a flood of frames does not stall the loop.
+/// A frame is 4 `KiB` at most, so a full inbox is 4 `MiB` at most, also in a browser tab.
+pub const UNICAST_INBOX_CAP: usize = 1024;
 
 /// Max bytes for one IPC command line: a full logical body in a JSON envelope
 /// (mesh id, nickname, keys). The body travels JSON-escaped inside the line
@@ -256,7 +259,7 @@ mod tests {
         );
     }
 
-    /// A sealed body gets one and a half times the ceiling: sealing inflates a body by about 1.37, and 1.5 keeps the limit that a caller sees.
+    /// A sealed body gets one and a half times the ceiling: sealing inflates a body by about 1.34, and 1.5 keeps the limit that a caller sees.
     #[test]
     fn a_sealed_body_has_one_and_a_half_times_the_ceiling() {
         let _guard = ::habilis_network_test_tracing::init();

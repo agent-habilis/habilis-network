@@ -327,6 +327,14 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -570,8 +578,14 @@ async fn apply(cut: Cut, alice: &Member, bob: &Member, carol: &Member) {
                 let from = from.expect("multihop is on");
                 habilis_network_iroh_webrtc_transport::block_udp_to(from, ports);
             }
+            alice.reselect_underlay().await;
+            bob.reselect_underlay().await;
         }
-        Cut::WebRtcUnderlays => block_underlay_rung(Rung::WebRtc, underlays),
+        Cut::WebRtcUnderlays => {
+            block_underlay_rung(Rung::WebRtc, underlays);
+            alice.reselect_underlay().await;
+            bob.reselect_underlay().await;
+        }
         Cut::WebRtcAlice
         | Cut::WebRtcBob
         | Cut::WebRtcCarol

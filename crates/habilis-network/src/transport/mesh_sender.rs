@@ -1,6 +1,9 @@
+use std::mem;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
+
+use tokio::sync::watch;
 
 use iroh::EndpointId;
 use iroh_gossip::{Error as ApiError, GossipSender};
@@ -9,6 +12,7 @@ use crate::daemon::state::WireOutTally;
 use crate::member_role::MemberRole;
 use crate::protocol::messages::WireFrame;
 use crate::transport::SendError;
+use crate::transport::send_room::{LiveTopic, People, SendRoomWatch, TopicNow};
 
 /// The mesh's outbound broadcast plane: a thin wrapper over the gossip sender
 /// that survives a topic resubscribe (`gossip::heal`) via `MeshSender::replace_gossip`,
@@ -32,11 +36,17 @@ use crate::transport::SendError;
 #[derive(Debug, Clone)]
 pub struct MeshSender {
     // the sender is shared by the mesh handles, which swap the gossip under it
-    gossip: Arc<RwLock<GossipSender>>,
+    gossip: Arc<RwLock<Topic>>,
     /// Where the sent frames are counted: the tally of the loop that owns this sender. A sender
     /// that no loop owns counts into a tally that nobody reads.
     tally: WireOutTally,
     role: MemberRole,
+    /// The topic of now, for each [`SendRoomWatch`].
+    // Each clone of the sender tells the same watches.
+    topics: Arc<watch::Sender<TopicNow>>,
+    /// The names of the stalled endpoints, see [`MeshSender::name_people`].
+    // The loop names them on its clone, and every watch reads them.
+    people: Arc<watch::Sender<People>>,
     /// The bytes of every broadcast frame, in order, so a test can count what a node puts on the
     /// wire.
     #[cfg(test)]
@@ -45,9 +55,13 @@ pub struct MeshSender {
 
 impl MeshSender {
     pub(crate) fn new(gossip: GossipSender) -> Self {
+        let topic = Topic::new(gossip);
         Self {
+            // Shared by every clone, as the gossip below.
+            topics: Arc::new(watch::Sender::new(TopicNow::Live(topic.live()))),
+            people: Arc::default(),
             // the sender is shared by the mesh handles, which swap the gossip under it
-            gossip: Arc::new(RwLock::new(gossip)),
+            gossip: Arc::new(RwLock::new(topic)),
             tally: WireOutTally::default(),
             role: MemberRole::default(),
             #[cfg(test)]
@@ -68,10 +82,14 @@ impl MeshSender {
         self.tap.lock().expect("the tap lock").clone()
     }
 
+    fn topic(&self) -> Topic {
+        self.gossip.read().expect("gossip sender lock").clone()
+    }
+
     /// The current gossip handle. Cloned out of the lock, so no lock is held
     /// across the `await` of a send.
     fn current(&self) -> GossipSender {
-        self.gossip.read().expect("gossip sender lock").clone()
+        self.topic().gossip
     }
 
     /// The sender of a node with `role`: the sender of an observer refuses every write.
@@ -79,6 +97,37 @@ impl MeshSender {
     pub(crate) fn acting_as(mut self, role: MemberRole) -> Self {
         self.role = role;
         self
+    }
+
+    /// A watch of the room for the next broadcast. It lives through a resubscribe.
+    #[must_use]
+    pub fn send_room(&self) -> SendRoomWatch {
+        SendRoomWatch::new(self.topics.subscribe(), self.people.subscribe())
+    }
+
+    /// Say which member each stalled endpoint is.
+    pub(crate) fn name_people(&self, people: People) {
+        self.people.send_if_modified(|old| {
+            let changed = *old != people;
+            *old = people;
+            changed
+        });
+    }
+
+    /// The subscription ended, and no new one is there yet.
+    pub(crate) fn topic_down(&self) {
+        self.topics.send_if_modified(|now| {
+            let was_live = matches!(now, TopicNow::Live(_));
+            if was_live {
+                *now = TopicNow::Down;
+            }
+            was_live
+        });
+    }
+
+    /// End each watch of the room: the mesh is closed.
+    pub(crate) fn close_room(&self) {
+        self.topics.send_replace(TopicNow::Closed);
     }
 
     /// Broadcast over gossip.
@@ -93,9 +142,12 @@ impl MeshSender {
         let bytes = message.into_bytes();
         #[cfg(test)]
         let recorded = bytes.to_vec();
-        let gossip: GossipSender = self.current();
-        let sent: Result<(), ApiError> = gossip.broadcast(bytes.clone()).await;
+        let topic = self.topic();
+        // Counted before the gossip takes it in, so no room is read as the room after it.
+        let handed = Handing::count(&topic.handed);
+        let sent: Result<(), ApiError> = topic.gossip.broadcast(bytes.clone()).await;
         sent.map_err(|error| SendError::internal(error.into()))?;
+        handed.done();
         self.tally.note(&bytes);
         // The tap holds only the frames that were sent, or a test counts bytes that never left.
         #[cfg(test)]
@@ -123,7 +175,65 @@ impl MeshSender {
 
     /// Swap the inner gossip sender after a topic resubscribe (`gossip::heal`).
     pub(crate) fn replace_gossip(&mut self, gossip: GossipSender) {
-        *self.gossip.write().expect("gossip sender lock") = gossip;
+        let topic = Topic::new(gossip);
+        let live = topic.live();
+        *self.gossip.write().expect("gossip sender lock") = topic;
+        self.topics.send_replace(TopicNow::Live(live));
+    }
+}
+
+/// A gossip sender, and the count of the broadcasts that it got.
+#[derive(Debug, Clone)]
+struct Topic {
+    gossip: GossipSender,
+    // Shared by every clone of the sender, which all count into the one topic.
+    handed: Arc<watch::Sender<u64>>,
+}
+
+impl Topic {
+    fn new(gossip: GossipSender) -> Self {
+        Self {
+            gossip,
+            handed: Arc::default(),
+        }
+    }
+
+    /// What a watch needs of the topic. The base is read now: a subscription of a topic that
+    /// the node has gets its count as it is.
+    fn live(&self) -> LiveTopic {
+        let mut room = self.gossip.send_room();
+        LiveTopic {
+            base: room.current().admitted,
+            room,
+            handed: self.handed.subscribe(),
+        }
+    }
+}
+
+/// A broadcast on its way to the gossip. It is taken off the count again if it does not get
+/// there: the send failed, or its caller gave up.
+struct Handing<'topic> {
+    handed: &'topic watch::Sender<u64>,
+}
+
+impl<'topic> Handing<'topic> {
+    fn count(handed: &'topic watch::Sender<u64>) -> Self {
+        // Not `send_modify`: a count that grows gives no room, so it wakes nobody.
+        handed.send_if_modified(|count| {
+            *count += 1;
+            false
+        });
+        Self { handed }
+    }
+
+    fn done(self) {
+        mem::forget(self);
+    }
+}
+
+impl Drop for Handing<'_> {
+    fn drop(&mut self) {
+        self.handed.send_modify(|count| *count -= 1);
     }
 }
 

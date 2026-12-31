@@ -6,7 +6,7 @@
 
 use habilis_network_util::consts::MAX_SHARD_TOTAL;
 
-use super::chunks::Chunks;
+use super::shard_cut::ShardCut;
 use crate::messages::{Shard, ShardGroup};
 
 /// Headroom subtracted from a shard's body budget so the first shard's measured
@@ -70,23 +70,59 @@ pub fn probe_shard(group: &ShardGroup) -> Shard {
     Shard::new(group.clone(), MAX_SHARD_TOTAL).index(MAX_SHARD_TOTAL - 1)
 }
 
+const ONES: u64 = u64::from_ne_bytes([1; 8]);
+
+/// 0x80 in each byte of `word` that is zero, and 0 in each other byte.
+fn zero_bytes(word: u64) -> u64 {
+    const LOW_BITS: u64 = ONES * 0x7f;
+    !(((word & LOW_BITS) + LOW_BITS) | word | LOW_BITS)
+}
+
+/// The sum of [`escaped_char_len`] over the 8 bytes of a word of UTF-8: each byte counts 1, a byte
+/// that has a 2-byte escape counts 1 more, and another control counts 5 more.
+fn escaped_word_len(word: u64) -> usize {
+    let holds = |byte: u8| zero_bytes(word ^ (ONES * u64::from(byte)));
+    let short_controls = holds(b'\n') | holds(b'\t') | holds(b'\r');
+    let two = short_controls | holds(b'"') | holds(b'\\');
+    // A byte below 0x20 has none of its 3 high bits.
+    let six = zero_bytes(word & (ONES * 0xe0)) & !short_controls;
+    8 + two.count_ones() as usize + 5 * six.count_ones() as usize
+}
+
 /// The byte length of the first chunk of `body` whose JSON-escaped length fits `budget`: 0 when
 /// not one char fits.
-pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
+///
+/// It takes 8 bytes at a time while they fit, and then 1 char at a time: a body can be tens of
+/// megabytes, and the wasm32 build has no SIMD.
+fn chunk_len(body: &str, budget: usize) -> usize {
+    let (words, _): (&[[u8; 8]], &[u8]) = body.as_bytes().as_chunks();
     let mut used = 0;
     let mut end = 0;
-    for (offset, ch) in body.char_indices() {
+    for word in words {
+        let cost = escaped_word_len(u64::from_ne_bytes(*word));
+        if used + cost > budget {
+            break;
+        }
+        used += cost;
+        end += word.len();
+    }
+    // The words can end inside a char. Each byte of its first part counted 1.
+    while !body.is_char_boundary(end) {
+        end -= 1;
+        used -= 1;
+    }
+    for ch in body[end..].chars() {
         let cost = escaped_char_len(ch);
         if used + cost > budget {
             break;
         }
         used += cost;
-        end = offset + ch.len_utf8();
+        end += ch.len_utf8();
     }
     end
 }
 
-/// Split `body` into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
+/// Cut `body`, in 1 walk, into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
 ///
 /// `None` if it would need more than [`MAX_SHARD_TOTAL`] shards (the caller refuses the send), or
 /// if `budget` is zero.
@@ -96,27 +132,28 @@ pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
 /// ```
 /// use habilis_network_protocol::reassembly::split_body;
 ///
-/// let chunks = split_body("héllo wörld", 6).expect("a small body fits the shard cap");
-/// assert_eq!(chunks.collect::<String>(), "héllo wörld");
+/// let body = "héllo wörld";
+/// let cut = split_body(body, 6).expect("a small body fits the shard cap");
+/// assert_eq!(cut.chunks(body).collect::<String>(), body);
 /// assert!(split_body("a", 0).is_none());
 /// ```
 #[must_use]
-pub fn split_body(body: &str, budget: usize) -> Option<Chunks<'_>> {
+pub fn split_body(body: &str, budget: usize) -> Option<ShardCut> {
     if budget == 0 {
         return None;
     }
-    let mut rest = body;
-    let mut count: usize = 0;
-    while !rest.is_empty() {
-        let len = chunk_len(rest, budget);
+    let mut ends = Vec::new();
+    let mut end = 0;
+    while end < body.len() {
+        let len = chunk_len(&body[end..], budget);
         if len == 0 {
             return None; // a single char exceeds the budget — never, for a sane budget
         }
-        rest = &rest[len..];
-        count += 1;
-        if count > MAX_SHARD_TOTAL as usize {
+        end += len;
+        ends.push(end);
+        if ends.len() > MAX_SHARD_TOTAL as usize {
             return None;
         }
     }
-    Some(Chunks::new(body, budget, count))
+    Some(ShardCut::new(ends))
 }

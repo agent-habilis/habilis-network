@@ -1,4 +1,5 @@
 use habilis_network_iroh_webrtc_transport::iroh_base::{EndpointId, RelayUrl};
+use habilis_network_protocol::base64check;
 use std::str;
 
 use crate::ProtoError;
@@ -27,10 +28,10 @@ pub struct Ticket {
 const TICKET_VERSION: u8 = 1;
 
 impl Ticket {
-    /// `version(1) ‖ id(32) ‖ relay_len(u16 LE) ‖ relay(utf8)`, `Base58Check`.
+    /// `version(1) ‖ id(32) ‖ relay_len(u16 LE) ‖ relay(utf8)`, `Base64Check`.
     ///
-    /// Base58 so the string survives a double-click, a URL fragment and a copy
-    /// out of a terminal: no `+`, `/`, `=` or characters that look alike.
+    /// The alphabet is the URL-safe one with no padding, so the string survives a
+    /// URL fragment and a copy out of a terminal: no `+`, `/` or `=`.
     #[must_use]
     pub fn encode(&self) -> String {
         let relay = self
@@ -44,17 +45,15 @@ impl Ticket {
         payload.extend_from_slice(self.id.as_bytes());
         payload.extend_from_slice(&relay_len.to_le_bytes());
         payload.extend_from_slice(&relay.as_bytes()[..relay_len as usize]);
-        bs58::encode(payload).with_check().into_string()
+        base64check::encode(&payload)
     }
 
     /// # Errors
-    /// The string is not `Base58Check`, carries another version, is truncated, or
+    /// The string is not `Base64Check`, carries another version, is truncated, or
     /// holds an id or relay URL that does not parse.
     pub fn decode(encoded: &str) -> Result<Self, ProtoError> {
-        let decoded = bs58::decode(encoded.trim()).with_check(None);
-        let payload = decoded
-            .into_vec()
-            .map_err(|_| ProtoError::Ticket("is not valid Base58Check"))?;
+        let payload = base64check::decode(encoded.trim(), "ticket")
+            .map_err(|_| ProtoError::Ticket("is not valid Base64Check"))?;
 
         let (&version, rest) = payload
             .split_first()
