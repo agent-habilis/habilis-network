@@ -1,3 +1,4 @@
+use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
@@ -416,14 +417,18 @@ impl Captured {
     }
 }
 
+thread_local! {
+    /// The place after the last line that this thread captured.
+    static LINE_END: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 struct CaptureWriter;
 
 impl io::Write for CaptureWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        CAPTURED
-            .lock()
-            .text
-            .push_str(&String::from_utf8_lossy(bytes));
+        let mut captured = CAPTURED.lock();
+        captured.text.push_str(&String::from_utf8_lossy(bytes));
+        LINE_END.set(Some(captured.end()));
         Ok(bytes.len())
     }
 
@@ -683,7 +688,8 @@ impl<S: Subscriber> Layer<S> for Catch {
         if level == Level::WARN && of_the_host {
             return;
         }
-        let captured_at = CAPTURED.lock().end();
+        // This thread wrote the line of the event just before, and other threads can have written since.
+        let captured_at: usize = LINE_END.get().unwrap_or_else(|| CAPTURED.lock().end());
         let logged = || Logged {
             level,
             target: target.clone(),
