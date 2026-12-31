@@ -39,6 +39,9 @@ pub struct SendRoom {
     /// is never read as the room after it. It is also `false` while the node has no live topic:
     /// between the end of a subscription and the next one, and once the mesh is closed. Stalled
     /// members do not count, and a node with no neighbor has room.
+    ///
+    /// One limit: right after a resubscribe of the same topic it can be `true` too early, by up
+    /// to the 64 frames that the channel of the topic holds.
     pub has_room: bool,
     /// The stalled members that the node knows by name. A stalled endpoint that no member owns,
     /// as the rendezvous, is not listed.
@@ -174,7 +177,8 @@ impl SendRoomWatch {
     /// # Errors
     ///
     /// Returns [`SendRoomClosed`] once the sender is gone for good: the mesh is closed. Then
-    /// [`Self::current`] says no room, and a new watch comes from a new mesh.
+    /// [`Self::current`] says no room and lists nobody as stalled, and a new watch comes from a
+    /// new mesh.
     pub async fn changed(&mut self) -> Result<(), SendRoomClosed> {
         let dead = self.dead;
         let topic = match &mut self.topic {

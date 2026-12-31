@@ -1782,13 +1782,12 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         timers::tick_collection_census(&self.state);
     }
 
-    /// The build of a seed of the state channel is done: sign the chain and send it, root first.
-    /// A node that cannot reach the overlay keeps the frames for when it meshes.
     /// Tells the sender who its stalled endpoints are.
     fn name_stalled(&self) {
         self.sender.name_people(self.state.people_at(&self.stalled));
     }
 
+    /// The work of the alive tick.
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
         // A name that came after the stall.
