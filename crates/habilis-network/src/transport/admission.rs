@@ -141,11 +141,11 @@ mod tests {
     use std::any;
     use std::future;
     use std::pin::pin;
-    use std::task::{Context, Waker};
     #[cfg(feature = "iroh-test-utils")]
     use std::sync::Arc;
     #[cfg(feature = "iroh-test-utils")]
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
     #[cfg(feature = "iroh-test-utils")]
