@@ -1954,6 +1954,7 @@ impl EventLoopState {
         self.direct_probes.remove(&endpoint);
         self.webrtc_admission.give_up_rounds_of(endpoint);
         self.regraft_at.remove(&endpoint);
+        self.clear_lane_wanted(endpoint);
         self.lan_grafts.forget(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);

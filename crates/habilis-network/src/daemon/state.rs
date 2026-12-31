@@ -4910,6 +4910,28 @@ mod tests {
         );
     }
 
+    /// A confirmed goodbye ends the want at once, while the link still drains: a peer that joins again within that time is
+    /// a new peer, and it has no want of a session.
+    #[test]
+    fn a_confirmed_departure_ends_the_want_of_a_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (left, stays, now) = (endpoint_id(7), endpoint_id(8), Instant::now());
+        let mut state = fresh_state();
+        state.linked_endpoints.insert(left);
+        state.want_lane_session(left, now);
+        state.want_lane_session(stays, now);
+
+        state.clear_departed_reconnect_state(left);
+        assert!(
+            !state.lane_session_wanted(left, now),
+            "the want outlives the goodbye of the peer"
+        );
+        assert!(
+            state.lane_session_wanted(stays, now),
+            "the want of another peer is not ended"
+        );
+    }
+
     #[tokio::test]
     async fn is_unrescuable_relay_only_checks_policy_direct_state_and_live_paths() {
         let mut state = two_link_node();
