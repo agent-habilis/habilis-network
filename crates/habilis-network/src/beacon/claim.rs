@@ -1,3 +1,8 @@
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use iroh::Endpoint;
 use iroh::address_lookup::memory;
 use tokio::sync::{mpsc, oneshot};
@@ -14,7 +19,7 @@ use super::{
 use super::{RivalProbe, walk_ladder};
 
 use crate::{lookup, transport};
-use iroh_gossip::Event;
+use iroh_gossip::{Event, JoinOptions};
 use n0_future::task;
 #[cfg(test)]
 use n0_future::time;
@@ -244,20 +249,36 @@ fn stand_up_rendezvous(
     let rendezvous_endpoint = endpoint.clone();
     let (arrivals_tx, arrivals) = mpsc::channel(32);
 
+    #[cfg(test)]
+    let bodies = Arc::new(AtomicUsize::new(0));
+    #[cfg(test)]
+    let seen_bodies = Arc::clone(&bodies);
+
     let task = task::spawn(async move {
         use futures_util::StreamExt as _;
 
         let _endpoint = endpoint;
         let _router = router;
 
-        let Ok(topic) = gossip.subscribe(topic_id, Vec::new()).await else {
+        // The beacon only introduces the members to each other. With bodies it would be a second
+        // source of each message: a joiner would prune one of the two, and when it pruned the
+        // member, the beacon's queue to a slow joiner dropped frames.
+        let options = JoinOptions::default().with_lazy_only(true);
+        let Ok(topic) = gossip.subscribe_with_opts(topic_id, options).await else {
             return;
         };
         let _gossip = gossip;
         let (_sender, mut receiver) = topic.split();
         while let Some(event) = receiver.next().await {
-            if let Ok(Event::NeighborUp(id)) = event {
-                let _ = arrivals_tx.try_send(id);
+            match event {
+                Ok(Event::NeighborUp(id)) => {
+                    let _ = arrivals_tx.try_send(id);
+                }
+                #[cfg(test)]
+                Ok(Event::Received(_)) => {
+                    seen_bodies.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
     });
@@ -278,6 +299,8 @@ fn stand_up_rendezvous(
         monitor,
         endpoint: rendezvous_endpoint,
         arrivals,
+        #[cfg(test)]
+        bodies,
         released: false,
         republished: 0,
         generation,

@@ -1,23 +1,30 @@
+use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use std::{iter, thread};
 
 use bytes::Bytes;
+use iroh::SecretKey;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh_gossip::{ALPN, Gossip, GossipReceiver, GossipSender, SendRoom as TopicSendRoom, TopicId};
+use iroh_gossip::{
+    ALPN, Event, Gossip, GossipReceiver, GossipSender, SendRoom as TopicSendRoom, TopicId,
+};
 use n0_future::future::poll_once;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::{People, SendRoom, SendRoomWatch, StalledPeer, judge};
+use crate::beacon::{DoorPlan, RendezvousParams, claim};
+use crate::lookup::{self, TransportOpts};
 use crate::member_role::MemberRole;
 use crate::protocol::identity::Identity;
+use crate::protocol::meshes::LookupOpts;
 use crate::protocol::messages::{MessageBody, WireFrame};
 use crate::protocol::{AppTag, BuildMsgParams, MeshId, Nickname, build_msg_bytes};
-use crate::transport::{MeshSender, SendError};
+use crate::transport::{BeaconBegun, MeshSender, PayloadPath, SendError};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -289,7 +296,7 @@ fn a_refused_write_of_an_observer_leaves_the_room() {
 /// An endpoint with no member, as the rendezvous, is no person.
 #[test]
 fn a_stalled_member_has_its_name_and_an_unknown_endpoint_is_not_listed() {
-    let endpoint = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+    let endpoint = |seed| SecretKey::from_bytes(&[seed; 32]).public();
     let (known, unknown) = (endpoint(1), endpoint(2));
     let bob = person("bob");
     let people = People::from([(known, bob.clone())]);
@@ -398,6 +405,60 @@ fn a_topic_that_is_down_gives_no_room_and_keeps_the_watch() {
         });
         gone.await.expect("an error once the sender is gone");
         assert!(!watch.current().has_room, "no sender");
+        node.router.shutdown().await.expect("shutdown");
+    });
+}
+
+/// The host and a slow joiner with the beacon of the topic beside them: the joiner stays eager at
+/// the host, so the host has no room while the joiner takes nothing.
+#[test]
+fn a_slow_joiner_gives_no_room_beside_the_beacon() {
+    use n0_future::StreamExt as _;
+
+    traced(async {
+        let secret = SecretKey::generate();
+        let params = RendezvousParams {
+            doors: DoorPlan::none(),
+            topic_id: TopicId::from_bytes([11; 32]),
+            id: secret.public(),
+            secret,
+            bind_ports: vec![0],
+            lookups: LookupOpts::loopback(),
+            bind_options: TransportOpts::default(),
+            relay_transport: PayloadPath::DirectOnly,
+            bootstrap_relay: None,
+            rung_tx: mpsc::unbounded_channel().0,
+            beacon_begun: BeaconBegun::default(),
+        };
+        let node = node().await;
+        let book = lookup::address_book(&node.endpoint);
+        let mut beacon = None;
+        assert!(claim::claim(&params, &node.endpoint, &book, &mut beacon).await);
+        let beacon = beacon.expect("the beacon");
+
+        let peer = peer(11).await;
+        let (sender, mut receiver) = linked(&node, &peer, 11).await;
+        node.book.add_endpoint_info(beacon.endpoint.addr());
+        sender.join_peers(vec![params.id]).await.expect("join");
+        let beacon_up = async {
+            loop {
+                if let Some(Ok(Event::NeighborUp(id))) = receiver.next().await
+                    && id == params.id
+                {
+                    break;
+                }
+            }
+        };
+        timeout(WAIT, beacon_up).await.expect("the beacon links");
+
+        let mut watch = sender.send_room();
+        until(&mut watch, |room| room.has_room).await;
+        let release = peer.hold();
+        fill(&sender, &mut watch).await;
+        assert_eq!(beacon.bodies.load(Ordering::Relaxed), 0);
+        drop(release);
+        until(&mut watch, |room| room.has_room).await;
+        beacon.shed_and_wait().await;
         node.router.shutdown().await.expect("shutdown");
     });
 }
