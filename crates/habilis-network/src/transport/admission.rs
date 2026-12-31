@@ -1211,6 +1211,22 @@ mod tests {
         );
     }
 
+    /// An own offer that no offer of the peer ends, as the one to the rendezvous, is no answer. So it takes no place from a
+    /// peer that was evicted.
+    #[test]
+    fn a_paced_offer_of_this_node_takes_no_place_from_an_evicted_peer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+        let _offer = admission.try_admit_paced(peer(9), &hub).expect("an offer");
+
+        assert!(
+            admission
+                .try_admit_at(peer(1), &hub, Instant::now())
+                .is_ok(),
+            "the last place is free while the offer runs"
+        );
+    }
+
     /// **2 members that want the last place do not take it from each other in turns.** Each offers once a second for
     /// 10 minutes to a node whose other place is held by a gossip neighbor, and nothing but the refusal of the node
     /// holds an offer back. So the place changes about once a minute. The clock is simulated: the test notes each

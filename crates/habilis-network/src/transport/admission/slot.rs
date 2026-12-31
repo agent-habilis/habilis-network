@@ -62,10 +62,14 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     /// went holds nothing. Gives the handle of its task if it was running, for the caller to cancel.
     pub(crate) fn end_round(&mut self) -> Option<Abort> {
         let running = match mem::replace(&mut self.state, RoundState::Free) {
-            RoundState::Offering(Round::Running(abort))
-            | RoundState::Answering(Round::Running(abort)) => Some(abort),
-            RoundState::Offering(Round::Admitted)
-            | RoundState::Answering(Round::Admitted)
+            RoundState::Held {
+                round: Round::Running(abort),
+                ..
+            } => Some(abort),
+            RoundState::Held {
+                round: Round::Admitted,
+                ..
+            }
             | RoundState::Free => None,
         };
         self.epoch = self.epoch.next();
@@ -73,8 +77,8 @@ impl<Abort, Conn> Slot<Abort, Conn> {
     }
 
     /// The peer offers while an offer of this node holds the slot: the offer is given up, so that the
-    /// offer of the peer is answered. Changes nothing when no offer of this node holds the slot (an answer is
-    /// never given up); otherwise it gives the handle of the task of the offer if it ran, for the caller to
+    /// offer of the peer is answered. Changes nothing when no such offer holds the slot (an answer and a
+    /// firm offer are never given up); otherwise it gives the handle of the task of the offer if it ran, for the caller to
     /// cancel.
     pub(crate) fn preempt_offer(&mut self) -> Preempted<Abort> {
         if self.state.is_offering() {

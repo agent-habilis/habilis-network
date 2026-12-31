@@ -363,15 +363,15 @@ impl SignalAdmission {
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
         // A sample first: a session that ended frees its place only when it is reaped.
-        if claim.is_answer() && inner.refuses_evicted(peer, now) {
+        if claim.side() == Side::Answering && inner.refuses_evicted(peer, now) {
             inner.sample();
         }
-        if claim.is_answer() && inner.refuses_evicted(peer, now) {
+        if claim.side() == Side::Answering && inner.refuses_evicted(peer, now) {
             return Err(Refusal::Evicted);
         }
         // The remote side of a pinned pair is not pinned on its own side, and offers. A session
         // would take a unit, or evict a peer, at the ceiling that pinned the pair.
-        if !claim.gives_way() && inner.ceiling.pinned(peer) {
+        if claim.side() != Side::Offering && inner.ceiling.pinned(peer) {
             return Err(Refusal::Pinned);
         }
         // At the cap, a sample first: a session that ended frees its unit only when it is reaped.
@@ -391,12 +391,7 @@ impl SignalAdmission {
             inner.give_up_offer(peer);
             inner.pace.put_back(&peer, step);
         }
-        let side = if claim.gives_way() {
-            Side::Offering
-        } else {
-            Side::Answering
-        };
-        let epoch = inner.slot(peer).begin(side);
+        let epoch = inner.slot(peer).begin(claim.side());
         if claim.is_paced() {
             let step = inner.pace.note(peer, now);
             inner.slot(peer).pace_step = step;
