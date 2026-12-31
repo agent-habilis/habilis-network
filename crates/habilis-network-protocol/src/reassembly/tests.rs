@@ -12,6 +12,7 @@ use super::{
 };
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
+use habilis_network_property::{Property, collection};
 use habilis_network_util::consts::{
     MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS,
     REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
@@ -1536,6 +1537,71 @@ fn a_cut_falls_before_the_character_that_does_not_fit() {
     );
     assert_eq!(cut.count(), chunks.len(), "the count of the shards");
     assert_eq!(cut.range(2), 5..8, "the bytes of the third shard");
+}
+
+/// The shards that a walk of 1 char at a time gives: each takes chars while their escaped length
+/// fits the budget. `None` when a char does not fit a shard of its own.
+fn cut_by_character(body: &str, budget: usize) -> Option<Vec<&str>> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (offset, ch) in body.char_indices() {
+        let cost = escaped_char_len(ch);
+        if cost > budget {
+            return None;
+        }
+        if used + cost > budget {
+            chunks.push(&body[start..offset]);
+            start = offset;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < body.len() {
+        chunks.push(&body[start..]);
+    }
+    Some(chunks)
+}
+
+fn assert_cut_by_character(body: &str, budget: usize) {
+    let cut = split_body(body, budget);
+    let chunks: Option<Vec<&str>> = cut.as_ref().map(|cut| cut.chunks(body).collect());
+    let expected = cut_by_character(body, budget).filter(|_| budget > 0);
+    assert_eq!(chunks, expected, "the shards of {body:?} at {budget}");
+}
+
+/// Each kind of cost and of length: plain, the 2-byte escapes, the 6-byte escapes, and chars of 2,
+/// 3 and 4 bytes.
+const CUT_CHARACTERS: [char; 14] = [
+    'a', ' ', '"', '\\', '\n', '\t', '\r', '\0', '\u{1f}', '\u{7f}', 'é', '世', '🌍', '\u{c}',
+];
+
+#[test]
+fn each_character_at_each_place_of_a_word_is_cut_as_by_character() {
+    for character in CUT_CHARACTERS {
+        for before in 0..17 {
+            let body = format!(
+                "{}{character}{character}tail of the body",
+                "a".repeat(before)
+            );
+            for budget in 0..40 {
+                assert_cut_by_character(&body, budget);
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_a_mix_of_characters_is_cut_as_by_character() {
+    Property::new(512).check(|input| {
+        let pattern: Vec<char> =
+            collection(input, 1..=48, |input| Ok(*input.choose(&CUT_CHARACTERS)?))?;
+        let short = String::from_iter(pattern);
+        assert_cut_by_character(&short, input.int_in_range(1..=64)?);
+        // About the budget of a real shard.
+        assert_cut_by_character(&short.repeat(400), input.int_in_range(3300..=3700)?);
+        Ok(())
+    });
 }
 
 /// The shard frames of `body` as the sender builds them: split at `budget`, one frame per chunk.
