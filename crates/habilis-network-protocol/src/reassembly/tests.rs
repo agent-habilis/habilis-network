@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use super::group_rules::{self, AskState};
 use super::{
     CacheReach, ReassemblyStore, RepairTicket, ShardIngest, escaped_char_len, probe_shard,
     shard_body_budget, slot_map, split_body,
