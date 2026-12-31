@@ -9,8 +9,8 @@ use crate::util::js_number::JsUint;
 use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
 #[cfg(feature = "multihop")]
-use super::peer_link_path;
-use super::{OwnNet, PathFacts, PathLabel, PeerLink, TopologyGraph, TopologyLink};
+use super::TopologyLink;
+use super::{OwnNet, PathFacts, PathLabel, PeerLink, TopologyGraph, peer_link_path};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::OwnNetworks;

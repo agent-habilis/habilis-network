@@ -230,7 +230,7 @@ mod tests {
         let open: Vec<(PathLabel, Option<u64>, Option<PathPlace>)> = facts
             .kinds
             .iter()
-            .map(|open| (open.path, open.rtt_ms.map(u64::from), open.place))
+            .map(|kind| (kind.path, kind.rtt_ms.map(u64::from), kind.place))
             .collect();
         assert_eq!(
             open,
@@ -254,7 +254,7 @@ mod tests {
             ],
             None,
         );
-        let place = used.kinds.first().and_then(|open| open.place);
+        let place = used.kinds.first().and_then(|kind| kind.place);
         assert_eq!(
             place,
             Some(PathPlace::Network),
