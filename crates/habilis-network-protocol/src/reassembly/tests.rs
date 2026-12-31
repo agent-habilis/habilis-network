@@ -117,7 +117,9 @@ fn the_ledger_matches_the_groups_through_buffering_completion_and_the_stale_swee
     assert_ledger_matches_groups(&store);
 
     assert_eq!(
-        store.sweep_stale(start + REASSEMBLY_STALE + Duration::from_secs(1)),
+        store
+            .sweep_stale(start + REASSEMBLY_STALE + Duration::from_secs(1))
+            .count(),
         1,
         "the group of b is stale"
     );
@@ -732,12 +734,14 @@ fn stale_groups_are_swept_and_release_budget() {
         "a fresh shard after the sweep is accepted"
     );
     assert_eq!(
-        store.sweep_stale(touched + REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1))),
+        store
+            .sweep_stale(touched + REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1)))
+            .count(),
         0,
         "a progressing group survives the sweep"
     );
     assert_eq!(
-        store.sweep_stale(touched + REASSEMBLY_STALE),
+        store.sweep_stale(touched + REASSEMBLY_STALE).count(),
         1,
         "a group with no new slots is reaped at the idle TTL (the dup did not refresh)"
     );
@@ -781,7 +785,9 @@ fn a_trickling_group_is_reaped_at_the_lifetime_ceiling() {
     }
     assert_eq!(store.groups.len(), 1, "the trickle kept the group alive");
     assert_eq!(
-        store.sweep_stale(start + REASSEMBLY_MAX_GROUP_LIFETIME),
+        store
+            .sweep_stale(start + REASSEMBLY_MAX_GROUP_LIFETIME)
+            .count(),
         1,
         "the lifetime ceiling reaps it regardless of progress"
     );

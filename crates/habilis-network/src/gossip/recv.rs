@@ -598,7 +598,7 @@ fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
     if let Some(shard) = verified.shard.as_ref() {
         let group = (verified.key(), shard.group.clone());
         Dedup::Shard {
-            group_done: state.receive_memory.reassembled_groups.contains(&group),
+            group_done: state.receive_memory.group_is_over(&group),
         }
     } else if take_pulled_answer(verified, state, Instant::now()) {
         Dedup::Pulled
@@ -7592,10 +7592,10 @@ mod first_contact_tests {
         });
     }
 
-    /// A reaped group completes when its author serves the first shard again. The later shard arrived
-    /// after the reap, and the repeat of the first shard reaches the store, which completes the group.
+    /// A group that was reaped is over, as a completed one is: a late shard of it starts no group, so
+    /// nothing asks its author for the whole body once more.
     #[test]
-    fn a_reaped_shard_group_completes_when_its_first_shard_is_served_again() {
+    fn a_late_shard_of_a_reaped_group_starts_no_group() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = Node::spawn().await;
             let context = node.context();
@@ -7627,17 +7627,20 @@ mod first_contact_tests {
             let reaped_at =
                 clock::Instant::now() + consts::REASSEMBLY_STALE + Duration::from_secs(1);
             assert!(
-                state.reassembly.sweep_stale(reaped_at) > 0,
+                state.sweep_reassembly(reaped_at) > 0,
                 "the partial group was not reaped"
             );
             ingest(wire(&shard(1, "world")), &mut state, &mut app, &context).await;
             ingest(wire(&first), &mut state, &mut app, &context).await;
 
             assert_eq!(
-                *delivered.lock().expect("no poison"),
-                ["hello world".to_owned()],
-                "the reaped group did not complete when its first shard was served again"
+                state.reassembly.size(),
+                (0, 0),
+                "a late shard started the reaped group again"
             );
+            let surfaced: Vec<String> = delivered.lock().expect("no poison").clone();
+            let nothing: Vec<String> = Vec::new();
+            assert_eq!(surfaced, nothing, "a reaped group was surfaced");
             node.endpoint.close().await;
         });
     }

@@ -159,7 +159,7 @@ const BUDGETS: Budgets = Budgets {
 /// use habilis_network_protocol::reassembly::ReassemblyStore;
 ///
 /// let mut store = ReassemblyStore::default();
-/// assert_eq!(store.sweep_stale(Instant::now()), 0);
+/// assert_eq!(store.sweep_stale(Instant::now()).count(), 0);
 /// ```
 #[derive(Debug, Default, Clone)]
 pub struct ReassemblyStore {
@@ -274,9 +274,13 @@ impl ReassemblyStore {
 
     /// Reap partial groups that made no progress for `REASSEMBLY_STALE`
     /// or outlived `REASSEMBLY_MAX_GROUP_LIFETIME` outright (a trickle
-    /// of one shard per idle window must not pin its bytes forever); returns
-    /// how many were dropped (the prune tick warns when non-zero).
-    pub fn sweep_stale(&mut self, now: Instant) -> usize {
+    /// of one shard per idle window must not pin its bytes forever). It returns
+    /// the groups that it dropped. The caller remembers them: a late shard of
+    /// one must not start it again.
+    pub fn sweep_stale(
+        &mut self,
+        now: Instant,
+    ) -> impl Iterator<Item = (AuthorKey, ShardGroup)> + use<> {
         let stale: Vec<(GroupKey, PartialGroup)> = self
             .groups
             .extract_if(|_, group| {
@@ -288,7 +292,7 @@ impl ReassemblyStore {
         for (key, group) in &stale {
             self.release(key.0, group);
         }
-        stale.len()
+        stale.into_iter().map(|(key, _)| key)
     }
 
     /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The

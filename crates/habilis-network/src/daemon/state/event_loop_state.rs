@@ -464,6 +464,9 @@ pub(crate) struct ReceiveMemory {
     /// a group uuid is chosen by its author, so another author may reuse it. A body is surfaced once
     /// even if its shard is served again.
     pub(crate) reassembled_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
+    /// Shard groups that were reaped before they completed. A late shard of one starts no group,
+    /// which would ask its author for the whole body again.
+    pub(crate) reaped_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
     /// The protocol versions of frames that did not parse, each one named once in an error line.
     /// The set stops at [`UNSUPPORTED_VERSION_CAP`] and evicts nothing, so a sender that makes up
     /// versions cannot get a line for each frame.
@@ -493,10 +496,18 @@ impl ReceiveMemory {
     }
 }
 
+impl ReceiveMemory {
+    /// Whether no shard of `group` is taken any more: it completed, or it was reaped.
+    pub(crate) fn group_is_over(&self, group: &(AuthorKey, ShardGroup)) -> bool {
+        self.reassembled_groups.contains(group) || self.reaped_groups.contains(group)
+    }
+}
+
 impl Default for ReceiveMemory {
     fn default() -> Self {
         Self {
             reassembled_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
+            reaped_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
             refused_versions: HashSet::new(),
             many_versions_told: false,
         }
@@ -2764,7 +2775,7 @@ impl EventLoopState {
         let shard = trigger.shard.as_ref()?;
         let group = (trigger.key(), shard.group.clone());
         // A guard for a caller that did not check the gate in recv.rs: a completed group is not surfaced twice.
-        if self.receive_memory.reassembled_groups.contains(&group) {
+        if self.receive_memory.group_is_over(&group) {
             return None;
         }
         let ShardIngest::Complete(logical) = self.reassembly.ingest(trigger, Instant::now()) else {
@@ -2772,6 +2783,16 @@ impl EventLoopState {
         };
         self.receive_memory.reassembled_groups.insert(group);
         Some(*logical)
+    }
+
+    /// Reaps the partial groups that stalled or grew too old, and returns how many.
+    pub(crate) fn sweep_reassembly(&mut self, now: Instant) -> usize {
+        let mut reaped = 0;
+        for group in self.reassembly.sweep_stale(now) {
+            self.receive_memory.reaped_groups.insert(group);
+            reaped += 1;
+        }
+        reaped
     }
 
     /// Record a `conn_path` reading for `peer`; a reading that proves nothing
