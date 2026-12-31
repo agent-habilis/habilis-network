@@ -2123,6 +2123,16 @@ impl EventLoopState {
         self.linked_endpoints.len()
     }
 
+    /// Whether what this node broadcasts reaches a peer: a peer has a gossip link to it, or the
+    /// rendezvous has one and a member is live, which the gossip then reaches through it. The
+    /// rendezvous of a node that is alone reaches nobody.
+    #[must_use]
+    pub fn reaches_a_peer(&self) -> bool {
+        let a_member_is_live = self.live_keys().next().is_some();
+        self.linked_peers() > 0
+            || (a_member_is_live && self.rendezvous_flags.contains(&RendezvousFlag::Linked))
+    }
+
     /// The member behind each of `endpoints` that has one, for
     /// [`SendRoom::stalled`](crate::ops::SendRoom::stalled). The rendezvous is no member.
     pub(crate) fn people_at(&self, endpoints: &[EndpointId]) -> People {
