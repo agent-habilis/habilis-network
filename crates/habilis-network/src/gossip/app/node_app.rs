@@ -138,6 +138,9 @@ pub trait NodeApp: Send {
     /// sends each ticket to [`RepairTicket::author`]. The engine times the asks, so the app polls
     /// nothing. A whole group comes in the loop turn that completed it.
     ///
+    /// The hook runs inline on the event loop, which waits for it: an app starts its sends and
+    /// returns.
+    ///
     /// A lost ask needs nothing: the engine asks again. The ticket of a whole group comes once and
     /// is not repeated. An app whose send of it does not start keeps it and sends it again while the
     /// author is in the roster. An author that gets no word from this node counts it as not
