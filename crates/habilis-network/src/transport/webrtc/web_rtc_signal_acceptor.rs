@@ -4,6 +4,7 @@ use std::future::{self, Future};
 #[cfg(test)]
 use std::time::Duration;
 
+use super::answers::Answers;
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
 use super::signal_deadlines::SignalDeadlines;
@@ -23,9 +24,9 @@ use crate::transport::ceiling::DialReason;
 
 use crate::lookup::EndpointError;
 
-#[cfg(any(feature = "multihop", test))]
-use super::close_code;
-use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED};
+use super::close_code::{
+    CAP_REFUSED, EVICTED, NOT_A_NEIGHBOR, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED,
+};
 
 use crate::lookup;
 use iroh::endpoint::ConnectionError;
@@ -104,7 +105,7 @@ pub(crate) fn refused_not_a_neighbor(connection: &Connection) -> bool {
     matches!(
         connection.close_reason(),
         Some(ConnectionError::ApplicationClosed(ref close))
-            if close.error_code.into_inner() == u64::from(close_code::NOT_A_NEIGHBOR)
+            if close.error_code.into_inner() == u64::from(NOT_A_NEIGHBOR)
     )
 }
 
@@ -180,6 +181,7 @@ pub struct WebRtcSignalAcceptor {
     deadlines: SignalDeadlines,
     /// How far ICE may reach — host-only on a loopback mesh.
     ice: IceProfile,
+    answers: Answers,
     /// Tests only: how long an offer that arrived waits before it is handled, as on a loaded host.
     #[cfg(test)]
     handling_delay: Duration,
@@ -204,9 +206,17 @@ impl WebRtcSignalAcceptor {
             admission,
             deadlines: SignalDeadlines::DEFAULT,
             ice,
+            answers: Answers::Everyone,
             #[cfg(test)]
             handling_delay: Duration::ZERO,
         }
+    }
+
+    /// Answer only the peers of `answers`. A new acceptor answers everyone.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn answers(mut self, answers: Answers) -> Self {
+        self.answers = answers;
+        self
     }
 
     /// Shorten the deadlines, for tests that must not wait 45 real seconds.
@@ -258,7 +268,10 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         let connection = accepting.await?;
         #[cfg(test)]
         time::sleep(self.handling_delay).await;
-        self.end_dead_session(&connection, &held);
+        // `accept` reads the set of neighbors again. A tick between the 2 reads costs at most 1 refused offer.
+        if self.answers.includes(&connection.remote_id()) {
+            self.end_dead_session(&connection, &held);
+        }
         Ok(connection)
     }
 
@@ -273,6 +286,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // where sessions are keyed by peer, is impersonation rather than merely
         // a wasted negotiation.
         let remote = connection.remote_id();
+
+        if !self.answers.includes(&remote) {
+            tracing::debug!(target: LOG_TARGET, peer = %remote, "signal refused: not a neighbor");
+            connection.close(NOT_A_NEIGHBOR.into(), b"not a neighbor");
+            return future::ready(Ok(()));
+        }
 
         // The peer gave this offer up before we handled it: nobody waits for an answer.
         if connection.close_reason().is_some() {

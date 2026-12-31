@@ -28,6 +28,7 @@
 
 // Per-target JSEP: only these two helpers differ by backend. Everything above — the ALPN, the
 // envelope framing, the identity rule, the logging — is written once.
+mod answers;
 #[cfg(not(target_arch = "wasm32"))]
 mod backend_native;
 #[cfg(target_arch = "wasm32")]
@@ -52,6 +53,8 @@ pub(crate) mod signal_peer;
 pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
+#[cfg(feature = "multihop")]
+pub(crate) use answers::Answers;
 pub use consts::{MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN};
 pub use ice_profile::IceProfile;
 pub use nudge_acceptor::NudgeAcceptor;
