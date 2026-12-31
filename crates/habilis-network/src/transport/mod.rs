@@ -33,6 +33,7 @@ pub(crate) mod graft_backoff;
 pub(crate) mod ipc;
 pub(crate) mod outbox;
 pub(crate) mod payload_path;
+mod peer_quotas;
 mod pool;
 pub(crate) mod probe;
 pub(crate) mod proven_endpoints;
