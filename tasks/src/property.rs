@@ -1,8 +1,12 @@
 //! `cargo task property`: the property tests, the ones with `prop_` in their name.
 //!
-//! It builds only the targets that hold a property. A target that is missing from [`ROWS`] would
-//! never run, so a unit test compares the table with the sources.
+//! It runs the targets of [`ROWS`]. The library tests of netplay are built too, because 1 cargo
+//! call takes `--lib` for all its packages, and they run no test. A target that is missing from
+//! the table would never run, so a unit test compares the table with the sources.
 
+use std::collections::BTreeSet;
+
+use serde_json::Value;
 use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
@@ -82,21 +86,26 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, args: &[String]) -> TaskOutcome {
     }
     output::status("Running", "property-based tests (prop_)");
     let mut failed: Vec<String> = Vec::new();
+    let mut selected = false;
     for call in &calls {
+        each_target_holds_one(sh, call)?;
+        // the filters of `args` and the prefix are joined by OR, so they can select no property
         let listed = cmd!(sh, "cargo {call...} -- --list {args...}")
             .quiet()
             .read()?;
-        needs_a_test(&listed)?;
+        selected |= lists_a_property(&listed);
         let ran = cmd!(sh, "cargo {call...} -- {args...}").quiet().run();
         if let Err(error) = ran {
             failed.push(error.to_string());
         }
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(failed.join("\n").into())
+    if !failed.is_empty() {
+        return Err(failed.join("\n").into());
     }
+    if !selected {
+        return Err("no property ran: the arguments after `--` select none".into());
+    }
+    Ok(())
 }
 
 /// The arguments of each `cargo` call, up to `--`: 1 call for the root workspace, and 1 for each
@@ -134,7 +143,8 @@ fn call(rows: &[&Row]) -> Vec<String> {
     if rows.iter().any(|row| row.targets.contains(&LIBRARY)) {
         words.push("--lib".to_owned());
     }
-    for target in rows.iter().flat_map(|row| row.targets) {
+    let targets = rows.iter().flat_map(|row| row.targets);
+    for target in targets {
         if *target != LIBRARY {
             words.extend(["--test".to_owned(), (*target).to_owned()]);
         }
@@ -143,12 +153,88 @@ fn call(rows: &[&Row]) -> Vec<String> {
     words
 }
 
-/// libtest passes when a filter matches nothing, which reads as a green run.
-fn needs_a_test(listed: &str) -> TaskOutcome {
-    if listed.lines().any(|line| line.ends_with(": test")) {
+/// libtest passes when a filter matches nothing, which reads as a green run. So each test program
+/// of the call that a row names lists 1 property or more.
+fn each_target_holds_one(sh: &Shell, call: &[String]) -> TaskOutcome {
+    let built = cmd!(
+        sh,
+        "cargo {call...} --no-run --message-format=json-render-diagnostics"
+    )
+    .quiet()
+    .read()?;
+    let mut held: BTreeSet<(String, String)> = BTreeSet::new();
+    for program in built.lines().filter_map(TestProgram::parse) {
+        let path = &program.path;
+        let listed = cmd!(sh, "{path} --list {PREFIX}").quiet().read()?;
+        if lists_a_property(&listed) {
+            held.insert((program.package, program.target));
+        }
+    }
+    let empty = empty_targets(call, &held);
+    if empty.is_empty() {
         return Ok(());
     }
-    Err("no test has `prop_` in its name".into())
+    Err(format!("no test with `prop_` in its name: {}", empty.join(", ")).into())
+}
+
+/// Whether a `--list` output of a test program names a property.
+fn lists_a_property(listed: &str) -> bool {
+    listed
+        .lines()
+        .any(|line| line.contains(PREFIX) && line.ends_with(": test"))
+}
+
+/// 1 test program that a `cargo test --no-run` call built.
+#[derive(Debug, PartialEq, Eq)]
+struct TestProgram {
+    package: String,
+    /// As a target of a [`Row`].
+    target: String,
+    path: String,
+}
+
+impl TestProgram {
+    /// The test program of 1 line of the JSON output of cargo, if the line names one.
+    fn parse(line: &str) -> Option<Self> {
+        let message: Value = serde_json::from_str(line).ok()?;
+        if message["reason"] != "compiler-artifact" || message["profile"]["test"] != true {
+            return None;
+        }
+        let path = message["executable"].as_str()?.to_owned();
+        // `<source>#<version>`, or `<source>#<name>@<version>` when the folder has another name
+        let (source, tail) = message["package_id"].as_str()?.rsplit_once('#')?;
+        let package = match tail.split_once('@') {
+            Some((name, _version)) => name,
+            None => source.rsplit('/').next()?,
+        };
+        let kinds = message["target"]["kind"].as_array()?;
+        let target = if kinds.iter().any(|kind| kind == "test") {
+            message["target"]["name"].as_str()?
+        } else {
+            LIBRARY
+        };
+        Some(Self {
+            package: package.to_owned(),
+            target: target.to_owned(),
+            path,
+        })
+    }
+}
+
+/// The targets of the rows of `call` that `held` lacks.
+fn empty_targets(call: &[String], held: &BTreeSet<(String, String)>) -> Vec<String> {
+    let mut empty = Vec::new();
+    let called = ROWS
+        .iter()
+        .filter(|row| call.iter().any(|word| word == row.package));
+    for row in called {
+        for target in row.targets {
+            if !held.contains(&(row.package.to_owned(), (*target).to_owned())) {
+                empty.push(format!("{} {target}", row.package));
+            }
+        }
+    }
+    empty
 }
 
 #[cfg(test)]
@@ -157,7 +243,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{self as property, ROWS};
+    use super::{self as property, ROWS, TestProgram};
     use crate::util;
 
     /// Each Rust file below `folder`, without the build folders.
@@ -233,15 +319,65 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_no_property_is_an_error() {
+    fn a_list_of_ordinary_tests_names_no_property() {
         assert!(
-            property::needs_a_test("0 tests, 0 benchmarks\n").is_err(),
-            "a renamed prefix would leave the task green"
+            !property::lists_a_property("module::an_ordinary_one: test\n"),
+            "a filter of the user can select a test that is no property"
         );
         assert!(
-            property::needs_a_test("mod::prop_x: test\n").is_ok(),
+            property::lists_a_property("module::prop_x: test\n"),
             "1 property is enough"
         );
+    }
+
+    #[test]
+    fn each_package_of_a_call_needs_its_own_property() {
+        let call: Vec<String> = ["-p", "habilis-network-doc", "-p", "habilis-network-stream"]
+            .map(str::to_owned)
+            .to_vec();
+        let held = BTreeSet::from([("habilis-network-doc".to_owned(), "lib".to_owned())]);
+        assert_eq!(
+            property::empty_targets(&call, &held),
+            ["habilis-network-stream lib"],
+            "the property of 1 package does not stand for another"
+        );
+    }
+
+    #[test]
+    fn a_test_program_is_read_with_its_package_and_target() {
+        let line = |id: &str, kind: &str, name: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","package_id":"{id}","target":{{"kind":["{kind}"],"name":"{name}"}},"profile":{{"test":true}},"executable":"/t/x"}}"#
+            )
+        };
+        let cases = [
+            (
+                "path+file:///r/crates/a-b#0.1.0",
+                "lib",
+                "a_b",
+                ("a-b", "lib"),
+            ),
+            (
+                "path+file:///r/web/wasm#c-d@0.1.0",
+                "cdylib",
+                "c_d",
+                ("c-d", "lib"),
+            ),
+            (
+                "path+file:///r/crates/a-b#0.1.0",
+                "test",
+                "convergence",
+                ("a-b", "convergence"),
+            ),
+        ];
+        for (id, kind, name, (package, target)) in cases {
+            let program = TestProgram::parse(&line(id, kind, name)).expect("a test program");
+            assert_eq!(
+                (program.package.as_str(), program.target.as_str()),
+                (package, target),
+                "{id}"
+            );
+        }
     }
 
     #[test]
