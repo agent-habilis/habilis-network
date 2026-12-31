@@ -17,6 +17,8 @@ use crate::protocol::messages::Authored;
 use crate::protocol::{
     AppFrameParams, AppTag, AuthorKey, Channel, MessageBody, MessageKind, Nickname,
 };
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::topology::PathLabel;
 use crate::topology::TopologySnapshot;
 use crate::util::consts::MAX_MESSAGE_SIZE;
 
@@ -524,6 +526,14 @@ pub enum InspectTest {
         peer: String,
         /// Gets the count.
         reply: oneshot::Sender<u64>,
+    },
+    /// Tests only: the selected path of the pooled connection to the peer, the one that a directed
+    /// send writes on.
+    PooledPath {
+        /// The peer, by nickname.
+        peer: String,
+        /// Gets the path, or nothing with no pooled connection or no selected path.
+        reply: oneshot::Sender<Option<PathLabel>>,
     },
 }
 
@@ -1262,6 +1272,14 @@ impl MembershipApp {
                     .ok()
                     .map_or(0, |address| state.unicast_pool.dials_to(address.id));
                 let _ = reply.send(dials);
+                false
+            }
+            InspectTest::PooledPath { peer, reply } => {
+                let path = match known_peer(state, &peer) {
+                    Ok(address) => state.unicast_pool.pooled_path(address.id),
+                    Err(_) => None,
+                };
+                let _ = reply.send(path);
                 false
             }
             InspectTest::PairReading { peer, reply } => {

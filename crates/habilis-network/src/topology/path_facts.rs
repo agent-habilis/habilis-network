@@ -123,6 +123,35 @@ mod tests {
         );
     }
 
+    /// A multihop path that stays open beside a UDP path in use is listed, and it is not the path
+    /// in use: the report is what the frames take.
+    #[test]
+    fn a_selected_udp_path_beside_an_open_multihop_path_is_the_path_in_use() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let facts = PathFacts::of(
+            &[
+                path(PathLabel::Multihop, false, Some(9)),
+                path(PathLabel::Udp, true, Some(2)),
+            ],
+            Some(PathLabel::Multihop),
+        );
+        assert_eq!(
+            facts.in_use,
+            Some(PathLabel::Udp),
+            "the selected path, whatever was read before"
+        );
+        assert_eq!(
+            facts.kinds,
+            [PathLabel::Udp, PathLabel::Multihop],
+            "the multihop path is still open"
+        );
+        assert_eq!(
+            facts.rtt,
+            Some(Duration::from_millis(2)),
+            "the round trip of the path in use"
+        );
+    }
+
     /// The path in use is the best selected one. With none selected it is the last one read, while
     /// it is open, and else the best open one. It is `None` only when no path is open.
     #[test]

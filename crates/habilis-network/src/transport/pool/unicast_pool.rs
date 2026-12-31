@@ -10,9 +10,13 @@ use super::timeouts::{
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::topology::PathLabel;
 use crate::transport::admission::{BusyGuard, SignalAdmission};
 use crate::transport::ceiling::DialPlan;
 use crate::transport::payload_path;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::transport::probe;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -559,6 +563,19 @@ impl UnicastPool {
             .addrs
             .lock()
             .is_ok_and(|addrs| addrs.contains_key(&eid))
+    }
+
+    /// Tests only: the selected path of the pooled connection to `eid`, the one that a send writes
+    /// on. `None` with no open pooled connection, while no path of it is selected, and on a
+    /// contended lock.
+    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    pub(crate) fn pooled_path(&self, eid: EndpointId) -> Option<PathLabel> {
+        let conns = self.inner.conns.try_lock().ok()?;
+        let pooled = conns.get(&eid)?;
+        let open = probe::open_paths(&pooled.connection);
+        open.into_iter()
+            .find(|path| path.selected)
+            .map(|path| path.label)
     }
 
     /// The open pooled connection to `eid`, whoever opened it. A contended lock

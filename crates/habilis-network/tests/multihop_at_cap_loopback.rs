@@ -55,7 +55,7 @@ use habilis_network::membership::{
 use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
-use habilis_network::topology::{PathLabel, TopologySnapshot};
+use habilis_network::topology::{PathLabel, PeerLink, TopologySnapshot};
 use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
 use habilis_network_iroh_multihop_transport::MultihopCounters;
@@ -225,6 +225,19 @@ impl Member {
         self.membership
             .request(|reply| {
                 Request::InspectTest(InspectTest::DialsTo {
+                    peer: peer.to_owned(),
+                    reply,
+                })
+            })
+            .await
+            .expect("the loop answers")
+    }
+
+    /// The selected path of the connection that a directed send to `peer` writes on.
+    async fn pooled_path(&self, peer: &str) -> Option<PathLabel> {
+        self.membership
+            .request(|reply| {
+                Request::InspectTest(InspectTest::PooledPath {
                     peer: peer.to_owned(),
                     reply,
                 })
@@ -960,8 +973,56 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         &outsiders,
     );
 
-    end_try(alice, dave, joined).await;
+    check_the_report_then_end(alice, (far_nick, dave), joined).await;
     Ok(())
+}
+
+/// The last check of a try that passed, and then its end.
+async fn check_the_report_then_end(
+    mut alice: Member,
+    (far_nick, mut dave): (&str, Member),
+    joined: Vec<(&str, Member)>,
+) {
+    assert_report_follows_the_wire(&mut alice, &mut dave, far_nick).await;
+    end_try(alice, dave, joined).await;
+}
+
+/// Dave holds a connection that he opened to alice, so once the direct path is back the selector of
+/// alice is not held to multihop: her pinned connection sends on UDP, and her snapshot says so.
+async fn assert_report_follows_the_wire(alice: &mut Member, dave: &mut Member, far_nick: &str) {
+    alice.block_udp_to(Vec::new()).await;
+    dave.block_udp_to(Vec::new()).await;
+    let since = Instant::now();
+    let mut round = 0_u32;
+    loop {
+        round += 1;
+        let to_alice = format!("dave on a direct path {round}");
+        assert!(
+            delivered(dave, alice, "alice", &to_alice).await,
+            "the frame of dave never reached alice"
+        );
+        let to_dave = format!("alice on a direct path {round}");
+        assert!(
+            delivered(alice, dave, far_nick, &to_dave).await,
+            "the frame of alice never reached dave"
+        );
+        let wire = alice.pooled_path(far_nick).await;
+        let snapshot = alice.snapshot().await;
+        let link: &PeerLink = snapshot
+            .peers
+            .iter()
+            .find(|link| link.nickname.as_deref() == Some(far_nick))
+            .expect("alice lists dave");
+        if wire == Some(PathLabel::Udp) && link.pinned && link.path == wire {
+            assert_eq!(link.via, None, "a UDP path has no first hop: {link:?}");
+            return;
+        }
+        assert!(
+            since.elapsed() < STEP_DEADLINE,
+            "the pinned connection of alice writes on {wire:?}, and her snapshot reads {link:?}"
+        );
+        time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// The closes that ended past the 8 s production bound, from the lifecycle INFO line of
