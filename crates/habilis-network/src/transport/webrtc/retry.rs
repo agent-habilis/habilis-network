@@ -9,7 +9,7 @@ use iroh::{EndpointAddr, EndpointId};
 use crate::transport::LOG_TARGET;
 
 use crate::daemon::state;
-use crate::daemon::state::DirectState;
+use crate::daemon::state::{DirectState, LaneAsker};
 use crate::transport::probe;
 use crate::util::{clock, tuning};
 
@@ -97,6 +97,9 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// path, would wait for ever. A session is its way out, while a unit is free. At the ceiling this
 /// node stays held back, and a peer with no link to a member offers by itself (see
 /// [`session_policy::waits_for_the_offer`]).
+///
+/// A pair that lost its gossip link and reads as the relay is not held back at the ceiling, for as long as
+/// its want lasts: the node had the pair before, and the session is an extra.
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
     held_back_with(state, address, PassWant::Unmarked)
 }
@@ -109,19 +112,20 @@ pub(crate) fn held_back_with(
 ) -> bool {
     let now = clock::Instant::now();
     let linked = state.linked_endpoints.contains(&address.id);
-    if linked || state.lane_session_demanded(address.id, now) {
+    let asker = state.lane_asker(address.id, now);
+    if linked || asker == Some(LaneAsker::Send) {
         return false;
     }
     let admission = &state.webrtc_admission;
     let probe_failed = !state.relay_transport.relay_allowed()
         && state.direct.get(&address.id) == Some(&DirectState::RelayOnly);
     let sent_lately = state.unicast_pool.used_connection(address.id).is_some();
-    let unprompted =
-        (probe_failed || want == PassWant::Marked || state.lane_session_wanted(address.id, now))
-            && admission.session_fits_without_eviction(address.id);
+    let unprompted = (probe_failed || want == PassWant::Marked || asker.is_some())
+        && admission.session_fits_without_eviction(address.id);
     // A peer that evicted us lately is left alone by every proactive dial, and the offer of a
     // session is one. A held frame is a send, and a send dials at once.
-    admission.evicted_recently(address.id) || !(sent_lately || unprompted)
+    admission.evicted_recently(address.id)
+        || !(sent_lately || asker == Some(LaneAsker::LostLink) || unprompted)
 }
 
 /// Detach the sessions that nothing has held for

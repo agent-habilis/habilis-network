@@ -14,8 +14,7 @@ use std::collections::HashMap;
 use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::ceiling::DialReason;
+use crate::daemon::state::{DirectState, EventLoopState, LaneAsker};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
@@ -414,16 +413,16 @@ pub(crate) fn open_lane_after_proof(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
 ) {
-    open_lane(state, context, peer, DialReason::Demand);
+    open_lane(state, context, peer, LaneAsker::Send);
 }
 
 fn open_lane(
     state: &mut EventLoopState,
     context: &HandlerCtx<'_>,
     peer: EndpointId,
-    reason: DialReason,
+    asker: LaneAsker,
 ) {
-    state.want_lane_session_for(peer, reason, Instant::now());
+    state.want_lane_session_for(peer, asker, Instant::now());
     let has_session = state
         .webrtc
         .as_ref()
@@ -477,6 +476,6 @@ pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCt
             );
             continue;
         }
-        open_lane(state, context, peer, DialReason::Unprompted);
+        open_lane(state, context, peer, LaneAsker::Pass);
     }
 }

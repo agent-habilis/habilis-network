@@ -2308,17 +2308,17 @@ mod tests {
         assert!(!retry::held_back(&state, &pair), "a held frame is a send");
     }
 
-    /// The offer that no send asked for waits at a full ceiling, and never the one that a send asks
-    /// for. A peer that evicted us is left alone unless a send asks. The row of a pair whose probe
-    /// failed and the row of an unprompted want are the 2 that a full ceiling holds back.
+    /// The offer of a pass waits at a full ceiling. The offer that a send or a lost link asks for never waits
+    /// for a unit. A peer that evicted us is left alone unless a send asks. The row of a pair whose probe
+    /// failed and the row of the want of a pass are the 2 that a full ceiling holds back.
     #[test]
     fn at_a_full_ceiling_only_a_pair_that_a_send_or_a_link_asks_for_is_offered_a_session() {
         use crate::daemon::state::DirectState;
-        use DialReason::{Demand, Unprompted};
+        use crate::daemon::state::LaneAsker::{self, LostLink, Pass, Send};
 
         #[derive(Debug, Clone, Copy)]
         struct Row {
-            want: Option<DialReason>,
+            want: Option<LaneAsker>,
             probe_failed: bool,
             linked: bool,
             evicted_us: bool,
@@ -2339,16 +2339,19 @@ mod tests {
         for row in [
             case(None, false, false, false, (true, true)),
             case(None, true, false, false, (false, true)),
-            case(Some(Unprompted), false, false, false, (false, true)),
-            case(Some(Unprompted), true, false, false, (false, true)),
-            case(Some(Demand), false, false, false, (false, false)),
-            case(Some(Demand), true, false, false, (false, false)),
+            case(Some(Pass), false, false, false, (false, true)),
+            case(Some(Pass), true, false, false, (false, true)),
+            case(Some(LostLink), false, false, false, (false, false)),
+            case(Some(LostLink), true, false, false, (false, false)),
+            case(Some(LostLink), false, false, true, (true, true)),
+            case(Some(Send), false, false, false, (false, false)),
+            case(Some(Send), true, false, false, (false, false)),
             case(None, false, true, false, (false, false)),
             case(None, true, true, false, (false, false)),
             case(None, false, false, true, (true, true)),
             case(None, true, false, true, (true, true)),
-            case(Some(Unprompted), false, false, true, (true, true)),
-            case(Some(Demand), false, false, true, (false, false)),
+            case(Some(Pass), false, false, true, (true, true)),
+            case(Some(Send), false, false, true, (false, false)),
             case(None, false, true, true, (false, false)),
         ] {
             for (is_full, waits) in [(false, row.waits.0), (true, row.waits.1)] {
@@ -2361,8 +2364,8 @@ mod tests {
                         .webrtc_admission
                         .set_neighbors(&HashSet::from([holder]));
                 }
-                if let Some(reason) = row.want {
-                    state.want_lane_session_for(peer, reason, clock::Instant::now());
+                if let Some(asker) = row.want {
+                    state.want_lane_session_for(peer, asker, clock::Instant::now());
                 }
                 if row.probe_failed {
                     state.direct.insert(peer, DirectState::RelayOnly);
@@ -2380,6 +2383,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **A lost link gets its offer at a full ceiling.** A proven pair reads as the relay when its link goes down, and
+    /// each unit of this node is taken. The offer goes out at once, and its session evicts nobody.
+    #[test]
+    fn a_lost_link_at_a_full_ceiling_is_offered_a_session_that_evicts_nobody() {
+        use super::session_policy::PassWant;
+        use crate::daemon::state::DirectState;
+        use crate::util::jitter::Spread;
+
+        let _guard = ::habilis_network_test_tracing::init();
+        let (local, peer) = (testing::endpoint_id(1), testing::endpoint_id(7));
+        let pair = EndpointAddr::new(peer)
+            .with_relay_url("https://relay.invalid".parse().expect("relay url"));
+        let mut state = testing::fresh_state();
+        state.local_udp_transport = UdpTransport::Present;
+        state.webrtc_admission = SignalAdmission::new(1);
+        state
+            .webrtc_admission
+            .set_neighbors(&HashSet::from([testing::endpoint_id(8)]));
+        state
+            .peer_endpoints
+            .insert(testing::nick("bob"), pair.clone());
+        state.direct.insert(peer, DirectState::Direct);
+        state.path_kinds.insert(peer, PathKind::Relay);
+
+        let lost = state.on_link_loss(peer, clock::Instant::now(), Spread::new(0.0));
+        assert_eq!(lost, Some(pair.clone()), "the loss asks for an offer");
+        assert!(
+            negotiate_session::offers_now(&state, local, &pair, PassWant::Unmarked),
+            "the offer of the lost link waits for a free unit"
+        );
+        assert_eq!(
+            negotiate_session::offer_reason(&state, peer),
+            DialReason::Unprompted,
+            "no send asked, so the session is an extra"
+        );
     }
 
     /// What ends the wait of a pair whose probe failed at a full ceiling.

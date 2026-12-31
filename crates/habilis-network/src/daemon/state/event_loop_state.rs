@@ -7,9 +7,9 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
-    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
-    Syncing, key_of_error, watchdog,
+    JoinAsk, KeyOfError, LaneAsker, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay,
+    PingRound, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing,
+    StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -24,7 +24,6 @@ use crate::daemon::takeover::Takeover;
 use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
 use crate::transport::UdpTransport;
-use crate::transport::ceiling::DialReason;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -460,9 +459,7 @@ impl ChannelDocs {
 #[derive(Debug, Clone, Copy)]
 struct LaneWant {
     since: Instant,
-    /// Whether the session may evict at the ceiling. An unprompted pass (graft or routed-pair
-    /// sweep) never downgrades [`DialReason::Demand`].
-    reason: DialReason,
+    asker: LaneAsker,
 }
 
 /// What the receive path remembers about frames it handled or refused. Each set is bounded.
@@ -1550,41 +1547,36 @@ impl EventLoopState {
 
     /// A frame is held for the lane peer `peer` at `now`: its session is wanted on demand.
     pub(crate) fn want_lane_session(&mut self, peer: EndpointId, now: Instant) {
-        self.want_lane_session_for(peer, DialReason::Demand, now);
+        self.want_lane_session_for(peer, LaneAsker::Send, now);
     }
 
-    /// A lane session is wanted for `peer` at `now`, for `reason`. An unprompted want never
-    /// downgrades or renews an unexpired demand want for `peer`.
+    /// A lane session is wanted for `peer` at `now`, by `asker`. An asker never replaces or renews the unexpired
+    /// want of a stronger one.
     pub(crate) fn want_lane_session_for(
         &mut self,
         peer: EndpointId,
-        reason: DialReason,
+        asker: LaneAsker,
         now: Instant,
     ) {
         let window = LANE_WANTED;
         self.lane_wanted
             .retain(|_, want| now.saturating_duration_since(want.since) < window);
-        if reason == DialReason::Unprompted && self.lane_session_demanded(peer, now) {
+        if self.lane_asker(peer, now) > Some(asker) {
             return;
         }
         self.lane_wanted
-            .insert(peer, LaneWant { since: now, reason });
+            .insert(peer, LaneWant { since: now, asker });
     }
 
     /// Whether a lane session is wanted for `peer` within the last `LANE_WANTED`.
     pub(crate) fn lane_session_wanted(&self, peer: EndpointId, now: Instant) -> bool {
-        self.lane_wanted
-            .get(&peer)
-            .is_some_and(|want| now.saturating_duration_since(want.since) < LANE_WANTED)
+        self.lane_asker(peer, now).is_some()
     }
 
-    /// Whether a send asked for `peer`'s lane session within the last `LANE_WANTED`. A lost link asks with
-    /// [`DialReason::Unprompted`], because the peer can end the link itself.
-    pub(crate) fn lane_session_demanded(&self, peer: EndpointId, now: Instant) -> bool {
-        self.lane_wanted.get(&peer).is_some_and(|want| {
-            want.reason == DialReason::Demand
-                && now.saturating_duration_since(want.since) < LANE_WANTED
-        })
+    /// Who asked for `peer`'s lane session within the last `LANE_WANTED`.
+    pub(crate) fn lane_asker(&self, peer: EndpointId, now: Instant) -> Option<LaneAsker> {
+        let want = self.lane_wanted.get(&peer)?;
+        (now.saturating_duration_since(want.since) < LANE_WANTED).then_some(want.asker)
     }
 
     /// A proven pair lost its gossip link: what follows is one plan, from the verdict of the pair, the path that it
@@ -1618,7 +1610,7 @@ impl EventLoopState {
             }
             LinkLossPlan::RelayRace => {
                 let address = self.member_address_of(peer)?;
-                self.want_lane_session_for(peer, DialReason::Unprompted, now);
+                self.want_lane_session_for(peer, LaneAsker::LostLink, now);
                 Some(address)
             }
             LinkLossPlan::Leave => None,

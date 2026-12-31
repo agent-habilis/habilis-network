@@ -10,8 +10,7 @@ use super::{graft_request, lanes, regraft};
 use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::{DirectState, EventLoopState};
-use crate::transport::ceiling::DialReason;
+use crate::daemon::state::{DirectState, EventLoopState, LaneAsker};
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc::offer::Origin;
 use crate::transport::webrtc::session_policy::PassWant;
@@ -173,7 +172,7 @@ pub(crate) fn ensure_direct_from(
             // for ever, and no member would link to another.
             state.direct.entry(peer).or_insert(DirectState::Pending);
             if want_session {
-                state.want_lane_session_for(peer, DialReason::Unprompted, Instant::now());
+                state.want_lane_session_for(peer, LaneAsker::Pass, Instant::now());
                 let admitted = webrtc::negotiate_session::negotiate_session_from(
                     state,
                     context,

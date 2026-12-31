@@ -12,7 +12,7 @@ use crate::transport::LOG_TARGET;
 use crate::transport::ceiling::DialReason;
 
 use crate::daemon::state;
-use crate::daemon::state::DirectState;
+use crate::daemon::state::{DirectState, LaneAsker};
 use crate::util::clock;
 
 /// Offer a session to `peer`, if the pair needs one and nothing holds it back. Returns the epoch of
@@ -193,7 +193,7 @@ pub(crate) fn offers_now(
 /// Whether the session of an offer to `peer` may evict at the ceiling: a send asked for it or uses a
 /// connection of the peer, or the peer is a gossip neighbor. An answer to the peer is no such send.
 pub(crate) fn offer_reason(state: &state::EventLoopState, peer: EndpointId) -> DialReason {
-    let asked: bool = state.lane_session_demanded(peer, clock::Instant::now())
+    let asked: bool = state.lane_asker(peer, clock::Instant::now()) == Some(LaneAsker::Send)
         || state.unicast_pool.used_connection(peer).is_some()
         || state.linked_endpoints.contains(&peer);
     if asked {
