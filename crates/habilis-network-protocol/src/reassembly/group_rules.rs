@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use habilis_network_util::consts::{
-    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_WAIT, REASSEMBLY_GROUP_MAX_BYTES,
-    REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS, REASSEMBLY_ASK_MAX_WAIT,
+    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
 };
 
 /// What a buffered group says of itself, for the check of a new shard against it.
@@ -82,6 +82,14 @@ pub(super) fn group_fate(idle: Duration, age: Duration) -> GroupFate {
     } else {
         GroupFate::Keep
     }
+}
+
+/// Whether a group that holds `held` shards, the highest of them at `highest`, lacks more below it
+/// than one ask holds. Such a group does not wait to stop gaining: its asks are due from its birth
+/// and from each ask, not from its last gain. An ask of it names only indexes below `highest`,
+/// because the limit of an ask ends it first.
+pub(super) fn holes_behind(held: u32, highest: u32) -> bool {
+    highest.saturating_add(1).saturating_sub(held) > REASSEMBLY_ASK_MAX_SHARDS
 }
 
 /// What became of the last ask of a partial group.

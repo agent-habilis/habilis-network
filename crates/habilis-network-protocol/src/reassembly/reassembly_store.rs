@@ -105,10 +105,20 @@ fn shard_count(ranges: &[RangeInclusive<u32>]) -> u32 {
 impl PartialGroup {
     /// When the group next asks its author.
     fn due(&self) -> Instant {
+        let held = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        let behind = self
+            .slots
+            .last_key_value()
+            .is_some_and(|(highest, _)| group_rules::holes_behind(held, *highest));
         let (from, state) = match &self.ask {
+            None if behind => (self.created_at, AskState::NotAsked),
             None => (self.last_seen, AskState::NotAsked),
             Some(ask) => (
-                self.last_seen.max(ask.at),
+                if behind {
+                    ask.at
+                } else {
+                    self.last_seen.max(ask.at)
+                },
                 AskState::Asked {
                     size: ask.size,
                     came: ask.came,

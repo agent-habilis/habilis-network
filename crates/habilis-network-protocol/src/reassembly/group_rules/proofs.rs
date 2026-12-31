@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use habilis_network_util::consts::{
-    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_WAIT, REASSEMBLY_GROUP_MAX_BYTES,
-    REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS, REASSEMBLY_ASK_MAX_WAIT,
+    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
 };
 
 use crate::reassembly::group_rules::{
@@ -141,4 +141,22 @@ fn a_first_ask_waits_the_idle_time() {
         "a first ask that does not wait the idle time"
     );
     kani::cover!(delay == REASSEMBLY_ASK_IDLE, "a first ask");
+}
+
+/// A group is behind exactly when the indexes up to its highest one that it lacks are more than one
+/// ask holds.
+#[kani::proof]
+fn a_group_is_behind_when_it_lacks_more_than_one_ask_below_its_highest() {
+    let held: u32 = kani::any();
+    let highest: u32 = kani::any_where(|highest: &u32| *highest < u32::MAX);
+    kani::assume(held <= highest + 1);
+
+    let behind = group_rules::holes_behind(held, highest);
+
+    assert!(
+        behind == (highest + 1 - held > REASSEMBLY_ASK_MAX_SHARDS),
+        "a group is behind by another count of holes"
+    );
+    kani::cover!(behind, "a group with many holes");
+    kani::cover!(!behind && held > 0, "a group with few holes");
 }

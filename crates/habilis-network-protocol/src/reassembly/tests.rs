@@ -1043,6 +1043,57 @@ fn an_ask_that_named_nothing_waits_the_idle_time() {
     assert_eq!(delay, REASSEMBLY_ASK_IDLE, "an empty ask is due at once");
 }
 
+/// Gives the shards `indexes` of a group of 10000 one each 500 ms, takes what is due after each, and
+/// returns each ask with the time that it came at, counted from `start`.
+fn trickle(
+    store: &mut ReassemblyStore,
+    indexes: &[u32],
+    start: Instant,
+) -> Vec<(u128, RepairTicket)> {
+    let mut told = Vec::new();
+    for (step, index) in (0_u32..).zip(indexes) {
+        let after = Duration::from_millis(500) * step;
+        give(store, UUID, *index, 10_000, start + after);
+        for ticket in asks(store, start + after) {
+            told.push((after.as_millis(), ticket));
+        }
+    }
+    told
+}
+
+/// A group with more holes than one ask holds is asked for while it still gains, 2 s after its
+/// birth and then 2 s after each ask, and only for what lies below its highest shard.
+#[test]
+fn a_gaining_group_with_many_holes_is_asked_every_idle_time() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let indexes: Vec<u32> = (0..9).map(|step| step * 400).collect();
+    let told = trickle(&mut store, &indexes, start);
+    let times: Vec<u128> = told.iter().map(|(at, _)| *at).collect();
+    assert_eq!(times, [2000, 4000], "asks at other times than each 2 s");
+    let highest_at_first = 1600;
+    let above = told[0]
+        .1
+        .missing
+        .iter()
+        .find(|range| *range.end() >= highest_at_first);
+    assert_eq!(above, None, "the ask names a shard above the highest held");
+}
+
+/// A group with no more holes than one ask holds waits until it stops gaining.
+#[test]
+fn a_gaining_group_with_few_holes_is_not_asked() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let indexes: Vec<u32> = (0..9).map(|step| step * 20).collect();
+    let told = trickle(&mut store, &indexes, start);
+    assert_eq!(
+        told.len(),
+        0,
+        "a gaining group with few holes was asked for"
+    );
+}
+
 #[test]
 fn a_group_that_completes_says_so_once() {
     let start = Instant::now();
