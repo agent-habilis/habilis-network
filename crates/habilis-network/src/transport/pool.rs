@@ -728,7 +728,7 @@ mod tests {
                     place: Mutex::new(None),
                 });
                 let waker = Waker::from(Arc::clone(&next));
-                let mut ended = Box::pin(outcome.changed());
+                let mut ended = std::pin::pin!(outcome.changed());
                 let waiting = ended.as_mut().poll(&mut Context::from_waker(&waker));
                 assert!(waiting.is_pending(), "the dial of the probe goes on");
                 drop(probe);
@@ -1203,7 +1203,7 @@ mod tests {
                 admission.note_success(testing::endpoint_id(7));
                 pool.set_admission(admission);
                 let sending = pool.clone();
-                let send = tokio::spawn(async move {
+                let dialer = tokio::spawn(async move {
                     let frame = bytes::Bytes::from_static(b"one");
                     sending.dial_and_send(peer, frame).await
                 });
@@ -1214,7 +1214,7 @@ mod tests {
                     .await
                     .expect("the wait of the probe ends with the dial");
                 let refusal = probe.expect_err("nobody answers").to_string();
-                let sent = send.await.expect("the send ends");
+                let sent = dialer.await.expect("the send ends");
                 endpoint.close().await;
 
                 assert!(sent.is_err(), "the peer never answers the send");
