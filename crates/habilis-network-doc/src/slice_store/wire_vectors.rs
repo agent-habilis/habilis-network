@@ -11,7 +11,7 @@ use std::fs;
 
 use habilis_network_chunks::Root;
 use habilis_network_protocol::messages::Verified;
-use habilis_network_protocol::{AuthorKey, Channel, Identity, Message, SymmetricKey};
+use habilis_network_protocol::{AuthorKey, Channel, Identity, Message, SymmetricKey, base64url};
 use habilis_network_util::clock::Instant;
 use serde_json::{Map, Value, json};
 
@@ -123,7 +123,7 @@ const ROWS: &[Row] = &[
 ];
 
 /// The sealed body: produced once, with the channel key of these fixtures, from a body of the store.
-const SEALED: &str = include_str!("../../wire-vectors/doc-sealed-body-v1-enc.json");
+const SEALED: &str = include_str!("../../wire-vectors/doc-sealed-body-v2-enc.json");
 
 /// The channel key of the sealed fixture.
 fn channel_key() -> SymmetricKey {
@@ -200,7 +200,7 @@ fn a_store_reads_each_body_fixture() {
     );
 }
 
-/// The sealed body opens with the channel key to its text, and is the envelope `{"k":"enc","d":<Base58>}` of a nonce,
+/// The sealed body opens with the channel key to its text, and is the envelope `{"k":"enc","d":<Base64>}` of a nonce,
 /// the text and a tag; a plain body does not pass on a passworded mesh.
 #[test]
 fn the_sealed_body_fixture_opens_to_its_text_and_has_its_shape() {
@@ -222,9 +222,9 @@ fn the_sealed_body_fixture_opens_to_its_text_and_has_its_shape() {
         "the order of the fields"
     );
     assert_eq!(envelope["k"], "enc", "the tag of the envelope");
-    let data = bs58::decode(envelope["d"].as_str().expect("a text")).into_vec();
+    let data = base64url::decode(envelope["d"].as_str().expect("a text"));
     assert_eq!(
-        data.expect("Base58").len(),
+        data.expect("Base64").len(),
         12 + SEALED_PLAINTEXT.len() + 16,
         "the blob is a nonce, the text and a tag"
     );
@@ -249,7 +249,7 @@ fn the_folder_and_the_table_name_the_same_files() {
         files.push(entry.file_name().to_string_lossy().into_owned());
     }
     files.sort();
-    let mut rows: Vec<String> = vec!["doc-sealed-body-v1-enc.json".to_owned()];
+    let mut rows: Vec<String> = vec!["doc-sealed-body-v2-enc.json".to_owned()];
     for row in ROWS {
         rows.push(row.file.to_owned());
     }

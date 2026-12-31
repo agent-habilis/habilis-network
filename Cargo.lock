@@ -1491,7 +1491,6 @@ dependencies = [
 name = "habilis-network-doc"
 version = "0.15.0"
 dependencies = [
- "bs58",
  "habilis-network-chunks",
  "habilis-network-property",
  "habilis-network-protocol",

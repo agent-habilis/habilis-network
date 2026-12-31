@@ -11,6 +11,7 @@ use std::fs;
 use serde_json::Value;
 
 use super::{open_symmetric, unseal_from_body};
+use crate::base64url;
 use crate::crypto::SymmetricKey;
 use crate::identity::{self, Identity};
 use crate::messages::MessageBody;
@@ -34,12 +35,12 @@ fn text_of(text: &'static str) -> &'static str {
         .expect("a fixture ends with a newline")
 }
 
-const ENVELOPE: &str = include_str!("../../wire-vectors/seal-envelope-v1-directed.json");
+const ENVELOPE: &str = include_str!("../../wire-vectors/seal-envelope-v2-directed.json");
 const SYMMETRIC: &str = include_str!("../../wire-vectors/seal-symmetric-v1-blob.hex");
 
 /// The envelope of a directed body opens with the secret of its recipient to the text that was sealed, and has
 /// the fields of its form: the version, the ephemeral key (32 bytes), the nonce (12) and the ciphertext (the text
-/// and a tag of 16), each in Base58.
+/// and a tag of 16), each in URL-safe Base64 with no padding.
 #[test]
 fn the_envelope_fixture_opens_to_its_text_and_has_its_shape() {
     let _guard = ::habilis_network_test_tracing::init();
@@ -65,8 +66,7 @@ fn the_envelope_fixture_opens_to_its_text_and_has_its_shape() {
     );
     let decode = |field: &str| {
         let text = envelope[field].as_str().expect("a text field");
-        let bytes = bs58::decode(text).into_vec();
-        bytes.expect("the field is Base58")
+        base64url::decode(text).expect("the field is Base64")
     };
     assert_eq!(decode("epk").len(), 32, "the ephemeral key has 32 bytes");
     assert_eq!(decode("n").len(), 12, "the nonce has 12 bytes");
@@ -120,7 +120,7 @@ fn the_folder_and_the_table_name_the_same_files() {
     assert_eq!(
         files,
         [
-            "seal-envelope-v1-directed.json",
+            "seal-envelope-v2-directed.json",
             "seal-symmetric-v1-blob.hex"
         ],
         "the seal fixtures and the rows differ"
