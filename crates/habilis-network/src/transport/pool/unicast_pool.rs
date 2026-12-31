@@ -3,7 +3,6 @@
 use super::asker::Asker;
 use super::in_flight_dial::InFlightDial;
 use super::outgoing_frame::OutgoingFrame;
-use super::plan_release::PlanRelease;
 use super::registration::Registration;
 use super::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use super::timeouts::{
@@ -280,8 +279,10 @@ impl UnicastPool {
     /// takes no direct unit, and its path selector refuses any other path. Below the ceiling, or
     /// with no route, the dial is direct and evicts when its connection registers, as it always did.
     /// The decision and the reservation of a free unit are one step under the lock of the table, so
-    /// that parallel dials at one unit below the ceiling do not all dial direct.
-    fn plan_dial(&self, eid: EndpointId, route: Option<iroh::TransportAddr>, asker: Asker) {
+    /// that parallel dials at one unit below the ceiling do not all dial direct. Only the owner of `dial`
+    /// can plan it, and its end gives the plan back.
+    fn plan_dial(&self, dial: &InFlightDial, route: Option<iroh::TransportAddr>, asker: Asker) {
+        let eid = dial.eid;
         let Some(admission) = self.inner.admission.get() else {
             return;
         };
@@ -371,10 +372,13 @@ impl UnicastPool {
         if evicted_us {
             bail!("unicast probe waits: the peer evicted our connection lately");
         }
-        if !self.reserve_unprompted_dial(eid) {
+        let registration = self.register_dial(eid);
+        if let Registration::Dialer(dial) = &registration
+            && !self.reserve_unprompted_dial(dial)
+        {
             bail!("{AT_CEILING}");
         }
-        Ok(self.register_dial(eid))
+        Ok(registration)
     }
 
     /// The place of a courtesy send, or `None` when the node may not dial for it. A waiter has a dial to
@@ -388,10 +392,10 @@ impl UnicastPool {
         route: impl FnOnce() -> Option<iroh::TransportAddr>,
     ) -> Option<Registration> {
         let registration = self.register_dial(eid);
-        if matches!(registration, Registration::Dialer(_)) {
+        if let Registration::Dialer(dial) = &registration {
             match route() {
-                Some(route) => self.plan_dial(eid, Some(route), Asker::Courtesy),
-                None if self.reserve_unprompted_dial(eid) => {}
+                Some(route) => self.plan_dial(dial, Some(route), Asker::Courtesy),
+                None if self.reserve_unprompted_dial(dial) => {}
                 None => return None,
             }
         }
@@ -922,8 +926,8 @@ impl UnicastPool {
         route: Option<iroh::TransportAddr>,
     ) -> Result<()> {
         let registration = self.register_dial(eid);
-        if matches!(registration, Registration::Dialer(_)) {
-            self.plan_dial(eid, route, Asker::Courtesy);
+        if let Registration::Dialer(dial) = &registration {
+            self.plan_dial(dial, route, Asker::Courtesy);
         }
         self.send_for(Asker::Courtesy, registration, eid, bytes)
             .await
@@ -1247,8 +1251,8 @@ impl UnicastPool {
         route: impl FnOnce() -> Option<iroh::TransportAddr>,
     ) -> Registration {
         let registration = self.register_dial(eid);
-        if matches!(registration, Registration::Dialer(_)) {
-            self.plan_dial(eid, route(), Asker::Send);
+        if let Registration::Dialer(dial) = &registration {
+            self.plan_dial(dial, route(), Asker::Send);
         }
         registration
     }
@@ -1293,20 +1297,8 @@ impl UnicastPool {
             return Ok(connection);
         }
         let registration = self.probe_place(eid)?;
-        // A probe that dials owns the unit that it reserved, and gives it back when it fails. A probe
-        // that waits for the dial of another caller owns nothing: the dialer holds the reservation of
-        // the peer, and a send that waits behind a probe uses the unit that the probe reserved.
-        let release =
-            matches!(registration, Registration::Dialer(_)).then(|| PlanRelease::new(self, eid));
-        let result = self
-            .connection_through(registration, eid, Asker::Probe)
-            .await;
-        if result.is_ok()
-            && let Some(release) = release
-        {
-            release.disarm();
-        }
-        result
+        self.connection_through(registration, eid, Asker::Probe)
+            .await
     }
 
     /// The probe on `eid` has ended, whatever its verdict. A connection that only
@@ -1347,7 +1339,6 @@ impl UnicastPool {
         let planned = self.inner.routes.lock().remove(&eid);
         if let Some(connection) = self.open_pooled(eid, asker).await {
             if !self.route_replaces(eid, planned.as_ref()) {
-                self.release_plan(eid);
                 return Ok(connection);
             }
             self.evict_if_same(eid, &connection).await;
@@ -1406,7 +1397,6 @@ impl UnicastPool {
                 Ok(connection)
             }
             Err(error) => {
-                self.release_plan(eid);
                 let took = SystemTime::now()
                     .duration_since(started)
                     .unwrap_or_default();
@@ -1444,13 +1434,13 @@ impl UnicastPool {
     }
 
     /// Take a unit for a dial that no send asked for, or refuse it when the node is at its
-    /// ceiling: such a dial evicts nobody. The dial gives the unit back when it ends with no
-    /// connection (see [`Self::release_plan`]).
-    fn reserve_unprompted_dial(&self, eid: EndpointId) -> bool {
+    /// ceiling: such a dial evicts nobody. Only the owner of `dial` can reserve for it, and its end gives
+    /// the unit back.
+    fn reserve_unprompted_dial(&self, dial: &InFlightDial) -> bool {
         self.inner
             .admission
             .get()
-            .is_none_or(|admission| admission.reserve_proactive(eid))
+            .is_none_or(|admission| admission.reserve_proactive(dial.eid))
     }
 
     /// The address of the next dial of `eid`. A pinned dial takes its route and no other address. Any
@@ -1503,8 +1493,8 @@ impl UnicastPool {
             .is_some_and(|admission| admission.is_demoted_quic(eid))
     }
 
-    /// The dial that [`Self::plan_dial`] planned ends without a new connection: the unit that it
-    /// reserved and the pin that it set go back.
+    /// The dial of `eid` ended: the unit that it reserved and the pin that it set go back, if no
+    /// connection took them. Only the end of an [`InFlightDial`] calls this, under the lock of `dialing`.
     pub(in crate::transport::pool) fn release_plan(&self, eid: EndpointId) {
         if let Some(admission) = self.inner.admission.get() {
             admission.release_dial(eid);

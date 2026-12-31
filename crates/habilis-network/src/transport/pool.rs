@@ -9,7 +9,6 @@ mod committed;
 mod hold;
 mod in_flight_dial;
 mod outgoing_frame;
-mod plan_release;
 mod registration;
 mod send_fault;
 mod uncommitted_stream;
@@ -44,6 +43,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Wake, Waker};
     use std::{future, mem, net};
     use tokio::sync::{Notify, mpsc};
     use tokio::{runtime, task, time};
@@ -676,6 +676,82 @@ mod tests {
             );
             router.shutdown().await.expect("shutdown");
             client.close().await;
+        });
+    }
+
+    /// Wakes a waiter of the dial to `peer`, which registers as the next dialer at once.
+    struct NextDialer {
+        pool: super::UnicastPool,
+        peer: iroh::EndpointId,
+        route: Option<iroh::TransportAddr>,
+        place: Mutex<Option<super::registration::Registration>>,
+    }
+
+    impl Wake for NextDialer {
+        // the trait takes the shared handle that each waker holds
+        fn wake(self: Arc<Self>) {
+            let route = self.route.clone();
+            let place = self.pool.register_planned_dial(self.peer, || route);
+            *self.place.lock().expect("place") = Some(place);
+        }
+    }
+
+    /// **The end of a dial takes only its own plan.** A probe is dropped in its dial, and a send registers as the next
+    /// dialer as soon as the outcome is out, before the drop of the probe is over. The plan of the send stays, so its
+    /// connection evicts at the ceiling, or its pin holds when it has a route.
+    #[test]
+    fn the_end_of_a_dropped_probe_leaves_the_plan_of_the_next_dialer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            for route in [None, Some(a_route())] {
+                let pinned = route.is_some();
+                let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+                let admission = SignalAdmission::new(1);
+                pool.set_admission(admission.clone());
+                let _gate = pool.hold_next_dial();
+                let mut probe = Box::pin(pool.probe_connection(server));
+                let started = probe.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(started.is_pending(), "the dial of the probe is held");
+                let member = testing::endpoint_id(7);
+                admission.note_success(member);
+
+                let super::registration::Registration::Waiter(mut outcome) =
+                    pool.register_dial(server)
+                else {
+                    panic!("the probe is the dialer");
+                };
+                // the waker of the waiter, and this test, which reads the place
+                let next = Arc::new(NextDialer {
+                    pool: pool.clone(),
+                    peer: server,
+                    route,
+                    place: Mutex::new(None),
+                });
+                let waker = Waker::from(Arc::clone(&next));
+                let mut ended = Box::pin(outcome.changed());
+                let waiting = ended.as_mut().poll(&mut Context::from_waker(&waker));
+                assert!(waiting.is_pending(), "the dial of the probe goes on");
+                drop(probe);
+
+                let place = next.place.lock().expect("place").take();
+                assert!(
+                    matches!(place, Some(super::registration::Registration::Dialer(_))),
+                    "the send is the next dialer"
+                );
+                let opened = admission
+                    .lock()
+                    .ceiling
+                    .register_quic(server, Instant::now());
+                let evicted = if pinned { vec![] } else { vec![member] };
+                assert_eq!(
+                    (opened.evict, admission.is_pinned(server)),
+                    (evicted, pinned),
+                    "the connection of the send follows its own plan, with a route: {pinned}"
+                );
+                drop(place);
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            }
         });
     }
 
