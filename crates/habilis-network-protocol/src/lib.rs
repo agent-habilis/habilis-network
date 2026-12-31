@@ -13,7 +13,6 @@ mod author_key;
 pub mod base64_error;
 pub use base64_error as base64check;
 pub mod base64url;
-pub mod base64url;
 mod content_hash;
 pub mod crypto;
 mod dedup_key;
