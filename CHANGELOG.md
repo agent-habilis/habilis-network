@@ -1,3 +1,37 @@
+## 0.14.0 (2026-12-31)
+
+### Breaking Changes
+
+#### Observer members, and every open path of a link
+
+A node can join as an observer: it carries the mesh as any member does, sends
+and answers directed requests, and writes nothing in the application. The other
+members name it as an observer in their roster. A link of the topology snapshot
+names the author key of its peer, every path kind that is open to it, and the
+round trip.
+
+Breaking: `MeshSender::broadcast` now returns `Result<(), SendError>`, and it
+fails with `SendError::Observer` for an observer.
+
+#### A peer with an open connection has a path
+
+Breaking: the path label `unknown` is gone. `peer_path` and the `path` of a
+topology snapshot link are absent (`null` in JSON) only when no connection to the
+peer is open. Both read the same open connections, so they agree, and a peer that
+only gossips has a path as soon as it is a neighbor.
+
+A peer that is `pinned` could read `multihop` while its frames went over `udp`.
+The `path` of a link is now what frames take: a pinned peer that opened a
+connection to this node may read `udp`, with no `via`.
+
+#### The direct connection is named `udp`
+
+Breaking: the path label `ip` is now `udp`, the name the mesh transport option
+already has. It changes in the topology snapshot, in the `path` of `peers`, in
+`PathLabel`, `PathKind` and `Rung`, in the test hooks (`block_udp_to`,
+`cut_udp_to`) and in the census log fields (`idle_net_recv_udp`,
+`net_udp_added`). Mesh ids do not change.
+
 ## 0.13.1 (2026-12-31)
 
 ### Fixes

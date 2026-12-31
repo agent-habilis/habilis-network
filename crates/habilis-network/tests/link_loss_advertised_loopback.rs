@@ -2,7 +2,7 @@
 //!
 //! Three native members on a local relay, with the list `udp,webrtc,multihop`. Once the graph
 //! of alice holds the link between bob and carol in both directions, bob and carol deny each
-//! other (`Blocking::DenyPeer`, so no `WebRTC` session holds the pair) and lose IP to each other.
+//! other (`Blocking::DenyPeer`, so no `WebRTC` session holds the pair) and lose UDP to each other.
 //! Their gossip link stays up or grafts again at once, so no neighbor down takes the link away:
 //! the hop of each end to the other waits for a direct path until `MULTIHOP_RELAY_STUCK` (20 s),
 //! when it becomes stuck and leaves the link vector. Each end becomes stuck at its own time, as
@@ -96,10 +96,10 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -244,12 +244,15 @@ fn neighbor_events_between(event: &str, first: EndpointId, second: EndpointId) -
     downs
 }
 
-/// IP between the two, on the application endpoints and on the underlays, both ways.
-async fn cut_ip_between(first: &Member, second: &Member) {
-    first.block_ip_to(second.ports()).await;
-    second.block_ip_to(first.ports()).await;
+/// UDP between the two, on the application endpoints and on the underlays, both ways.
+async fn cut_udp_between(first: &Member, second: &Member) {
+    first.block_udp_to(second.ports()).await;
+    second.block_udp_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
-        habilis_network_iroh_webrtc_transport::block_ip_to(from.underlay_id(), to.underlay_ports());
+        habilis_network_iroh_webrtc_transport::block_udp_to(
+            from.underlay_id(),
+            to.underlay_ports(),
+        );
     }
 }
 
@@ -291,7 +294,7 @@ async fn advertised_after_stuck() -> Option<[Duration; 2]> {
     habilis_network_test_tracing::clear_captured_logs();
     bob.deny_peer("carol").await;
     carol.deny_peer("bob").await;
-    cut_ip_between(&bob, &carol).await;
+    cut_udp_between(&bob, &carol).await;
     let cut_at = Instant::now();
     // Traffic each way starts the writer of each end toward the other now, so both hops wait from
     // the cut and become stuck at the deadline. Both at once: a send to a peer with no path waits

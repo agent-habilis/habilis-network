@@ -122,10 +122,10 @@ mod tests {
                 lookup::add_peer_addr(&lookup::address_book(&client), server.addr());
                 let pool = super::UnicastPool::new(client.clone(), false);
 
-                assert!(!pool.selected_is_ip(server.id()), "nothing pooled yet");
+                assert!(!pool.selected_is_udp(server.id()), "nothing pooled yet");
                 pool.warm_or_dial(server.id()).await.expect("dial");
                 let started = Instant::now();
-                while !pool.selected_is_ip(server.id()) {
+                while !pool.selected_is_udp(server.id()) {
                     assert!(
                         started.elapsed() < Duration::from_secs(10),
                         "udp never selected"
@@ -134,7 +134,7 @@ mod tests {
                 }
                 let held = pool.inner.conns.lock().await;
                 assert!(
-                    !pool.selected_is_ip(server.id()),
+                    !pool.selected_is_udp(server.id()),
                     "a busy lock reads as not selected"
                 );
                 drop(held);

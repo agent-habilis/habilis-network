@@ -4,7 +4,7 @@
 //! Ten native members on a local relay, with the list `udp,webrtc,multihop`. Every member has the
 //! minimum cap of 8, so alice holds 8 gossip neighbors and one member is left out of her view. The
 //! gossip view is random, so the test reads which 8: the member outside her view is the far one.
-//! IP, `WebRTC` and the relay are cut between alice and the far member, on the application endpoints
+//! UDP, `WebRTC` and the relay are cut between alice and the far member, on the application endpoints
 //! and on the underlays, and nothing else: the far member keeps its links to the 8 other members,
 //! so its own view stays full and it has no reason to ask alice for a slot. A send from alice to
 //! the far member has no free unit and no direct path, and the route alice > neighbor > far exists
@@ -36,7 +36,7 @@
 //! - alice counts 8 direct units, none over the cap, after the send. A direct dial to dave would
 //!   take a ninth unit, and an eviction would take one of her neighbors.
 //!
-//! What it does not show: that the connection of alice to dave carries no IP path. The unit tests
+//! What it does not show: that the connection of alice to dave carries no UDP path. The unit tests
 //! of the pin set and of the selectors do. This test shows that the node does not dial direct.
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
@@ -55,7 +55,7 @@ use habilis_network::membership::{
 use habilis_network::net;
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
-use habilis_network::topology::{PathLabel, TopologySnapshot};
+use habilis_network::topology::{PathLabel, PeerLink, TopologySnapshot};
 use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::{self, MIN_MAX_CONNECTIONS, ROUTER_SHUTDOWN_LOADED, Tuning};
 use habilis_network_iroh_multihop_transport::MultihopCounters;
@@ -155,10 +155,10 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -233,6 +233,19 @@ impl Member {
             .expect("the loop answers")
     }
 
+    /// The selected path of the connection that a directed send to `peer` writes on.
+    async fn pooled_path(&self, peer: &str) -> Option<PathLabel> {
+        self.membership
+            .request(|reply| {
+                Request::InspectTest(InspectTest::PooledPath {
+                    peer: peer.to_owned(),
+                    reply,
+                })
+            })
+            .await
+            .expect("the loop answers")
+    }
+
     /// The connections of this member, the cap on them, and the multihop graph.
     async fn snapshot(&self) -> TopologySnapshot {
         self.membership
@@ -293,7 +306,7 @@ async fn rosters_hold(members: &[&Member], peers: usize, deadline: Duration) -> 
 }
 
 /// The far member and each member of `others` have no direct path left: `WebRTC` refused on both
-/// ends, and IP blocked on both ends, on the application endpoints and on the underlays. The block
+/// ends, and UDP blocked on both ends, on the application endpoints and on the underlays. The block
 /// of a node REPLACES its earlier set, so each node gets one call with every port it must not
 /// reach: the far member the union of the ports of all `others`, and each other member the ports
 /// of the far member. The test passes alice alone: the far member keeps the rest of its view.
@@ -305,14 +318,14 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
         far.deny_peer(other_nick).await;
         far_app_ports.extend(other.ports());
         far_underlay_ports.extend(other.underlay_ports());
-        other.block_ip_to(far.ports()).await;
-        habilis_network_iroh_webrtc_transport::block_ip_to(
+        other.block_udp_to(far.ports()).await;
+        habilis_network_iroh_webrtc_transport::block_udp_to(
             other.underlay_id(),
             far.underlay_ports(),
         );
     }
-    far.block_ip_to(far_app_ports).await;
-    habilis_network_iroh_webrtc_transport::block_ip_to(far.underlay_id(), far_underlay_ports);
+    far.block_udp_to(far_app_ports).await;
+    habilis_network_iroh_webrtc_transport::block_udp_to(far.underlay_id(), far_underlay_ports);
 }
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no
@@ -443,7 +456,7 @@ fn is_on_multihop(snapshot: &TopologySnapshot, nick: &str) -> bool {
         .peers
         .iter()
         .find(|link| link.nickname.as_deref() == Some(nick));
-    found.is_some_and(|link| link.path == PathLabel::Multihop)
+    found.is_some_and(|link| link.path == Some(PathLabel::Multihop))
 }
 
 /// The snapshot of alice: dave is on the multihop path, pinned, with a current neighbor of alice as
@@ -458,8 +471,12 @@ fn assert_far_is_pinned_through_a_neighbor(snapshot: &TopologySnapshot, far: &st
         found.unwrap_or_else(|| panic!("the snapshot of alice has no peer {far}: {snapshot:?}"));
     assert_eq!(
         dave_link.path,
-        PathLabel::Multihop,
+        Some(PathLabel::Multihop),
         "dave is on the multihop path: {snapshot:?}"
+    );
+    assert!(
+        dave_link.rtt_ms.is_some(),
+        "a multihop path counts what comes back, so it has a round trip: {snapshot:?}"
     );
     assert!(dave_link.pinned, "dave is pinned: {snapshot:?}");
     assert!(
@@ -956,8 +973,56 @@ async fn run_try(relay: &RelayUrl) -> Result<(), String> {
         &outsiders,
     );
 
-    end_try(alice, dave, joined).await;
+    check_the_report_then_end(alice, (far_nick, dave), joined).await;
     Ok(())
+}
+
+/// The last check of a try that passed, and then its end.
+async fn check_the_report_then_end(
+    mut alice: Member,
+    (far_nick, mut dave): (&str, Member),
+    joined: Vec<(&str, Member)>,
+) {
+    assert_report_follows_the_wire(&mut alice, &mut dave, far_nick).await;
+    end_try(alice, dave, joined).await;
+}
+
+/// Dave holds a connection that he opened to alice, so once the direct path is back the selector of
+/// alice is not held to multihop: her pinned connection sends on UDP, and her snapshot says so.
+async fn assert_report_follows_the_wire(alice: &mut Member, dave: &mut Member, far_nick: &str) {
+    alice.block_udp_to(Vec::new()).await;
+    dave.block_udp_to(Vec::new()).await;
+    let since = Instant::now();
+    let mut round = 0_u32;
+    loop {
+        round += 1;
+        let to_alice = format!("dave on a direct path {round}");
+        assert!(
+            delivered(dave, alice, "alice", &to_alice).await,
+            "the frame of dave never reached alice"
+        );
+        let to_dave = format!("alice on a direct path {round}");
+        assert!(
+            delivered(alice, dave, far_nick, &to_dave).await,
+            "the frame of alice never reached dave"
+        );
+        let wire = alice.pooled_path(far_nick).await;
+        let snapshot = alice.snapshot().await;
+        let link: &PeerLink = snapshot
+            .peers
+            .iter()
+            .find(|link| link.nickname.as_deref() == Some(far_nick))
+            .expect("alice lists dave");
+        if wire == Some(PathLabel::Udp) && link.pinned && link.path == wire {
+            assert_eq!(link.via, None, "a UDP path has no first hop: {link:?}");
+            return;
+        }
+        assert!(
+            since.elapsed() < STEP_DEADLINE,
+            "the pinned connection of alice writes on {wire:?}, and her snapshot reads {link:?}"
+        );
+        time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// The closes that ended past the 8 s production bound, from the lifecycle INFO line of

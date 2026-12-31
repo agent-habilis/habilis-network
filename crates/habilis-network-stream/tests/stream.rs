@@ -439,7 +439,7 @@ fn a_relay_transport_stream_admits_a_consumer_with_no_direct_path() {
     });
 }
 
-/// The consumer has no IP path and the relay may not carry the bytes, so the
+/// The consumer has no UDP path and the relay may not carry the bytes, so the
 /// only way they arrive is the `WebRTC` data channel.
 #[test]
 fn a_webrtc_only_consumer_reads_over_the_data_channel() {
@@ -559,7 +559,7 @@ fn two_nodes_that_open_a_stream_of_each_other_at_one_time_both_read() {
     });
 }
 
-/// The producer has no IP path, the relay may not carry the bytes, and the
+/// The producer has no UDP path, the relay may not carry the bytes, and the
 /// consumer has `WebRTC` off: no lane can exist, so the open fails at once
 /// rather than after the direct-path probe.
 #[test]

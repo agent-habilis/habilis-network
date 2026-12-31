@@ -232,7 +232,7 @@ pub(super) fn watch_relay_policy_and_refusal(
                         if let Some(sink) = &path_sink {
                             let _ = sink.send(super::probe::PathChange {
                                 peer: connection.remote_id(),
-                                kind: super::probe::PathKind::Relay,
+                                kind: Some(super::probe::PathKind::Relay),
                                 conn_id: connection.stable_id(),
                             });
                         }
@@ -719,7 +719,7 @@ mod watcher_tests {
 
     /// A watch that starts on a link already off a direct path reports the relay
     /// at once, not after the deadline. The link is relay-only: neither end has an
-    /// IP transport.
+    /// UDP transport.
     #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn a_watch_that_starts_on_a_relay_link_reports_the_relay() {
@@ -770,7 +770,7 @@ mod watcher_tests {
 
                 assert_eq!(
                     report.kind,
-                    PathKind::Relay,
+                    Some(PathKind::Relay),
                     "the report names the relay path kind"
                 );
                 assert_eq!(report.peer, client.id(), "the report names the client peer");

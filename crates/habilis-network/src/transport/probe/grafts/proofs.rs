@@ -73,7 +73,7 @@ fn ensure_direct_grafts_a_proven_peer_waits_for_a_probe_or_session_and_probes_on
                 && known != Some(DirectState::Pending)
                 && known != Some(DirectState::Direct)
                 && has_room,
-            "a probe runs only for an unknown or relay-only IP pair with a place"
+            "a probe runs only for an unknown or relay-only UDP pair with a place"
         );
     }
     assert_eq!(

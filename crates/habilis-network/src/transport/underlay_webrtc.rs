@@ -1,11 +1,11 @@
 //! A `WebRTC` leg on the multihop underlay, so that a cell can be forwarded over a
-//! session between two members that have no IP path to each other.
+//! session between two members that have no UDP path to each other.
 //!
 //! The underlay is an endpoint of its own with its own key. It gets its own
 //! `WebRtcHandle`, its own admission table (cap G) and the signal protocol on
 //! its router. A session opens only to a member whose application path is
-//! `WebRTC`: where IP works, the underlay reaches the member over IP already. A
-//! node without `udp` has an underlay with no IP socket, and a session opens to
+//! `WebRTC`: where UDP works, the underlay reaches the member over UDP already. A
+//! node without `udp` has an underlay with no UDP socket, and a session opens to
 //! every member it holds a link vector from.
 //!
 //! The members are read from the roster, not from the live gossip links. The
@@ -146,14 +146,14 @@ mod tests {
 
     fn neighbor_kinds(
         walking: EndpointId,
-        on_ip: EndpointId,
+        on_udp: EndpointId,
         on_relay: EndpointId,
     ) -> impl Fn(EndpointId) -> Option<PathKind> {
         move |member| {
             if member == walking {
                 Some(PathKind::WebRtc)
-            } else if member == on_ip {
-                Some(PathKind::Ip)
+            } else if member == on_udp {
+                Some(PathKind::Udp)
             } else if member == on_relay {
                 Some(PathKind::Relay)
             } else {
@@ -165,15 +165,15 @@ mod tests {
     #[test]
     fn only_a_neighbor_whose_application_path_is_webrtc_is_wanted() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (webrtc, ip, relay, unknown) = (id(11), id(12), id(13), id(14));
-        let neighbors: Vec<(EndpointId, EndpointAddr)> = [webrtc, ip, relay, unknown]
+        let (webrtc, udp, relay, unknown) = (id(11), id(12), id(13), id(14));
+        let neighbors: Vec<(EndpointId, EndpointAddr)> = [webrtc, udp, relay, unknown]
             .into_iter()
             .map(|member| (member, reachable_over_ip(id(member.as_bytes()[0] ^ 0x55))))
             .collect();
         let wanted = plan::wanted_underlays(
             &neighbors,
             UdpTransport::Present,
-            neighbor_kinds(webrtc, ip, relay),
+            neighbor_kinds(webrtc, udp, relay),
         );
         assert_eq!(
             wanted,
@@ -182,20 +182,20 @@ mod tests {
         );
     }
 
-    /// The underlay address of a neighbor that has an IP socket.
+    /// The underlay address of a neighbor that has a UDP socket.
     fn reachable_over_ip(underlay: EndpointId) -> EndpointAddr {
         EndpointAddr::new(underlay).with_ip_addr("127.0.0.1:4433".parse().expect("an address"))
     }
 
-    /// The underlay address of a neighbor without an IP socket, as its link vector gives it: the
+    /// The underlay address of a neighbor without a UDP socket, as its link vector gives it: the
     /// relay and nothing else.
     fn relay_only(underlay: EndpointId) -> EndpointAddr {
         EndpointAddr::new(underlay).with_relay_url("https://relay.test".parse().expect("a url"))
     }
 
-    /// A neighbor whose underlay address has no IP entry (a node without `udp`) can only be
+    /// A neighbor whose underlay address has no IP address (a node without `udp`) can only be
     /// reached by a session, so a node with `udp` wants it too, whatever the application path is.
-    /// A neighbor with an IP entry on the relay path is not wanted.
+    /// A neighbor with an IP address on the relay path is not wanted.
     #[test]
     fn a_neighbor_whose_underlay_has_no_ip_is_wanted_by_a_node_with_udp() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -214,21 +214,21 @@ mod tests {
 
     /// A neighbor that is wanted keeps its session: the plan dials a wanted neighbor and detaches a session that is
     /// not kept, so a neighbor that is wanted and not kept is dialed one tick and detached the next, for ever. A
-    /// neighbor whose application path is on IP, and whose underlay address has no IP entry, is such a neighbor.
+    /// neighbor whose application path is on UDP, and whose underlay address has no IP address, is such a neighbor.
     #[test]
     fn every_wanted_neighbor_is_kept() {
         let _guard = ::habilis_network_test_tracing::init();
         let (member, other) = (id(61), id(62));
         let neighbors = vec![(member, relay_only(id(63)))];
-        let on_ip = neighbor_kinds(other, member, other);
+        let on_udp = neighbor_kinds(other, member, other);
 
-        let wanted = plan::wanted_underlays(&neighbors, UdpTransport::Present, &on_ip);
-        let kept = plan::kept_underlays(&neighbors, UdpTransport::Present, &on_ip);
+        let wanted = plan::wanted_underlays(&neighbors, UdpTransport::Present, &on_udp);
+        let kept = plan::kept_underlays(&neighbors, UdpTransport::Present, &on_udp);
 
         let wanted_ids: Vec<EndpointId> = wanted.iter().map(|address| address.id).collect();
         assert!(
             wanted_ids.iter().all(|peer| kept.contains(peer)),
-            "a neighbor on IP whose underlay has no IP is wanted and not kept: wanted {wanted_ids:?}, kept {kept:?}"
+            "a neighbor on UDP whose underlay has no UDP is wanted and not kept: wanted {wanted_ids:?}, kept {kept:?}"
         );
     }
 
@@ -250,21 +250,21 @@ mod tests {
         );
     }
 
-    /// A node without `udp` has no IP on its underlay: the session is the only path to every
+    /// A node without `udp` has no UDP on its underlay: the session is the only path to every
     /// neighbor, so each one is wanted, whatever the application path is (a lookup-only mesh
     /// can leave the pair on the relay or unread).
     #[test]
     fn a_node_without_udp_wants_a_session_to_every_neighbor() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (webrtc, ip, relay, unknown) = (id(11), id(12), id(13), id(14));
-        let neighbors: Vec<(EndpointId, EndpointAddr)> = [webrtc, ip, relay, unknown]
+        let (webrtc, udp, relay, unknown) = (id(11), id(12), id(13), id(14));
+        let neighbors: Vec<(EndpointId, EndpointAddr)> = [webrtc, udp, relay, unknown]
             .into_iter()
             .map(|member| (member, EndpointAddr::new(id(member.as_bytes()[0] ^ 0x55))))
             .collect();
         let wanted = plan::wanted_underlays(
             &neighbors,
             UdpTransport::Absent,
-            neighbor_kinds(webrtc, ip, relay),
+            neighbor_kinds(webrtc, udp, relay),
         );
         let all: Vec<&EndpointAddr> = neighbors.iter().map(|(_, address)| address).collect();
         assert_eq!(
@@ -291,9 +291,9 @@ mod tests {
 
     /// A neighbor whose path is not read for the moment (an idle connection of the
     /// pool closed), or is on another rung, keeps its session. It goes only when
-    /// the neighbor leaves the view or the pair climbs to IP.
+    /// the neighbor leaves the view or the pair climbs to UDP.
     #[test]
-    fn a_session_is_detached_only_when_the_neighbor_climbs_to_ip_or_leaves() {
+    fn a_session_is_detached_only_when_the_neighbor_climbs_to_udp_or_leaves() {
         let _guard = ::habilis_network_test_tracing::init();
         let (low, high) = ordered();
         let (member, other) = (id(31), id(32));
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(
             plan::plan(low, &[], &on_webrtc, &[high], usize::MAX),
             Plan::default(),
-            "a session is detached only when the neighbor climbs to ip or leaves"
+            "a session is detached only when the neighbor climbs to udp or leaves"
         );
         let unread = kept_with(&neighbor_kinds(other, other, other));
         assert_eq!(
@@ -321,14 +321,14 @@ mod tests {
             "relay"
         );
 
-        let on_ip = kept_with(&neighbor_kinds(other, member, other));
+        let on_udp = kept_with(&neighbor_kinds(other, member, other));
         assert_eq!(
-            plan::plan(low, &[], &on_ip, &[high], usize::MAX),
+            plan::plan(low, &[], &on_udp, &[high], usize::MAX),
             Plan {
                 dial: vec![],
                 detach: vec![high]
             },
-            "the pair climbed to IP"
+            "the pair climbed to UDP"
         );
 
         let left = plan::kept_underlays(

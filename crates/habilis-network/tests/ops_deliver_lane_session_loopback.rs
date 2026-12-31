@@ -1,4 +1,4 @@
-//! A directed send by `ops::deliver` to a peer with no IP path asks for the lane session of the peer.
+//! A directed send by `ops::deliver` to a peer with no UDP path asks for the lane session of the peer.
 //!
 //! Two members on a local relay, with the transport list `udp,webrtc`: the relay carries no payload.
 //! Bob has no UDP socket and so no IP address: the pair has only `WebRTC`, and a session must open
@@ -82,10 +82,10 @@ impl Member {
             .unwrap_or(0)
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -142,8 +142,8 @@ impl Member {
     }
 }
 
-/// Two members that formed a mesh on IP, then lose IP to each other, with no send in between.
-async fn pair_with_ip_cut() -> (Member, Member, Instant, impl Sized) {
+/// Two members that formed a mesh on UDP, then lose UDP to each other, with no send in between.
+async fn pair_with_udp_cut() -> (Member, Member, Instant, impl Sized) {
     let (relay, server) = net::test_relay::spawn_plain().await.expect("local relay");
     let alice = Member::create("alice", &relay).await;
     let bob = Member::join_with_webrtc("bob", &alice, &relay).await;
@@ -153,9 +153,9 @@ async fn pair_with_ip_cut() -> (Member, Member, Instant, impl Sized) {
         time::sleep(Duration::from_millis(500)).await;
     }
     alice
-        .block_ip_to(bob.membership.node.bound_ports().to_vec())
+        .block_udp_to(bob.membership.node.bound_ports().to_vec())
         .await;
-    bob.block_ip_to(alice.membership.node.bound_ports().to_vec())
+    bob.block_udp_to(alice.membership.node.bound_ports().to_vec())
         .await;
     (alice, bob, Instant::now(), server)
 }
@@ -173,10 +173,10 @@ async fn wait_for_webrtc(alice: &Member, since: Instant) -> Option<Duration> {
 
 /// With no send at all after the cut, does the session open, and when, counted from the cut?
 #[test]
-fn the_session_of_a_pair_that_lost_ip_opens_with_no_send() {
+fn the_session_of_a_pair_that_lost_udp_opens_with_no_send() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        let (alice, bob, cut_at, _server) = pair_with_ip_cut().await;
+        let (alice, bob, cut_at, _server) = pair_with_udp_cut().await;
         let opened = wait_for_webrtc(&alice, cut_at).await;
         eprintln!("TIMING no send: the rung is webrtc after {opened:?} from the cut");
         for member in [alice, bob] {
@@ -187,24 +187,24 @@ fn the_session_of_a_pair_that_lost_ip_opens_with_no_send() {
 
 /// A send by `ops::deliver` right after the cut, and the one property that it must keep: a frame
 /// that bob reads was not written on a relay path, and a send that is refused names the relay and
-/// delivers nothing. The cut of the harness is not instant, so the first send can ride the IP path
+/// delivers nothing. The cut of the harness is not instant, so the first send can ride the UDP path
 /// that iroh still has selected, ride a `WebRTC` path that a dial finds, or meet the relay and be
 /// refused. Each case is checked in full, and the test does not count which one a run takes. The
 /// read of the rung before the send opens a connection if the member holds none (`rung None` then
 /// means that no connection was there), and the send waits until the rung reads a selection that
-/// is not IP. A second send after the session is open is delivered and read.
+/// is not UDP. A second send after the session is open is delivered and read.
 #[test]
-fn a_send_by_ops_deliver_after_the_ip_cut_ends_with_a_verdict_and_the_next_one_is_delivered() {
+fn a_send_by_ops_deliver_after_the_udp_cut_ends_with_a_verdict_and_the_next_one_is_delivered() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        let (alice, mut bob, cut_at, _server) = pair_with_ip_cut().await;
+        let (alice, mut bob, cut_at, _server) = pair_with_udp_cut().await;
 
-        // The cut of the harness is not instant: iroh keeps the IP path selected until its path
-        // statistics move. A send before that carries the frame on IP, and tests nothing. With no
+        // The cut of the harness is not instant: iroh keeps the UDP path selected until its path
+        // statistics move. A send before that carries the frame on UDP, and tests nothing. With no
         // selection (`None`: the read opened a connection), a send dials a connection whose only
-        // path is still IP: the frame goes on it, then the relay path is added and selected, and
+        // path is still UDP: the frame goes on it, then the relay path is added and selected, and
         // the rung read after the send says relay for a frame that never rode it.
-        while matches!(alice.rung_to("bob").await, Some("ip") | None)
+        while matches!(alice.rung_to("bob").await, Some("udp") | None)
             && cut_at.elapsed() < SESSION_DEADLINE
         {
             time::sleep(Duration::from_millis(250)).await;

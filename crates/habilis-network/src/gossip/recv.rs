@@ -39,7 +39,9 @@ use n0_future::task as n0future_task;
 use n0_future::time::Instant as TokioInstant;
 
 use super::app::{AppClass, InboundApp, NodeApp};
-use super::merge_ctx::{announce_arrival, broadcast_peer_info, peer_info_seal_key};
+use super::merge_ctx::{
+    announce_arrival, broadcast_peer_info, peer_info_is_observer, peer_info_seal_key,
+};
 use super::{backfill, digest_round};
 use crate::net;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
@@ -1503,6 +1505,12 @@ fn dispatch_channel(
         tracing::debug!(target: "habilis_network::gossip", "a slice of a key that said goodbye is dropped");
         return None;
     }
+    if state.observers.holds(&message.key()) {
+        if state.observers.report_due(&message.key()) {
+            tracing::info!(target: "habilis_network::gossip", author = %message.author, "a write of an observer is dropped, and so is each later one");
+        }
+        return None;
+    }
     if !state.keeps_slice(&message.key()) {
         // The slice waits until its author joins or returns, so a stranger cannot fill the store.
         if let Err(error) = state.docs.hold(channel, message, Instant::now()) {
@@ -1905,6 +1913,20 @@ async fn restore_lost_proof(
     }
 }
 
+/// Marks the author of a `PeerInfo` that names itself an observer. The signature of the body binds
+/// the role to its author alone.
+///
+/// It runs before the checks that bind an endpoint, and needs none of them: the role is a fact of the
+/// session key, not of a node id. That key is new at each start and signs the frame, so no other
+/// member can mark it, and a replay of an old `PeerInfo` marks only the key of a run that wrote it,
+/// never a later run.
+async fn note_role(message: &Verified, body: &serde_json::Value, state: &mut EventLoopState) {
+    if peer_info_is_observer(body) && state.note_observer(message.key()) {
+        chunk_fetch::keep_held(state).await;
+        tracing::debug!(target: "habilis_network::gossip", author = %message.author, "peer is an observer");
+    }
+}
+
 async fn handle_peer_info(
     message: &Verified,
     state: &mut EventLoopState,
@@ -1926,6 +1948,7 @@ async fn handle_peer_info(
     if peer_id == context.endpoint.id() {
         return;
     }
+    note_role(message, &parsed, state).await;
     // This `PeerInfo` is signed by `message.author` and carries that author's
     // own endpoint — the one binding from a nickname to a node id. Record it
     // for the roster's `direct`/`gossip` tag; last-writer-wins, so a restart's
@@ -2587,6 +2610,82 @@ mod first_contact_tests {
                 0,
                 "the presence that freed the pending slice was counted as content that came again"
             );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A write of an observer ends the same way before and after its `PeerInfo` named it: the slice that came first is
+    /// dropped by the mark, and a later one is not taken. A member that no `PeerInfo` named keeps its slices.
+    #[test]
+    fn a_slice_of_an_observer_is_dropped_before_and_after_its_mark() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use crate::protocol::{Channel, MessageBody};
+
+            let node = Node::spawn().await;
+            let context = node.context();
+            let session = Identity::generate();
+            let other = Identity::generate();
+            let slice = |author: &Identity, channel: Channel, version: u64| {
+                let body = format!(r#"{{"version":{version},"value":{{"turn":"{version}"}}}}"#);
+                Message::new_channel_event(
+                    &node.mesh,
+                    &nick("writer"),
+                    MessageBody::from(body.as_str()),
+                    channel,
+                )
+                .sign(author)
+            };
+            let mut state = fresh_state();
+            for author in [&session, &other] {
+                state.peers.insert(author.author_key());
+            }
+            let mut app = Inert;
+            let channels = [Channel::State, Channel::Meta];
+            for channel in channels {
+                for author in [&session, &other] {
+                    let frame = slice(author, channel, 1);
+                    let event = ChannelEvent {
+                        channel,
+                        message: &frame,
+                        surfaceable: false,
+                        live: true,
+                    };
+                    let outcome = dispatch_channel(event, &mut state, &mut app, &context);
+                    assert!(
+                        matches!(outcome, Some(SliceIngest::Applied)),
+                        "the premise: the store takes a slice of a member: {outcome:?}"
+                    );
+                }
+            }
+
+            assert!(state.note_observer(session.author_key()), "the mark is new");
+            assert!(
+                !state.note_observer(session.author_key()),
+                "a second PeerInfo changes nothing"
+            );
+
+            for channel in channels {
+                let frame = slice(&session, channel, 2);
+                let event = ChannelEvent {
+                    channel,
+                    message: &frame,
+                    surfaceable: false,
+                    live: true,
+                };
+                assert!(
+                    dispatch_channel(event, &mut state, &mut app, &context).is_none(),
+                    "a write of an observer is not taken"
+                );
+                let view = state.view(channel).to_string();
+                assert!(
+                    !view.contains(&session.author_key().to_string()),
+                    "the slice of before the mark stayed: {view}"
+                );
+                assert!(
+                    view.contains(&other.author_key().to_string()),
+                    "the mark of one key dropped the slice of another: {view}"
+                );
+            }
             node.endpoint.close().await;
         });
     }

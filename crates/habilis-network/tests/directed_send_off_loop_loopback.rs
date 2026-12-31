@@ -2,7 +2,7 @@
 //!
 //! The daemon runs one `select!`. A directed send to a member with no pooled connection dials it,
 //! then waits for a direct path, and while the loop awaits that, no other request of the node is
-//! served. The test cuts IP from alice to bob, so that the cold dial has no direct path to wait
+//! served. The test cuts UDP from alice to bob, so that the cold dial has no direct path to wait
 //! for, sends a directed message, and asks alice a local question while the send is still waiting.
 //! The ordering is the assertion: alice answers the local question before the send gives up.
 //! A clock ceiling alone would pass on a fast host, so the send must take longer than the local
@@ -119,12 +119,12 @@ impl Member {
         }
     }
 
-    /// Cut IP from this member to `peer`, and wait until the selected path to it is the relay.
-    async fn cut_ip_to(&self, nick: &str, peer: &Self) {
-        self.block_ip_to(peer.membership.node.bound_ports().to_vec())
+    /// Cut UDP from this member to `peer`, and wait until the selected path to it is the relay.
+    async fn cut_udp_to(&self, nick: &str, peer: &Self) {
+        self.block_udp_to(peer.membership.node.bound_ports().to_vec())
             .await;
-        // `BlockIpTo` returns before iroh has re-run path selection, and a connection that is opened
-        // before it does rides the IP path that iroh still holds. Wait until the path to the peer has
+        // `BlockUdpTo` returns before iroh has re-run path selection, and a connection that is opened
+        // before it does rides the UDP path that iroh still holds. Wait until the path to the peer has
         // left UDP, so that a connection to it reads relay.
         let block_ends = Instant::now() + BLOCK_TAKES_EFFECT;
         while self.selected_rung(nick).await != Some("relay") {
@@ -157,10 +157,10 @@ impl Member {
         texts
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -179,7 +179,7 @@ impl Member {
             .expect("the loop answers")
     }
 
-    /// The rung of the selected path on the connection of alice to `peer`: `ip`, `relay`, and so
+    /// The rung of the selected path on the connection of alice to `peer`: `udp`, `relay`, and so
     /// on. `None` while no path is selected.
     async fn selected_rung(&self, peer: &str) -> Option<&'static str> {
         self.membership
@@ -293,7 +293,7 @@ fn a_directed_send_that_waits_on_a_dial_does_not_stop_the_node() {
         let bob = Member::join("bob", &alice).await;
 
         alice.until_knows("bob").await;
-        alice.cut_ip_to("bob", &bob).await;
+        alice.cut_udp_to("bob", &bob).await;
 
         // The send must dial on its own. A pooled connection would answer it at once, and a send of
         // the engine to bob in flight would give it the outcome of that dial, as soon as it ends.
@@ -352,7 +352,7 @@ fn a_cold_send_after_a_send_in_flight_dials_on_its_own() {
         let bob = Member::join("bob", &alice).await;
 
         alice.until_knows("bob").await;
-        alice.cut_ip_to("bob", &bob).await;
+        alice.cut_udp_to("bob", &bob).await;
         alice.until_send_is_cold("bob").await;
 
         let (reached, release) = alice.hold_dial_outcome("bob").await;
@@ -403,14 +403,14 @@ fn a_cold_send_after_a_send_in_flight_dials_on_its_own() {
 ///
 /// A pooled connection whose selected path is the relay is not a refusal: its direct path can
 /// still be forming. The send waits on a task of its own, so the node serves other requests, and
-/// when IP is back before the budget ends, the frame goes out once. The test cuts IP after a
-/// first message pooled the connection, sends while the path reads relay, and gives IP back.
+/// when UDP is back before the budget ends, the frame goes out once. The test cuts UDP after a
+/// first message pooled the connection, sends while the path reads relay, and gives UDP back.
 ///
 /// The pair stays `Direct` after the cut here, because this mesh has no `WebRTC`: the admission
 /// demote does nothing. On a mesh with `WebRTC`, the same cut stores the pair as `RelayOnly`, and
 /// the send then waits for the path like any other.
 #[test]
-fn a_directed_send_on_a_warm_connection_that_reads_relay_waits_and_arrives_once_ip_is_back() {
+fn a_directed_send_on_a_warm_connection_that_reads_relay_waits_and_arrives_once_udp_is_back() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
@@ -428,7 +428,7 @@ fn a_directed_send_on_a_warm_connection_that_reads_relay_waits_and_arrives_once_
             );
             time::sleep(Duration::from_millis(250)).await;
         }
-        alice.cut_ip_to("bob", &bob).await;
+        alice.cut_udp_to("bob", &bob).await;
 
         let verdict = {
             let send = alice.send("bob", "hello");
@@ -440,7 +440,7 @@ fn a_directed_send_on_a_warm_connection_that_reads_relay_waits_and_arrives_once_
                 early.is_err(),
                 "the send answered {early:?} within {WAIT_PREMISE:?}: it did not wait for a path"
             );
-            alice.block_ip_to(Vec::new()).await;
+            alice.block_udp_to(Vec::new()).await;
             time::timeout(PATH_BUDGET, send)
                 .await
                 .expect("the send ends within the path budget")
@@ -448,7 +448,7 @@ fn a_directed_send_on_a_warm_connection_that_reads_relay_waits_and_arrives_once_
         assert_eq!(
             verdict,
             Ok(()),
-            "IP came back during the wait, so the send must go out"
+            "UDP came back during the wait, so the send must go out"
         );
 
         let arrival_ends = Instant::now() + PATH_BUDGET;
@@ -528,7 +528,7 @@ fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
             );
             time::sleep(Duration::from_millis(250)).await;
         }
-        alice.cut_ip_to("bob", &bob).await;
+        alice.cut_udp_to("bob", &bob).await;
 
         let verdict = time::timeout(REFUSAL_BUDGET, alice.send("bob", "late"))
             .await
@@ -548,7 +548,7 @@ fn the_reply_of_a_send_that_fails_on_its_dial_task_names_the_relay_refusal() {
 ///
 /// A directed send is not held for want of a probe: the node reads no path for the pair, so
 /// it dials and waits for a direct path. The safety of a lookup-only mesh is the live path of the
-/// connection, so the frame must not go out while the path reads relay. The test cuts IP, erases
+/// connection, so the frame must not go out while the path reads relay. The test cuts UDP, erases
 /// the proof of the pair, and sends. The send fails inside the refusal budget, with the relay refusal
 /// after a wait or with a hold if the path watcher read the pair first, and bob reads nothing. The
 /// accept side holds a connection on a relay path unread, so the test proves that bob reads
@@ -580,7 +580,7 @@ fn a_directed_send_to_an_unprobed_pair_on_the_relay_is_refused_and_bob_reads_not
             time::sleep(Duration::from_millis(100)).await;
             earlier.extend(bob.arrived());
         }
-        alice.cut_ip_to("bob", &bob).await;
+        alice.cut_udp_to("bob", &bob).await;
         alice.forget_direct("bob").await;
 
         let started = Instant::now();

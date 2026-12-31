@@ -62,12 +62,12 @@ pub(crate) fn mesh_with(relays: &[RelayUrl]) -> Mesh {
     Mesh::try_new(Seed::new([7; 32]), name, config).expect("an open mesh")
 }
 
-/// A node with no IP transport on `relay`, as a joiner that knocks.
+/// A node with no UDP transport on `relay`, as a joiner that knocks.
 pub(crate) async fn client(relay: &RelayUrl) -> Endpoint {
     endpoint_on(relay, EndpointRole::Dialer).await
 }
 
-/// An endpoint with `role`, no IP transport and 1 relay.
+/// An endpoint with `role`, no UDP transport and 1 relay.
 async fn endpoint_on(relay: &RelayUrl, role: EndpointRole) -> Endpoint {
     let lookups: LookupOpts = LookupOpts::new(RelayChoice::Custom(vec![relay.clone().into()]));
     let options = TransportOpts {

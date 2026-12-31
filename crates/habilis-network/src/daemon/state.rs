@@ -13,6 +13,7 @@ mod latch;
 mod link_loss_plan;
 mod mesh_chunks;
 mod mesh_secrets;
+mod observer_book;
 mod ping_round;
 mod placement;
 mod proof_book;
@@ -73,6 +74,7 @@ pub(crate) use latch::Latch;
 pub(crate) use link_loss_plan::LinkLossPlan;
 pub(crate) use mesh_chunks::MeshChunks;
 pub(crate) use mesh_secrets::MeshSecrets;
+pub(crate) use observer_book::ObserverBook;
 pub(crate) use ping_round::PingRound;
 pub(crate) use quiet_book::QuietBook;
 pub(crate) use socket_bytes::{SocketBytes, socket_delta};
@@ -2127,7 +2129,7 @@ mod tests {
             "an unknown peer"
         );
         for (direct, kind, why) in [
-            (Some(DirectState::Direct), PathKind::Ip, "UDP still holds"),
+            (Some(DirectState::Direct), PathKind::Udp, "UDP still holds"),
             (
                 Some(DirectState::RelayOnly),
                 PathKind::Relay,
@@ -2284,8 +2286,8 @@ mod tests {
             "the relay reading belongs to the race"
         );
         assert!(
-            planned(&mut lost(PathKind::Ip), bob, now, Spread::new(0.0)),
-            "an IP path is grafted again"
+            planned(&mut lost(PathKind::Udp), bob, now, Spread::new(0.0)),
+            "a UDP path is grafted again"
         );
     }
 

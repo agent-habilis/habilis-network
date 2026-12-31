@@ -50,7 +50,7 @@ pub struct Node<Driver: NodeDriver> {
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     bound_ports: Vec<u16>,
     /// The id and bound ports of this node's multihop underlay endpoint, `None`
-    /// when multihop is off. For a test that blocks IP on the underlay.
+    /// when multihop is off. For a test that blocks UDP on the underlay.
     #[cfg(all(
         feature = "iroh-test-utils",
         feature = "host",
@@ -176,7 +176,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
 
     /// Tests only: the ports this node's endpoint is bound on. A test that cuts
     /// one group of nodes from another gives each node the other group's ports
-    /// (`Blocking::BlockIpTo`).
+    /// (`Blocking::BlockUdpTo`).
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     #[must_use]
     pub fn bound_ports(&self) -> &[u16] {
@@ -206,7 +206,7 @@ impl<Driver: NodeDriver + 'static> Node<Driver> {
 
     /// Tests only: the ports this node's multihop underlay endpoint is bound on,
     /// empty when multihop is off. Like [`bound_ports`](Self::bound_ports), but
-    /// for the underlay: blocking IP on it is what forces cells onto a hop.
+    /// for the underlay: blocking UDP on it is what forces cells onto a hop.
     #[cfg(all(
         feature = "iroh-test-utils",
         feature = "host",

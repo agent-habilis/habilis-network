@@ -1,4 +1,4 @@
-//! A gossip link on a pair that never sent unicast loses its direct IP path, and
+//! A gossip link on a pair that never sent unicast loses its direct UDP path, and
 //! the pair recovers.
 //!
 //! Direct connections are on demand: a pair is offered a `WebRTC` session only
@@ -86,10 +86,10 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -122,7 +122,7 @@ impl Member {
 }
 
 #[test]
-fn a_gossip_pair_that_never_sent_unicast_recovers_when_ip_is_lost() {
+fn a_gossip_pair_that_never_sent_unicast_recovers_when_udp_is_lost() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
@@ -138,9 +138,9 @@ fn a_gossip_pair_that_never_sent_unicast_recovers_when_ip_is_lost() {
             time::sleep(Duration::from_millis(500)).await;
         }
 
-        // Both ends lose IP to each other. Nothing has been sent between them.
-        alice.block_ip_to(bob.ports()).await;
-        bob.block_ip_to(alice.ports()).await;
+        // Both ends lose UDP to each other. Nothing has been sent between them.
+        alice.block_udp_to(bob.ports()).await;
+        bob.block_udp_to(alice.ports()).await;
 
         // Let the relay policy act first, and note what the rosters read meanwhile.
         let mut lowest = usize::MAX;
@@ -181,7 +181,7 @@ fn a_gossip_pair_that_never_sent_unicast_recovers_when_ip_is_lost() {
 
         assert!(
             arrived,
-            "no broadcast reached bob within {RECOVERY_DEADLINE:?} of the IP loss; \
+            "no broadcast reached bob within {RECOVERY_DEADLINE:?} of the UDP loss; \
          the roster of alice is {} and bob's is {}",
             alice.roster_len().await,
             bob.roster_len().await

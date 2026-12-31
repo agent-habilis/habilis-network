@@ -152,26 +152,25 @@ pub(crate) fn gate_admits(own: &[PathFact], others: &[Vec<PathFact>]) -> bool {
 
 /// Whether iroh's selected path to the remote is a direct UDP path: the race
 /// against `WebRTC` is won. `false` while no path is selected yet.
-pub(crate) fn selected_is_ip(connection: &Connection) -> bool {
+pub(crate) fn selected_is_udp(connection: &Connection) -> bool {
     let paths = connection.paths();
     let selected = paths.iter().find(Path::is_selected);
     selected.is_some_and(|path| path.is_ip())
 }
 
 /// The rung of iroh's selected path on `conn`, for a test that shows a node
-/// stepping down the ladder: `ip`, `webrtc`, `multihop` or `relay`. `None`
+/// stepping down the ladder: `udp`, `webrtc`, `multihop` or `relay`. `None`
 /// while no path is selected yet.
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub(crate) fn selected_rung(connection: &Connection) -> Option<&'static str> {
     use super::probe::{PathKind, selected_kind};
 
-    match selected_kind(connection) {
-        PathKind::Ip => Some("ip"),
-        PathKind::WebRtc => Some("webrtc"),
-        PathKind::Multihop => Some("multihop"),
-        PathKind::Relay => Some("relay"),
-        PathKind::None => None,
-    }
+    selected_kind(connection).map(|kind| match kind {
+        PathKind::Udp => "udp",
+        PathKind::WebRtc => "webrtc",
+        PathKind::Multihop => "multihop",
+        PathKind::Relay => "relay",
+    })
 }
 
 /// Whether payload may go out on `conn` under the mesh's transport policy.
@@ -240,8 +239,8 @@ pub(crate) async fn wait_direct_in(
 
 /// [`wait_direct`] for a UDP path alone: whether UDP won the race against a
 /// `WebRTC` session within `deadline`.
-pub(crate) async fn wait_ip(connection: &Connection, deadline: Duration) -> bool {
-    wait_selected(connection, deadline, selected_is_ip).await
+pub(crate) async fn wait_udp(connection: &Connection, deadline: Duration) -> bool {
+    wait_selected(connection, deadline, selected_is_udp).await
 }
 
 /// Whether a payload may flow on the relay path, or only on a direct one.

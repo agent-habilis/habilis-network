@@ -199,7 +199,7 @@ pub(crate) async fn refresh_holder_rung(
 /// The entry of the rendezvous id in the book of the member endpoint after a claim: the direct
 /// addresses of the new holder, and what the mesh registered for the id by itself, a relay rung or
 /// the loopback ladder ([`rendezvous_addr`]). The addresses of a former holder are not in it. A
-/// member whose IP transports are cleared dials the bare id and can use only the registered part.
+/// member whose UDP transports are cleared dials the bare id and can use only the registered part.
 /// A claim on a ladder does not write this entry: it settles on the rung that the beacon bound.
 pub(crate) fn holder_entry(
     holder: EndpointAddr,

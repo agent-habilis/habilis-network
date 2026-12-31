@@ -53,11 +53,13 @@ mod corr_id_error;
 pub use corr_id_error::CorrIdError;
 mod id_error;
 use id_error as id;
+mod frame_effect;
 mod shard;
 mod verified;
 mod wire_frame;
 use wire_frame as wire;
 
+pub use frame_effect::FrameEffect;
 pub use verified::{Authored, Proof, Verified};
 pub use wire::WireFrame;
 

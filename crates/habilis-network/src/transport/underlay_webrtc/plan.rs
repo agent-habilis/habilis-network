@@ -41,12 +41,12 @@ pub(crate) enum UnderlayWant {
     /// The neighbor does not need a session, and one that exists stays: the application path is not read for the
     /// moment, or it is on another rung.
     Keep,
-    /// The underlay reaches the neighbor over IP: a session that exists is detached.
+    /// The underlay reaches the neighbor over UDP: a session that exists is detached.
     Drop,
 }
 
 impl UnderlayWant {
-    /// The want for a neighbor whose application path is `kind` and whose underlay address has an IP entry or not
+    /// The want for a neighbor whose application path is `kind` and whose underlay address has an IP address or not
     /// (`address_has_ip`), at a node with or without `udp`.
     pub(crate) fn of(
         kind: Option<PathKind>,
@@ -55,7 +55,7 @@ impl UnderlayWant {
     ) -> Self {
         if local_udp == UdpTransport::Absent || kind == Some(PathKind::WebRtc) || !address_has_ip {
             Self::Dial
-        } else if kind == Some(PathKind::Ip) {
+        } else if kind == Some(PathKind::Udp) {
             Self::Drop
         } else {
             Self::Keep
@@ -67,10 +67,10 @@ impl UnderlayWant {
 /// now (see `SignalAdmission::room`): the lowest ids that are wanted go first, and the others wait for
 /// a later tick. `wanted` are the underlay ids of the
 /// neighbors that need a session (see [`wanted_underlays`]), and `kept` those whose session
-/// stays, that is every neighbor that is not on IP; `held` are the ids with a live
+/// stays, that is every neighbor that is not on UDP; `held` are the ids with a live
 /// session, and `local` is our own underlay id. The lower id dials, so exactly one
 /// offer crosses per pair. A session goes only when its neighbor is no longer one
-/// or when the pair climbed to IP: an application path that is not read for the
+/// or when the pair climbed to UDP: an application path that is not read for the
 /// moment (an idle connection of the pool closed, say) does not end it, since the
 /// session carries the edge of a route that other members use.
 pub(crate) fn plan<Peer: Ord + Copy>(
@@ -96,11 +96,11 @@ pub(crate) fn plan<Peer: Ord + Copy>(
 
 /// The neighbors that need a session on the underlay: those that [`UnderlayWant::of`] says to dial. `neighbors`
 /// pairs each gossip neighbor with its underlay address, and `kind_of` gives the selected path of the application
-/// pair. A neighbor that left the list, or whose path climbed to IP, is not wanted, so `plan` detaches its session.
+/// pair. A neighbor that left the list, or whose path climbed to UDP, is not wanted, so `plan` detaches its session.
 ///
-/// A node without `udp` has an underlay with no IP socket, so no neighbor reaches it over IP and the session is the
+/// A node without `udp` has an underlay with no UDP socket, so no neighbor reaches it over UDP and the session is the
 /// only path of the underlay to every neighbor, whatever the application path is. The same holds from the other
-/// side: a neighbor whose underlay address has no IP entry (a node without `udp`, read from its signed link vector)
+/// side: a neighbor whose underlay address has no IP address (a node without `udp`, read from its signed link vector)
 /// is wanted, since it can only be reached by a session. [`plan`] dials only from the lower id, so each end has to
 /// want the pair for the lower one to offer.
 pub(super) fn wanted_underlays(
@@ -131,7 +131,7 @@ pub(super) fn undenied(
 }
 
 /// The neighbors whose session stays: every neighbor that is wanted, and every one whose application path is not on
-/// IP, where the underlay reaches the neighbor over IP already.
+/// UDP, where the underlay reaches the neighbor over UDP already.
 pub(super) fn kept_underlays(
     neighbors: &[(EndpointId, iroh::EndpointAddr)],
     local_has_udp: UdpTransport,

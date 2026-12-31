@@ -171,7 +171,7 @@ impl WebRtcTransport {
     }
 
     /// A builder preset that makes this the endpoint's *only* transport
-    /// (no IP, no relay) — for tests and single-purpose peers like a browser
+    /// (no UDP, no relay) — for tests and single-purpose peers like a browser
     /// tab. A consumer that wants `WebRTC` to stay additive calls
     /// `Builder::add_custom_transport` directly instead.
     pub fn preset(self: &Arc<Self>) -> impl Preset {

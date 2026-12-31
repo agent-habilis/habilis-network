@@ -110,7 +110,7 @@ pub(crate) fn tick(state: &state::EventLoopState, underlay: &UnderlayWebRtc) {
     }
     for peer in detach {
         if underlay.handle.detach(&peer) {
-            tracing::debug!(target: LOG_TARGET, %peer, "underlay session detached: its member left the roster, or the pair is on IP");
+            tracing::debug!(target: LOG_TARGET, %peer, "underlay session detached: its member left the roster, or the pair is on UDP");
         }
     }
     for peer in dial {

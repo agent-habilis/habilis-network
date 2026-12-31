@@ -1,5 +1,5 @@
 //! The mesh's `WebRTC` signalling plane: how two peers that cannot reach each
-//! other over IP still end up holding a direct data channel.
+//! other over UDP still end up holding a direct data channel.
 //!
 //! The engine already carries a `WebRtcHandle` into `build_endpoint`
 //! (`lookup::TransportHandles`), but until this module nothing ever *filled*
@@ -144,7 +144,7 @@ mod tests {
         EndpointAddr::from_parts(id, [relay_addr()])
     }
 
-    /// A native peer: always advertises at least one IP transport.
+    /// A native peer: always advertises at least one UDP transport.
     fn native_shaped(id: EndpointId) -> EndpointAddr {
         EndpointAddr::from_parts(
             id,
@@ -169,7 +169,7 @@ mod tests {
             "a udp pair races the punch"
         );
         assert!(
-            !session_policy::wants_session(false, Some(PathKind::Ip), false),
+            !session_policy::wants_session(false, Some(PathKind::Udp), false),
             "udp won; no round"
         );
         assert!(
@@ -177,7 +177,7 @@ mod tests {
             "a lane pair always negotiates"
         );
         assert!(
-            session_policy::wants_session(true, Some(PathKind::Ip), true),
+            session_policy::wants_session(true, Some(PathKind::Udp), true),
             "a lane pair's session is its only direct path"
         );
     }
@@ -230,7 +230,7 @@ mod tests {
             (
                 true,
                 PairFacts {
-                    kind: Some(PathKind::Ip),
+                    kind: Some(PathKind::Udp),
                     proven: true,
                     ..waiting
                 },
@@ -296,7 +296,7 @@ mod tests {
             "an unproven pair on the relay has no proof to take back"
         );
         for kind in [
-            Some(PathKind::Ip),
+            Some(PathKind::Udp),
             Some(PathKind::WebRtc),
             Some(PathKind::Multihop),
             None,
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_peer_without_ip_needs_the_webrtc_lane() {
+    fn only_a_peer_without_udp_needs_the_webrtc_lane() {
         let _guard = ::habilis_network_test_tracing::init();
         let id = SecretKey::from_bytes(&[5u8; 32]).public();
         assert!(
@@ -345,7 +345,7 @@ mod tests {
         );
 
         // Nothing advertised at all is not browser-shaped: a native peer with
-        // its IP transports cleared keeps its relay transport, which is
+        // its UDP transports cleared keeps its relay transport, which is
         // `browser_shaped` above. An address with no transports at all only
         // ever means "not known yet", and reading it as a browser would let
         // the retry pass open a lane with every native peer. See
@@ -360,13 +360,13 @@ mod tests {
     ///
     /// This is the case the first version of the gate got wrong. The lower
     /// `EndpointId` dials, so when a browser is the lower id it is the browser
-    /// that evaluates the gate — and it sees the *native* peer's IP. Testing
+    /// that evaluates the gate — and it sees the *native* peer's UDP. Testing
     /// only the remote made it skip, while the native peer sat waiting to be
     /// dialled, and the pair silently never got a channel.
     /// **An address we know nothing about is not a browser.**
     ///
     /// The retry pass had no address to hand and built a bare one, which has no
-    /// transports at all. That reads as "advertises no IP", so every native peer
+    /// transports at all. That reads as "advertises no UDP", so every native peer
     /// looked like a browser and the pass opened a data channel with all of
     /// them, spending the direct-peer slots that browsers actually need.
     #[test]
@@ -419,22 +419,22 @@ mod tests {
     /// transports — which a browser does not have. Observed in Safari: every
     /// probe timed out and the peer stayed relay-only for good.
     #[test]
-    fn a_node_without_ip_needs_the_lane_even_while_its_own_address_is_empty() {
+    fn a_node_without_udp_needs_the_lane_even_while_its_own_address_is_empty() {
         let _guard = ::habilis_network_test_tracing::init();
         let native = native_shaped(SecretKey::from_bytes(&[7u8; 32]).public());
         // The address is not consulted at all for the local end; a node
-        // without IP transports needs the lane, full stop.
+        // without UDP transports needs the lane, full stop.
         assert!(
             session_policy::pair_needs_lane(&native, UdpTransport::Absent),
-            "a node with no IP transport must offer whatever its address says"
+            "a node with no UDP transport must offer whatever its address says"
         );
         assert!(
             lane_needs::local_needs_webrtc_lane(UdpTransport::Absent),
-            "a node without ip needs the lane even while its own address is empty"
+            "a node without udp needs the lane even while its own address is empty"
         );
         assert!(
             !session_policy::pair_needs_lane(&native, UdpTransport::Present),
-            "two IP-capable peers stay on iroh's own transports"
+            "two UDP-capable peers stay on iroh's own transports"
         );
     }
 
@@ -1499,7 +1499,7 @@ mod tests {
 
                 let (relay_url, _relay_server) =
                     test_relay::spawn_plain().await.expect("local relay");
-                // No IP on either side, as between a tab and a tab-held beacon: the
+                // No UDP on either side, as between a tab and a tab-held beacon: the
                 // relay and the session are the only paths there are.
                 let relay_only = |key: SecretKey, handle: &WebRtcHandle| {
                     let builder = Endpoint::builder(presets::Minimal);
@@ -2073,7 +2073,7 @@ mod tests {
     }
 
     /// A dial by the bare id carries no ip address, so the connection waits for the first retransmit
-    /// onto the ip path iroh learns meanwhile. The offer to the rendezvous dials with the addresses of
+    /// onto the udp path iroh learns meanwhile. The offer to the rendezvous dials with the addresses of
     /// the book: the ip addresses and the relay of the entry, and only those of the beacon that holds
     /// the id now (a claim replaces the entry, a shed removes it).
     #[test]
@@ -2227,7 +2227,7 @@ mod tests {
     }
 
     /// Off the heal tick, only a node that already offers offers again: a
-    /// lane-needing node on every call, as before, and an IP-capable node only
+    /// lane-needing node on every call, as before, and a UDP-capable node only
     /// once the heal tick armed its fallback.
     #[test]
     fn only_a_node_that_already_offers_offers_off_the_heal_tick() {
@@ -2238,16 +2238,16 @@ mod tests {
         state.local_udp_transport = UdpTransport::Present;
         assert!(
             !rendezvous::offers_off_tick(&state),
-            "an IP-capable node before its fallback"
+            "a UDP-capable node before its fallback"
         );
         state.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
         assert!(
             rendezvous::offers_off_tick(&state),
-            "an IP-capable node after its fallback"
+            "a UDP-capable node after its fallback"
         );
     }
 
-    /// An IP-capable node that fell back to offering the rendezvous a
+    /// A UDP-capable node that fell back to offering the rendezvous a
     /// session — the beacon is a tab, with no UDP to punch to — grafts on the
     /// attach, never on a timer. A timer graft dials before the session
     /// exists, so its connection has only the relay path; the tab's accept
@@ -2269,7 +2269,7 @@ mod tests {
 
         assert!(
             retry::held_back(&state, &ip_pair),
-            "cold, no neighbor, an IP path"
+            "cold, no neighbor, a UDP path"
         );
         assert!(
             retry::held_back(&state, &lane_pair),
@@ -3142,10 +3142,10 @@ mod tests {
         });
     }
 
-    /// An IP-capable joiner gives its punch a heal interval before it falls back to offering,
+    /// A UDP-capable joiner gives its punch a heal interval before it falls back to offering,
     /// which holds its timer grafts. No try ends that grace.
     #[test]
-    fn the_tries_of_an_ip_joiner_arm_no_offer_fallback() {
+    fn the_tries_of_an_udp_joiner_arm_no_offer_fallback() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (client, client_hub) = endpoint_with_lookup().await;
             let mut state = testing::fresh_state();
@@ -3272,7 +3272,7 @@ mod tests {
         client.close().await;
     }
 
-    /// The retry pass offers a session to a cold pair with an IP path only after
+    /// The retry pass offers a session to a cold pair with a UDP path only after
     /// a send: while no pooled connection exists, the pair is left alone.
     #[test]
     fn the_retry_pass_offers_a_session_only_to_a_pair_that_sent() {
@@ -3379,7 +3379,7 @@ mod tests {
         );
     }
 
-    /// Only the lower id has a path watcher, so a pair that loses IP while the higher id sends
+    /// Only the lower id has a path watcher, so a pair that loses UDP while the higher id sends
     /// is seen by nobody but the higher id, and by its admission table alone: the proof of a
     /// direct path is stale where the selected path reads as the relay. The higher id then
     /// offers by itself and takes the proof back, so that a frame is parked for the session
@@ -3468,7 +3468,7 @@ mod tests {
                     .expect("a send dials the peer");
                 state.direct.insert(bob, DirectState::Direct);
 
-                state.path_kinds.insert(bob, PathKind::Ip);
+                state.path_kinds.insert(bob, PathKind::Udp);
                 retry::retry_sessions(&mut state, &context);
                 assert_eq!(
                     state.webrtc_admission.in_flight(),
@@ -4719,7 +4719,7 @@ mod tests {
 
     /// **UDP returns on a pair that only gossips.** Such a pair has no path watcher, so the session
     /// that the race attached would stay until the backstop. The reading of the admission table
-    /// detaches it, on the fast ticker: a relay reading keeps it, an IP reading drops it.
+    /// detaches it, on the fast ticker: a relay reading keeps it, a UDP reading drops it.
     #[test]
     fn a_session_is_detached_once_udp_is_selected_again() {
         ::habilis_network_test_tracing::run_multi_thread(
@@ -4802,7 +4802,7 @@ mod tests {
                     "the pair still reads as the relay"
                 );
 
-                state.path_kinds.insert(bob, PathKind::Ip);
+                state.path_kinds.insert(bob, PathKind::Udp);
                 session_policy::detach_sessions_under_udp(&mut state, &context);
                 assert!(!handle.has_session(&bob), "UDP is selected again");
                 assert_eq!(
@@ -5538,7 +5538,7 @@ mod tests {
         let mut state = testing::fresh_state();
         assert!(
             rendezvous::rendezvous_graftable(&state),
-            "an IP-capable node grafts on its timer until it falls back"
+            "a UDP-capable node grafts on its timer until it falls back"
         );
         state.rendezvous_flags.insert(RendezvousFlag::OfferFallback);
         assert!(
@@ -5940,7 +5940,7 @@ mod tests {
     }
 
     /// Path selector for tests that verify a bare-id dial actually rides the attached `WebRTC`
-    /// session rather than falling back to the cached loopback IP path from signaling.
+    /// session rather than falling back to the cached loopback UDP path from signaling.
     #[derive(Debug)]
     struct PreferWebRtc;
 
@@ -6043,7 +6043,7 @@ mod tests {
                     .await
                     .expect("bare-id dial over attached extra session");
                 let deadline = time::Instant::now() + Duration::from_secs(2);
-                while probe::selected_kind(&session_connection) != PathKind::WebRtc
+                while probe::selected_kind(&session_connection) != Some(PathKind::WebRtc)
                     && time::Instant::now() < deadline
                 {
                     time::sleep(Duration::from_millis(20)).await;
@@ -6068,7 +6068,7 @@ mod tests {
                 assert_eq!(units_after, 2, "direct units stay at the ceiling");
                 assert_eq!(
                     selected_path,
-                    PathKind::WebRtc,
+                    Some(PathKind::WebRtc),
                     "the bare-id dial must select the WebRTC extra session path"
                 );
             },

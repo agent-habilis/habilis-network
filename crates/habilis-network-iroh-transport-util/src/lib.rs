@@ -46,7 +46,10 @@ pub use rung::{
     split_segments,
 };
 #[cfg(feature = "test-hooks")]
-pub use rung::{block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
+pub use rung::{
+    block_rung, block_rung_to, block_udp_paths, block_udp_to, cut_udp_to, is_blocked,
+    is_blocked_to, restore_udp_to,
+};
 #[cfg(not(feature = "test-hooks"))]
 pub use rung::{is_blocked, is_blocked_to};
 
@@ -60,20 +63,23 @@ mod tests {
         split_segments,
     };
     #[cfg(feature = "test-hooks")]
-    use super::{block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to};
+    use super::{
+        block_rung, block_rung_to, block_udp_to, cut_udp_to, is_blocked, is_blocked_to,
+        restore_udp_to,
+    };
     use iroh::endpoint::transports::Addr;
 
     use std::net;
     #[test]
-    fn the_ladder_runs_from_ip_to_the_relay() {
+    fn the_ladder_runs_from_udp_to_the_relay() {
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
             Rung::LADDER.is_sorted(),
             "the declaration order is the ladder"
         );
         assert!(
-            Rung::Ip < Rung::WebRtc,
-            "the ip rung sits before the webrtc rung"
+            Rung::Udp < Rung::WebRtc,
+            "the udp rung sits before the webrtc rung"
         );
         assert!(Rung::WebRtc < Rung::Multihop, "multihop is below WebRTC");
         assert!(Rung::Multihop < Rung::Relay, "the relay is below multihop");
@@ -87,7 +93,7 @@ mod tests {
     #[test]
     fn the_expected_rung_is_the_best_rung_that_is_allowed_and_available() {
         const ORDER: [Rung; 5] = [
-            Rung::Ip,
+            Rung::Udp,
             Rung::WebRtc,
             Rung::Multihop,
             Rung::Relay,
@@ -133,8 +139,8 @@ mod tests {
         let all = |_: Rung| true;
         let only = |rungs: &'static [Rung]| move |rung: Rung| rungs.contains(&rung);
         assert_eq!(
-            expected_rung(all, only(&[Rung::Relay, Rung::Ip])),
-            Some(Rung::Ip),
+            expected_rung(all, only(&[Rung::Relay, Rung::Udp])),
+            Some(Rung::Udp),
             "the expected rung is the relay when the relay is the only usable rung"
         );
         assert_eq!(
@@ -146,7 +152,7 @@ mod tests {
         assert_eq!(
             expected_rung(
                 only(&[Rung::Multihop, Rung::Relay]),
-                only(&[Rung::Ip, Rung::WebRtc, Rung::Relay])
+                only(&[Rung::Udp, Rung::WebRtc, Rung::Relay])
             ),
             Some(Rung::Relay),
             "the expected rung is multihop when only multihop is usable"
@@ -164,7 +170,7 @@ mod tests {
     }
 
     /// A relay path and a `WebRTC` path name the endpoint they lead to in their
-    /// address; an IP path and the custom path of another transport do not.
+    /// address; a UDP path and the custom path of another transport do not.
     #[test]
     fn a_relay_or_webrtc_path_names_its_remote_and_no_other_does() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -191,8 +197,26 @@ mod tests {
         assert_eq!(
             remote_id_of(&Addr::Ip(ip)),
             None,
-            "an ip path names no remote"
+            "a udp path names no remote"
         );
+    }
+
+    /// A cut port is taken from every endpoint but the exempt ones, until it is restored.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_cut_takes_a_port_from_every_endpoint_but_the_exempt_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        // Ports that no other test of the process cuts or blocks.
+        let (cut, other) = (4101, 4102);
+        let at = |port| Some(net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let (keeper, later) = (node(35), node(36));
+        cut_udp_to(&[cut], [keeper]);
+        assert!(is_blocked(later, Rung::Udp, at(cut)), "the cut port");
+        assert!(!is_blocked(keeper, Rung::Udp, at(cut)), "the exempt one");
+        assert!(!is_blocked(later, Rung::Udp, at(other)), "another port");
+        assert!(!is_blocked(later, Rung::Relay, at(cut)), "another rung");
+        restore_udp_to(&[cut]);
+        assert!(!is_blocked(later, Rung::Udp, at(cut)), "the cut ended");
     }
 
     /// The relay rung can be taken from one remote: the block reads the endpoint id
@@ -214,7 +238,7 @@ mod tests {
             "another remote"
         );
         assert!(
-            !is_blocked_to(local, Rung::Ip, None, to(remote)),
+            !is_blocked_to(local, Rung::Udp, None, to(remote)),
             "another rung"
         );
         block_rung_to(local, Rung::Relay, remote, false);
@@ -229,29 +253,29 @@ mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
-    /// A block on IP ports of one node leaves the others alone, whatever rung or
+    /// A block on UDP ports of one node leaves the others alone, whatever rung or
     /// port they ask about.
     #[cfg(feature = "test-hooks")]
     #[test]
-    fn an_ip_port_block_takes_one_port_of_the_ip_rung_from_one_node() {
+    fn an_udp_port_block_takes_one_port_of_the_udp_rung_from_one_node() {
         let _guard = ::habilis_network_test_tracing::init();
         let (blocked, other) = (node(11), node(12));
         let at = |port: u16| Some(net::SocketAddr::from(([127, 0, 0, 1], port)));
-        block_ip_to(blocked, [4000, 4001]);
+        block_udp_to(blocked, [4000, 4001]);
         assert!(
-            is_blocked(blocked, Rung::Ip, at(4000)),
-            "an ip port block takes one port of the ip rung"
+            is_blocked(blocked, Rung::Udp, at(4000)),
+            "a udp port block takes one port of the udp rung"
         );
         assert!(
-            is_blocked(blocked, Rung::Ip, at(4001)),
-            "an ip port block takes that port from the node"
+            is_blocked(blocked, Rung::Udp, at(4001)),
+            "a udp port block takes that port from the node"
         );
-        assert!(!is_blocked(blocked, Rung::Ip, at(4002)), "another port");
-        assert!(!is_blocked(other, Rung::Ip, at(4000)), "another node");
+        assert!(!is_blocked(blocked, Rung::Udp, at(4002)), "another port");
+        assert!(!is_blocked(other, Rung::Udp, at(4000)), "another node");
         assert!(!is_blocked(blocked, Rung::Relay, None), "another rung");
-        block_ip_to(blocked, []);
+        block_udp_to(blocked, []);
         assert!(
-            !is_blocked(blocked, Rung::Ip, at(4000)),
+            !is_blocked(blocked, Rung::Udp, at(4000)),
             "an empty set clears"
         );
     }

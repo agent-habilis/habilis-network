@@ -8,7 +8,7 @@ use super::LaneFacts;
 use super::route::Route;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::AuthorKey;
-use crate::protocol::messages::{Verified, WireFrame, sole_addressee};
+use crate::protocol::messages::{FrameEffect, Verified, WireFrame, sole_addressee};
 use crate::transport::outbox::Resend;
 use crate::transport::pool::{COOLDOWN_REFUSED, UnicastPool, WarmSend};
 use crate::transport::probe::{self, PathKind};
@@ -96,6 +96,9 @@ pub(crate) fn resolve(
     bytes: WireFrame,
     state: &EventLoopState,
 ) -> Result<Resend, SendError> {
+    if state.role.refuses(FrameEffect::of(&message.kind)) {
+        return Err(SendError::Observer);
+    }
     match super::route::route(message, state) {
         Route::Broadcast => Ok(Resend::Broadcast(bytes)),
         Route::Unicast(eid) => Ok(Resend::Unicast(eid, bytes)),
@@ -131,7 +134,7 @@ fn undeliverable(addressee: Option<&AuthorKey>, state: &EventLoopState) -> SendE
 /// peer is dialed by a task, and the verdict comes through [`Delivered::Pending`].
 ///
 /// Like every directed send of this module, it tells the loop that a send starts: the loop proves
-/// the pair, or asks for the lane session of a peer with no IP path. That happens on the next turn
+/// the pair, or asks for the lane session of a peer with no UDP path. That happens on the next turn
 /// of the loop, after the handler in progress ends. The send does not wait for it.
 ///
 /// # Errors
@@ -178,6 +181,9 @@ pub(crate) fn resolve_to(
 ) -> Result<(EndpointId, WireFrame), SendError> {
     if message.key() != state.identity.author_key() {
         return Err(SendError::ForeignFrame);
+    }
+    if state.role.refuses(FrameEffect::of(&message.kind)) {
+        return Err(SendError::Observer);
     }
     if sole_addressee(&message.kind).is_some_and(|addressee| addressee != to) {
         return Err(SendError::OtherAddressee);

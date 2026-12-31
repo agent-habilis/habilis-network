@@ -52,7 +52,7 @@ full text.
 | `MESH_TRAFFIC_BURSTY` | `1`: instead of a message per second to every peer, every 60 to 240 s (random) one message to each of 3 to 5 random peers. A connection then idles, and is needed again |
 | `MESH_FLOOD_PEERS` | K: from second 30 on, messages of 3000 bytes to the first K roster peers as fast as the node accepts them. The RSS against K is the worst case of one connection (with `MESH_TRAFFIC=off`). Read the RSS of the sender and of the receiver: the flood fills the send buffer of the sender as well as the receive window of the receiver |
 | `MESH_FLOOD_SENDERS` | S: with `MESH_FLOOD_PEERS`, only the nodes with index 1 to S flood; the others only receive. `run.ts` sets `MESH_NODE_INDEX` (1 is the creator). Each per-second line then ends with `role sender` or `role receiver`, so the RSS of the two roles can be read apart. Unset: every node floods, and the line has no role |
-| `MESH_BLOCK_UDP_AFTER_SECS` | after this many seconds the node takes IP away from every connection of its process, once |
+| `MESH_BLOCK_UDP_AFTER_SECS` | after this many seconds the node takes UDP away from every connection of its process, once |
 | `MESH_UNDERLAY_LEG` | `off`: the multihop underlay holds no WebRTC leg (the control cell) |
 | `STAGGER` | seconds between two node starts (`run.ts`, default 0.3) |
 
@@ -72,7 +72,7 @@ sessions, and `qredial`, `predial` and `sredial` the closes that were followed b
 the same peer within 300 s: `bun scripts/perf/redial_report.ts <run folder>` prints them
 per node per hour, and the share of closes that were followed by a re-dial. `fwd` counts the multihop
 cells that the node passed on for pairs it is not part of, since its start: the forward load. `idle_sessions` counts the WebRTC sessions to members that are not gossip
-neighbors. `phase` is 2 once the node has taken IP away.
+neighbors. `phase` is 2 once the node has taken UDP away.
 
 A run folder holds `n<i>.out` and `n<i>.err` per node, `summary.txt` (the last census
 line of each node), `host.log` (one line per 10 s), `canary.log` (every pause of the host

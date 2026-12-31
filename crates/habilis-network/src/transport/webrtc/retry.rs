@@ -37,7 +37,7 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     // needed the browser lane and this pass opened a data channel with all of
     // them. The cheap disqualifiers run before the clone — a peer whose
     // session is already attached (admission would refuse it with
-    // `HaveSession` anyway) or a pure-IP pair costs a map walk, nothing more.
+    // `HaveSession` anyway) or a pure-UDP pair costs a map walk, nothing more.
     // Judged by the address snapshot on purpose, unlike `negotiate_session`:
     // a browser's own address reads as "unknown" here, so its retry pass
     // covers relay-only peers (other tabs) and leaves natives to dial it.

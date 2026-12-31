@@ -10,7 +10,7 @@ use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
 #[cfg(feature = "multihop")]
 use super::TopologyLink;
-use super::{PathLabel, PeerLink, TopologyGraph};
+use super::{PathFacts, PathLabel, PeerLink, TopologyGraph};
 use crate::daemon::state::EventLoopState;
 use crate::transport::LedgerView;
 use crate::transport::probe::PathKind;
@@ -49,19 +49,18 @@ pub struct TopologySnapshot {
 }
 
 impl EventLoopState {
-    /// The selected path of `peer` across its live connections, as the engine routes on it
-    /// (`best_kind` of the selected paths, or [`PathLabel::Multihop`] when pinned). Falls back to
-    /// the last watched path kind when no connection is tracked, or [`PathLabel::Unknown`] when
-    /// there is no reading.
+    /// The path in use to `peer`, over its live connections. A peer with an open connection has
+    /// one. `None` means that no connection to the peer is open, so there is no path to name.
     #[must_use]
-    pub fn peer_path(&self, peer: EndpointId) -> PathLabel {
-        if self.webrtc_admission.is_pinned(peer) {
-            return PathLabel::Multihop;
-        }
-        let selected: Option<PathKind> = self.webrtc_admission.selected_kind(peer);
+    pub fn peer_path(&self, peer: EndpointId) -> Option<PathLabel> {
+        self.path_facts(peer).in_use
+    }
+
+    /// What the open paths to `peer` say now. [`Self::peer_path`] and the snapshot both read it.
+    fn path_facts(&self, peer: EndpointId) -> PathFacts {
         let watched: Option<PathKind> = self.path_kinds.get(&peer).copied();
-        let kind: PathKind = selected.or(watched).unwrap_or(PathKind::None);
-        PathLabel::from(kind)
+        let open = self.webrtc_admission.open_paths(peer);
+        PathFacts::of(&open, watched.map(PathLabel::from))
     }
 
     /// The connections of this node, read at one instant.
@@ -90,31 +89,31 @@ impl EventLoopState {
     }
 
     fn peer_link(&self, peer: EndpointId, ledger: &LedgerView) -> PeerLink {
-        // A pinned peer takes multihop paths only, and a pair may have no path watcher to report one.
-        let reported: PathKind = self
-            .path_kinds
-            .get(&peer)
-            .copied()
-            .unwrap_or(PathKind::None);
-        let kind: PathKind = if ledger.pinned.contains(&peer) {
-            PathKind::Multihop
-        } else {
-            reported
-        };
-        let via: Option<String> = if kind == PathKind::Multihop {
+        let facts: PathFacts = self.path_facts(peer);
+        let via: Option<String> = if facts.in_use == Some(PathLabel::Multihop) {
             self.first_hop(peer)
         } else {
             None
         };
         let neighbor: bool = self.linked_endpoints.contains(&peer);
+        let rtt_ms: Option<JsUint> = facts.rtt.map(|rtt| {
+            JsUint::saturating(u64::try_from(rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX))
+        });
+        let key = self.proven_endpoints.trusted_signer(peer);
+        let nickname: Option<String> = self.nickname_of_endpoint(peer);
+        let pinned: bool = ledger.pinned.contains(&peer);
+        let extra: bool = ledger.extras.contains(&peer);
         PeerLink {
+            key,
+            paths: facts.kinds,
+            rtt_ms,
             endpoint: peer.to_string(),
-            nickname: self.nickname_of_endpoint(peer),
-            path: PathLabel::from(kind),
+            nickname,
+            path: facts.in_use,
             via,
             neighbor,
-            pinned: ledger.pinned.contains(&peer),
-            extra: ledger.extras.contains(&peer),
+            pinned,
+            extra,
         }
     }
 
@@ -181,8 +180,7 @@ mod tests {
     use iroh::EndpointAddr;
 
     use crate::testing::{endpoint_id, fresh_state, nick};
-    use crate::topology::{PathLabel, PeerLink};
-    use crate::transport::ceiling::DialReason;
+    use crate::topology::PeerLink;
     use crate::transport::probe::PathKind;
     use crate::util::js_number::JsUint;
     use crate::util::tuning::MAX_CONNECTIONS;
@@ -300,7 +298,7 @@ mod tests {
     }
 
     /// A peer with a session and a peer with a gossip link are two peers and two units, each with
-    /// the path, the nickname and the neighbor flag that the engine holds for it.
+    /// the nickname and the neighbor flag that the engine holds for it.
     #[test]
     fn a_session_and_a_gossip_link_are_two_peers_and_two_units() {
         let _guard = ::habilis_network_test_tracing::init();
@@ -308,8 +306,6 @@ mod tests {
         let (bob, carol) = (endpoint_id(1), endpoint_id(2));
         state.webrtc_admission.note_success(bob);
         state.link(carol);
-        state.path_kinds.insert(bob, PathKind::WebRtc);
-        state.path_kinds.insert(carol, PathKind::Ip);
         state.note_peer_endpoint(nick("bob"), EndpointAddr::new(bob));
 
         let snapshot = state.topology_snapshot();
@@ -336,7 +332,10 @@ mod tests {
             .iter()
             .find(|peer| peer.endpoint == bob.to_string())
             .expect("bob is a peer");
-        assert_eq!(bob_link.path, PathLabel::Webrtc, "bob is on a session");
+        assert_eq!(
+            bob_link.path, None,
+            "no connection rides the session of bob yet"
+        );
         assert_eq!(bob_link.nickname.as_deref(), Some("bob"), "bob is named");
         assert!(!bob_link.neighbor, "bob has no gossip link");
         let carol_link: &PeerLink = snapshot
@@ -344,10 +343,10 @@ mod tests {
             .iter()
             .find(|peer| peer.endpoint == carol.to_string())
             .expect("carol is a peer");
-        assert_eq!(carol_link.path, PathLabel::Ip, "carol is on an ip path");
+        assert_eq!(carol_link.path, None, "no connection of carol is open");
         assert!(carol_link.neighbor, "carol is a gossip neighbor");
         assert!(carol_link.nickname.is_none(), "carol has no nickname yet");
-        assert!(carol_link.via.is_none(), "an ip path has no first hop");
+        assert!(carol_link.via.is_none(), "no path has no first hop");
         assert!(!carol_link.pinned, "carol is not pinned");
         assert!(!carol_link.extra, "carol holds a unit");
     }
@@ -385,76 +384,25 @@ mod tests {
         );
     }
 
+    /// A reading of the watcher is not a path once no connection is open.
     #[test]
-    fn a_peer_with_no_reading_has_an_unknown_path() {
+    fn a_peer_with_no_open_connection_has_no_path() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut state = fresh_state();
         let dave = endpoint_id(3);
         state.link(dave);
+        state.path_kinds.insert(dave, PathKind::Udp);
 
         let snapshot = state.topology_snapshot();
 
         assert_eq!(snapshot.peers.len(), 1, "one peer: {snapshot:?}");
+        assert_eq!(snapshot.peers[0].path, None, "no connection, no path");
+        assert_eq!(state.peer_path(dave), None, "peer_path says the same");
+        let json = serde_json::to_value(&snapshot).expect("a snapshot serializes");
         assert_eq!(
-            snapshot.peers[0].path,
-            PathLabel::Unknown,
-            "no reading is unknown"
-        );
-        assert_eq!(
-            serde_json::to_value(snapshot.peers[0].path).expect("a label serializes"),
-            "unknown",
-            "the label serializes in lowercase"
-        );
-    }
-
-    #[test]
-    fn peer_path_reports_pinned_watched_and_unknown_labels() {
-        use crate::transport::SignalAdmission;
-        let _guard = ::habilis_network_test_tracing::init();
-        let mut state = fresh_state();
-        let bob = endpoint_id(1);
-        let carol = endpoint_id(2);
-        let dave = endpoint_id(3);
-
-        assert_eq!(
-            state.peer_path(bob),
-            PathLabel::Unknown,
-            "a peer with no connection or watched path is unknown"
-        );
-        assert_eq!(
-            PathLabel::Unknown.as_str(),
-            "unknown",
-            "unknown label formats in lowercase"
-        );
-
-        state.path_kinds.insert(bob, PathKind::Ip);
-        assert_eq!(
-            state.peer_path(bob),
-            PathLabel::Ip,
-            "a peer with a watched ip path reports ip"
-        );
-        assert_eq!(
-            PathLabel::Ip.as_str(),
-            "ip",
-            "ip label formats in lowercase"
-        );
-
-        // A pinned peer reports multihop even if an earlier watched kind was relay.
-        state.path_kinds.insert(carol, PathKind::Relay);
-        state.webrtc_admission = SignalAdmission::new(1);
-        state.webrtc_admission.note_success(dave);
-        state
-            .webrtc_admission
-            .plan_dial(carol, true, DialReason::Demand);
-        assert_eq!(
-            state.peer_path(carol),
-            PathLabel::Multihop,
-            "a pinned peer reports multihop even when the watched kind was relay"
-        );
-        assert_eq!(
-            PathLabel::Multihop.as_str(),
-            "multihop",
-            "multihop label formats in lowercase"
+            json["peers"][0]["path"],
+            serde_json::Value::Null,
+            "no path is null in the JSON, not a word"
         );
     }
 }

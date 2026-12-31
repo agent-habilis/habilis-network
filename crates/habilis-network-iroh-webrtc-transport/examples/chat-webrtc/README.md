@@ -57,7 +57,7 @@ cargo run -p chat-native -- join <ticket> --nick bob --webrtc
 ```
 
 Drop `--webrtc` for the control: a native peer should normally prefer iroh's own
-transports, which are considerably faster, and the status line will say `ip` or
+transports, which are considerably faster, and the status line will say `udp` or
 `relay` instead. On a machine with no internet, add `--host-ice` to both sides
 to skip the STUN round trip.
 
@@ -81,7 +81,7 @@ attached `WebRTC` path always is one. The effect is not "it takes a while to
 switch": the connection settles on the relay and stays there for its entire
 life, while the data channel sits open and idle beside it. Registering the
 transport is therefore *not enough* — the transport ships its own
-`WebRtcPreferred` selector (`src/selector.rs`, ranking `ip > webrtc > relay`)
+`WebRtcPreferred` selector (`src/selector.rs`, ranking `udp > webrtc > relay`)
 purely to work around this, and every consumer has to remember to install it.
 **We think this is a bug, not a policy.** A path with no sample is not a bad
 path; it is an unmeasured one, and the two should not be treated alike.

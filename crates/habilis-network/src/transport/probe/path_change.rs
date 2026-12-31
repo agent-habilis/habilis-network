@@ -16,6 +16,6 @@ pub(crate) const NO_PATH_GRACE: time::Duration = time::Duration::from_millis(500
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PathChange {
     pub(crate) peer: EndpointId,
-    pub(crate) kind: PathKind,
+    pub(crate) kind: Option<PathKind>,
     pub(crate) conn_id: usize,
 }

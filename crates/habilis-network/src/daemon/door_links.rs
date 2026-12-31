@@ -1577,7 +1577,7 @@ mod tests {
         });
     }
 
-    /// The knock started a probe of IP: a session of the joiner is none of its own.
+    /// The knock started a probe of UDP: a session of the joiner is none of its own.
     #[test]
     fn a_knock_that_started_no_round_takes_no_session_back() {
         run(async {

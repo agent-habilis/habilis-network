@@ -1,6 +1,6 @@
 //! The refusal side of the relay transport policy, on a real relay.
 //!
-//! Two nodes whose only path is a local iroh relay — IP transports cleared,
+//! Two nodes whose only path is a local iroh relay — UDP transports cleared,
 //! `WebRTC` off — never link on a mesh whose relay is lookup only: the
 //! beacon's accept gate holds each inbound gossip connection until iroh
 //! selects a direct path, and here none can ever be selected. The same two
@@ -97,7 +97,7 @@ impl Joined {
     }
 }
 
-/// A node that can reach the other only through `relay`: no IP transports,
+/// A node that can reach the other only through `relay`: no UDP transports,
 /// no `WebRTC`, no mDNS or DHT.
 async fn spawn(
     topic: &str,

@@ -63,9 +63,9 @@ fn has_a_use_for_a_session(facts: PairFacts) -> bool {
         return true;
     }
     match facts.kind {
-        Some(PathKind::Ip) => false,
+        Some(PathKind::Udp) => false,
         Some(PathKind::Relay | PathKind::Multihop) => true,
-        Some(PathKind::WebRtc | PathKind::None) | None => !facts.proven,
+        Some(PathKind::WebRtc) | None => !facts.proven,
     }
 }
 
@@ -116,7 +116,7 @@ fn the_plan_of_every_pair_is_the_one_of_the_rules() {
                 offer_to(facts)
             }
         }
-        Gate::Open if facts.kind == Some(PathKind::Ip) => SessionPlan::LeaveUnderUdp,
+        Gate::Open if facts.kind == Some(PathKind::Udp) => SessionPlan::LeaveUnderUdp,
         Gate::Open => SessionPlan::Leave(Leave::ProvenDirect),
     };
     assert_eq!(plan, expected, "the plan of a pair left the rules");
@@ -232,7 +232,7 @@ fn witness_issue_127_two_ends_that_read_different_paths_leave_a_pair_with_no_off
     let lower = PairFacts {
         gate: Gate::Open,
         needs_lane: false,
-        kind: Some(PathKind::Ip),
+        kind: Some(PathKind::Udp),
         role: Role::Lower,
         ..any_facts()
     };

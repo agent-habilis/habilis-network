@@ -318,7 +318,7 @@ fn a_lane_pair_delivers_a_frame_sent_as_soon_as_the_roster_forms() {
 fn a_message_that_a_full_node_takes_is_never_lost() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        direct::block_ip_paths(true);
+        direct::block_udp_paths(true);
         let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
         let transports = vec![Transport::Udp, Transport::WebRtc];
         let mut alice = Member::create("alice", &relay, transports, CEILING).await;

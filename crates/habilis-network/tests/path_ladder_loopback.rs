@@ -1,4 +1,4 @@
-//! A node steps down the path ladder one rung at a time: a direct IP path, then
+//! A node steps down the path ladder one rung at a time: a direct UDP path, then
 //! `WebRTC`, then multihop, then the relay. Each step is
 //! shown with a test hook that takes one rung away from one node, and the node
 //! climbs back when the rungs return.
@@ -97,10 +97,10 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -242,22 +242,22 @@ fn a_node_steps_down_the_ladder_and_climbs_back() {
         // is the direct link between their multihop underlays, an endpoint of its
         // own, which the blocks on the application endpoint do not cut. In the runs
         // that I measured no hop forwarded a cell.
-        alice.expect_rung("bob", "ip", "nothing blocked").await;
+        alice.expect_rung("bob", "udp", "nothing blocked").await;
 
-        // Both ends lose IP to each other: a WebRTC session that attaches while
+        // Both ends lose UDP to each other: a WebRTC session that attaches while
         // the far side still has UDP is dropped by the far side.
-        alice.block_ip_to(bob.ports()).await;
-        bob.block_ip_to(alice.ports()).await;
-        alice.expect_rung("bob", "webrtc", "IP blocked").await;
+        alice.block_udp_to(bob.ports()).await;
+        bob.block_udp_to(alice.ports()).await;
+        alice.expect_rung("bob", "webrtc", "UDP blocked").await;
 
         alice.block_rung(Rung::WebRtc, true).await;
         alice
-            .expect_rung("bob", "multihop", "IP and WebRTC blocked")
+            .expect_rung("bob", "multihop", "UDP and WebRTC blocked")
             .await;
 
         alice.block_rung(Rung::Multihop, true).await;
         alice
-            .expect_rung("bob", "relay", "IP, WebRTC and multihop blocked")
+            .expect_rung("bob", "relay", "UDP, WebRTC and multihop blocked")
             .await;
 
         // Back up, in the reverse order.
@@ -267,9 +267,9 @@ fn a_node_steps_down_the_ladder_and_climbs_back() {
             .await;
         alice.block_rung(Rung::WebRtc, false).await;
         alice.expect_rung("bob", "webrtc", "WebRTC returned").await;
-        alice.block_ip_to(Vec::new()).await;
-        bob.block_ip_to(Vec::new()).await;
-        alice.expect_rung("bob", "ip", "IP returned").await;
+        alice.block_udp_to(Vec::new()).await;
+        bob.block_udp_to(Vec::new()).await;
+        alice.expect_rung("bob", "udp", "UDP returned").await;
 
         for member in [alice, bob, carol] {
             let _ = member.membership.node.leave().await;
@@ -304,30 +304,30 @@ fn a_pair_that_loses_webrtc_before_any_route_exists_climbs_to_multihop() {
             rosters_hold(&[&alice, &bob, &carol], 2, Duration::from_mins(1)).await,
             "the three members never formed a mesh"
         );
-        alice.expect_rung("bob", "ip", "nothing blocked").await;
+        alice.expect_rung("bob", "udp", "nothing blocked").await;
 
         alice.hold_link_state(true).await;
         assert!(
             !alice.has_route("bob").await,
             "alice has a route to bob although her link-vector is withdrawn"
         );
-        alice.block_ip_to(bob.ports()).await;
-        bob.block_ip_to(alice.ports()).await;
-        // The offer decision reads the selected path, which is still IP for a moment
-        // after the block: ask only once the pair has left IP. The engine offers a session by
+        alice.block_udp_to(bob.ports()).await;
+        bob.block_udp_to(alice.ports()).await;
+        // The offer decision reads the selected path, which is still UDP for a moment
+        // after the block: ask only once the pair has left UDP. The engine offers a session by
         // itself as soon as its watcher reports the relay, so the relay lasts a few hundred ms and
         // a poll can see WebRTC next: offer only when the relay was seen, and never again to a pair
         // that is already on WebRTC (an offer resets its proof and offers a second time).
-        let left_ip = alice
-            .expect_rung_in("bob", &["relay", "webrtc"], "IP blocked, before the offer")
+        let left_udp = alice
+            .expect_rung_in("bob", &["relay", "webrtc"], "UDP blocked, before the offer")
             .await;
-        if left_ip == "relay" {
+        if left_udp == "relay" {
             // Only the lower id offers; each side asks, so the right one does.
             alice.offer_session("bob").await;
             bob.offer_session("alice").await;
         }
         alice
-            .expect_rung("bob", "webrtc", "IP blocked, session offered")
+            .expect_rung("bob", "webrtc", "UDP blocked, session offered")
             .await;
 
         alice.block_rung(Rung::WebRtc, true).await;
@@ -356,16 +356,16 @@ fn a_pair_that_loses_webrtc_before_any_route_exists_climbs_to_multihop() {
     });
 }
 
-/// Take every IP path between `first` and `second` away from both, on the application
+/// Take every UDP path between `first` and `second` away from both, on the application
 /// endpoint and on the multihop underlay. The underlay is an endpoint of its
 /// own: left alone, the direct link between the two underlays is the shortest
 /// route, and no member would forward a cell.
-async fn cut_ip_between(first: &Member, second: &Member) {
-    first.block_ip_to(second.ports()).await;
-    second.block_ip_to(first.ports()).await;
+async fn cut_udp_between(first: &Member, second: &Member) {
+    first.block_udp_to(second.ports()).await;
+    second.block_udp_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
         let underlay = from.membership.node.underlay_id().expect("multihop is on");
-        habilis_network_iroh_webrtc_transport::block_ip_to(
+        habilis_network_iroh_webrtc_transport::block_udp_to(
             underlay,
             to.membership.node.underlay_ports().iter().copied(),
         );
@@ -390,7 +390,7 @@ async fn cut_webrtc_between(first: &Member, second: &Member) {
     }
 }
 
-/// With IP and `WebRTC` gone between alice and bob, the pair is carried by the
+/// With UDP and `WebRTC` gone between alice and bob, the pair is carried by the
 /// multihop rung through carol, the only member that can reach both. The proof is
 /// carol's count of forwarded cells: a selected multihop rung alone does not show
 /// a hop, since the direct link between the two underlays is a route too.
@@ -412,7 +412,7 @@ fn the_multihop_rung_forwards_through_a_third_member() {
             rosters_hold(&[&alice, &bob, &carol], 2, Duration::from_mins(1)).await,
             "the three members never formed a mesh"
         );
-        alice.expect_rung("bob", "ip", "nothing blocked").await;
+        alice.expect_rung("bob", "udp", "nothing blocked").await;
 
         // The lower underlay id offers an underlay session to its neighbor, so which
         // of alice and bob has it decides a draw: the line says which one it was.
@@ -430,10 +430,14 @@ fn the_multihop_rung_forwards_through_a_third_member() {
                 "bob"
             }
         );
-        cut_ip_between(&alice, &bob).await;
+        cut_udp_between(&alice, &bob).await;
         cut_webrtc_between(&alice, &bob).await;
         alice
-            .expect_rung("bob", "multihop", "IP and WebRTC cut between alice and bob")
+            .expect_rung(
+                "bob",
+                "multihop",
+                "UDP and WebRTC cut between alice and bob",
+            )
             .await;
 
         let started = Instant::now();

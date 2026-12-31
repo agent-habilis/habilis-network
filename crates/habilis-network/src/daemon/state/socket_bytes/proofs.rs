@@ -11,7 +11,7 @@ fn the_header_bytes_stay_between_the_two_header_sizes_for_any_counters() {
     let datagrams: u32 = kani::any();
     let reading = SocketBytes {
         recv_datagrams: u64::from(datagrams),
-        recv_ip: kani::any(),
+        recv_udp: kani::any(),
         recv_ipv6: kani::any(),
         ..SocketBytes::default()
     };
@@ -23,15 +23,15 @@ fn the_header_bytes_stay_between_the_two_header_sizes_for_any_counters() {
         "each datagram has the header of IPv4 or of IPv6, never less and never more"
     );
     kani::cover!(
-        reading.recv_ip == 0 && datagrams > 0,
+        reading.recv_udp == 0 && datagrams > 0,
         "datagrams with no byte counted"
     );
     kani::cover!(
-        reading.recv_ipv6 > reading.recv_ip,
+        reading.recv_ipv6 > reading.recv_udp,
         "more IPv6 bytes than bytes in all"
     );
     kani::cover!(
-        datagrams > 0 && reading.recv_ipv6 > 0 && reading.recv_ipv6 < reading.recv_ip,
+        datagrams > 0 && reading.recv_ipv6 > 0 && reading.recv_ipv6 < reading.recv_udp,
         "a mix of the two families"
     );
 }

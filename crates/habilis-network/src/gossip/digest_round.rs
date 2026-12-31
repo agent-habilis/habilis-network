@@ -264,17 +264,16 @@ fn next_page(index: usize, total: usize) -> Option<usize> {
 
 impl DigestRound {
     /// The keys of `page` that this node wants and keeps, for the one pull of the page. A key that the store keeps
-    /// no slice of is not pulled: the store would hold its slice only as a pending one.
+    /// no slice of is not pulled: the store would hold its slice only as a pending one. A marked observer is not
+    /// pulled either, because its slice is dropped on arrival and the next page would list it again.
     pub(crate) fn pull_plan(
         state: &EventLoopState,
         channel: Channel,
         page: &DigestPage,
     ) -> Vec<AuthorKey> {
         let listed: Vec<AuthorKey> = state.docs.wanted(channel, page);
-        listed
-            .into_iter()
-            .filter(|key| state.keeps_slice(key))
-            .collect()
+        let pulled = |key: &AuthorKey| state.keeps_slice(key) && !state.observers.holds(key);
+        listed.into_iter().filter(pulled).collect()
     }
 }
 
@@ -1006,6 +1005,30 @@ mod tests {
         let planned: Vec<AuthorKey> = DigestRound::pull_plan(&state, Channel::State, &page);
         assert_eq!(planned, vec![member], "only the roster key is pulled");
         assert!(!planned.contains(&stranger), "a stranger is not pulled");
+    }
+
+    /// A third member that holds no mark keeps the slice of a forced write of an observer, so its
+    /// page lists the key in every round. A node with the mark drops that slice, so it never pulls it.
+    #[test]
+    fn a_marked_key_is_not_pulled_in_any_round() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let member = AuthorKey::from([1; 32]);
+        let observer = AuthorKey::from([2; 32]);
+        state.peers.insert(member);
+        state.peers.insert(observer);
+        assert!(state.note_observer(observer), "the mark is new");
+        let page =
+            DigestPage::build(&[entry(1), entry(2)], 2, 0, 1).expect("a page of two sorted rows");
+
+        for round in 0..3 {
+            let planned: Vec<AuthorKey> = DigestRound::pull_plan(&state, Channel::State, &page);
+            assert_eq!(
+                planned,
+                vec![member],
+                "round {round}: the slice of the marked key is not pulled"
+            );
+        }
     }
 }
 

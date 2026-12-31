@@ -2,7 +2,7 @@
 
 use iroh_relay::server;
 use std::net;
-/// A local relay server: the one place two endpoints with no IP transport can
+/// A local relay server: the one place two endpoints with no UDP transport can
 /// reach each other.
 pub(crate) async fn relay_server() -> (iroh::RelayUrl, server::Server) {
     let mut config = server::ServerConfig::default();
