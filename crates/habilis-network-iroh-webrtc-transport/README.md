@@ -18,13 +18,6 @@ refused; a peer that cannot pair directly falls back to the iroh relay.
 Start with [`examples/chat-webrtc`](examples/chat-webrtc): a chat room a
 browser tab and a terminal both join. See `src/lib.rs` for the API.
 
-## Keep the endpoint in a wasm app
-
-Keep the object that owns the `Endpoint` reachable from JavaScript for as long as its connections
-are in use. A `Connection` does not keep its endpoint alive. When no code can reach the owner,
-`WebKit` can collect it, and its `wasm-bindgen` finalizer drops the endpoint without `close()`.
-The connections of that endpoint then stop, and may never report a close.
-
 ## A hidden tab
 
 A browser can stop a page that is out of view, and its connection is then lost. A `WKWebView` test
