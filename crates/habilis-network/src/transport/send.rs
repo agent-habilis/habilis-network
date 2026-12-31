@@ -860,6 +860,70 @@ mod tests {
         );
     }
 
+    /// **No answer of the engine takes a place of a member.** Each answer goes through 1 of these 2 functions. At a full
+    /// node, an answer of the engine goes over an open connection, and none is dialed for it.
+    #[test]
+    fn no_answer_takes_the_place_of_an_idle_member() {
+        use crate::transport::admission::SignalAdmission;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for (dials_back, is_open) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let row = format!("dials_back {dials_back}, is_open {is_open}");
+                    let (frames, mut received) = mpsc::unbounded_channel();
+                    let (server, _server_sender) = loopback_node().await;
+                    let router = Router::builder(server.clone())
+                        .accept(transport::UNICAST_ALPN, Collect(frames))
+                        .spawn();
+                    let admission = SignalAdmission::new(1);
+                    let hooked = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled)
+                        .hooks(admission.connection_hook());
+                    let client: iroh::Endpoint = hooked.bind().await.expect("bind the full node");
+                    let peer = server.id();
+                    let state = state_with_pool(&client, server.addr());
+                    state.unicast_pool.set_admission(admission.clone());
+                    let member = endpoint_id(7);
+                    admission.note_success(member);
+                    if is_open {
+                        let busy = admission.busy(member);
+                        let dialed = state.unicast_pool.warm_or_dial(peer).await;
+                        dialed.expect("dial");
+                        assert!(admission.is_extra(peer), "the member was busy: {row}");
+                        drop(busy);
+                    }
+
+                    let answer = directed_msg().serialize().expect("serialize");
+                    let went_out = if dials_back {
+                        transport::send_dialing_back(peer, answer, &state).await
+                    } else {
+                        transport::send_best_effort(peer, answer, &state).await
+                    };
+
+                    assert_eq!(went_out, is_open, "a dial at a full node: {row}");
+                    if is_open {
+                        let wait = std_Duration::from_secs(10);
+                        let frame = tokio_time::timeout(wait, received.recv()).await;
+                        assert!(frame.is_ok_and(|bytes| bytes.is_some()), "lost: {row}");
+                        assert!(admission.is_extra(peer), "an answer took a unit: {row}");
+                    }
+                    assert!(
+                        admission.last_use(member).is_some(),
+                        "an answer closed an idle member: {row}"
+                    );
+                    assert_eq!(admission.direct_units(), 1, "the units: {row}");
+
+                    router.shutdown().await.expect("shutdown");
+                    client.close().await;
+                }
+            },
+        );
+    }
+
     /// **A goodbye at a full node takes no unit from a member and still goes out.** The open connections carry the
     /// goodbyes to their own peers, so none of them may close for the dial of another goodbye.
     #[test]
