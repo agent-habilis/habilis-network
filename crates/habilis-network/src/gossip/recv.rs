@@ -598,9 +598,12 @@ fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
     if let Some(shard) = verified.shard.as_ref() {
         let group = (verified.key(), shard.group.clone());
         let group_done = state.receive_memory.group_is_over(&group);
-        if state.unicast_arrival.is_some()
-            && state.receive_memory.reassembled_groups.contains(&group)
-        {
+        // Only the author itself shows with this shard that it did not hear "complete".
+        let from_author = state.unicast_arrival.is_some_and(|from| {
+            let address = state.address_of(&group.0);
+            address.is_some_and(|address| address.id == from)
+        });
+        if from_author && state.receive_memory.reassembled_groups.contains(&group) {
             let now = Instant::now();
             state
                 .reassembly
@@ -7498,7 +7501,13 @@ mod first_contact_tests {
             ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
             assert_eq!(told(&mut state), 0, "a shard by gossip told the author");
 
-            state.unicast_arrival = Some(node.endpoint.id());
+            let endpoint = node.endpoint.id();
+            state.note_proven_endpoint(author.author_key(), endpoint, UnixSecs::from(1));
+            state.unicast_arrival = Some(endpoint_id(23));
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "another sender told the author");
+
+            state.unicast_arrival = Some(endpoint);
             ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
             assert_eq!(told(&mut state), 1, "the author was not told again");
             ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
