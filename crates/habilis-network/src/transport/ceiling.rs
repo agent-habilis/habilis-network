@@ -444,7 +444,8 @@ impl Ceiling {
 
     /// The connections of the node once `peer` holds one.
     fn connections_with(&self, peer: EndpointId) -> usize {
-        self.connections() + usize::from(!self.is_connected(peer))
+        self.connections()
+            .saturating_add(usize::from(!self.is_connected(peer)))
     }
 
     /// Whether an offer of `peer` is answered now, by the rule of [`answers`]. `in_flight` counts the other peers that
@@ -455,7 +456,7 @@ impl Ceiling {
         was_evicted_lately: bool,
         in_flight: usize,
     ) -> bool {
-        let connections = self.connections_with(peer) + in_flight;
+        let connections = self.connections_with(peer).saturating_add(in_flight);
         answers(was_evicted_lately, connections, self.total_cap())
     }
 

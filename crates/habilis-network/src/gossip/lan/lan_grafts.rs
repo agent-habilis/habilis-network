@@ -26,6 +26,7 @@ pub(super) const MAX_ASKS_PER_MEMBER: usize = 2;
 pub(super) struct Record {
     address: EndpointAddr,
     /// The addresses of the member that a request wrote into the book, and that the book did not hold before.
+    /// An address that another source names after that request stays in this set, so it goes with the record too.
     written: BTreeSet<TransportAddr>,
     /// When the LAN showed it first.
     seen: Instant,
