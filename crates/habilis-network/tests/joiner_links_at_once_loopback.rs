@@ -172,8 +172,7 @@ fn a_joiner_meets_a_running_beacon_before_the_grace() {
     });
 }
 
-/// The rendezvous introduces a joiner and passes on no message: each member hears the `joined` of a
-/// later one over a link to a peer.
+/// Each member of a loopback mesh hears the `joined` of a later one.
 #[test]
 fn the_members_see_the_joined_of_a_later_one() {
     let guard = habilis_network_test_tracing::init();

@@ -1,8 +1,4 @@
 use std::future::Future;
-#[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use iroh::{Endpoint, EndpointId, endpoint_info};
@@ -58,10 +54,6 @@ pub(crate) struct Rendezvous {
     /// The members that linked to this beacon, as its gossip task saw them come up. The holder
     /// reads them: a member that it does not know is a sign that another group may exist.
     pub(crate) arrivals: mpsc::Receiver<EndpointId>,
-    /// The message bodies that the beacon got. It asks for none, see `stand_up_rendezvous`.
-    #[cfg(test)]
-    // The gossip task counts, the test reads.
-    pub(crate) bodies: Arc<AtomicUsize>,
     /// Set by the release paths, which close the endpoint themselves. A drop with it unset is a
     /// beacon that nobody released, and closes the endpoint on its own.
     pub(crate) released: bool,
@@ -157,7 +149,6 @@ impl Rendezvous {
             monitor: None,
             endpoint,
             arrivals: mpsc::channel(1).1,
-            bodies: Arc::default(),
             released: false,
             republished: 0,
             doors: None,

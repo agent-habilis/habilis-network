@@ -2123,11 +2123,14 @@ impl EventLoopState {
         self.linked_endpoints.len()
     }
 
-    /// Whether what this node broadcasts reaches a peer: it has a gossip link to one. A link to
-    /// the rendezvous reaches nobody, as the rendezvous gets no message body.
+    /// Whether what this node broadcasts reaches a peer: a peer has a gossip link to it, or the
+    /// rendezvous has one and a member is live, which the gossip then reaches through it. The
+    /// rendezvous of a node that is alone reaches nobody.
     #[must_use]
     pub fn reaches_a_peer(&self) -> bool {
+        let a_member_is_live = self.live_keys().next().is_some();
         self.linked_peers() > 0
+            || (a_member_is_live && self.rendezvous_flags.contains(&RendezvousFlag::Linked))
     }
 
     /// The member behind each of `endpoints` that has one, for
@@ -2806,17 +2809,27 @@ impl EventLoopState {
         counts
     }
 
-    /// Whether a gossip broadcast can reach anyone right now: the node has meshed. A link to the
-    /// rendezvous does not count, as the rendezvous gets no message body.
+    /// Whether a gossip broadcast can reach anyone right now. `meshed` is the
+    /// strict answer (a real-peer link), but it is stricter than the overlay:
+    /// a node whose only neighbor is the rendezvous relay already exchanges
+    /// presence over that link, and a peer behind the same relay (a browser
+    /// tab, say) may never form a direct link at all. The slice frames of the shared state
+    /// are small and sent by the backfill, so they ride the relay link too. User content keeps waiting on `meshed`.
+    /// A degraded node is excluded: its overlay is suspected dead, and the
+    /// relay link alone is no proof it recovered.
     pub(crate) fn overlay_reachable(&self) -> bool {
         self.overlay.is_meshed()
+            || (self.rendezvous_flags.contains(&RendezvousFlag::Linked)
+                && !self.overlay.is_degraded())
     }
 
     /// Mark the mesh degraded: a fault path (starvation recovery, hard
     /// resume edge) found a meshed overlay suspect, so outbound user content buffers in
     /// `pending_outbound` instead of broadcasting into a dead overlay.
     /// `note_inbound` undoes it on the first proof of live traffic. A member that never meshed has no
-    /// overlay to suspect and stays as it is.
+    /// overlay to suspect and stays as it is; the resume edge clears `RendezvousFlag::Linked` next to it, so such a
+    /// member does not read the stale link to the rendezvous as an overlay that carries traffic
+    /// ([`Self::overlay_reachable`]).
     pub(crate) fn note_degraded(&mut self) {
         self.overlay = self.overlay.faulted();
     }

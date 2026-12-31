@@ -20,7 +20,6 @@ impl Overlay {
     }
 
     /// Whether a fault suspects the overlay of a member that was meshed.
-    #[cfg(any(test, kani))]
     pub(crate) fn is_degraded(self) -> bool {
         self == Self::Degraded
     }

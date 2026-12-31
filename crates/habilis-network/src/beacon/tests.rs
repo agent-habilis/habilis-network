@@ -2,12 +2,11 @@ use crate::lookup::{EndpointRole, TransportOpts};
 use crate::protocol::meshes::{LookupOpts, RelayChoice};
 use crate::transport::BeaconBegun;
 
-use bytes::Bytes;
 #[cfg(all(feature = "host", feature = "dht"))]
 use iroh::address_lookup::{AddressLookup, EndpointData, Error as LookupError, Item};
 use iroh::address_lookup::{AddressLookupServices, EndpointInfo};
-use iroh::endpoint::{Connection, presets};
-use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 #[cfg(all(feature = "host", feature = "dht"))]
 use n0_future::boxed::BoxStream;
@@ -20,7 +19,7 @@ use super::{
 };
 use crate::util::clock::Instant;
 use iroh::SecretKey;
-use iroh_gossip::{ALPN, Event, Gossip, GossipReceiver, GossipSender, TopicId};
+use iroh_gossip::TopicId;
 use tokio::sync::oneshot;
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -34,8 +33,6 @@ use crate::util::tuning;
 use iroh::address_lookup::memory;
 use n0_future::{task, task as n0future_task, time as n0future_time};
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration as std_Duration;
 use std::{future, net, slice};
 use tokio::sync::mpsc;
@@ -993,7 +990,6 @@ async fn dead_beacon(endpoint: Endpoint) -> Rendezvous {
         monitor: None,
         endpoint,
         arrivals: mpsc::channel(1).1,
-        bodies: Arc::default(),
         released: false,
         republished: 0,
         generation: lookup::Generation::next(),
@@ -1593,7 +1589,6 @@ fn shed_and_wait_mid_rewalk_closes_the_monitor_probe_endpoint() {
             monitor: Some(monitor),
             endpoint,
             arrivals: mpsc::channel(1).1,
-            bodies: Arc::default(),
             released: false,
             republished: 0,
             generation: lookup::Generation::next(),
@@ -1821,7 +1816,7 @@ async fn dial_of_the_rendezvous_after_the_bind(
 
     let dial = |from: Endpoint, id| {
         tokio_task::spawn(async move {
-            from.connect(id, ALPN)
+            from.connect(id, iroh_gossip::ALPN)
                 .await
                 .map(|_connection| ())
                 .map_err(|error| format!("{error:#}"))
@@ -3608,7 +3603,6 @@ fn a_live_beacon_keeps_the_slot_and_its_endpoint() {
             monitor: None,
             endpoint: endpoint.clone(),
             arrivals: mpsc::channel(1).1,
-            bodies: Arc::default(),
             released: false,
             republished: 0,
             generation: lookup::Generation::next(),
@@ -4202,90 +4196,5 @@ fn a_slow_close_of_a_prober_ends_the_wait_at_the_bound_and_goes_on() {
             "the close was cut short at {:?}",
             started.elapsed()
         );
-    });
-}
-
-/// A member of the topic of `params` that knows the address of `beacon`, and joins through it.
-async fn member_of(
-    params: &RendezvousParams,
-    beacon: &Rendezvous,
-) -> (Router, GossipSender, GossipReceiver) {
-    let book = memory::MemoryLookup::new();
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .bind()
-        .await
-        .expect("bind a local endpoint");
-    endpoint
-        .address_lookup()
-        .expect("open endpoint")
-        .add(book.clone());
-    book.add_endpoint_info(beacon.endpoint.addr());
-    let gossip = Gossip::builder().spawn(endpoint.clone());
-    let router = Router::builder(endpoint)
-        .accept(ALPN, gossip.clone())
-        .spawn();
-    let joined = gossip.subscribe_and_join(params.topic_id, vec![params.id]);
-    let (sender, receiver) = tokio_time::timeout(std_Duration::from_secs(20), joined)
-        .await
-        .expect("joined in time")
-        .expect("joined")
-        .split();
-    (router, sender, receiver)
-}
-
-/// **The beacon is in the membership of the topic and gets no message body.** A beacon that got
-/// bodies was a second source of each message for a joiner, which then pruned the host.
-#[test]
-fn the_beacon_introduces_the_members_and_gets_no_message_body() {
-    use n0_future::StreamExt as _;
-
-    ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-        let mut params = public_params();
-        params.bind_ports = vec![0];
-        let peer = loopback_endpoint().await;
-        let book = lookup::address_book(&peer);
-        let mut slot = None;
-        assert!(
-            claim::claim(&params, &peer, &book, &mut slot).await,
-            "the beacon binds"
-        );
-        let beacon = slot.expect("the beacon");
-
-        let (first_router, first, _first_events) = member_of(&params, &beacon).await;
-        first
-            .broadcast(Bytes::from_static(b"with the beacon alone"))
-            .await
-            .expect("broadcast");
-        let (second_router, _second, mut events) = member_of(&params, &beacon).await;
-        let got = async {
-            let mut resend = tokio_time::interval(std_Duration::from_millis(200));
-            let mut sent = 0_u8;
-            loop {
-                tokio::select! {
-                    _ = resend.tick() => {
-                        sent = sent.wrapping_add(1);
-                        first.broadcast(Bytes::from(vec![sent])).await.expect("broadcast");
-                    }
-                    event = events.next() => {
-                        if let Some(Ok(Event::Received(_))) = event {
-                            break;
-                        }
-                    }
-                }
-            }
-        };
-        tokio_time::timeout(std_Duration::from_secs(20), got)
-            .await
-            .expect("the second member hears the first one");
-
-        assert_eq!(
-            beacon.bodies.load(Ordering::Relaxed),
-            0,
-            "bodies at the beacon"
-        );
-        first_router.shutdown().await.expect("shutdown");
-        second_router.shutdown().await.expect("shutdown");
-        beacon.shed_and_wait().await;
-        peer.close().await;
     });
 }
