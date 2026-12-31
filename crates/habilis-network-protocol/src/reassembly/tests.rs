@@ -1457,9 +1457,8 @@ fn escaped_len_counts_json_escapes() {
 #[test]
 fn chunks_concatenate_back_and_respect_budget() {
     let body = "0123456789".repeat(6); // 60 ASCII bytes
-    let chunks: Vec<&str> = split_body(&body, 16)
-        .expect("60 bytes at budget 16 fits in MAX shards")
-        .collect();
+    let cut = split_body(&body, 16).expect("60 bytes at budget 16 fits in MAX shards");
+    let chunks: Vec<&str> = cut.chunks(&body).collect();
     assert!(chunks.len() > 1, "the body must actually split");
     assert!(
         chunks.len() <= MAX_SHARD_TOTAL as usize,
@@ -1475,7 +1474,8 @@ fn chunks_concatenate_back_and_respect_budget() {
 #[test]
 fn splits_multibyte_on_char_boundaries() {
     let body = "héllo🌍".repeat(8); // 2-byte é and 4-byte emoji
-    let chunks: Vec<&str> = split_body(&body, 8).expect("fits in MAX shards").collect();
+    let cut = split_body(&body, 8).expect("fits in MAX shards");
+    let chunks: Vec<&str> = cut.chunks(&body).collect();
     assert_eq!(chunks.concat(), body, "no char is split mid-codepoint");
     assert!(
         chunks.iter().all(|chunk| !chunk.is_empty()),
@@ -1518,11 +1518,30 @@ fn a_full_shard_at_the_budget_stays_under_the_wire_cap() {
     );
 }
 
+/// The shards are pinned: a peer counts them and joins them again, so a cut that moves changes the
+/// wire.
+#[test]
+fn a_cut_falls_before_the_character_that_does_not_fit() {
+    // At 4 escaped bytes: a quote that does not fit whole, a newline with a 2-byte char, a 3-byte
+    // char, a 4-byte char and a backslash.
+    let body = "abc\"d\né世🌍\\";
+
+    let cut = split_body(body, 4).expect("the body fits the shard cap");
+
+    let chunks: Vec<&str> = cut.chunks(body).collect();
+    assert_eq!(
+        chunks,
+        ["abc", "\"d", "\né", "世", "🌍", "\\"],
+        "the shards at a budget of 4"
+    );
+    assert_eq!(cut.count(), chunks.len(), "the count of the shards");
+    assert_eq!(cut.range(2), 5..8, "the bytes of the third shard");
+}
+
 /// The shard frames of `body` as the sender builds them: split at `budget`, one frame per chunk.
 fn shards_of(body: &str, budget: usize) -> Vec<Verified> {
-    let chunks: Vec<&str> = split_body(body, budget)
-        .expect("the body fits the shard cap")
-        .collect();
+    let cut = split_body(body, budget).expect("the body fits the shard cap");
+    let chunks: Vec<&str> = cut.chunks(body).collect();
     let total = u32::try_from(chunks.len()).expect("the chunk count is bounded by MAX_SHARD_TOTAL");
     chunks
         .iter()
@@ -1553,7 +1572,8 @@ fn a_split_body_reassembles_through_the_real_store_at_every_budget() {
     // 1-, 2-, 3- and 4-byte chars and the escaped ones, so a shard edge falls on every kind.
     let body = "a é 世 🌍 \" \\ \n".repeat(30);
     for budget in 4..=64 {
-        for chunk in split_body(&body, budget).expect("the body fits the shard cap") {
+        let cut = split_body(&body, budget).expect("the body fits the shard cap");
+        for chunk in cut.chunks(&body) {
             let escaped: usize = chunk.chars().map(escaped_char_len).sum();
             assert!(
                 escaped <= budget,

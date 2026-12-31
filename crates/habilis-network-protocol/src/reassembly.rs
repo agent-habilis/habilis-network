@@ -4,8 +4,6 @@
 
 mod budget_plan;
 mod byte_ledger;
-mod chunks;
-pub use chunks::Chunks;
 pub use reaped::Reaped;
 mod group_rules;
 mod reaped;
@@ -15,6 +13,8 @@ mod repair_ticket;
 pub use repair_ticket::RepairTicket;
 mod shard_cache;
 pub use shard_cache::{CacheReach, ShardCache};
+mod shard_cut;
+pub use shard_cut::ShardCut;
 mod shard_ingest;
 mod slot_map;
 mod split;

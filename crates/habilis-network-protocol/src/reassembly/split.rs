@@ -6,7 +6,7 @@
 
 use habilis_network_util::consts::MAX_SHARD_TOTAL;
 
-use super::chunks::Chunks;
+use super::shard_cut::ShardCut;
 use crate::messages::{Shard, ShardGroup};
 
 /// Headroom subtracted from a shard's body budget so the first shard's measured
@@ -72,7 +72,7 @@ pub fn probe_shard(group: &ShardGroup) -> Shard {
 
 /// The byte length of the first chunk of `body` whose JSON-escaped length fits `budget`: 0 when
 /// not one char fits.
-pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
+fn chunk_len(body: &str, budget: usize) -> usize {
     let mut used = 0;
     let mut end = 0;
     for (offset, ch) in body.char_indices() {
@@ -86,7 +86,7 @@ pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
     end
 }
 
-/// Split `body` into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
+/// Cut `body`, in 1 walk, into the fewest UTF-8-safe chunks whose JSON-escaped length each fits `budget`.
 ///
 /// `None` if it would need more than [`MAX_SHARD_TOTAL`] shards (the caller refuses the send), or
 /// if `budget` is zero.
@@ -96,27 +96,28 @@ pub(super) fn chunk_len(body: &str, budget: usize) -> usize {
 /// ```
 /// use habilis_network_protocol::reassembly::split_body;
 ///
-/// let chunks = split_body("héllo wörld", 6).expect("a small body fits the shard cap");
-/// assert_eq!(chunks.collect::<String>(), "héllo wörld");
+/// let body = "héllo wörld";
+/// let cut = split_body(body, 6).expect("a small body fits the shard cap");
+/// assert_eq!(cut.chunks(body).collect::<String>(), body);
 /// assert!(split_body("a", 0).is_none());
 /// ```
 #[must_use]
-pub fn split_body(body: &str, budget: usize) -> Option<Chunks<'_>> {
+pub fn split_body(body: &str, budget: usize) -> Option<ShardCut> {
     if budget == 0 {
         return None;
     }
-    let mut rest = body;
-    let mut count: usize = 0;
-    while !rest.is_empty() {
-        let len = chunk_len(rest, budget);
+    let mut ends = Vec::new();
+    let mut end = 0;
+    while end < body.len() {
+        let len = chunk_len(&body[end..], budget);
         if len == 0 {
             return None; // a single char exceeds the budget — never, for a sane budget
         }
-        rest = &rest[len..];
-        count += 1;
-        if count > MAX_SHARD_TOTAL as usize {
+        end += len;
+        ends.push(end);
+        if ends.len() > MAX_SHARD_TOTAL as usize {
             return None;
         }
     }
-    Some(Chunks::new(body, budget, count))
+    Some(ShardCut::new(ends))
 }
