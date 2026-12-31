@@ -4890,6 +4890,26 @@ mod tests {
         );
     }
 
+    /// The want ends with the peer: the same endpoint can join again within the want, and it is a new peer then.
+    #[test]
+    fn a_peer_that_left_has_no_want() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (left, stays, now) = (endpoint_id(7), endpoint_id(8), Instant::now());
+        let mut state = fresh_state();
+        state.want_lane_session(left, now);
+        state.want_lane_session(stays, now);
+
+        state.drop_departed_endpoint_state(left);
+        assert!(
+            !state.lane_session_wanted(left, now),
+            "the want outlives the peer that left"
+        );
+        assert!(
+            state.lane_session_wanted(stays, now),
+            "the want of another peer stays"
+        );
+    }
+
     #[tokio::test]
     async fn is_unrescuable_relay_only_checks_policy_direct_state_and_live_paths() {
         let mut state = two_link_node();
