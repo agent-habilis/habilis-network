@@ -93,13 +93,11 @@ mod tests {
     use iroh::protocol::Router;
     use iroh::{RelayMap, RelayMode, SecretKey};
 
-    #[cfg(feature = "iroh-test-utils")]
-    use super::nudge_acceptor;
     use super::signal_deadlines::SignalDeadlines;
     use super::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, close_code, dial_signal, lane_needs, negotiate_session, open_session,
-        rendezvous, retry, session_policy, web_rtc_signal_acceptor,
+        WebRtcSignalAcceptor, close_code, dial_signal, lane_needs, negotiate_session,
+        nudge_acceptor, open_session, rendezvous, retry, session_policy, web_rtc_signal_acceptor,
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
