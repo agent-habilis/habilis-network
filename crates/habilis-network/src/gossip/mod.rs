@@ -66,5 +66,5 @@ pub(crate) use path_summary::PathSummary;
 
 pub(crate) use recv::{
     drain_dead_receiver, drain_queued, drop_unconfirmed_links, flush_pending, handle_gossip_event,
-    ingest_from, surface_view,
+    ingest_from, surface_view, tell_shard_asks,
 };

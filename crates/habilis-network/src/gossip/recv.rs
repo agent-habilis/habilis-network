@@ -7,6 +7,7 @@
 //! `lifecycle::observe` and dispatches by kind.
 
 use crate::daemon::state::{Arrival, FrameShape, Overlay, RendezvousFlag, Standing};
+use crate::protocol::reassembly::RepairTicket;
 use std::mem;
 use std::ops::ControlFlow;
 
@@ -605,6 +606,20 @@ fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
         Dedup::Plain {
             seen: state.mark_seen(verified),
         }
+    }
+}
+
+/// Hands the app the shard asks that are due at `now`. Each turn of the event loop runs this, so an
+/// arrival that makes an ask due needs no timer: a hidden tab gets its timers once a minute.
+pub(crate) async fn tell_shard_asks(
+    state: &mut EventLoopState,
+    app: &mut dyn NodeApp,
+    context: &HandlerCtx<'_>,
+    now: Instant,
+) {
+    let asks: Vec<RepairTicket> = state.reassembly.take_asks(now).collect();
+    if !asks.is_empty() {
+        app.on_shard_asks(asks, state, context).await;
     }
 }
 
@@ -2250,6 +2265,7 @@ mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
+    use crate::protocol::reassembly::RepairTicket;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::transport::UdpTransport;
     use crate::{lifecycle, testing};
@@ -2257,10 +2273,12 @@ mod first_contact_tests {
     use iroh::EndpointId;
     use iroh::endpoint::presets;
     use iroh_gossip::{Event, Gossip};
+    use std::ops::RangeInclusive;
 
     use super::{
         ChannelEvent, Gated, SliceIngest, dispatch_channel, dispatch_infra, gate_and_decrypt,
         handle_gossip_event, ingest, maybe_push_inbound, pong_for, promote_pending,
+        tell_shard_asks,
     };
     use crate::daemon::handler_ctx::HandlerCtx;
     use crate::daemon::state::{EventLoopState, PingRound};
@@ -7435,6 +7453,85 @@ mod first_contact_tests {
         }
     }
 
+    /// An app that keeps the ranges of each ask.
+    struct Asked(Vec<Vec<RangeInclusive<u32>>>);
+
+    #[async_trait::async_trait]
+    impl NodeApp for Asked {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::BEAT.union(AppClass::VALID)
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            true
+        }
+
+        async fn on_shard_asks(
+            &mut self,
+            asks: Vec<RepairTicket>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) {
+            self.0
+                .extend(asks.into_iter().flat_map(|ask| vec![ask.missing]));
+        }
+    }
+
+    /// No timer runs here. The shards of an asked burst arrive, and the turn that takes the last
+    /// needed one asks for the next burst.
+    #[test]
+    fn the_next_burst_is_asked_by_the_arrival_and_needs_no_timer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 1000).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            let later = clock::Instant::now() + consts::REASSEMBLY_ASK_IDLE;
+            tell_shard_asks(&mut state, &mut app, &context, later).await;
+            assert_eq!(
+                app.0,
+                [vec![RangeInclusive::new(1, 256)]],
+                "the first burst was not asked"
+            );
+            for index in 1..=192 {
+                ingest(wire(&shard(index)), &mut state, &mut app, &context).await;
+                // The first ask was taken at `later`, so the turns after it are at that time.
+                tell_shard_asks(&mut state, &mut app, &context, later).await;
+            }
+            assert_eq!(
+                app.0.last(),
+                Some(&vec![RangeInclusive::new(193, 448)]),
+                "the next burst waits for a timer"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// A shard that comes again after its group completed starts no group: nothing is asked for it,
     /// and the group is not said to be complete a second time.
     #[test]
@@ -7469,7 +7566,7 @@ mod first_contact_tests {
             ingest(wire(&shard(0, "hello ")), &mut state, &mut app, &context).await;
             ingest(wire(&second), &mut state, &mut app, &context).await;
             assert_eq!(
-                state.reassembly.take_completed().count(),
+                state.reassembly.take_asks(clock::Instant::now()).count(),
                 1,
                 "the group did not complete"
             );
@@ -7482,7 +7579,7 @@ mod first_contact_tests {
             );
             assert_eq!(state.reassembly.next_ask_at(), None, "an ask waits for it");
             assert_eq!(
-                state.reassembly.take_completed().count(),
+                state.reassembly.take_asks(clock::Instant::now()).count(),
                 0,
                 "complete came twice"
             );

@@ -1048,12 +1048,12 @@ fn a_group_that_completes_says_so_once() {
     let start = Instant::now();
     let mut store = partial(UUID, &[0, 1], 3, start);
     assert_eq!(
-        store.take_completed().count(),
+        store.take_asks(start).count(),
         0,
         "a partial group is not complete"
     );
     give(&mut store, UUID, 2, 3, start);
-    let tickets: Vec<_> = store.take_completed().collect();
+    let tickets: Vec<_> = store.take_asks(start).collect();
     assert_eq!(tickets.len(), 1, "another count of tickets than one");
     assert!(tickets[0].is_complete(), "a whole group is not complete");
     assert_eq!(
@@ -1066,7 +1066,7 @@ fn a_group_that_completes_says_so_once() {
         Vec::new(),
         "a whole group lacks a shard"
     );
-    assert_eq!(store.take_completed().count(), 0, "complete came twice");
+    assert_eq!(store.take_asks(start).count(), 0, "complete came twice");
     assert_eq!(
         asks(&mut store, start + Duration::from_hours(1)),
         Vec::new(),

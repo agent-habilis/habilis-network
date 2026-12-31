@@ -52,7 +52,6 @@ use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
 use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
-use crate::protocol::reassembly::RepairTicket;
 use crate::protocol::{Mesh, MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, SystemTime, millis_saturating};
@@ -1482,7 +1481,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The checks of every turn before the loop waits: the beacon's own flags, the arrivals on
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
-        self.shard_completed().await;
+        self.shard_asks().await;
         self.end_claim_for_the_new_holder();
         // A round ends at once at a link to a member, and when this node takes the beacon.
         if self.state.has_member_link() || self.rendezvous.is_some() {
@@ -1778,27 +1777,11 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         chunk_fetch::Holder::serve(&mut self.state, ask, Instant::now()).await;
     }
 
-    /// Hands the app the shard asks that are due.
+    /// Hands the app the shard asks and completed groups that are due.
     async fn shard_asks(&mut self) {
-        self.state.idle.ext.deadlines += 1;
-        let asks: Vec<RepairTicket> = self.state.reassembly.take_asks(Instant::now()).collect();
-        self.tell_authors(asks).await;
-    }
-
-    /// Hands the app each group that the last arm completed.
-    async fn shard_completed(&mut self) {
-        let completed: Vec<RepairTicket> = self.state.reassembly.take_completed().collect();
-        self.tell_authors(completed).await;
-    }
-
-    async fn tell_authors(&mut self, asks: Vec<RepairTicket>) {
-        if asks.is_empty() {
-            return;
-        }
         let context = self.parts.handler_ctx(&self.sender);
-        self.app
-            .on_shard_asks(asks, &mut self.state, &context)
-            .await;
+        let now = Instant::now();
+        gossip::tell_shard_asks(&mut self.state, &mut self.app, &context, now).await;
     }
 
     fn prune(&mut self) {
@@ -2622,7 +2605,8 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
-            () = sleep_until_opt(shard_ask_due_at(&lp.state)) => { lp.shard_asks().await; },
+            // The turn that follows takes what is due.
+            () = sleep_until_opt(shard_ask_due_at(&lp.state)) => { lp.state.idle.ext.deadlines += 1; },
             () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
