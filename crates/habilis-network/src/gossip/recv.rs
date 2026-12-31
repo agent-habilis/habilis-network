@@ -7487,8 +7487,8 @@ mod first_contact_tests {
             let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
             let mut app = Asked(Vec::new());
             let mut state = fresh_state();
-            let told = |state: &mut EventLoopState| {
-                let tickets = state.reassembly.take_asks(clock::Instant::now());
+            let told = |receiver: &mut EventLoopState| {
+                let tickets = receiver.reassembly.take_asks(clock::Instant::now());
                 tickets.filter(RepairTicket::is_complete).count()
             };
 
