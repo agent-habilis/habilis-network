@@ -274,7 +274,6 @@ mod bounded_close_tests {
     use n0_future::time;
     use tokio::time::pause;
 
-    use super::spawn_bounded_close;
     use crate::util::tuning::RENDEZVOUS_CLOSE;
 
     /// A close that never ends holds the sender of its receiver in a pending task. The end of a run
@@ -284,7 +283,7 @@ mod bounded_close_tests {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             ::habilis_network_test_tracing::expect_warn("habilis_network", "shed beacon");
             pause();
-            let closed = spawn_bounded_close(RENDEZVOUS_CLOSE, future::pending());
+            let closed = super::spawn_bounded_close(RENDEZVOUS_CLOSE, future::pending());
 
             let answered = time::timeout(RENDEZVOUS_CLOSE + Duration::from_secs(1), closed).await;
 

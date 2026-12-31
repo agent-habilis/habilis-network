@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 /// of this type takes the requests that are there, and if a place is still held, a task waits until it is
 /// used or given back and drops its request. The drop waits for no sender. A native drop outside a runtime,
 /// or while its runtime shuts down, has no such task, and a late request then stays in the channel.
+#[must_use]
 pub(crate) struct Requests<Request: Send + 'static>(pub(crate) Option<mpsc::Receiver<Request>>);
 
 #[cfg(all(feature = "host", feature = "mdns"))]
@@ -70,7 +71,7 @@ mod tests {
     #[test]
     fn a_drop_with_no_runtime_and_a_held_place_does_not_panic() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (sender, receiver) = mpsc::channel::<()>(1);
+        let (sender, receiver): (mpsc::Sender<()>, _) = mpsc::channel(1);
         let place = sender.try_reserve_owned().expect("the channel is empty");
         drop(Requests(Some(receiver)));
         drop(place);
@@ -80,7 +81,7 @@ mod tests {
     #[test]
     fn a_drop_with_no_runtime_and_no_held_place_returns() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (_sender, receiver) = mpsc::channel::<()>(1);
+        let (_sender, receiver): (mpsc::Sender<()>, _) = mpsc::channel(1);
         drop(Requests(Some(receiver)));
     }
 }

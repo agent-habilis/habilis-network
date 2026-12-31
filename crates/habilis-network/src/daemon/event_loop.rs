@@ -4184,10 +4184,9 @@ mod refused_run_tests {
     use tokio::time::pause;
 
     use crate::daemon::node::Node;
-    use crate::daemon::registry::daemon_lock_path;
     use crate::daemon::setup::{SetupKind, SetupParams, setup_mesh};
     use crate::daemon::shutdown::OwnedEndpoints;
-    use crate::daemon::{DriverMode, EventLoopConfig};
+    use crate::daemon::{DriverMode, EventLoopConfig, registry};
     use crate::embed::{AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver};
     use crate::protocol::messages::Authored;
     use crate::protocol::{MeshConfig, MeshName, Nickname};
@@ -4209,7 +4208,7 @@ mod refused_run_tests {
         }
 
         async fn shutdown(&self) {
-            future::pending::<()>().await;
+            let () = future::pending().await;
         }
     }
 
@@ -4256,8 +4255,12 @@ mod refused_run_tests {
             .accept(ALPN, handler)
             .spawn();
         drop(mem::replace(&mut config.endpoints.router, router));
-        fs::remove_file(daemon_lock_path(&base, &config.mesh.mesh, &nickname))
-            .expect("the lock file of the setup");
+        fs::remove_file(registry::daemon_lock_path(
+            &base,
+            &config.mesh.mesh,
+            &nickname,
+        ))
+        .expect("the lock file of the setup");
         let (quit, quit_rx) = mpsc::channel(1);
         // The sender lives as long as the run: a closed channel is a quit.
         mem::forget(quit);
