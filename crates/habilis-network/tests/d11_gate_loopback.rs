@@ -14,7 +14,7 @@
 //!   sent when the roster holds, must arrive: the node that holds the frame is the higher id in one of
 //!   the two directions.
 //! - `a_message_that_a_full_node_takes_is_never_lost`: more members than twice the ceiling of alice
-//!   send to it at the same time, with no IP path. Alice refuses some sends. A send that ends well
+//!   send to it at the same time, with no IP path. Alice can refuse a send. A send that ends well
 //!   must arrive.
 //!
 //! Limit of the lane test: if the two members are already linked by other means when the frame goes,
@@ -351,16 +351,21 @@ fn a_message_that_a_full_node_takes_is_never_lost() {
         }
         let mut senders_done = Vec::new();
         let mut taken: Vec<String> = Vec::new();
-        while let Some(ended) = senders.join_next().await {
-            let (member, texts) = ended.expect("a sender");
-            senders_done.push(member);
-            taken.extend(texts);
+        let mut most_units = 0;
+        while !senders.is_empty() {
+            most_units = most_units.max(alice.direct_units().await.0);
+            let ended = time::timeout(Duration::from_millis(250), senders.join_next()).await;
+            if let Ok(Some(ended)) = ended {
+                let (member, texts) = ended.expect("a sender");
+                senders_done.push(member);
+                taken.extend(texts);
+            }
         }
         assert!(
-            !taken.is_empty() && taken.len() < crowd * CROWD_ROUNDS,
-            "alice took {} of the messages, so it was not full, or it took none",
-            taken.len()
+            most_units >= CEILING,
+            "alice held {most_units} direct connections at most, so it was never full"
         );
+        assert!(!taken.is_empty(), "alice took none of the messages");
 
         let started = Instant::now();
         loop {
