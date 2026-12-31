@@ -786,6 +786,7 @@ mod tests {
                     )
                     .await
                     .expect("every offer attaches");
+                    wait_answered(&admission, &server_hub, client.id()).await;
                     clients.push((client, client_hub));
                     let limit = clients.len().min(4);
                     let _ = until(|| server_hub.session_count() == limit).await;
