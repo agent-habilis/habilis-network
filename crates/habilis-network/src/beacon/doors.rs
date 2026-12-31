@@ -259,7 +259,7 @@ async fn keep_door(
     endpoint.close().await;
 }
 
-/// The endpoint of a door: 1 relay, no IP transport, no lookup and no `WebRTC`.
+/// The endpoint of a door: 1 relay, no UDP transport, no lookup and no `WebRTC`.
 async fn open_door(
     secret: SecretKey,
     relay: &RelayUrl,

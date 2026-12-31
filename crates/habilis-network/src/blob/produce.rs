@@ -92,7 +92,7 @@ impl BlobServer {
         limits: ServeLimits,
     ) -> Result<Self> {
         let endpoint =
-            // `TransportHandles::default()` — IP and relay only. The blob
+            // `TransportHandles::default()` — UDP and relay only. The blob
             // server is a side-channel endpoint of its own; the mesh's custom
             // transports belong to the mesh endpoint, not to this one.
             lookup::build_endpoint(

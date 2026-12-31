@@ -1,4 +1,5 @@
 //! The admission gate of the signalling plane.
+use crate::topology::OpenPath;
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
@@ -176,13 +177,12 @@ impl SignalAdmission {
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
-        let kinds = live.map(|connection| probe::selected_kind(&connection));
+        let kinds = live.filter_map(|connection| probe::selected_kind(&connection));
         probe::best_kind(kinds)
     }
 
-    /// Whether any live connection of `peer` with a selected path reads below IP: the relay, a
-    /// session or a route (see [`any_not_ip`](probe::any_not_ip)).
-    pub(crate) fn any_connection_not_ip(&self, peer: EndpointId) -> bool {
+    /// Every open path of every live connection of `peer`.
+    pub(crate) fn open_paths(&self, peer: EndpointId) -> Vec<OpenPath> {
         let handles: Vec<WeakConnectionHandle> = {
             let inner = self.lock();
             inner
@@ -193,8 +193,25 @@ impl SignalAdmission {
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
-        let kinds = live.map(|connection| probe::selected_kind(&connection));
-        probe::any_not_ip(kinds)
+        live.flat_map(|connection| probe::open_paths(&connection))
+            .collect()
+    }
+
+    /// Whether any live connection of `peer` with a selected path reads below UDP: the relay, a
+    /// session or a route (see [`any_not_udp`](probe::any_not_udp)).
+    pub(crate) fn any_connection_not_udp(&self, peer: EndpointId) -> bool {
+        let handles: Vec<WeakConnectionHandle> = {
+            let inner = self.lock();
+            inner
+                .slots
+                .get(&peer)
+                .map(|slot| slot.conns.clone())
+                .unwrap_or_default()
+        };
+        let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
+        let live = connections.filter(|connection| connection.close_reason().is_none());
+        let kinds = live.filter_map(|connection| probe::selected_kind(&connection));
+        probe::any_not_udp(kinds)
     }
 
     /// The endpoint hook that reports every connection to this table. Install

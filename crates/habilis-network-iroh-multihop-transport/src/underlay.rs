@@ -113,11 +113,11 @@ fn open_paths<'a>(
 
 /// Whether a connection that we accepted has an open path that is not the relay.
 /// iroh opens paths only from the dialling end. After the dialler's hole-punch
-/// round prunes its redundant IP paths, the accepting end chooses no path of its
-/// own on this connection: its IP path is open but not selected, and the
+/// round prunes its redundant UDP paths, the accepting end chooses no path of its
+/// own on this connection: its UDP path is open but not selected, and the
 /// relay path too. The cells then arrive on the path that the dialler selected,
 /// so the selected path here says nothing about them. The cost: a cell that really
-/// came over the relay is admitted while an IP path is also open. The dialler's
+/// came over the relay is admitted while a UDP path is also open. The dialler's
 /// writer gate refuses relay cells, and iroh shows no path per datagram.
 fn direct_for_inbound<'a>(paths: impl IntoIterator<Item = &'a (TransportAddr, bool)>) -> bool {
     OpenPath::any_direct_for_inbound(open_paths(paths))
@@ -142,7 +142,7 @@ fn unblocked(
 /// every path as before.
 fn blocked_by_test(local: EndpointId, path: &TransportAddr) -> bool {
     let (rung, ip_remote, remote_id) = match path {
-        TransportAddr::Ip(remote) => (Rung::Ip, Some(*remote), None),
+        TransportAddr::Ip(remote) => (Rung::Udp, Some(*remote), None),
         TransportAddr::Relay(_) => (Rung::Relay, None, None),
         TransportAddr::Custom(custom) => (
             custom_rung(custom.id()),
@@ -1600,7 +1600,7 @@ mod tests {
             assert!(cell_arrives(&from, &mut to).await, "the hop admits first");
             let receiver = to.forwarder.underlay.id();
             let first = writer_of(&from, &to).expect("a writer");
-            habilis_network_iroh_transport_util::block_ip_to(receiver, [ip_port_of(&from)]);
+            habilis_network_iroh_transport_util::block_udp_to(receiver, [ip_port_of(&from)]);
             let mut replaced = false;
             for _ in 0..100 {
                 from.forwarder.enqueue(
@@ -1617,7 +1617,7 @@ mod tests {
                 replaced,
                 "only refused cells: the writer kept its connection"
             );
-            habilis_network_iroh_transport_util::block_ip_to(receiver, []);
+            habilis_network_iroh_transport_util::block_udp_to(receiver, []);
             while to.received.try_recv().is_ok() {}
             assert!(
                 cell_arrives(&from, &mut to).await,
@@ -1770,7 +1770,7 @@ mod tests {
             let mut to = loopback_node(42, Duration::from_secs(30)).await;
             from.learns(&to);
             let local = from.forwarder.underlay.id();
-            habilis_network_iroh_transport_util::block_ip_to(local, [ip_port_of(&to)]);
+            habilis_network_iroh_transport_util::block_udp_to(local, [ip_port_of(&to)]);
 
             from.forwarder.enqueue(
                 to.hop.app_id,
@@ -1796,7 +1796,7 @@ mod tests {
                 "before the deadline"
             );
 
-            habilis_network_iroh_transport_util::block_ip_to(local, []);
+            habilis_network_iroh_transport_util::block_udp_to(local, []);
             let late = tokio_time::timeout(Duration::from_secs(5), to.received.recv()).await;
             assert!(
                 late.is_ok_and(|delivered| delivered.is_some()),
@@ -1893,7 +1893,7 @@ mod tests {
         let local = from.forwarder.underlay.id();
         // The writer reads its queue while the hop admits. The cut puts the hop in wait on the next cell, and
         // that cell is the one that the writer holds.
-        habilis_network_iroh_transport_util::block_ip_to(local, [ip_port_of(&to)]);
+        habilis_network_iroh_transport_util::block_udp_to(local, [ip_port_of(&to)]);
         from.forwarder.enqueue(
             to.hop.app_id,
             cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
@@ -1922,7 +1922,7 @@ mod tests {
             }
         }
         let charged = from.forwarder.pool.queued_bytes.load(Ordering::Relaxed);
-        habilis_network_iroh_transport_util::block_ip_to(local, []);
+        habilis_network_iroh_transport_util::block_udp_to(local, []);
         // A try that did not hold its cell ends here, and the cell can still be on the way: both nodes
         // close now, so no cell reaches a node whose inbox this try no longer reads.
         to.forwarder.underlay.close().await;
@@ -1964,7 +1964,7 @@ mod tests {
             let to = loopback_node(44, Duration::from_secs(2)).await;
             from.learns(&to);
             let local = from.forwarder.underlay.id();
-            habilis_network_iroh_transport_util::block_ip_to(local, [ip_port_of(&to)]);
+            habilis_network_iroh_transport_util::block_udp_to(local, [ip_port_of(&to)]);
 
             for _ in 0..2 {
                 from.forwarder.enqueue(
@@ -2003,7 +2003,7 @@ mod tests {
                 0,
                 "and their bytes are back in the budget"
             );
-            habilis_network_iroh_transport_util::block_ip_to(local, []);
+            habilis_network_iroh_transport_util::block_udp_to(local, []);
         });
     }
 
@@ -2016,7 +2016,7 @@ mod tests {
             let to = loopback_node(46, Duration::from_secs(30)).await;
             from.learns(&to);
             let local = from.forwarder.underlay.id();
-            habilis_network_iroh_transport_util::block_ip_to(local, [ip_port_of(&to)]);
+            habilis_network_iroh_transport_util::block_udp_to(local, [ip_port_of(&to)]);
             from.forwarder.enqueue(
                 to.hop.app_id,
                 cell(to.hop.app_id, from.hop.app_id, MAX_CELL_HOPS),
@@ -2042,7 +2042,7 @@ mod tests {
                 0,
                 "the cells inside the bound still wait"
             );
-            habilis_network_iroh_transport_util::block_ip_to(local, []);
+            habilis_network_iroh_transport_util::block_udp_to(local, []);
         });
     }
 
@@ -2434,7 +2434,7 @@ mod tests {
         }
     }
 
-    fn ip(port: u16) -> TransportAddr {
+    fn udp(port: u16) -> TransportAddr {
         TransportAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port)))
     }
 
@@ -2447,11 +2447,11 @@ mod tests {
         use super::{direct_for_inbound, direct_for_writer};
         let _guard = ::habilis_network_test_tracing::init();
         assert!(
-            direct_for_inbound(&[(ip(9), false), (relay(), false)]),
-            "an IP path in backup beside the relay in backup"
+            direct_for_inbound(&[(udp(9), false), (relay(), false)]),
+            "a UDP path in backup beside the relay in backup"
         );
         assert!(
-            direct_for_inbound(&[(ip(9), true), (relay(), false)]),
+            direct_for_inbound(&[(udp(9), true), (relay(), false)]),
             "an accepted connection is direct when any open path is not the relay"
         );
         assert!(
@@ -2465,11 +2465,11 @@ mod tests {
         assert!(!direct_for_inbound(&[]), "no path is open");
         // The writer keeps the stricter rule: it sends on the selected path.
         assert!(
-            !direct_for_writer(&[(ip(9), false), (relay(), false)]),
+            !direct_for_writer(&[(udp(9), false), (relay(), false)]),
             "a writer with only relay paths is not direct"
         );
         assert!(
-            direct_for_writer(&[(ip(9), true), (relay(), false)]),
+            direct_for_writer(&[(udp(9), true), (relay(), false)]),
             "a writer with one open direct path is direct"
         );
     }
@@ -2481,17 +2481,17 @@ mod tests {
     fn a_selected_direct_path_that_a_test_blocked_is_not_a_direct_path() {
         use super::{direct_for_writer, unblocked};
         let _guard = ::habilis_network_test_tracing::init();
-        let paths = vec![(ip(9), true), (relay(), false)];
+        let paths = vec![(udp(9), true), (relay(), false)];
         assert!(
             direct_for_writer(&paths),
             "before the cut the writer is admitted"
         );
         assert!(
-            !direct_for_writer(unblocked(&paths, |path| *path == ip(9))),
+            !direct_for_writer(unblocked(&paths, |path| *path == udp(9))),
             "the blocked path is gone, and nothing direct is selected"
         );
         assert!(
-            unblocked(&paths, |path| *path == ip(9)).any(|(path, _)| *path == relay()),
+            unblocked(&paths, |path| *path == udp(9)).any(|(path, _)| *path == relay()),
             "the relay stays in the list"
         );
     }
@@ -2500,7 +2500,7 @@ mod tests {
     fn the_accepting_end_gives_up_a_path_that_a_test_blocked_too() {
         use super::{direct_for_inbound, unblocked};
         let _guard = ::habilis_network_test_tracing::init();
-        let paths = vec![(ip(9), false), (relay(), false)];
+        let paths = vec![(udp(9), false), (relay(), false)];
         assert!(
             direct_for_inbound(&paths),
             "the accepting end keeps a path that is direct"
@@ -2517,24 +2517,24 @@ mod tests {
     #[test]
     fn a_path_that_no_test_blocked_is_kept() {
         let _guard = ::habilis_network_test_tracing::init();
-        let paths = vec![(ip(9), true), (relay(), false)];
+        let paths = vec![(udp(9), true), (relay(), false)];
         let kept: Vec<_> = super::unblocked(&paths, |_| false).cloned().collect();
         assert_eq!(kept, paths, "a path that no test blocked is kept");
     }
 
     #[test]
-    fn an_ip_path_that_a_test_blocked_for_this_node_is_blocked() {
+    fn an_udp_path_that_a_test_blocked_for_this_node_is_blocked() {
         let _guard = ::habilis_network_test_tracing::init();
         let local = SecretKey::from_bytes(&[141; 32]).public();
         let other = SecretKey::from_bytes(&[142; 32]).public();
-        habilis_network_iroh_transport_util::block_ip_to(local, [9]);
-        assert!(super::blocked_by_test(local, &ip(9)), "the blocked port");
-        assert!(!super::blocked_by_test(local, &ip(10)), "another port");
+        habilis_network_iroh_transport_util::block_udp_to(local, [9]);
+        assert!(super::blocked_by_test(local, &udp(9)), "the blocked port");
+        assert!(!super::blocked_by_test(local, &udp(10)), "another port");
         assert!(!super::blocked_by_test(local, &relay()), "the relay");
-        assert!(!super::blocked_by_test(other, &ip(9)), "another node");
-        habilis_network_iroh_transport_util::block_ip_to(local, []);
+        assert!(!super::blocked_by_test(other, &udp(9)), "another node");
+        habilis_network_iroh_transport_util::block_udp_to(local, []);
         assert!(
-            !super::blocked_by_test(local, &ip(9)),
+            !super::blocked_by_test(local, &udp(9)),
             "an empty set clears"
         );
     }
@@ -2562,7 +2562,7 @@ mod tests {
             !super::blocked_by_test(local, &webrtc(kept)),
             "another remote"
         );
-        assert!(!super::blocked_by_test(local, &ip(9)), "another rung");
+        assert!(!super::blocked_by_test(local, &udp(9)), "another rung");
         block_rung_to(local, Rung::WebRtc, cut, false);
         assert!(!super::blocked_by_test(local, &webrtc(cut)), "cleared");
     }
@@ -2570,15 +2570,15 @@ mod tests {
     #[test]
     fn a_cell_arrives_when_the_accepting_end_selected_no_path() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // The dialling end sends on a selected IP path. The accepting end opened no
-            // path of its own and selects none, but its connection has the IP path open.
+            // The dialling end sends on a selected UDP path. The accepting end opened no
+            // path of its own and selects none, but its connection has the UDP path open.
             let stuck_after = Duration::from_millis(300);
             let from = loopback_node(31, stuck_after).await;
             // trait object: the test passes a selector that never selects
             let mut to = loopback_node_with(32, stuck_after, Some(Arc::new(NeverSelects))).await;
             assert!(
                 cell_arrives(&from, &mut to).await,
-                "a cell that came over IP is not a cell over the relay"
+                "a cell that came over UDP is not a cell over the relay"
             );
             assert_eq!(
                 to.forwarder.dropped.load(Ordering::Relaxed),
@@ -2702,15 +2702,15 @@ mod tests {
             ]
         };
         let mut gate = RelayGate::new(false, local, GateRole::Writer);
-        assert!(gate.admits_paths(paths), "a selected IP path admits");
+        assert!(gate.admits_paths(paths), "a selected UDP path admits");
 
-        block_rung(local, Rung::Ip, true);
+        block_rung(local, Rung::Udp, true);
         let admitted = gate.admits_paths(paths);
-        block_rung(local, Rung::Ip, false);
+        block_rung(local, Rung::Udp, false);
 
         assert!(
             !admitted,
-            "a cut IP path must not admit, even inside the recheck span"
+            "a cut UDP path must not admit, even inside the recheck span"
         );
     }
 }

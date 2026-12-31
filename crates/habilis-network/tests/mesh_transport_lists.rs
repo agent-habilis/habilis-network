@@ -289,7 +289,7 @@ fn a_webrtc_only_mesh_carries_every_lane_between_natives() {
         let _ = alice.membership.node.leave().await;
         let _ = bob.membership.node.leave().await;
         assert_eq!(
-            logs.matches("IP transports cleared").count(),
+            logs.matches("UDP transports cleared").count(),
             2,
             "the creator and the joiner must both leave UDP out"
         );
@@ -361,7 +361,7 @@ fn a_udp_and_webrtc_mesh_races_and_keeps_no_session_once_udp_wins() {
             link_trace()
         );
         assert!(
-            !logs.contains("both ends advertise IP"),
+            !logs.contains("both ends advertise UDP"),
             "the pair skipped the race"
         );
     });

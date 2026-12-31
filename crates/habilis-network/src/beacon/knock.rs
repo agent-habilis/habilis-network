@@ -28,7 +28,7 @@ pub(crate) const DOOR_ALPN: &[u8] = b"habilis-mesh/door/1";
 pub(crate) enum Lane {
     /// The holder can link to the joiner as it is.
     AsItIs,
-    /// The joiner needs a `WebRTC` lane: it has no IP path of its own.
+    /// The joiner needs a `WebRTC` lane: it has no UDP path of its own.
     WebRtc,
 }
 

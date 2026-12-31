@@ -7,6 +7,7 @@
 use std::fs;
 
 use super::JoinOptions;
+use crate::member_role::MemberRole;
 use crate::protocol::{Lookup, Transport};
 
 /// A fixture file and the options that it holds.
@@ -25,6 +26,8 @@ struct Row {
     relay_urls: &'static [&'static str],
     /// The cap on the connections.
     max_connections: u64,
+    /// The role.
+    role: MemberRole,
 }
 
 /// The rows, in the order of the folder.
@@ -37,6 +40,7 @@ const ROWS: &[Row] = &[
         transport: &[],
         relay_urls: &[],
         max_connections: 16,
+        role: MemberRole::Member,
     },
     Row {
         file: "join-options-mesh.json",
@@ -51,6 +55,22 @@ const ROWS: &[Row] = &[
         transport: &[],
         relay_urls: &[],
         max_connections: 16,
+        role: MemberRole::Member,
+    },
+    Row {
+        file: "join-options-observer.json",
+        text: include_str!("../../../wire-vectors/join-options-observer.json"),
+        names: [
+            Some("H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9"),
+            None,
+            None,
+            None,
+        ],
+        lookup: &[],
+        transport: &[],
+        relay_urls: &[],
+        max_connections: 16,
+        role: MemberRole::Observer,
     },
     Row {
         file: "join-options-topic.json",
@@ -70,6 +90,7 @@ const ROWS: &[Row] = &[
         ],
         relay_urls: &["https://relay.example.org"],
         max_connections: 24,
+        role: MemberRole::Member,
     },
 ];
 
@@ -89,6 +110,7 @@ fn each_fixture_decodes_to_its_options() {
             transport,
             relay_urls,
             max_connections,
+            role,
             #[cfg(feature = "iroh-test-utils")]
                 bind: _,
             #[cfg(feature = "iroh-test-utils")]
@@ -108,6 +130,7 @@ fn each_fixture_decodes_to_its_options() {
             "{}: max_connections",
             row.file
         );
+        assert_eq!(role, row.role, "{}: role", row.file);
     }
 }
 

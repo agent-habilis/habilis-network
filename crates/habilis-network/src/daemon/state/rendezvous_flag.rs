@@ -23,7 +23,7 @@ pub(crate) enum RendezvousFlag {
     /// heal tick without producing a link — the arming half of the stale
     /// detach in `negotiate_rendezvous_session`.
     SessionStale,
-    /// Whether an IP-capable node's rendezvous JSEP offer is armed. IP
+    /// Whether a UDP-capable node's rendezvous JSEP offer is armed. UDP
     /// capability normally means the punch inside the bootstrap connection
     /// reaches the rendezvous — but it says nothing about the *beacon*: a
     /// browser-held rendezvous has no UDP to punch to. The first linkless

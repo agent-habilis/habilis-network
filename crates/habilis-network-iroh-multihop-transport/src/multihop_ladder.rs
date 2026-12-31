@@ -1,5 +1,5 @@
 //! Path selection for an endpoint that has multihop and no `WebRTC`: the same
-//! ladder as the `WebRTC` selector, IP, then multihop, then the relay.
+//! ladder as the `WebRTC` selector, UDP, then multihop, then the relay.
 //!
 //! iroh's default selector treats a custom transport as primary. This one puts
 //! multihop below a direct path and above the relay: a route through other
@@ -16,7 +16,7 @@ use iroh::endpoint::transports::{
 
 use std::net;
 /// The ladder of one node. `local` is the endpoint this selector serves, so that a
-/// test can take a rung, or an IP port, away from this node alone: the underlay
+/// test can take a rung, or a UDP port, away from this node alone: the underlay
 /// has an endpoint of its own, with its own id.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MultihopLadder {
@@ -61,7 +61,7 @@ impl PathSelector for MultihopLadder {
 
 #[cfg(test)]
 mod tests {
-    use habilis_network_iroh_transport_util::{block_ip_to, block_rung, block_rung_to};
+    use habilis_network_iroh_transport_util::{block_rung, block_rung_to, block_udp_to};
 
     use super::{MultihopLadder, Rung, custom_rung};
     use std::net;
@@ -86,32 +86,32 @@ mod tests {
         net::SocketAddr::from(([127, 0, 0, 1], port))
     }
 
-    /// The underlay has its own endpoint, and a test must be able to take its IP
+    /// The underlay has its own endpoint, and a test must be able to take its UDP
     /// paths away: the ladder reads the same tables as the `WebRTC` selector.
     #[test]
-    fn the_ladder_of_a_node_gives_up_an_ip_port_that_a_test_blocked() {
+    fn the_ladder_of_a_node_gives_up_an_udp_port_that_a_test_blocked() {
         let _guard = ::habilis_network_test_tracing::init();
         // Seeds no node of another test uses: the block tables are shared by the tests of the process.
         let (local, other) = (node(151), node(152));
         let ladder = MultihopLadder::new(local);
-        block_ip_to(local, [5000]);
+        block_udp_to(local, [5000]);
         assert!(
-            !ladder.usable(Rung::Ip, Some(at(5000)), None),
+            !ladder.usable(Rung::Udp, Some(at(5000)), None),
             "the blocked port"
         );
         assert!(
-            ladder.usable(Rung::Ip, Some(at(5001)), None),
+            ladder.usable(Rung::Udp, Some(at(5001)), None),
             "another port"
         );
         assert!(ladder.usable(Rung::Multihop, None, None), "another rung");
         assert!(ladder.usable(Rung::Relay, None, None), "another rung");
         assert!(
-            MultihopLadder::new(other).usable(Rung::Ip, Some(at(5000)), None),
+            MultihopLadder::new(other).usable(Rung::Udp, Some(at(5000)), None),
             "another node"
         );
-        block_ip_to(local, []);
+        block_udp_to(local, []);
         assert!(
-            ladder.usable(Rung::Ip, Some(at(5000)), None),
+            ladder.usable(Rung::Udp, Some(at(5000)), None),
             "an empty set clears"
         );
     }
@@ -126,7 +126,7 @@ mod tests {
             !ladder.usable(Rung::Multihop, None, None),
             "the ladder gives up a rung that a test blocked"
         );
-        assert!(ladder.usable(Rung::Ip, Some(at(1)), None), "another rung");
+        assert!(ladder.usable(Rung::Udp, Some(at(1)), None), "another rung");
         assert!(
             MultihopLadder::new(other).usable(Rung::Multihop, None, None),
             "another node's ladder keeps the multihop rung"
@@ -155,7 +155,7 @@ mod tests {
             "another remote"
         );
         assert!(
-            ladder.usable(Rung::Ip, Some(at(1)), Some(cut)),
+            ladder.usable(Rung::Udp, Some(at(1)), Some(cut)),
             "another rung"
         );
         block_rung_to(local, Rung::WebRtc, cut, false);

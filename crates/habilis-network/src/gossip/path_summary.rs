@@ -1,4 +1,4 @@
-/// Which transport paths to a peer are active: direct (IP or a custom
+/// Which transport paths to a peer are active: direct (UDP or a custom
 /// transport), the relay, both, or none reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathSummary {

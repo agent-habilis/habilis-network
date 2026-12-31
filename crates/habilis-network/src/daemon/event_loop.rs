@@ -98,7 +98,6 @@ use super::shutdown::{
 use super::state::{EventLoopState, FrameOverheads, MeshChunks, MeshSecrets};
 use super::takeover::{self, Due, Ended, Refusal};
 use super::{shutdown, timers};
-use crate::daemon::setup::LiveCount;
 use crate::protocol::Channel;
 use ctx_parts::CtxParts;
 pub use event_loop_error::EventLoopError;
@@ -232,7 +231,7 @@ async fn run_checked<Driver: NodeDriver>(
         &mut state,
         &endpoints.endpoint,
         transports,
-        runtime.live_count.take(),
+        &mut runtime,
         &rendezvous.rendezvous_params,
     );
     let relay_refused_rx = wire_relay_refused(&state);
@@ -823,13 +822,13 @@ fn wire_relay_refused(state: &EventLoopState) -> mpsc::UnboundedReceiver<probe::
     refused
 }
 
-/// Wires the transports into the state, and returns the receivers of the three channels that
+/// Wires the transports, and what the runtime says of this node, into the state, and returns the receivers of the three channels that
 /// report back to the loop: the direct-path probes, the path watchers and the failed flushes.
 fn wire_transports(
     state: &mut EventLoopState,
     endpoint: &Endpoint,
     transports: TransportSet,
-    live_count: Option<LiveCount>,
+    runtime: &mut RuntimeConfig,
     rendezvous_params: &beacon::RendezvousParams,
 ) -> (
     mpsc::UnboundedReceiver<probe::DirectOutcome>,
@@ -851,7 +850,8 @@ fn wire_transports(
         .set_admission(state.webrtc_admission.clone());
     state.unicast_pool.set_tally(state.idle.wire_out.clone());
     // Before the first write, so the initial advertisement carries a real count.
-    state.live_count = live_count;
+    state.live_count = runtime.live_count.take();
+    state.role = runtime.role;
     state.relay_transport = transports.relay_transport;
     if webrtc::session_policy::node_graft_needs_session(
         transports.relay_transport.relay_allowed(),
@@ -972,7 +972,9 @@ fn join_gossip(
     let (gossip_sender, receiver) = topic;
     let receiver = gossip::split::spawn_split(receiver);
 
-    let sender = MeshSender::new(gossip_sender).counting(state.idle.wire_out.clone());
+    let sender = MeshSender::new(gossip_sender)
+        .counting(state.idle.wire_out.clone())
+        .acting_as(state.role);
     (sender, receiver)
 }
 
@@ -1095,7 +1097,7 @@ async fn advertise_links(
     }
     let handle = state.multihop.as_ref().expect("checked above");
     // A vector names the address of our underlay, and a neighbor dials that address. An
-    // underlay with no IP and no relay yet has none: wait for the next tick.
+    // underlay with no UDP and no relay yet has none: wait for the next tick.
     if handle.underlay_addr().addrs.is_empty() {
         return;
     }
@@ -1795,7 +1797,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         // the life of the link. Observed exactly that, CLI↔browser.
         webrtc::retry::retry_sessions(&mut self.state, &context);
         // The same for the sessions of the multihop underlay, which open
-        // only to a neighbor that has no IP path to us.
+        // only to a neighbor that has no UDP path to us.
         #[cfg(feature = "multihop")]
         if let Some(underlay) = &self.state.underlay_webrtc {
             underlay_webrtc::tick(&self.state, underlay);
@@ -3797,7 +3799,7 @@ mod route_wake_tests {
     }
 
     /// A vector names the address of the underlay, and a neighbor dials that address. An
-    /// underlay with no IP and no relay yet has none: a vector that names it points nowhere, so
+    /// underlay with no UDP and no relay yet has none: a vector that names it points nowhere, so
     /// the tick says nothing until the underlay has one.
     #[test]
     fn the_link_state_arm_says_nothing_while_the_underlay_has_no_address() {
@@ -3805,7 +3807,7 @@ mod route_wake_tests {
             ::habilis_network_test_tracing::init(),
             2,
             async {
-                // A browser underlay: no IP socket, and a relay that it has not reached yet, so it
+                // A browser underlay: no UDP socket, and a relay that it has not reached yet, so it
                 // binds and has no address. (An endpoint with neither does not bind at all.) The relay
                 // here is a listener that never answers.
                 let (_silent, relay) = testing::silent_relay_rung();

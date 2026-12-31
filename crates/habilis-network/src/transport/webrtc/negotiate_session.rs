@@ -41,7 +41,7 @@ pub(crate) fn negotiate_session_from(
     // state: a pinned peer rides multihop and nothing else; a cold pair stays where it is until the next
     // send; a pair where both ends run UDP races the punch (the data channel gives 6x less throughput at
     // 36x the latency, docs/architecture.md section 11), so it is worth a JSEP round only while UDP has not
-    // won, and a round that finishes after it is detached (`spawn_offer_round`). **Either** end lacking IP
+    // won, and a round that finishes after it is detached (`spawn_offer_round`). **Either** end lacking UDP
     // makes the lane the only direct path of the pair, so both are read: the lower id dials, and when a
     // browser is the lower id it is the browser that decides. The higher id waits to be dialled, so one
     // offer crosses per pair, unless a frame is held for the peer (see `WebRtcSignalAcceptor::accept` for

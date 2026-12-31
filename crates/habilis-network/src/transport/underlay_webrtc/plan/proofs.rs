@@ -9,7 +9,7 @@ fn any_kind() -> Option<PathKind> {
     let kind: u8 = kani::any();
     kani::assume(kind < 4);
     match kind {
-        0 => Some(PathKind::Ip),
+        0 => Some(PathKind::Udp),
         1 => Some(PathKind::WebRtc),
         2 => Some(PathKind::Relay),
         _ => None,
@@ -17,7 +17,7 @@ fn any_kind() -> Option<PathKind> {
 }
 
 /// A neighbor that is dialed is kept: `Dial` is a want that no rule detaches, and a session goes only for a
-/// neighbor on IP whose underlay address has an IP entry, at a node with `udp`.
+/// neighbor on UDP whose underlay address has an IP address, at a node with `udp`.
 #[kani::proof]
 fn a_neighbor_that_is_dialed_is_never_detached() {
     let kind = any_kind();
@@ -32,8 +32,8 @@ fn a_neighbor_that_is_dialed_is_never_detached() {
 
     assert_eq!(
         want == UnderlayWant::Drop,
-        local_udp == UdpTransport::Present && has_ip && kind == Some(PathKind::Ip),
-        "a session is dropped only when the underlay reaches the neighbor over IP already"
+        local_udp == UdpTransport::Present && has_ip && kind == Some(PathKind::Udp),
+        "a session is dropped only when the underlay reaches the neighbor over UDP already"
     );
     if kind == Some(PathKind::WebRtc) || !has_ip || local_udp == UdpTransport::Absent {
         assert_eq!(
@@ -46,7 +46,7 @@ fn a_neighbor_that_is_dialed_is_never_detached() {
     kani::cover!(want == UnderlayWant::Keep, "keep");
     kani::cover!(want == UnderlayWant::Drop, "drop");
     kani::cover!(
-        want == UnderlayWant::Dial && kind == Some(PathKind::Ip),
-        "a neighbor on IP with no IP address is dialed"
+        want == UnderlayWant::Dial && kind == Some(PathKind::Udp),
+        "a neighbor on UDP with no IP address is dialed"
     );
 }

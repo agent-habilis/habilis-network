@@ -165,9 +165,8 @@ fn the_snapshot_of_a_member_names_its_peers_units_cap_and_graph() {
                 "{nick} is not pinned: the ceiling is not full"
             );
             assert!(!peer.endpoint.is_empty(), "{nick} has an endpoint id");
-            assert_ne!(
-                peer.path,
-                PathLabel::Multihop,
+            assert!(
+                peer.path.is_some_and(|path| path != PathLabel::Multihop),
                 "{nick} is reached directly on a full mesh"
             );
             assert!(peer.via.is_none(), "a direct path has no first hop");

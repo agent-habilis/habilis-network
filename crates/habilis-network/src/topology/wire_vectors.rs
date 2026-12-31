@@ -10,6 +10,7 @@ use std::fs;
 use serde_json::{Value, json};
 
 use super::{PathLabel, PeerLink, TopologyGraph, TopologyLink, TopologySnapshot};
+use crate::protocol::AuthorKey;
 use crate::util::js_number::JsUint;
 
 /// A fixture file and the snapshot that it holds.
@@ -43,20 +44,26 @@ const ROWS: &[Row] = &[
                 PeerLink {
                     endpoint: id(2),
                     nickname: Some("bob".to_owned()),
-                    path: PathLabel::Ip,
+                    path: Some(PathLabel::Udp),
                     via: None,
                     neighbor: true,
                     pinned: false,
                     extra: false,
+                    key: None,
+                    paths: Vec::new(),
+                    rtt_ms: None,
                 },
                 PeerLink {
                     endpoint: id(3),
                     nickname: None,
-                    path: PathLabel::Multihop,
+                    path: Some(PathLabel::Multihop),
                     via: Some(id(2)),
                     neighbor: false,
                     pinned: true,
                     extra: true,
+                    key: None,
+                    paths: Vec::new(),
+                    rtt_ms: None,
                 },
             ],
             graph: Some(TopologyGraph {
@@ -71,6 +78,56 @@ const ROWS: &[Row] = &[
                 hop_limit: JsUint::from(3),
                 stuck: vec![id(3)],
             }),
+        },
+    },
+    Row {
+        file: "topology-snapshot-paths.json",
+        text: include_str!("../../wire-vectors/topology-snapshot-paths.json"),
+        value: || TopologySnapshot {
+            self_id: Some(id(1)),
+            max_connections: JsUint::from(16),
+            direct_units: JsUint::from(1),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(1),
+            connected_cap: JsUint::from(24),
+            peers: vec![PeerLink {
+                endpoint: id(2),
+                nickname: Some("bob".to_owned()),
+                path: Some(PathLabel::Udp),
+                via: None,
+                neighbor: true,
+                pinned: false,
+                extra: false,
+                key: Some(AuthorKey::from([4u8; 32])),
+                paths: vec![PathLabel::Udp, PathLabel::Relay],
+                rtt_ms: Some(JsUint::from(3)),
+            }],
+            graph: None,
+        },
+    },
+    Row {
+        file: "topology-snapshot-no-path.json",
+        text: include_str!("../../wire-vectors/topology-snapshot-no-path.json"),
+        value: || TopologySnapshot {
+            self_id: Some(id(1)),
+            max_connections: JsUint::from(16),
+            direct_units: JsUint::from(1),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(1),
+            connected_cap: JsUint::from(24),
+            peers: vec![PeerLink {
+                endpoint: id(2),
+                nickname: None,
+                path: None,
+                via: None,
+                neighbor: true,
+                pinned: false,
+                extra: false,
+                key: None,
+                paths: Vec::new(),
+                rtt_ms: None,
+            }],
+            graph: None,
         },
     },
     Row {
@@ -111,16 +168,31 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
             neighbor,
             pinned,
             extra,
+            key,
+            paths,
+            rtt_ms,
         } = peer;
-        rows.push(json!({
+        let mut row = json!({
             "endpoint": endpoint,
             "nickname": nickname,
-            "path": label_text(*path),
+            "path": path.map(label_text),
             "via": via,
             "neighbor": neighbor,
             "pinned": pinned,
             "extra": extra,
-        }));
+        });
+        // The three keys are there only when they say something.
+        if let Some(key) = key {
+            row["key"] = json!(key.to_string());
+        }
+        if !paths.is_empty() {
+            let texts: Vec<&str> = paths.iter().map(|label| label_text(*label)).collect();
+            row["paths"] = json!(texts);
+        }
+        if let Some(rtt_ms) = rtt_ms {
+            row["rtt_ms"] = json!(rtt_ms);
+        }
+        rows.push(row);
     }
     let graph = graph.as_ref().map(|graph| {
         let TopologyGraph {
@@ -160,11 +232,10 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
 /// The text of a path label: a full match, so a new label has no way past this function until it is written here.
 fn label_text(label: PathLabel) -> &'static str {
     match label {
-        PathLabel::Ip => "ip",
+        PathLabel::Udp => "udp",
         PathLabel::Webrtc => "webrtc",
         PathLabel::Multihop => "multihop",
         PathLabel::Relay => "relay",
-        PathLabel::Unknown => "unknown",
     }
 }
 
@@ -198,16 +269,15 @@ fn each_fixture_parses_to_the_fields_of_its_snapshot() {
     }
 }
 
-/// Every path label serializes as its text, one fixture for the five.
+/// Every path label serializes as its text, one fixture for the four.
 #[test]
 fn the_path_labels_serialize_as_their_text() {
     let _guard = ::habilis_network_test_tracing::init();
     let labels = [
-        PathLabel::Ip,
+        PathLabel::Udp,
         PathLabel::Webrtc,
         PathLabel::Multihop,
         PathLabel::Relay,
-        PathLabel::Unknown,
     ];
     let mut texts: Vec<&str> = Vec::new();
     for label in labels {

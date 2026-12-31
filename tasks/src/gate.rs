@@ -313,7 +313,7 @@ pub(crate) const STEPS: &[Step] = &[
         args: &["--features", "bench,mesh"],
     },
     // The two gate cells of the send ladder matrix (`tests/send_ladder_matrix.rs`):
-    // the default list with IP blocked, and the pair that goes through a third
+    // the default list with UDP blocked, and the pair that goes through a third
     // member. Every cell is `#[ignore]`, so that no plain `cargo test` runs a cell
     // next to another test; this row names the two and runs them one at a time,
     // since each runs three real members. The rest belong to `cargo task matrix`
@@ -329,8 +329,8 @@ pub(crate) const STEPS: &[Step] = &[
             "--",
             "--include-ignored",
             "--exact",
-            "udp_webrtc_multihop_ip_direct",
-            "udp_webrtc_multihop_ip_webrtc_via_third",
+            "udp_webrtc_multihop_udp_direct",
+            "udp_webrtc_multihop_udp_webrtc_via_third",
             "--test-threads=1",
         ],
     },

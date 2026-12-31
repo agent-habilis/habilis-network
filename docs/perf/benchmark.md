@@ -25,7 +25,7 @@ does not set the throughput.
   byte. The check compares 251-byte chunks against one block (0.16 ms for
   8 MiB), so it is not a measurable part of the window. The JSEP round is
   timed separately (`JSEP ms`) and is not in the window.
-- Every cell asserts the path that carried it (`webrtc` / `ip` /
+- Every cell asserts the path that carried it (`webrtc` / `udp` /
   `data-channel`), so a cell cannot quietly measure the wrong lane.
 - Browser cells run each tab in its own browser process: Chrome for
   Testing over CDP, and Safari Technology Preview over
@@ -75,9 +75,9 @@ second, the median of the rounds; the range is min–max across both runs.
 |---|---|---|---|---|---|
 | habilis-network chrome-chrome | webrtc | 266 | 249 | 209–277 | ~970 |
 | habilis-network chrome-native | webrtc | 166 | 164 | 121–171 | ~620 |
-| habilis-network native-native | ip | 2215 | 2186 | 1788–2389 | 0 |
+| habilis-network native-native | udp | 2215 | 2186 | 1788–2389 | 0 |
 | habilis-network native-native (webrtc-only) | webrtc | 76 | 79 | 64–104 | 5 |
-| iroh native-native (baseline) | ip | 1862 | 2392 | 1018–2404 | 0 |
+| iroh native-native (baseline) | udp | 1862 | 2392 | 1018–2404 | 0 |
 | webrtc chrome-chrome (raw, 64 KiB msgs) | data-channel | 466 | 463 | 364–478 | ~690 |
 | webrtc chrome-chrome (raw, 1200 B msgs) | data-channel | 258 | 255 | 249–273 | ~710 |
 
@@ -101,7 +101,7 @@ Notes on the cells:
 
 - `habilis-network native-native` is the engine's wiring for two native peers: the
   WebRTC transport is registered beside UDP and the selector prefers direct
-  IP. It equals the iroh baseline, so registering the transport costs
+  UDP. It equals the iroh baseline, so registering the transport costs
   nothing on the UDP path.
 - `habilis-network native-native (webrtc-only)` is str0m at both ends. It is the
   only native cell that goes through the data channel, and it has the
@@ -183,7 +183,7 @@ network adds. `cargo task benchmark --only ladder` runs them.
 | ladder webrtc | str0m at both ends, the data channel is the only path |
 | ladder multihop (direct) | two multihop nodes with one underlay link between them |
 | ladder multihop (via third) | the same two nodes with a third member between them |
-| ladder relay | no IP transport on either side, one local relay between them |
+| ladder relay | no UDP transport on either side, one local relay between them |
 
 **Method.** Throughput is measured as in the cells above: one reused
 connection, one discarded warm-up round, then the timed rounds. The round
@@ -204,7 +204,7 @@ rounds. The range is min–max across both runs.
 
 | cell | path | Mbit/s run 1 | Mbit/s run 2 | range | RTT p50 ms (run 1, 2) | RTT p99 ms (run 1, 2) |
 |---|---|---|---|---|---|---|
-| ladder udp | ip | 2176 | 2141 | 2111–2197 | 0.04, 0.04 | 0.06, 0.06 |
+| ladder udp | udp | 2176 | 2141 | 2111–2197 | 0.04, 0.04 | 0.06, 0.06 |
 | ladder webrtc | webrtc | 70 | 74 | 63–101 | 0.11, 0.11 | 0.15, 0.15 |
 | ladder multihop (direct) | multihop | 871 | 841 | 788–887 | 0.12, 0.12 | 0.16, 0.15 |
 | ladder multihop (via third) | multihop | 441 | 430 | 403–449 | 0.24, 0.25 | 0.30, 0.53 |

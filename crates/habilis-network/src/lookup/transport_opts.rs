@@ -5,7 +5,7 @@ use crate::protocol::meshes::{Transport, TransportPolicy};
 /// Deliberately **not** part of the mesh id. [`LookupOpts`](crate::protocol::meshes::LookupOpts) is mixed into
 /// `derive_topic_id` so that every member provably agrees on where to
 /// rendezvous — right for discovery, and exactly wrong for transports: a
-/// browser only ever has relay and `WebRTC`, a native peer also has IP and
+/// browser only ever has relay and `WebRTC`, a native peer also has UDP and
 /// multihop. Baking transports into mesh identity would mean a browser could
 /// never join a mesh a CLI created. So this is local, per-peer, and reconciled
 /// per pair by ICE and iroh's own path selection.
@@ -40,7 +40,7 @@ pub struct TransportOpts {
     pub relay: bool,
     /// QUIC over a `WebRTC` data channel. Off, the transport is not registered
     /// on the endpoint, no offer is answered and none is made — so a pair
-    /// with IP cleared too has the relay as its only path.
+    /// with UDP cleared too has the relay as its only path.
     pub webrtc: bool,
     /// Where the endpoint listens. Tests only.
     #[cfg(feature = "iroh-test-utils")]
@@ -142,10 +142,10 @@ impl Default for TransportOpts {
 }
 
 impl TransportOpts {
-    /// Data-plane exclusivity for `WebRTC`: IP paths cleared, relay kept for
+    /// Data-plane exclusivity for `WebRTC`: UDP paths cleared, relay kept for
     /// rendezvous and signalling.
     ///
-    /// The intent is to make a WebRTC-only run *falsifiable* — with IP cleared,
+    /// The intent is to make a WebRTC-only run *falsifiable* — with UDP cleared,
     /// any data path that is not the `WebRTC` one is a failure rather than a
     /// silent fallback. Note this is not the transport crate's
     /// `ExclusivePreset`, which clears relay transports outright and would
@@ -153,10 +153,10 @@ impl TransportOpts {
     ///
     /// # History, because the code once said otherwise
     ///
-    /// This was documented as broken: with IP cleared, peers appeared to see
+    /// This was documented as broken: with UDP cleared, peers appeared to see
     /// each other on the roster but never link (`link_len=0, meshed=false`) and
     /// never attempt a JSEP round. It **does not reproduce** — verified twice,
-    /// mixed (one peer IP-less, one not) and with both peers IP-less; each run
+    /// mixed (one peer UDP-less, one not) and with both peers UDP-less; each run
     /// reaches `link_len=1, meshed=true` with a session in each direction.
     ///
     /// The original failure was most likely environmental: it was measured

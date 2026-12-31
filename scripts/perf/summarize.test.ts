@@ -20,9 +20,9 @@ function fixture(wireInLoaded: [number, number]): string {
   const dir = mkdtempSync(path.join(tmpdir(), "summarize-"));
   const nodeLog = (idle1: number, loaded: number, netLoaded: number, idle2: number) =>
     [
-      censusLine(30, { idle_wire_in: idle1, idle_net_recv_ip: idle1 }),
-      censusLine(90, { idle_wire_in: loaded, idle_net_recv_ip: netLoaded }),
-      censusLine(150, { idle_wire_in: idle2, idle_net_recv_ip: idle2 }),
+      censusLine(30, { idle_wire_in: idle1, idle_net_recv_udp: idle1 }),
+      censusLine(90, { idle_wire_in: loaded, idle_net_recv_udp: netLoaded }),
+      censusLine(150, { idle_wire_in: idle2, idle_net_recv_udp: idle2 }),
     ].join("\n") + "\n";
   writeFileSync(`${dir}/n1.err`, nodeLog(3000, wireInLoaded[0], 1600, 6000));
   writeFileSync(`${dir}/n2.err`, nodeLog(3000, wireInLoaded[1], 1000, 6000));
@@ -84,7 +84,7 @@ test("the wire fields are read from a separate wire census line", () => {
       .split("\n")
       .filter((line) => line)
       .flatMap((line) => [
-        line.replace(/ idle_wire_in=\d+ idle_net_recv_ip=\d+/, ""),
+        line.replace(/ idle_wire_in=\d+ idle_net_recv_udp=\d+/, ""),
         line.replace("mesh census roster_len=2", "wire census"),
       ]);
     writeFileSync(file, moved.join("\n") + "\n");
@@ -140,7 +140,7 @@ test("a run whose census has no wire counters gets no ratio and no failure", () 
   const dir = fixture([1200, 800]);
   for (const node of ["n1.err", "n2.err"]) {
     const text = readFileSync(`${dir}/${node}`, "utf8");
-    writeFileSync(`${dir}/${node}`, text.replaceAll(/ idle_wire_in=\d+/g, "").replaceAll(/ idle_net_recv_ip=\d+/g, ""));
+    writeFileSync(`${dir}/${node}`, text.replaceAll(/ idle_wire_in=\d+/g, "").replaceAll(/ idle_net_recv_udp=\d+/g, ""));
   }
   const result = run(dir);
   expect(result.exitCode).toBe(0);

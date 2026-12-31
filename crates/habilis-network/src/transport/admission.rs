@@ -125,6 +125,8 @@ mod tests {
     use crate::transport::admission::RoundEpoch;
     use crate::transport::ceiling::DialPlan;
     #[cfg(feature = "iroh-test-utils")]
+    use crate::transport::payload_path;
+    #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint;
     #[cfg(feature = "iroh-test-utils")]
     use iroh::endpoint::presets;
@@ -136,6 +138,10 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::any;
     use std::future;
+    #[cfg(feature = "iroh-test-utils")]
+    use std::sync::Arc;
+    #[cfg(feature = "iroh-test-utils")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
     #[cfg(feature = "iroh-test-utils")]
@@ -1433,6 +1439,143 @@ mod tests {
         );
     }
 
+    /// The end that dials must give gossip nothing to write on while the connection is on the
+    /// relay. Here only the dialing end has no direct path, so the far end reads all that comes
+    /// and counts what crossed the relay.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn a_dialed_gossip_connection_carries_nothing_over_the_relay() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (relay_url, _relay_server) =
+                    test_relay::spawn_plain().await.expect("local relay");
+                // Arc: the handler that the router clones and the test share one count.
+                let crossed = Arc::new(AtomicUsize::new(0));
+                let server = relay_endpoint(&relay_url, None, IpPaths::Cleared).await;
+                let router = protocol::Router::builder(server.clone())
+                    // Arc: the handler and the test read one count.
+                    .accept(net::ALPN, Count(Arc::clone(&crossed)))
+                    .spawn();
+                let admission = SignalAdmission::new(2);
+                admission.watch_dialed_gossip(true);
+                let client = relay_endpoint(
+                    &relay_url,
+                    Some(admission.connection_hook()),
+                    IpPaths::Cleared,
+                )
+                .await;
+                let relayed =
+                    iroh::EndpointAddr::new(server.id()).with_relay_url(relay_url.clone());
+
+                let connection = client
+                    .connect(relayed, net::ALPN)
+                    .await
+                    .expect("the dial returns a connection, open or closed");
+                if let Ok(mut stream) = connection.open_uni().await {
+                    let _ = stream.write_all(&[7u8; 512]).await;
+                    let _ = stream.finish();
+                }
+                time::sleep(Duration::from_secs(2)).await;
+
+                assert_eq!(
+                    crossed.load(Ordering::Relaxed),
+                    0,
+                    "bytes of the dialing end crossed the relay"
+                );
+                assert!(
+                    connection.close_reason().is_some(),
+                    "a link that never left the relay is closed"
+                );
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// A pair that starts on the relay and finds its direct path a moment later connects, and
+    /// gossip gets the connection with the direct path selected.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn a_dialed_gossip_connection_that_starts_on_the_relay_is_given_out_once_it_is_direct() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (relay_url, _relay_server) =
+                    test_relay::spawn_plain().await.expect("local relay");
+                let server = relay_endpoint(&relay_url, None, IpPaths::Kept).await;
+                let router = protocol::Router::builder(server.clone())
+                    // Arc: the handler needs a count, which this test does not read.
+                    .accept(net::ALPN, Count(Arc::new(AtomicUsize::new(0))))
+                    .spawn();
+                let admission = SignalAdmission::new(2);
+                admission.watch_dialed_gossip(true);
+                let client =
+                    relay_endpoint(&relay_url, Some(admission.connection_hook()), IpPaths::Kept)
+                        .await;
+                let relayed =
+                    iroh::EndpointAddr::new(server.id()).with_relay_url(relay_url.clone());
+
+                let connection = client.connect(relayed, net::ALPN).await.expect("connect");
+
+                assert!(
+                    connection.close_reason().is_none(),
+                    "a pair with a direct path keeps its link"
+                );
+                assert!(
+                    payload_path::selected_is_direct(&connection),
+                    "gossip got the connection while it was still on the relay"
+                );
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// Whether an endpoint of a relay test has UDP paths beside the relay.
+    #[cfg(feature = "iroh-test-utils")]
+    #[derive(Clone, Copy)]
+    enum IpPaths {
+        Kept,
+        Cleared,
+    }
+
+    #[cfg(feature = "iroh-test-utils")]
+    async fn relay_endpoint(
+        relay_url: &iroh::RelayUrl,
+        hook: Option<ConnectionHook>,
+        ip: IpPaths,
+    ) -> iroh::Endpoint {
+        let mut builder = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::custom([relay_url.clone()]));
+        if matches!(ip, IpPaths::Cleared) {
+            builder = builder.clear_ip_transports();
+        }
+        if let Some(hook) = hook {
+            builder = builder.hooks(hook);
+        }
+        builder.bind().await.expect("bind an endpoint on the relay")
+    }
+
+    /// Reads each stream of a connection and counts its bytes.
+    #[cfg(feature = "iroh-test-utils")]
+    #[derive(Debug, Clone)]
+    // Arc: the handler that the router clones and the test share one count.
+    struct Count(Arc<AtomicUsize>);
+
+    #[cfg(feature = "iroh-test-utils")]
+    impl protocol::ProtocolHandler for Count {
+        async fn accept(&self, connection: Connection) -> Result<(), protocol::AcceptError> {
+            while let Ok(mut stream) = connection.accept_uni().await {
+                let read = stream.read_to_end(4096).await.unwrap_or_default();
+                self.0.fetch_add(read.len(), Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
     /// A node with an admission table at ceiling `cap`, and servers that report how
     /// each of its connections ended.
     #[cfg(feature = "iroh-test-utils")]
@@ -1666,7 +1809,7 @@ mod tests {
     }
 
     /// **Two live connections of one peer.** A session may be detached only when no connection
-    /// of the pair reads below IP. The table reads every live connection, not the first.
+    /// of the pair reads below UDP. The table reads every live connection, not the first.
     #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn the_table_reads_every_live_connection_of_a_peer() {
@@ -1677,8 +1820,8 @@ mod tests {
                 let mut fixture = Fixture::new(4).await;
                 let (peer, first) = fixture.dial().await;
                 assert!(
-                    fixture.admission.any_connection_not_ip(peer),
-                    "one relay connection reads below IP"
+                    fixture.admission.any_connection_not_udp(peer),
+                    "one relay connection reads below UDP"
                 );
                 let relayed =
                     iroh::EndpointAddr::new(peer).with_relay_url(fixture.relay_url.clone());
@@ -1690,13 +1833,13 @@ mod tests {
                 first.close(0u32.into(), b"done");
                 first.closed().await;
                 assert!(
-                    fixture.admission.any_connection_not_ip(peer),
-                    "the second connection is still live and reads below IP"
+                    fixture.admission.any_connection_not_udp(peer),
+                    "the second connection is still live and reads below UDP"
                 );
                 second.close(0u32.into(), b"done");
                 second.closed().await;
                 assert!(
-                    !fixture.admission.any_connection_not_ip(peer),
+                    !fixture.admission.any_connection_not_udp(peer),
                     "no live connection is left"
                 );
                 fixture.shutdown().await;

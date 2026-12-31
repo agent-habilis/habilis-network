@@ -149,7 +149,7 @@ async fn spawn_with(
 }
 
 #[test]
-fn two_ip_peers_link_through_the_gated_rendezvous() {
+fn two_udp_peers_link_through_the_gated_rendezvous() {
     let guard = habilis_network_test_tracing::init_capturing("habilis_network=info");
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
@@ -162,13 +162,13 @@ fn two_ip_peers_link_through_the_gated_rendezvous() {
         let alice_saw = Arc::new(Joined::default());
         // each member's sink is shared with the node that writes to it, and the test reads it
         let bob_saw = Arc::new(Joined::default());
-        let ip_only: TransportOpts = TransportOpts::default().udp(true).relay(true).webrtc(false);
-        let alice = spawn_with(&topic, "alice", &relay, Arc::clone(&alice_saw), ip_only).await;
+        let udp_only: TransportOpts = TransportOpts::default().udp(true).relay(true).webrtc(false);
+        let alice = spawn_with(&topic, "alice", &relay, Arc::clone(&alice_saw), udp_only).await;
         assert!(
             wait_for_log("beacon role active", Duration::from_mins(1)).await,
             "alice never claimed the beacon; nothing for bob to find"
         );
-        let bob = spawn_with(&topic, "bob", &relay, Arc::clone(&bob_saw), ip_only).await;
+        let bob = spawn_with(&topic, "bob", &relay, Arc::clone(&bob_saw), udp_only).await;
 
         let deadline = Duration::from_secs(75);
         let alice_nick = Nickname::try_new("alice").expect("valid");
@@ -182,12 +182,12 @@ fn two_ip_peers_link_through_the_gated_rendezvous() {
         }
         assert!(
             alice_ok && bob_ok,
-            "two IP peers must link through the gated rendezvous (alice saw bob: {alice_ok}, bob saw alice: {bob_ok})"
+            "two UDP peers must link through the gated rendezvous (alice saw bob: {alice_ok}, bob saw alice: {bob_ok})"
         );
     });
 }
 
-/// The browser-shaped case, natively: a peer with no IP transports must
+/// The browser-shaped case, natively: a peer with no UDP transports must
 /// still link — its rendezvous link rides the beacon's `WebRTC` lane.
 #[ignore = "run by cargo task matrix"]
 #[test]

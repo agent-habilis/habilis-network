@@ -6,6 +6,7 @@ use crate::util::js_number::JsUint;
 
 use crate::protocol::{AuthorKey, Nickname};
 
+use crate::member_role::MemberRole;
 use crate::transport;
 /// One peer in a [`RosterSnapshot`](super::RosterSnapshot). `last_seen_secs_ago` is
 /// `None` until the peer's first heartbeat is timed; `quiet` marks a
@@ -48,4 +49,7 @@ pub struct RosterEntry {
     pub reach: Reach,
     /// The transport that carries the member's traffic.
     pub transport: transport::Lane,
+    /// Whether the member named itself an observer. Not in the JSON of a normal member.
+    #[serde(skip_serializing_if = "MemberRole::is_member")]
+    pub role: MemberRole,
 }

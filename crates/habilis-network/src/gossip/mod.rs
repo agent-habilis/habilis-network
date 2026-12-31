@@ -28,6 +28,8 @@ mod recv;
 mod refused;
 pub(crate) mod serve_budget;
 pub(crate) mod split;
+#[cfg(test)]
+mod wire_vectors;
 
 #[cfg(feature = "multihop")]
 mod json_body;
