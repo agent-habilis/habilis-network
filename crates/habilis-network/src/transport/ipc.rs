@@ -10,6 +10,8 @@ mod listener;
 pub(crate) use listener::{bind, serve, socket_path};
 mod no_daemon;
 pub use no_daemon::NoDaemon;
+mod reply_gate;
+pub(crate) use reply_gate::ReplyGate;
 mod unsafe_runtime_base;
 pub use unsafe_runtime_base::UnsafeRuntimeBase;
 
@@ -17,7 +19,7 @@ pub use unsafe_runtime_base::UnsafeRuntimeBase;
 mod tests {
     use serde::{Deserialize, Serialize};
 
-    use super::{Addressed, client, json_reply, listener};
+    use super::{Addressed, ReplyGate, client, json_reply, listener};
     use crate::protocol::{MeshId, Nickname};
     use crate::transport::IpcMessage;
     use tokio::sync::mpsc;
@@ -310,6 +312,7 @@ mod tests {
             let listener_handle = tokio::spawn(listener::serve(
                 listener,
                 tx,
+                ReplyGate::default(),
                 // trait object: the setup takes the silent sink as a shared handle
                 sync::Arc::new(event::SilentSink),
             ));
@@ -390,6 +393,7 @@ mod tests {
             let listener_handle = tokio::spawn(listener::serve(
                 listener,
                 tx,
+                ReplyGate::default(),
                 // trait object: the setup takes the silent sink as a shared handle
                 sync::Arc::new(event::SilentSink),
             ));

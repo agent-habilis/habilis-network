@@ -153,6 +153,14 @@ impl KeepFresh {
         self.socket = socket;
     }
 
+    /// Waits, for a bounded time, until the control socket has written the reply of each command
+    /// that it took. No socket, no wait.
+    pub(crate) async fn replies_written(&self) {
+        if let Some(socket) = &self.socket {
+            socket.replies().written().await;
+        }
+    }
+
     /// Makes each lock file and each file of the member key again when it is gone, then sets the access time of each
     /// file to now. Gives the chunk folder when its walk is due at the wall time `now`: a walk reads up to some 16
     /// thousand files, so the caller runs it off the runtime.
@@ -1445,6 +1453,7 @@ mod tests {
             base,
             &MeshId::from("abcdefghijkmnpqr"),
             &Nickname::from("nick"),
+            ipc::ReplyGate::default(),
             Box::new(|listener| tokio::spawn(hold_listener(listener))),
         )
         .expect("the control socket is bound")

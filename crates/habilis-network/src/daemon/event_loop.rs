@@ -1451,6 +1451,14 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         super::cohost_arm::wait_for_shed_close(&mut self.state).await;
         ending("the probe endpoints");
         super::cohost_arm::wait_for_prober_closes(self.prober_closes).await;
+        // The exit below ends the tasks that write the replies of the control socket.
+        #[cfg(feature = "host")]
+        {
+            ending("the replies of the control socket");
+            // A command that the loop did not take gets its reply now.
+            drop(self.ipc_rx.take());
+            self.state.keep_fresh.replies_written().await;
+        }
         // Before the exit below, which skips every destructor. An error end keeps the files: the
         // operator reads them to find out what went wrong.
         if outcome.is_ok() {
@@ -2754,15 +2762,18 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
         mpsc::Receiver<IpcMessage<Cmd>>,
     ) = mpsc::channel(32);
     let serve_sink = Arc::clone(sink);
+    let replies = ipc::ReplyGate::default();
+    let serve_replies = replies.clone();
     // Each bind, the first and each one after a cleaner deleted the socket file, serves into the one channel.
     let spawn_serve: ServeSpawner = Box::new(move |listener| {
         tokio::spawn(ipc::serve(
             listener,
             ipc_tx.clone(),
+            serve_replies.clone(),
             Arc::clone(&serve_sink),
         ))
     });
-    let kept = KeptSocket::bind(base, mesh, author, spawn_serve)?;
+    let kept = KeptSocket::bind(base, mesh, author, replies, spawn_serve)?;
     Ok((Some(rx), Some(kept)))
 }
 
