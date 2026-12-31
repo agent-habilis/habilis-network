@@ -24,7 +24,9 @@ mod proofs;
 pub enum PathPlace {
     /// This computer.
     Local,
-    /// A network that this computer is directly connected to.
+    /// A network that this computer is directly connected to. An interface that holds a single
+    /// address, as some VPN interfaces do (a /32), has no network beside itself: what goes to
+    /// another address through it is [`Self::Internet`].
     Network,
     /// Anywhere else. The relay is always here.
     Internet,

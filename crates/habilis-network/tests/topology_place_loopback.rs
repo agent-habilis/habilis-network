@@ -28,10 +28,9 @@ async fn webrtc_places(member: &Membership) -> Vec<Option<PathPlace>> {
         .request(|reply| Request::Inspect(Inspect::Topology { reply }))
         .await;
     let peers = reading.map(|snapshot| snapshot.peers).unwrap_or_default();
-    let sessions = peers
-        .into_iter()
-        .filter(|peer| peer.path == Some(PathLabel::Webrtc));
-    sessions.map(|peer| peer.place).collect()
+    let open = peers.into_iter().flat_map(|peer| peer.paths);
+    let sessions = open.filter(|path| path.path == PathLabel::Webrtc);
+    sessions.map(|path| path.place).collect()
 }
 
 #[test]

@@ -122,16 +122,13 @@ fn neighbors_with_a_path(name: &str, reading: &Reading) -> usize {
             "{name}: the snapshot and peer_path differ for {}",
             peer.endpoint
         );
+        let open = peer.paths.iter().find(|open| Some(open.path) == peer.path);
+        let place = open.and_then(|open| open.place);
         assert_eq!(
-            peer.place,
+            place,
             Some(PathPlace::Local),
-            "{name}: the neighbor {} is on this computer: {shown}",
+            "{name}: the neighbor {} is on this computer, and {shown} is one of its open paths",
             peer.endpoint
-        );
-        let open = serde_json::to_value(&peer.paths).expect("paths serialize");
-        assert!(
-            open.as_array().is_some_and(|open| open.contains(&shown)),
-            "{name}: the path {shown} is not one of the open paths {open}"
         );
     }
     neighbors

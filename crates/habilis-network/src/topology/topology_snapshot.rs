@@ -9,8 +9,8 @@ use crate::util::js_number::JsUint;
 use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
 #[cfg(feature = "multihop")]
-use super::TopologyLink;
-use super::{OwnNet, PathFacts, PathLabel, PeerLink, TopologyGraph};
+use super::peer_link_path;
+use super::{OwnNet, PathFacts, PathLabel, PeerLink, TopologyGraph, TopologyLink};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::OwnNetworks;
@@ -114,9 +114,7 @@ impl EventLoopState {
             None
         };
         let neighbor: bool = self.linked_endpoints.contains(&peer);
-        let rtt_ms: Option<JsUint> = facts.rtt.map(|rtt| {
-            JsUint::saturating(u64::try_from(rtt.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX))
-        });
+        let rtt_ms: Option<JsUint> = facts.rtt.map(peer_link_path::millis);
         let key = self.proven_endpoints.trusted_signer(peer);
         let nickname: Option<String> = self.nickname_of_endpoint(peer);
         let pinned: bool = ledger.pinned.contains(&peer);
@@ -128,7 +126,6 @@ impl EventLoopState {
             endpoint: peer.to_string(),
             nickname,
             path: facts.in_use,
-            place: facts.place,
             via,
             neighbor,
             pinned,
