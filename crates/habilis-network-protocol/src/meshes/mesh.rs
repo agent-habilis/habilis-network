@@ -13,7 +13,7 @@ use crate::crypto::{self, Keying, Seed, SymmetricKey};
 
 use crate::topic::TopicId;
 
-/// A mesh identifier — bare `Base58Check` payload.
+/// A mesh identifier — bare `Base64Check` payload.
 ///
 /// The token carries the random `seed` plus the mesh's [`MeshConfig`]
 /// (lookups); **no peer address is ever stored**. The

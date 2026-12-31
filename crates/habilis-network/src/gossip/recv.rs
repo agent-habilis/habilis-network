@@ -2244,6 +2244,8 @@ mod first_contact_tests {
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
     use crate::transport::UdpTransport;
     use crate::{lifecycle, testing};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use habilis_network_util::js_number::JsUint;
     use iroh::EndpointId;
     use iroh::endpoint::presets;
@@ -5887,7 +5889,7 @@ mod first_contact_tests {
                 match seal {
                     Some(seal) => {
                         json["seal"] =
-                            serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+                            serde_json::Value::String(URL_SAFE_NO_PAD.encode(seal.as_bytes()));
                     }
                     None => {
                         json.as_object_mut()
@@ -5962,7 +5964,7 @@ mod first_contact_tests {
                 .expect("a 32-byte key");
             let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(62)));
             json["seal"] =
-                serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
+                serde_json::Value::String(URL_SAFE_NO_PAD.encode(bob.seal_public().as_bytes()));
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 

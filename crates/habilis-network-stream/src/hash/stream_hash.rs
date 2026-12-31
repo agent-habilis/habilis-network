@@ -10,7 +10,7 @@ use super::{
 use crate::error::HashError;
 use habilis_network::iroh::EndpointAddr;
 use habilis_network::net::{endpoint_addr_from_json, endpoint_addr_to_json};
-use habilis_network::protocol::base58check::{self, take_array};
+use habilis_network::protocol::base64check::{self, take_array};
 use habilis_network::protocol::{LookupOpts, Transport, TransportPolicy, ct_eq};
 use zeroize::Zeroizing;
 
@@ -109,7 +109,7 @@ impl fmt::Debug for StreamHash {
 }
 
 impl StreamHash {
-    /// Encode as a bare `Base58Check` token.
+    /// Encode as a bare `Base64Check` token.
     ///
     /// # Panics
     /// Never: an `EndpointAddr` always serializes to JSON.
@@ -127,7 +127,7 @@ impl StreamHash {
         let address = serde_json::to_vec(&endpoint_addr_to_json(&self.address))
             .expect("an EndpointAddr always serializes");
         framed.extend_from_slice(&address);
-        base58check::encode(&framed)
+        base64check::encode(&framed)
     }
 
     /// The bytes a consumer sends first on the stream it opens: `id ‖ secret`.
@@ -140,17 +140,17 @@ impl StreamHash {
         header
     }
 
-    /// Decode a bare `Base58Check` token.
+    /// Decode a bare `Base64Check` token.
     ///
     /// # Errors
     /// # Errors
-    /// [`HashError::Field`] when the `Base58Check` text or a field does not decode,
+    /// [`HashError::Field`] when the `Base64Check` text or a field does not decode,
     /// [`HashError::UnknownVersion`] or [`HashError::UnknownFlags`] for a version or
     /// flags this build does not know, [`HashError::WrongKind`] for another kind of
     /// token, and [`HashError::Truncated`] when the payload ends early.
     pub fn decode(hash: &str) -> Result<Self, HashError> {
-        let framed = base58check::decode(hash.trim(), "stream hash")
-            .map_err(HashError::field("decode the Base58Check token"))?;
+        let framed = base64check::decode(hash.trim(), "stream hash")
+            .map_err(HashError::field("decode the Base64Check token"))?;
         let version = *framed
             .first()
             .ok_or(HashError::Truncated("stream hash too short"))?;
@@ -236,7 +236,7 @@ mod one_text {
     use std::path::Path;
 
     use super::StreamHash;
-    use habilis_network::protocol::base58check;
+    use habilis_network::protocol::base64check;
 
     /// The address is read as free JSON. The golden hash with its address pretty-printed must be refused.
     #[test]
@@ -244,7 +244,7 @@ mod one_text {
         let _guard = ::habilis_network_test_tracing::init();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
         let text = fs::read_to_string(path).expect("the fixture is there");
-        let framed = base58check::decode(text.trim_end(), "fixture").expect("a fixture is a hash");
+        let framed = base64check::decode(text.trim_end(), "fixture").expect("a fixture is a hash");
         let json_at = framed
             .iter()
             .position(|&byte| byte == b'{')
@@ -255,7 +255,7 @@ mod one_text {
         let mut variant = framed[..json_at].to_vec();
         variant.extend_from_slice(spaced.as_bytes());
 
-        let other = base58check::encode(&variant);
+        let other = base64check::encode(&variant);
 
         assert!(
             StreamHash::decode(&other).is_err(),
@@ -298,7 +298,7 @@ mod parser_properties {
     use std::fs;
     use std::path::Path;
 
-    use habilis_network::protocol::base58check;
+    use habilis_network::protocol::base64check;
     use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
 
     use super::StreamHash;
@@ -317,7 +317,7 @@ mod parser_properties {
         let _guard = ::habilis_network_test_tracing::init();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
         let token = fs::read_to_string(path).expect("the fixture is there");
-        let framed = base58check::decode(token.trim_end(), "fixture").expect("a fixture is a hash");
+        let framed = base64check::decode(token.trim_end(), "fixture").expect("a fixture is a hash");
         let json_at = framed
             .iter()
             .position(|&byte| byte == b'{')
@@ -329,7 +329,7 @@ mod parser_properties {
             spelled.extend_from_slice(&[0b1100, 1, length, 0]);
             spelled.extend_from_slice(url.as_bytes());
             spelled.extend_from_slice(&framed[json_at..]);
-            base58check::encode(&spelled)
+            base64check::encode(&spelled)
         };
 
         let canonical = with_relay("https://relay.example/");
@@ -346,15 +346,15 @@ mod parser_properties {
         let _guard = ::habilis_network_test_tracing::init();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/stream-hash.txt");
         let token = fs::read_to_string(path).expect("the fixture is there");
-        let framed = base58check::decode(token.trim_end(), "fixture").expect("a fixture is a hash");
+        let framed = base64check::decode(token.trim_end(), "fixture").expect("a fixture is a hash");
         assert!(assert_one_text(token.trim_end()), "the fixture decodes");
         let mut paths = Paths::default();
         Property::new(1024).check(|input| {
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &framed)?;
-            paths.record(assert_one_text(&base58check::encode(&edited)));
+            paths.record(assert_one_text(&base64check::encode(&edited)));
             let other = overwritten(input, &framed)?;
-            paths.record(assert_one_text(&base58check::encode(&other)));
+            paths.record(assert_one_text(&base64check::encode(&other)));
             let space = text(input, 1..=4, " \t\r\n")?;
             let padded = format!("{space}{}{space}", token.trim_end());
             assert!(assert_one_text(&padded), "a padded text decodes");
@@ -363,14 +363,14 @@ mod parser_properties {
             if let Some(kind) = retagged.get_mut(1) {
                 *kind = input.arbitrary()?;
             }
-            paths.record(assert_one_text(&base58check::encode(&retagged)));
+            paths.record(assert_one_text(&base64check::encode(&retagged)));
             let mut reversioned = framed.clone();
             if let Some(version) = reversioned.first_mut() {
                 *version = input.arbitrary()?;
             }
-            paths.record(assert_one_text(&base58check::encode(&reversioned)));
+            paths.record(assert_one_text(&base64check::encode(&reversioned)));
             let raw = bytes(input, 0..=200)?;
-            paths.record(assert_one_text(&base58check::encode(&raw)));
+            paths.record(assert_one_text(&base64check::encode(&raw)));
             paths.record(assert_one_text(&String::from_utf8_lossy(&raw)));
 
             Ok(())

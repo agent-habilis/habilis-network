@@ -318,7 +318,7 @@ fn test_ext_round_trip() {
 /// A valid UUID for the hand-written wire-JSON fixtures below (the
 /// validating `MessageId` deserialize rejects non-UUID ids).
 const FIXTURE_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-const FIXTURE_MESH: &str = "DqrLWcbLaiVzMV2mvqefxWxWmgLCYmGWAK5jCxeTgFqc6dk1MQrfiqay2YxkRe";
+const FIXTURE_MESH: &str = "AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBHRlc3QCAAcH5oemSQ";
 
 #[test]
 fn test_unknown_ext_fields_ignored() {
@@ -845,10 +845,10 @@ const UNSIGNED_WIRE: &str = wire_vectors::without_newline(include_str!(
 ));
 
 /// [`UNSIGNED_WIRE`] with both keys present and empty.
-const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
+const EMPTY_KEYS_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"","sig":"","ext":{}}"#;
 
 /// [`SIGNED_WIRE`] with the `sig` key removed: a key and no signature.
-const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
+const KEY_ONLY_WIRE: &str = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","ext":{}}"#;
 
 const SIGNED_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
 fn hex(bytes: &[u8]) -> String {
@@ -1175,7 +1175,7 @@ fn a_nickname_as_the_recipient_of_a_frame_is_refused_at_parse() {
 #[test]
 fn a_frame_of_another_version_is_refused_by_its_version_before_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"13.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a frame of another version parses");
     assert!(
         matches!(&refused, MessageError::UnsupportedVersion(version) if version == "13.0"),
@@ -1299,7 +1299,7 @@ fn the_golden_key_signs_the_unsigned_fixture_to_the_signed_fixture() {
 #[test]
 fn a_frame_of_an_unknown_kind_is_refused_by_its_kind() {
     let _guard = ::habilis_network_test_tracing::init();
-    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
+    let frame = r#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"digest","mesh":"AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A","author":"alice-bot","ts":1700000000,"body":"[]","ext":{}}"#;
     let refused = Message::parse(frame.as_bytes()).expect_err("a digest frame parses");
     assert!(
         matches!(&refused, MessageError::Source { .. })

@@ -1,9 +1,15 @@
-//! `Base58Check`: the encoding every bare identifier and ticket in this
+//! `Base64Check`: the encoding every bare identifier and ticket in this
 //! workspace shares — a mesh id, an invite ticket, a blob ticket.
 //!
-//! Payload, then a 4-byte SHA-256d checksum over it, then Base58. Decoding
-//! reverses that and rejects a payload whose checksum does not match, which is
-//! what turns a mistyped id into an error instead of a wrong lookup.
+//! Payload, then a 4-byte SHA-256d checksum over it, then Base64 in the
+//! URL-safe alphabet with no padding, so a text drops into a link, a file name
+//! and a command line as it is. Decoding reverses that. It takes 1 spelling of
+//! a value: no padding, no other alphabet, no space and no unused bit that is
+//! set. It rejects a payload whose checksum does not match, which is what turns
+//! a mistyped id into an error instead of a wrong lookup.
+//!
+//! The first byte of an id or a ticket is its version, which is below 4, so
+//! its text starts with `A` and a command line never reads it as a flag.
 //!
 //! This lives in one module because it is a **wire contract**: `mesh`,
 //! `invite::ticket` and the engine's `blob::ticket` share it. Two copies of a
@@ -12,28 +18,29 @@
 
 use std::fmt;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::Sha256;
 
 use std::error;
-/// The double-SHA-256 checksum, truncated to its first 4 bytes.
-/// Why a `Base58Check` text does not decode. `what` names the text, for example
+/// Why a `Base64Check` text does not decode. `what` names the text, for example
 /// `mesh identifier`.
 ///
 /// # Examples
 ///
-/// A character outside the Base58 alphabet fails before the checksum is read.
+/// A character outside the URL-safe alphabet fails before the checksum is read.
 ///
 /// ```
-/// use habilis_network_protocol::base58check::{Base58Error, decode};
+/// use habilis_network_protocol::base64check::{Base64Error, decode};
 ///
-/// let error = decode("0OIl", "invite ticket").unwrap_err();
-/// assert!(matches!(error, Base58Error::Alphabet(_)));
+/// let error = decode("AA+/", "invite ticket").unwrap_err();
+/// assert!(matches!(error, Base64Error::Alphabet(_)));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use]
-pub enum Base58Error {
-    /// The text is not Base58.
+pub enum Base64Error {
+    /// The text is not the 1 spelling of bytes in URL-safe Base64.
     Alphabet(String),
     /// The text is too short to carry a checksum.
     Short(String),
@@ -41,18 +48,25 @@ pub enum Base58Error {
     Checksum(String),
 }
 
-impl fmt::Display for Base58Error {
+impl fmt::Display for Base64Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Alphabet(what) => write!(formatter, "invalid Base58 in {what}"),
+            Self::Alphabet(what) => write!(
+                formatter,
+                "invalid Base64 in {what}: it is damaged, or it is not a Base64 text"
+            ),
             Self::Short(what) => write!(formatter, "{what} too short"),
-            Self::Checksum(what) => write!(formatter, "invalid {what} checksum"),
+            Self::Checksum(what) => write!(
+                formatter,
+                "invalid {what} checksum: it is damaged, or it is a Base58 text, which is not read"
+            ),
         }
     }
 }
 
-impl error::Error for Base58Error {}
+impl error::Error for Base64Error {}
 
+/// The double-SHA-256 checksum, truncated to its first 4 bytes.
 fn checksum(bytes: &[u8]) -> [u8; 4] {
     use sha2::Digest;
     let first = Sha256::digest(bytes);
@@ -66,10 +80,10 @@ fn checksum(bytes: &[u8]) -> [u8; 4] {
 ///
 /// # Examples
 ///
-/// The text is the payload and a 4-byte checksum, in Base58.
+/// The text is the payload and a 4-byte checksum, in URL-safe Base64.
 ///
 /// ```
-/// use habilis_network_protocol::base58check::encode;
+/// use habilis_network_protocol::base64check::encode;
 ///
 /// let text = encode(b"mesh");
 /// assert!(!text.is_empty());
@@ -78,7 +92,7 @@ fn checksum(bytes: &[u8]) -> [u8; 4] {
 pub fn encode(payload: &[u8]) -> String {
     let mut with_checksum = payload.to_vec();
     with_checksum.extend_from_slice(&checksum(payload));
-    bs58::encode(with_checksum).into_string()
+    URL_SAFE_NO_PAD.encode(with_checksum)
 }
 
 /// Decode `encoded` and verify its checksum, returning the payload alone.
@@ -88,9 +102,8 @@ pub fn encode(payload: &[u8]) -> String {
 /// its own copy.
 ///
 /// # Errors
-/// # Errors
-/// [`Base58Error::Alphabet`] when `encoded` is not Base58, [`Base58Error::Short`]
-/// when it is too short to carry a checksum, or [`Base58Error::Checksum`] when the
+/// [`Base64Error::Alphabet`] when `encoded` is not URL-safe Base64, [`Base64Error::Short`]
+/// when it is too short to carry a checksum, or [`Base64Error::Checksum`] when the
 /// checksum does not match the payload.
 ///
 /// # Examples
@@ -98,7 +111,7 @@ pub fn encode(payload: &[u8]) -> String {
 /// A text with a changed character fails its checksum, so a mistyped id is an error.
 ///
 /// ```
-/// use habilis_network_protocol::base58check::{decode, encode};
+/// use habilis_network_protocol::base64check::{decode, encode};
 ///
 /// let text = encode(b"mesh");
 /// assert_eq!(decode(&text, "mesh identifier").unwrap(), b"mesh");
@@ -107,16 +120,16 @@ pub fn encode(payload: &[u8]) -> String {
 /// damaged.pop();
 /// assert!(decode(&damaged, "mesh identifier").is_err());
 /// ```
-pub fn decode(encoded: &str, what: &str) -> Result<Vec<u8>, Base58Error> {
-    let Ok(decoded) = bs58::decode(encoded).into_vec() else {
-        return Err(Base58Error::Alphabet(what.to_owned()));
+pub fn decode(encoded: &str, what: &str) -> Result<Vec<u8>, Base64Error> {
+    let Ok(decoded) = URL_SAFE_NO_PAD.decode(encoded) else {
+        return Err(Base64Error::Alphabet(what.to_owned()));
     };
     if decoded.len() < 4 {
-        return Err(Base58Error::Short(what.to_owned()));
+        return Err(Base64Error::Short(what.to_owned()));
     }
     let (payload, received) = decoded.split_at(decoded.len() - 4);
     if received != checksum(payload) {
-        return Err(Base58Error::Checksum(what.to_owned()));
+        return Err(Base64Error::Checksum(what.to_owned()));
     }
     Ok(payload.to_vec())
 }
@@ -131,7 +144,7 @@ pub fn decode(encoded: &str, what: &str) -> Result<Vec<u8>, Base58Error> {
 /// Each call reads the next fixed-width field and moves the cursor past it.
 ///
 /// ```
-/// use habilis_network_protocol::base58check::take_array;
+/// use habilis_network_protocol::base64check::take_array;
 ///
 /// let bytes = [1, 2, 3, 4, 5];
 /// let mut position = 0;
@@ -152,7 +165,7 @@ mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode, take_array};
+    use super::{Base64Error, decode, encode, take_array};
 
     #[test]
     fn round_trips_a_payload() {
@@ -163,7 +176,7 @@ mod tests {
             decode(&encoded, "test value")
                 .expect("the encoded value was just produced by encode, so it decodes"),
             payload,
-            "a payload round trips through base58"
+            "a payload round trips through base64"
         );
     }
 
@@ -176,7 +189,7 @@ mod tests {
             decode(&encoded, "test value")
                 .expect("the encoded value was just produced by encode, so it decodes"),
             empty,
-            "an empty payload round trips through base58"
+            "an empty payload round trips through base64"
         );
     }
 
@@ -184,14 +197,16 @@ mod tests {
     fn rejects_a_flipped_payload_byte() {
         let _guard = ::habilis_network_test_tracing::init();
         let encoded = encode(b"the quick brown fox");
-        // Swap one character for another valid Base58 one, so the failure is the
+        // Swap one character for another valid one, so the failure is the
         // checksum rather than the alphabet.
         let mut chars: Vec<char> = encoded.chars().collect();
         chars[0] = if chars[0] == 'a' { 'b' } else { 'a' };
         let tampered: String = chars.into_iter().collect();
 
         let error = decode(&tampered, "test value")
-            .expect_err("the tampered text has a character outside the Base58 alphabet, so decoding is refused")
+            .expect_err(
+                "the tampered text has another payload than its checksum, so decoding is refused",
+            )
             .to_string();
         assert!(
             error.contains("checksum") || error.contains("too short"),
@@ -200,35 +215,64 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_base58() {
+    fn each_other_spelling_of_a_value_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
-        // `0`, `O`, `I` and `l` are the four characters Base58 omits.
-        let error = decode("0OIl", "test value")
-            .expect_err("the literal has the characters 0, O, I and l, which Base58 refuses")
-            .to_string();
-        assert!(
-            error.contains("invalid Base58"),
-            "unexpected error: {error}"
-        );
+        // 2 bytes of payload and 4 of checksum: 8 characters, no unused bit.
+        // 1 byte of payload: 7 characters, and the last one has 2 unused bits.
+        let text = encode(&[0xfb]);
+        assert_eq!(text.len(), 7, "the payload leaves unused bits");
+        let last = text.chars().last().expect("the text is not empty");
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let value = alphabet
+            .find(last)
+            .expect("the last character is in the alphabet");
+        let unused_bit_set = char::from(alphabet.as_bytes()[value + 1]);
+        let others = [
+            format!("{text}="),
+            format!(" {text}"),
+            format!("{text}\n"),
+            format!("{}{unused_bit_set}", &text[..6]),
+            "+/+/+/+/".to_owned(),
+        ];
+        for other in others {
+            let error = decode(&other, "test value").expect_err("only 1 spelling is read");
+            assert!(
+                matches!(error, Base64Error::Alphabet(_)),
+                "{other:?}: {error}"
+            );
+        }
     }
 
     #[test]
     fn rejects_a_string_too_short_to_hold_a_checksum() {
         let _guard = ::habilis_network_test_tracing::init();
-        // "2" decodes to a single byte, fewer than the 4 a checksum needs.
-        let error = decode("2", "test value")
-            .expect_err("the literal is a single character that is not a whole Base58 value, so decoding is refused")
-            .to_string();
-        assert!(error.contains("too short"), "unexpected error: {error}");
+        // "AA" is a single byte, fewer than the 4 a checksum needs.
+        let error = decode("AA", "test value").expect_err("1 byte holds no checksum");
+        assert!(matches!(error, Base64Error::Short(_)), "{error}");
     }
 
     #[test]
     fn the_error_names_what_failed() {
         let _guard = ::habilis_network_test_tracing::init();
-        let error = decode("0OIl", "invite ticket")
-            .expect_err("the literal has the characters 0, O, I and l, which Base58 refuses")
+        let error = decode("AA+/", "invite ticket")
+            .expect_err("`+` and `/` are not in the URL-safe alphabet")
             .to_string();
         assert!(error.contains("invite ticket"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn an_old_base58_id_is_refused_with_a_reason() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let error = decode(
+            "2UXAThUkdBAbiJNXvCt4YeMGQ9myFg7gJJZSr3pG3MAG",
+            "mesh identifier",
+        )
+        .expect_err("a Base58 text is not read")
+        .to_string();
+        assert!(
+            error.contains("Base64") || error.contains("Base58"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! The mesh identifier, at two levels:
 //!
-//! - [`MeshId`] — the validated bare `Base58Check` string. Possession proves
+//! - [`MeshId`] — the validated bare `Base64Check` string. Possession proves
 //!   the checksum, version, and full payload structure. Code: `id`.
 //! - [`Mesh`] — the *decoded* structure (32-byte seed + name +
-//!   [`MeshConfig`]), with the `Base58Check` codec (this file). `MeshId`
+//!   [`MeshConfig`]), with the `Base64Check` codec (this file). `MeshId`
 //!   is what flows through the wire/CLI; `Mesh` is what `setup_mesh`
 //!   derives identity and behavior from.
 //!

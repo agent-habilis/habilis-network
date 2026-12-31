@@ -22,6 +22,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::{env, io, process};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use iroh::{EndpointId, RelayUrl, SecretKey};
 use iroh_gossip::{DeliveryScope, Message};
 use sha2::{Digest as _, Sha256};
@@ -150,7 +153,7 @@ fn fresh_state_that_waits_with_book_and_member(
 pub(crate) fn address_json_with_seal(address: &iroh::EndpointAddr) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     let seal = x25519_dalek::PublicKey::from([9u8; 32]);
-    json["seal"] = serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+    json["seal"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(seal.as_bytes()));
     json
 }
 

@@ -1413,7 +1413,7 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "async-trait",
- "bs58",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "habilis-network-browser-tokio",
@@ -1519,6 +1519,7 @@ name = "habilis-network-iroh-multihop-transport"
 version = "0.15.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "habilis-network-browser-tokio",
