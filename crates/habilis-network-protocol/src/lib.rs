@@ -12,6 +12,7 @@
 mod author_key;
 pub mod base58_error;
 pub use base58_error as base58check;
+pub mod base64url;
 mod content_hash;
 pub mod crypto;
 mod dedup_key;

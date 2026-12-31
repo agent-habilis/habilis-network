@@ -1628,6 +1628,7 @@ dependencies = [
  "anyhow",
  "arbitrary",
  "argon2",
+ "base64 0.22.1",
  "bs58",
  "bytes",
  "chacha20poly1305",
