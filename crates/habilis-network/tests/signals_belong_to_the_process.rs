@@ -281,7 +281,8 @@ fn files_under(dir: &Path) -> String {
         Err(error) => return format!("{}: {error}\n", dir.display()),
     };
     let mut list = String::new();
-    for path in entries.flatten().map(|entry| entry.path()) {
+    let paths = entries.flatten().map(|entry| entry.path());
+    for path in paths {
         list.push_str(&path.display().to_string());
         list.push('\n');
         if path.is_dir() {
