@@ -24,8 +24,9 @@ use crate::runtime_base_check::RuntimeBaseCheck;
 /// identifier. The stem of every per-mesh file (socket / log / state), so it
 /// lives here rather than in any one module. See [`mesh_runtime_dir`].
 ///
-/// An id is bare Base58, so the stem is plain ASCII and needs no escaping or
-/// separator-stripping before it lands in a path.
+/// An id is URL-safe Base64, so the stem is ASCII letters, digits, `-` and `_`,
+/// and needs no escaping before it lands in a path. It starts with `A`, so it
+/// reads as no flag.
 ///
 /// # Examples
 ///

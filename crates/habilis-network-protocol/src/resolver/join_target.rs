@@ -7,8 +7,8 @@ use crate::MeshId;
 use crate::invite::InviteTicket;
 use crate::meshes::MeshIdError;
 
-/// What a join accepts: a bare base58 mesh id, or a creator-minted bare
-/// base58 invite to an invite-only mesh. A shared *string* is not a join
+/// What a join accepts: a bare Base64 mesh id, or a creator-minted bare
+/// Base64 invite to an invite-only mesh. A shared *string* is not a join
 /// target — it derives its own mesh through the topic path. Classified and
 /// validated **once**, at the boundary (clap `FromStr` / MCP entry), so
 /// `resolve` matches the variant instead of re-sniffing a `String`.
@@ -26,9 +26,9 @@ use crate::meshes::MeshIdError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JoinTarget {
-    /// A bare base58 mesh id — resolves with no I/O.
+    /// A bare Base64 mesh id — resolves with no I/O.
     Mesh(MeshId),
-    /// A bare base58 invite to an invite-only mesh — redeemed (signature +
+    /// A bare Base64 invite to an invite-only mesh — redeemed (signature +
     /// expiry checked, root unwrapped) in `JoinParams`, which holds the
     /// password.
     Invite(InviteTicket),

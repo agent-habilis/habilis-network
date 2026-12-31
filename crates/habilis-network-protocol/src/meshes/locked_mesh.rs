@@ -6,7 +6,7 @@ use std::str::FromStr;
 use super::mesh::Mesh;
 use super::mesh_secret::MeshSecret;
 use super::{ConfigError, MeshConfig, MeshName, NAME_MAX_BYTES, SEED_LEN, VERSION};
-use crate::base58check;
+use crate::base64check;
 use crate::crypto::{self, Seed, SymmetricKey};
 
 use std::{error, str};
@@ -146,10 +146,10 @@ impl LockedMesh {
         self.config.lookups.network_label()
     }
 
-    /// The id's canonical text (`Base58Check`), the same as `Display`.
+    /// The id's canonical text (`Base64Check`), the same as `Display`.
     #[must_use]
     pub fn encode(&self) -> String {
-        base58check::encode(&super::mesh::encode_id(
+        base64check::encode(&super::mesh::encode_id(
             &self.seed,
             &self.name,
             &self.config,
@@ -317,7 +317,7 @@ impl fmt::Display for LockedMesh {
 impl fmt::Display for Mesh {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let bytes = self.encode_bytes();
-        write!(f, "{}", base58check::encode(&bytes))
+        write!(f, "{}", base64check::encode(&bytes))
     }
 }
 
@@ -325,7 +325,7 @@ impl FromStr for LockedMesh {
     type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, ConfigError> {
-        let bytes = base58check::decode(s, "mesh identifier")
+        let bytes = base64check::decode(s, "mesh identifier")
             .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         Self::decode_bytes(&bytes)
     }

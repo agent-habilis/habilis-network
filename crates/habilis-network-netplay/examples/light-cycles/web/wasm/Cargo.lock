@@ -1157,7 +1157,7 @@ version = "0.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bs58",
+ "base64",
  "bytes",
  "futures-util",
  "habilis-network-browser-tokio",
@@ -1287,6 +1287,7 @@ version = "0.14.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "base64",
  "bs58",
  "bytes",
  "chacha20poly1305",

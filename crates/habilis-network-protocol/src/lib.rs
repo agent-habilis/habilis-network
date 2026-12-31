@@ -10,8 +10,8 @@
 #![cfg_attr(target_family = "wasm", deny(clippy::disallowed_methods))]
 
 mod author_key;
-pub mod base58_error;
-pub use base58_error as base58check;
+pub mod base64_error;
+pub use base64_error as base64check;
 mod content_hash;
 pub mod crypto;
 mod dedup_key;

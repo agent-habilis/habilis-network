@@ -159,7 +159,7 @@ mod tests {
 
         /// The characters that JSON escapes.
         const ESCAPED: &str = "\"\\/\n\r\t";
-        const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        const BASE64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
         fn printable(input: &mut Unstructured<'_>) -> Result<String> {
             let bytes: Vec<u8> =
@@ -168,7 +168,7 @@ mod tests {
         }
 
         fn mesh(input: &mut Unstructured<'_>) -> Result<MeshId> {
-            Ok(MeshId::from(text(input, 4..=24, BASE58)?.as_str()))
+            Ok(MeshId::from(text(input, 4..=24, BASE64)?.as_str()))
         }
 
         fn parsed(json: &str) -> serde_json::Value {
@@ -275,8 +275,8 @@ mod tests {
     #[test]
     fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipctwin{pid}").as_str());
             let nickname = Nickname::from("twin-nick");
             let _folder = MeshFolder::of(&mesh);
             let first = listener::bind(&test_base(), &mesh, &nickname).expect("the first socket");
@@ -295,9 +295,8 @@ mod tests {
     #[test]
     fn ipc_listen_and_send_msg() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // Base58-encode the pid so the mesh id passes strict charset validation.
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipctest{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipctest{pid}").as_str());
             let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("test-nick");
 
@@ -381,8 +380,8 @@ mod tests {
             use interprocess::local_socket::traits::tokio::Stream as _;
             use tokio::io::AsyncReadExt;
 
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipcquiet{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipcquiet{pid}").as_str());
             let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("idle-nick");
             let (tx, rx): (
