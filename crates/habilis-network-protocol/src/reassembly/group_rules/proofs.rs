@@ -109,7 +109,7 @@ fn an_ask_waits_between_the_idle_time_and_the_longest_wait_unless_the_burst_came
         silent,
     });
 
-    let most_came = u64::from(came) * 4 >= u64::from(size) * 3;
+    let most_came = size > 0 && u64::from(came) * 4 >= u64::from(size) * 3;
     assert!(
         (delay == Duration::ZERO) == most_came,
         "only a burst that mostly came is followed at once"
@@ -127,6 +127,7 @@ fn an_ask_waits_between_the_idle_time_and_the_longest_wait_unless_the_burst_came
         }
     }
     kani::cover!(most_came, "a next burst");
+    kani::cover!(size == 0 && !most_came, "an ask that named nothing");
     kani::cover!(delay == REASSEMBLY_ASK_MAX_WAIT, "the longest wait");
     kani::cover!(!most_came && gained, "a burst that came in part");
 }

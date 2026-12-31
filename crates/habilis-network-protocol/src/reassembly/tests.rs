@@ -1030,6 +1030,18 @@ fn the_walk_for_gaps_ends_where_the_ask_is_full() {
     assert_eq!(read, 66, "the walk read past the end of the ask");
 }
 
+/// An ask that named nothing must not count as answered, or it would be due again at once for ever.
+#[test]
+fn an_ask_that_named_nothing_waits_the_idle_time() {
+    let delay = group_rules::ask_delay(AskState::Asked {
+        size: 0,
+        came: 0,
+        gained: false,
+        silent: 0,
+    });
+    assert_eq!(delay, REASSEMBLY_ASK_IDLE, "an empty ask is due at once");
+}
+
 #[test]
 fn a_group_that_completes_says_so_once() {
     let start = Instant::now();

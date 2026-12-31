@@ -115,7 +115,7 @@ pub(super) fn ask_delay(state: AskState) -> Duration {
     else {
         return REASSEMBLY_ASK_IDLE;
     };
-    if u64::from(came) * 4 >= u64::from(size) * 3 {
+    if size > 0 && u64::from(came) * 4 >= u64::from(size) * 3 {
         Duration::ZERO
     } else if gained {
         REASSEMBLY_ASK_IDLE
