@@ -169,12 +169,12 @@ pub(crate) enum DialPlan {
 /// nobody: they become extras.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DialReason {
-    /// A send or the recovery of a lost link: at the ceiling it evicts the least recently used
-    /// peer.
+    /// A send, or a session that this node needs (with a gossip neighbor, the rendezvous or a neighbor of the
+    /// underlay): at the ceiling it evicts the least recently used peer.
     Demand,
     /// A dial or an offer that this node makes unprompted (a courtesy reply, a direct-path probe,
-    /// or an unprompted session offer), or a session that another node offers: at the ceiling it
-    /// takes an extra and evicts nobody.
+    /// or a session offer that no send asked for, also the one after a lost link), or a session that
+    /// another node offers: at the ceiling it takes an extra and evicts nobody.
     Unprompted,
 }
 
