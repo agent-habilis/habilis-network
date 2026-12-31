@@ -53,6 +53,8 @@ const _: () = assert!(
 
 #[cfg(feature = "multihop")]
 pub(crate) use json_body::json_body;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) use merge_ctx::peer_info_json;
 #[cfg(test)]
 pub(crate) use merge_ctx::peer_info_seal_key;
 pub use merge_ctx::{

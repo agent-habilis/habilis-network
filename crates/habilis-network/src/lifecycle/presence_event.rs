@@ -209,8 +209,8 @@ pub(crate) async fn end_session(
     }
     // A session that lost its nickname to another member did not say goodbye: it is only taken out of the
     // roster, so its later frames go through the admission again (refused while the other member holds the
-    // name, admitted when that member is gone). After a goodbye no later frame of the key changes the roster
-    // or a channel doc. Its app frames still reach the app, so the last result of a member that leaves is kept.
+    // name, admitted when that member is gone). While the key stays in the bounded list of left keys, no later frame
+    // of it changes the roster or a channel doc. Its app frames still reach the app, so the last result of a member that leaves is kept.
     if !matches!(goodbye, Goodbye::Refused(_)) {
         state.note_left(key);
     }

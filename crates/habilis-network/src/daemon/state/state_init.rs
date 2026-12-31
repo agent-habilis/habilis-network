@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "host")]
 use crate::daemon::state_file::StateFile;
-use crate::protocol::MeshId;
 use crate::protocol::identity::Identity;
+use crate::protocol::{Channel, MeshId, Nickname};
 
 use iroh::address_lookup::memory;
 
@@ -73,6 +73,22 @@ pub(crate) struct FrameOverheads {
     pub(crate) page: usize,
     /// The rows of a digest page of the longest nickname: the fewest that any member of the mesh has.
     pub(crate) worst_page: usize,
+}
+
+impl FrameOverheads {
+    /// The overheads of a session that signs as `author` on `mesh`.
+    pub(crate) fn of(mesh: &MeshId, author: &Nickname) -> Self {
+        // Thirty-two scalars of four UTF-8 bytes each: the longest that a nickname can be on the
+        // wire.
+        let longest = Nickname::try_new(&"😀".repeat(32))
+            .expect("thirty-two emoji are a valid nickname: thirty-two scalars, none forbidden");
+        Self {
+            state: habilis_network_doc::frame_overhead(Channel::State, mesh, author),
+            meta: habilis_network_doc::frame_overhead(Channel::Meta, mesh, author),
+            page: habilis_network_doc::page_frame_overhead(mesh, author),
+            worst_page: habilis_network_doc::page_frame_overhead(mesh, &longest),
+        }
+    }
 }
 
 #[derive(Debug)]
