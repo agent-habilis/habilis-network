@@ -6034,6 +6034,9 @@ mod tests {
                     &lookup::address_book(&offerer),
                     server.id(),
                 );
+                // The product does the same after each session: iroh does not read the address book for a dial by
+                // id while the signal connection still counts as open.
+                nudge_acceptor::nudge_session(&offerer, server.id()).await;
                 let target = EndpointAddr::new(server.id());
                 let session_connection: Connection = offerer
                     .connect(target, transport::UNICAST_ALPN)
