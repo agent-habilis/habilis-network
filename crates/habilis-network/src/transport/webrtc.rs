@@ -815,11 +815,71 @@ mod tests {
         );
     }
 
-    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the second peer becomes
-    /// a gossip neighbor, and that evicts the first. The first peer offers again at once, and the dialer reads the refusal as the
-    /// `EVICTED` code, so it can wait instead of taking the place back.
+    /// **The evicted peer reads code 11 on its offer.** At a ceiling of one, the second peer and one more become gossip
+    /// neighbors, which hold both places, and that evicts the first. The first peer offers again at once, and the dialer
+    /// reads the refusal as the `EVICTED` code, so it can wait instead of taking the place back.
     #[test]
     fn a_peer_whose_session_was_evicted_reads_the_evicted_code_on_its_next_offer() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let admission = SignalAdmission::new(1);
+                let router = serve(&server, &server_hub, &admission);
+
+                let (first, first_hub) = endpoint().await;
+                let (second, second_hub) = endpoint().await;
+                for (client, hub) in [(&first, &first_hub), (&second, &second_hub)] {
+                    dial_signal::dial_signal_with(
+                        client,
+                        &lookup::address_book(client),
+                        server.addr(),
+                        hub,
+                        quick(),
+                        IceProfile { host_only: true },
+                    )
+                    .await
+                    .expect("an offer attaches");
+                }
+                wait_answered(&admission, &server_hub, second.id()).await;
+                admission.set_neighbors(&HashSet::from([second.id(), testing::endpoint_id(7)]));
+                assert!(
+                    until(|| !server_hub.has_session(&first.id())).await,
+                    "the first session was evicted"
+                );
+
+                let error = dial_signal::dial_signal_with(
+                    &first,
+                    &lookup::address_book(&first),
+                    server.addr(),
+                    &first_hub,
+                    quick(),
+                    IceProfile { host_only: true },
+                )
+                .await
+                .expect_err("the evicted peer is refused for a minute");
+                assert!(
+                    matches!(error, EndpointError::CapRefused { .. }),
+                    "the dialer reads the refusal as a code to wait on: {error:#}"
+                );
+                assert!(
+                    server_hub.has_session(&second.id()),
+                    "the newcomer keeps its place"
+                );
+
+                router.shutdown().await.expect("shutdown");
+                first.close().await;
+                second.close().await;
+                server.close().await;
+            },
+        );
+    }
+
+    /// **The evicted peer gets a session at once while a place is free.** The node has one unit, so two places, and one
+    /// gossip neighbor holds one of them. The offer that comes back can carry the first message of a user.
+    #[test]
+    fn a_peer_whose_session_was_evicted_gets_a_new_one_at_once_while_a_place_is_free() {
         ::habilis_network_test_tracing::run_multi_thread(
             ::habilis_network_test_tracing::init(),
             4,
@@ -849,7 +909,7 @@ mod tests {
                     "the first session was evicted"
                 );
 
-                let error = dial_signal::dial_signal_with(
+                dial_signal::dial_signal_with(
                     &first,
                     &lookup::address_book(&first),
                     server.addr(),
@@ -858,14 +918,14 @@ mod tests {
                     IceProfile { host_only: true },
                 )
                 .await
-                .expect_err("the evicted peer is refused for a minute");
+                .expect("the evicted peer is answered");
                 assert!(
-                    matches!(error, EndpointError::CapRefused { .. }),
-                    "the dialer reads the refusal as a code to wait on: {error:#}"
+                    until(|| server_hub.has_session(&first.id())).await,
+                    "the evicted peer has a session again"
                 );
                 assert!(
                     server_hub.has_session(&second.id()),
-                    "the newcomer keeps its place"
+                    "the gossip neighbor keeps its place"
                 );
 
                 router.shutdown().await.expect("shutdown");
@@ -2552,6 +2612,11 @@ mod tests {
         let server_admission = SignalAdmission::new(1);
         server_admission.set_neighbors(&HashSet::from([testing::endpoint_id(8)]));
         if refused_first {
+            // 2 gossip neighbors hold both places of a node with 1 unit, and it evicted us lately.
+            server_admission.set_neighbors(&HashSet::from([
+                testing::endpoint_id(8),
+                testing::endpoint_id(7),
+            ]));
             server_admission.note_eviction_of(endpoint.id(), clock::Instant::now());
         }
         let router = serve(&server, &server_hub, &server_admission);

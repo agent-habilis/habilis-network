@@ -24,6 +24,14 @@ impl Claim {
         }
     }
 
+    /// Whether the round answers an offer of the peer.
+    pub(crate) fn is_answer(self) -> bool {
+        match self {
+            Self::Answer | Self::AnswerOfWinner => true,
+            Self::Open | Self::Offer | Self::PacedOffer => false,
+        }
+    }
+
     /// Whether the round waits for the pace of the offers to the peer.
     pub(crate) fn is_paced(self) -> bool {
         match self {

@@ -9,7 +9,7 @@ pub(crate) enum Refusal {
     HaveSession,
     /// This peer refused us at *its* cap recently.
     Cooling,
-    /// We evicted this peer lately, and its offer would take the place back.
+    /// We evicted this peer lately, and the node is at `2C`: its session would take the place of another peer.
     Evicted,
     /// The Router is shutting down.
     ShuttingDown,

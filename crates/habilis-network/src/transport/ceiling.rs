@@ -238,10 +238,19 @@ pub(crate) struct Ceiling {
     last_batch: Option<Instant>,
 }
 
-/// How many units stay over the ceiling after `evicted` of `units` were evicted: none when the evictions
-/// reached the units above `cap`, and the rest when every other peer was busy and fewer could go.
+/// How many of `units` stay over the limit `cap` after `evicted` of them were evicted: none when the evictions
+/// reached the units above `cap`, and the rest when every other peer was busy and fewer could go. The total `2C` on the
+/// connections counts the same way.
 fn over_after(units: usize, evicted: usize, cap: usize) -> usize {
     units.saturating_sub(evicted).saturating_sub(cap)
+}
+
+/// Whether the offer of a peer is answered, where the node has `connections` connections once the answer and the answers
+/// that run now are open. A peer that this node evicted lately gets no answer that ends the connection of another peer,
+/// so 2 peers never take 1 place from each other in turns. While a place is free, the answer evicts nobody and the peer
+/// gets it at once.
+fn answers(was_evicted_lately: bool, connections: usize, total_cap: usize) -> bool {
+    !was_evicted_lately || over_after(connections, 0, total_cap) == 0
 }
 
 /// The units that are taken or spoken for: those that count, those reserved for dials in flight, and the
@@ -314,6 +323,11 @@ impl Ceiling {
     /// Whether `peer` already counts against the ceiling.
     pub(crate) fn holds(&self, peer: EndpointId) -> bool {
         self.entries.get(&peer).is_some_and(Entry::counted)
+    }
+
+    /// Whether `peer` holds a connection of any kind, an extra too, which counts toward `2C`.
+    pub(crate) fn is_connected(&self, peer: EndpointId) -> bool {
+        self.entries.get(&peer).is_some_and(Entry::held)
     }
 
     /// When `peer` was last used, for a test.
@@ -425,8 +439,24 @@ impl Ceiling {
     /// the connections stay within `2C` after it, so that no extra is trimmed for it. A peer that
     /// is held adds none, but its registration trims what is over `2C` already.
     pub(crate) fn registers_without_eviction(&self, peer: EndpointId) -> bool {
-        let added = usize::from(!self.entries.get(&peer).is_some_and(Entry::held));
-        self.has_room(peer) && self.connections().saturating_add(added) <= self.total_cap()
+        self.has_room(peer) && over_after(self.connections_with(peer), 0, self.total_cap()) == 0
+    }
+
+    /// The connections of the node once `peer` holds one.
+    fn connections_with(&self, peer: EndpointId) -> usize {
+        self.connections() + usize::from(!self.is_connected(peer))
+    }
+
+    /// Whether an offer of `peer` is answered now, by the rule of [`answers`]. `in_flight` counts the other peers that
+    /// hold no connection yet and get one when their round ends.
+    pub(crate) fn answers_offer_of(
+        &self,
+        peer: EndpointId,
+        was_evicted_lately: bool,
+        in_flight: usize,
+    ) -> bool {
+        let connections = self.connections_with(peer) + in_flight;
+        answers(was_evicted_lately, connections, self.total_cap())
     }
 
     /// A session to `peer` is open.
@@ -668,8 +698,7 @@ impl Ceiling {
         if !self.evicts {
             return Vec::new();
         }
-        let held = self.connections().saturating_sub(evicted.len());
-        let need = held.saturating_sub(self.total_cap());
+        let need = over_after(self.connections(), evicted.len(), self.total_cap());
         let mut candidates = self.candidates(now, newcomer, Entry::trimmable);
         candidates.retain(|candidate| !evicted.contains(&candidate.peer));
         candidates

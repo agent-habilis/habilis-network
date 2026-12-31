@@ -55,7 +55,7 @@ pub(crate) struct Inner {
     /// the event loop, set with the sinks above.
     pub(crate) relay_refused_sink: Option<mpsc::UnboundedSender<probe::RelayRefused>>,
     /// The peers that we evicted. A peer whose session we detach has no connection to read the code
-    /// on, so we refuse its offer for the same minute instead.
+    /// on, so we refuse its offer in the same minute, while it would take the place of another peer.
     pub(crate) we_evicted: ceiling::EvictionBackoff,
     /// The peers that a test denied (see `SignalAdmission::deny`). Empty in a product build:
     /// only `deny` fills it.
@@ -182,6 +182,23 @@ impl Inner {
             .values()
             .filter(|slot| slot.state.is_held())
             .count()
+    }
+
+    /// Whether the offer of `peer` gets no answer, because this node evicted it lately and has no place free for it. A
+    /// round takes no place before its session opens, so the rounds in flight count too: answers that run at the same
+    /// time never pass the limit together.
+    pub(crate) fn refuses_evicted(&self, peer: EndpointId, now: Instant) -> bool {
+        let opening: usize = self
+            .slots
+            .iter()
+            .filter(|(other, slot)| {
+                slot.state.is_answering() && !self.ceiling.is_connected(**other)
+            })
+            .count();
+        let was_evicted_lately = self.we_evicted.holds(&peer, now);
+        !self
+            .ceiling
+            .answers_offer_of(peer, was_evicted_lately, opening)
     }
 
     /// The peers whose session was last used `window` ago or more, each handed back once. The

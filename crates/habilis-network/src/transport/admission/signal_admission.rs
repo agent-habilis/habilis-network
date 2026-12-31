@@ -346,7 +346,11 @@ impl SignalAdmission {
             return Err(Refusal::Cooling);
         }
         // Only the offer of the peer: our own offer, from a frame that is held for it, is a send.
-        if !claim.gives_way() && inner.we_evicted.holds(&peer, now) {
+        // A sample first: a session that ended frees its place only when it is reaped.
+        if claim.is_answer() && inner.refuses_evicted(peer, now) {
+            inner.sample();
+        }
+        if claim.is_answer() && inner.refuses_evicted(peer, now) {
             return Err(Refusal::Evicted);
         }
         // The remote side of a pinned pair is not pinned on its own side, and offers. A session

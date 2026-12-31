@@ -107,6 +107,42 @@ fn an_admission_reports_exactly_the_units_it_could_not_remove() {
     );
 }
 
+/// A peer that was evicted lately is answered exactly while a place is free for it and for each answer that runs, and any
+/// other peer at each count. Then the trim, which counts by [`ceiling::over_after`], ends no connection for it.
+#[kani::proof]
+fn a_peer_that_was_evicted_lately_is_answered_exactly_while_a_place_is_free() {
+    let connections: usize = kani::any();
+    let total_cap: usize = kani::any();
+    let was_evicted_lately: bool = kani::any();
+
+    let is_answered = ceiling::answers(was_evicted_lately, connections, total_cap);
+
+    assert_eq!(
+        is_answered,
+        !was_evicted_lately || connections <= total_cap,
+        "a peer that was evicted lately takes a free place at once, and never the place of another peer"
+    );
+    if was_evicted_lately && is_answered {
+        assert_eq!(
+            ceiling::over_after(connections, 0, total_cap),
+            0,
+            "the answer trims nobody"
+        );
+    }
+    kani::cover!(
+        was_evicted_lately && is_answered && connections == total_cap,
+        "the last free place goes to a peer that was evicted lately"
+    );
+    kani::cover!(
+        was_evicted_lately && !is_answered && connections > total_cap,
+        "a peer that was evicted lately finds no place"
+    );
+    kani::cover!(
+        !was_evicted_lately && is_answered && connections > total_cap,
+        "a newcomer above the limit"
+    );
+}
+
 /// A unit is free exactly when the exact count of units, reservations and claims is below the cap, with no
 /// wrap for a huge count; and taking the free unit keeps the units and reservations within the cap.
 #[kani::proof]

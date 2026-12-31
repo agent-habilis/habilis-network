@@ -1036,6 +1036,10 @@ mod tests {
             evicts.note_success(peer(byte));
         }
         assert!(!hub.has_session(&peer(2)), "the first session was evicted");
+        assert!(
+            answer_an_offer(&evicts, &hub, peer(3), Instant::now()).is_ok(),
+            "the last place goes to another peer"
+        );
 
         for (admission, reason) in [(pins, Refusal::Pinned), (evicts, Refusal::Evicted)] {
             let _offer = admission.try_admit_open(peer(2), &hub).expect("our offer");
@@ -1098,12 +1102,22 @@ mod tests {
         );
     }
 
-    /// A peer that holds no unicast connection has no way to read the `EVICTED` code when its
-    /// session is detached. The evictor remembers the peer for the same minute instead, and refuses
-    /// its offer, so that two peers at the ceiling do not offer sessions back and forth.
-    #[test]
-    fn a_peer_whose_session_was_evicted_is_refused_for_a_minute_and_answered_after() {
-        let _guard = ::habilis_network_test_tracing::init();
+    /// Answers an offer of `peer` at `now` as the product does: the session takes a free unit, and at the ceiling an extra.
+    fn answer_an_offer(
+        admission: &SignalAdmission,
+        hub: &FakeHub,
+        peer: EndpointId,
+        now: Instant,
+    ) -> Result<(), Refusal> {
+        let round = admission.try_admit_at(peer, hub, now)?;
+        hub.attach(peer);
+        let is_kept = admission.note_success_of_round(peer, round.epoch(), DialReason::Unprompted);
+        assert!(is_kept, "the round of the answer holds the slot");
+        Ok(())
+    }
+
+    /// A node with 1 unit, so with 2 places in all, that gave the unit of `peer(1)` to `peer(2)`.
+    fn a_node_that_evicted_the_first_peer() -> (SignalAdmission, FakeHub) {
         let admission = SignalAdmission::new(1);
         let hub = FakeHub::default();
         for byte in [1, 2] {
@@ -1112,13 +1126,39 @@ mod tests {
             admission.note_success(peer(byte));
         }
         assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+        (admission, hub)
+    }
+
+    /// **A peer that was evicted comes back at once while a place is free.** Its offer can carry the first message of a
+    /// user, and a refusal of a minute lost it.
+    #[test]
+    fn a_peer_that_was_evicted_is_answered_at_once_while_a_place_is_free() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+
+        let answer = answer_an_offer(&admission, &hub, peer(1), Instant::now());
+
+        assert_eq!(answer, Ok(()), "1 of the 2 places is free");
+        assert!(
+            hub.has_session(&peer(2)),
+            "the peer that took the unit keeps its session"
+        );
+    }
+
+    /// At `2C` the evictor remembers the peer for a minute and refuses its offer, because the answer would end the
+    /// session of another peer. A place that gets free ends the refusal at once.
+    #[test]
+    fn a_peer_that_was_evicted_waits_at_twice_the_ceiling_until_a_place_is_free() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
         let now = Instant::now();
+        answer_an_offer(&admission, &hub, peer(3), now).expect("the last place");
 
         assert_eq!(
             admission
                 .try_admit_at(peer(1), &hub, now + Duration::from_secs(30))
-                .expect_err("a session evicted by the hub is refused for a minute"),
-            Refusal::Evicted,
+                .err(),
+            Some(Refusal::Evicted),
             "its offer within the minute"
         );
         assert!(
@@ -1133,26 +1173,65 @@ mod tests {
                 .is_ok(),
             "its offer after the minute"
         );
+
+        hub.detach(&peer(3));
+        assert!(
+            admission
+                .try_admit_at(peer(1), &hub, now + Duration::from_secs(30))
+                .is_ok(),
+            "its offer within the minute, with a place free"
+        );
     }
 
-    /// **2 members with no other peer do not evict each other in a loop.** Each offers to a node with
-    /// 1 unit once a second for 10 minutes, and nothing but the refusal of the node holds an offer
-    /// back. So 1 member goes about once a minute. The clock is simulated: the test notes each eviction
-    /// again, at the second in which it happens.
+    /// Peers that were evicted offer at the same time for the last free place. A round holds no connection before its
+    /// session opens, so the place counts as taken from the admission of the round, and 1 of them gets it.
     #[test]
-    fn members_that_evict_each_other_at_a_full_node_wait_their_backoff() {
+    fn answers_at_the_same_time_give_the_last_place_to_1_evicted_peer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+        let now = Instant::now();
+        for byte in [3, 4, 5] {
+            admission.note_eviction_of(peer(byte), now);
+        }
+
+        let first = admission.try_admit_at(peer(1), &hub, now);
+        assert!(first.is_ok(), "the place is free");
+        for byte in [3, 4, 5] {
+            assert_eq!(
+                admission.try_admit_at(peer(byte), &hub, now).err(),
+                Some(Refusal::Evicted),
+                "the answer to the first peer has the place"
+            );
+        }
+
+        drop(first);
+        assert!(
+            admission.try_admit_at(peer(3), &hub, now).is_ok(),
+            "a round that ends with no session gives the place back"
+        );
+    }
+
+    /// **2 members that want the last place do not take it from each other in turns.** Each offers once a second for
+    /// 10 minutes to a node whose other place is held by a gossip neighbor, and nothing but the refusal of the node
+    /// holds an offer back. So the place changes about once a minute. The clock is simulated: the test notes each
+    /// eviction again, at the second in which it happens.
+    #[test]
+    fn members_that_want_the_last_place_of_a_full_node_wait_their_backoff() {
         let _guard = ::habilis_network_test_tracing::init();
         let admission = SignalAdmission::new(1);
         let hub = FakeHub::default();
         let start = Instant::now();
+        answer_an_offer(&admission, &hub, peer(3), start).expect("the first place");
+        admission.set_neighbors(&HashSet::from([peer(3)]));
         let minutes = 10;
         let mut evictions = 0;
         let mut refused = 0;
         for second in 0..minutes * 60 {
             let now = start + Duration::from_secs(second);
             for (member, other) in [(peer(1), peer(2)), (peer(2), peer(1))] {
-                match admission.try_admit_at(member, &hub, now) {
-                    Ok(round) => drop(round),
+                let other_had_it = hub.has_session(&other);
+                match answer_an_offer(&admission, &hub, member, now) {
+                    Ok(()) => {}
                     Err(Refusal::HaveSession) => continue,
                     Err(refusal) => {
                         assert_eq!(refusal, Refusal::Evicted, "second {second}");
@@ -1160,10 +1239,7 @@ mod tests {
                         continue;
                     }
                 }
-                let other_had_it = hub.has_session(&other);
-                hub.attach(member);
-                admission.note_success(member);
-                assert!(!hub.has_session(&other), "2 sessions at second {second}");
+                assert!(!hub.has_session(&other), "3 sessions at second {second}");
                 if other_had_it {
                     admission.note_eviction_of(other, now);
                     evictions += 1;
@@ -1175,6 +1251,27 @@ mod tests {
             "{evictions} evictions in {minutes} minutes"
         );
         assert!(refused > 0, "the node refused no offer");
+        assert!(hub.has_session(&peer(3)), "the neighbor keeps its session");
+    }
+
+    /// An offer of this node that no offer of the peer may give up, to the rendezvous or over the underlay, is an offer of
+    /// this node like each other one: an eviction of the peer does not refuse it.
+    #[test]
+    fn an_eviction_of_a_peer_refuses_no_paced_offer_of_this_node() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        for byte in [1, 2] {
+            drop(admission.try_admit(peer(byte), &hub).expect("admit"));
+            hub.attach(peer(byte));
+            admission.note_success(peer(byte));
+        }
+        assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+        admission.end_waits(peer(1));
+
+        let offer = admission.try_admit_paced(peer(1), &hub);
+
+        assert_eq!(offer.err(), None, "an offer of this node");
     }
 
     /// An admission table whose row of offers to `peer(1)` is at its longest wait, from 31 s to
