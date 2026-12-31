@@ -400,7 +400,7 @@ A flag from a proven holder with a lower id brings the next ask to now.
 
 **A holder keeps a door on every relay of the list.**
 A door is a small endpoint with an identity of its own for each relay, derived from the seed of the mesh and the relay URL, so only a holder of the seed can compute it (`beacon/doors.rs`).
-It has 1 relay, no IP transport, no lookup, and small limits: 1 stream, windows of 1 KiB, 16 open connections and 32 attempts at once.
+It has 1 relay, no UDP transport, no lookup, and small limits: 1 stream, windows of 1 KiB, 16 open connections and 32 attempts at once.
 A member with no link to another one knocks on every door at once, from its own endpoint, at its start, in its reclaim window and on its heal tick (`beacon/knocker.rs`). A member that stays alone knocks at longer and longer waits, up to 1 round each 40 s, so that the next answer of a door comes before the last one stops counting for the join reason of §6.5, and a new loss of its links starts at the short one, never sooner than 3 s after the last round. While the answer of a door holds its claim, at most 30 s, and no answer of another holder makes that longer, the rounds stay 3 s apart, so a holder that has no room yet takes it soon after.
 The knock is 1 byte on `habilis-mesh/door/1`, which says whether the joiner needs a `WebRTC` lane, and the answer is 33 bytes: the endpoint id of the holder, then 1 byte that says whether it has a free connection (0) or is at its connection ceiling (1). A byte that a joiner does not know reads as free, so a later version can add one. The holder says what its links are at the time of the answer. A door whose own slots are all taken closes the connection instead: that is a busy door and not a full holder.
 The holder then dials the joiner over every relay of the list: the direction is from the holder to the home of the joiner.
@@ -973,7 +973,7 @@ A mesh with no relay lookup (`dht` alone, or `dht` with `mdns`) has no relay URL
 `habilis_network_protocol::Lookup` and `Transport` are the entries of the first two lists, and `MeshConfig::resolve` is the one place that knows all three.
 The two rules that need two of them live there and nowhere else: a list needs `relay` among the lookups, and so does letting the relay carry payload.
 A config that breaks either is rejected before any network, along with a custom list that would not survive the wire (`MeshConfig::validate`).
-Per-node capability is a different thing and stays out of the id: `TransportOpts` in the engine, `paths` on a create surface, says whether *this* node has IP, WebRTC or a relay transport at all.
+Per-node capability is a different thing and stays out of the id: `TransportOpts` in the engine, `paths` on a create surface, says whether *this* node has UDP, WebRTC or a relay transport at all.
 The policy is validated end to end by `cargo task e2e --suite mesh`: a real native peer and a real browser tab on a local relay, swept over the policy, the native transport set, and the join mode.
 
 ### 9.2 WebRTC transport
@@ -1021,7 +1021,7 @@ sequenceDiagram
 Over the authenticated relay stream the receiver ignores the claimed endpoint id and trusts the TLS-proven remote id.
 The lower endpoint id offers, and one shared admission table caps in-flight sessions for both roles.
 TURN is refused by policy: the project relays through its own iroh relay instead.
-A custom path selector ranks direct IP first, then WebRTC, then multihop, then relay: one ladder (`Rung` in `habilis-network-iroh-transport-util`) that both selectors take, so the order does not depend on the transport list.
+A custom path selector ranks direct UDP first, then WebRTC, then multihop, then relay: one ladder (`Rung` in `habilis-network-iroh-transport-util`) that both selectors take, so the order does not depend on the transport list.
 The default iroh selector skips paths with no RTT sample, and a fresh WebRTC path always is one.
 Without the custom selector, the connection settles on the relay for its whole life.
 
@@ -1088,7 +1088,7 @@ Known limit: while two links to one node are down at once, cells can be turned b
 
 `habilis-network-stream` carries bytes from one producer to one consumer.
 It uses no gossip: the bytes ride the `habilis-network/stream/1` ALPN.
-By default they ride a direct path: QUIC over IP, or a WebRTC data channel when one end is a browser.
+By default they ride a direct path: QUIC over UDP, or a WebRTC data channel when one end is a browser.
 A stream created with `transport: ['udp', 'webrtc', 'relay']` lets them fall back to the relay when no direct path exists; the node must then also name `relay` among its lookups, which a browser always does.
 
 A producer creates a stream and gets a hash.
@@ -1098,7 +1098,7 @@ A wrong secret reads the same as an unknown id, so the refusal tells an attacker
 
 The relay policy comes from the hash.
 With a policy that has no `relay` transport, the producer refuses a consumer whose only path is the relay.
-When one end has no IP path, the consumer negotiates the WebRTC lane over the relay before it connects, because iroh does not move a live connection onto a transport added later.
+When one end has no UDP path, the consumer negotiates the WebRTC lane over the relay before it connects, because iroh does not move a live connection onto a transport added later.
 QUIC flow control paces the producer to the consumer.
 
 Either end closes the connection with one of five codes. The reader sends `DONE` at the end of the stream, and a consumer whose own probe finds only the relay sends `RELAY_REFUSED`:

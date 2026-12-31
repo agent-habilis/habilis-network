@@ -11,7 +11,7 @@
 //! Every cell is `#[ignore]`, so that a plain `cargo test` never runs one next to
 //! another test: each stands up three real members, and the cells must run one at
 //! a time. The gate row of `cargo task ci` names two of them, the default list with
-//! IP blocked and the cell that goes through carol, and runs them with
+//! UDP blocked and the cell that goes through carol, and runs them with
 //! `--include-ignored --exact --test-threads=1`. `cargo task matrix` runs all of
 //! them with `--include-ignored --test-threads=1`, and the nightly workflow runs
 //! that task.
@@ -20,7 +20,7 @@
 //! (`MeshConfig::resolve`); a test below keeps the two in step, so an invalid
 //! list is never built. A cell is left out where blocking a rung that the list
 //! does not have changes nothing, and `via_third` is set only where it changes
-//! the path: with `IpWebRtc` blocked and `multihop` in the list but not `relay`,
+//! the path: with `UdpWebRtc` blocked and `multihop` in the list but not `relay`,
 //! since a selector block cannot take away a path that iroh has selected, and a hop
 //! cannot be forced when the relay may carry payload. `target_full`
 //! (a receiver at the cap of `WebRTC` sessions) has no cells until Phase 2.
@@ -67,9 +67,9 @@ const LEAVE_DIRECT_DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Blocked {
     None,
-    Ip,
-    IpWebRtc,
-    IpWebRtcMultihop,
+    Udp,
+    UdpWebRtc,
+    UdpWebRtcMultihop,
 }
 
 /// What a cell sends. Only a directed message for now; the gossip and stream
@@ -114,10 +114,10 @@ impl Who {
 /// One cut that a cell makes before it settles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
-    /// IP between the two application endpoints.
-    IpApp,
-    /// IP between the two multihop underlays.
-    IpUnderlays,
+    /// UDP between the two application endpoints.
+    UdpApp,
+    /// UDP between the two multihop underlays.
+    UdpUnderlays,
     /// The whole `WebRTC` rung of alice's application endpoint.
     WebRtcAlice,
     /// The `WebRTC` rung of bob's application endpoint toward alice.
@@ -148,10 +148,10 @@ enum Cut {
 impl Cut {
     /// The rung that the cut takes from an application endpoint, and from whom: the member that
     /// loses it, and the one remote that it loses it toward (`None`: toward every remote). The
-    /// cuts of IP and of the underlays take no rung from a member and answer `None`.
+    /// cuts of UDP and of the underlays take no rung from a member and answer `None`.
     fn rung_cut(self) -> Option<(Rung, Who, Option<Who>)> {
         match self {
-            Self::IpApp | Self::IpUnderlays | Self::WebRtcUnderlays => None,
+            Self::UdpApp | Self::UdpUnderlays | Self::WebRtcUnderlays => None,
             Self::WebRtcAlice => Some((Rung::WebRtc, Who::Alice, None)),
             Self::WebRtcBob => Some((Rung::WebRtc, Who::Bob, None)),
             Self::WebRtcCarol => Some((Rung::WebRtc, Who::Carol, None)),
@@ -166,28 +166,28 @@ impl Cut {
 
 impl Cell {
     /// What the cell cuts, in order. A cell that goes through a third member cuts
-    /// the direct underlay edge on every rung that could carry it: IP, and the
+    /// the direct underlay edge on every rung that could carry it: UDP, and the
     /// `WebRTC` session that an underlay may open to a neighbor of its own (the
     /// lower underlay id offers one). Left open, that edge revives and carol
     /// forwards nothing. The list of such a cell has no relay: see
     /// `no_cell_through_a_third_member_has_the_relay_in_its_list`.
     fn cuts(self) -> Vec<Cut> {
         let mut cuts = Vec::new();
-        if self.blocked >= Blocked::Ip {
-            cuts.push(Cut::IpApp);
+        if self.blocked >= Blocked::Udp {
+            cuts.push(Cut::UdpApp);
         }
-        if self.blocked >= Blocked::IpWebRtc {
+        if self.blocked >= Blocked::UdpWebRtc {
             cuts.push(Cut::WebRtcAlice);
             if !self.via_third {
                 cuts.extend([Cut::WebRtcBob, Cut::WebRtcCarol]);
             }
         }
-        if self.blocked >= Blocked::IpWebRtcMultihop {
+        if self.blocked >= Blocked::UdpWebRtcMultihop {
             cuts.extend([Cut::MultihopAlice, Cut::MultihopBob, Cut::MultihopCarol]);
         }
         if self.via_third {
             cuts.extend([
-                Cut::IpUnderlays,
+                Cut::UdpUnderlays,
                 Cut::WebRtcUnderlays,
                 Cut::WebRtcBobToAlice,
                 Cut::WebRtcCarolToAlice,
@@ -202,7 +202,7 @@ impl Cell {
 
     /// How long the expected rung must be read before the cell counts as settled.
     fn settle(self, expected: Rung) -> Duration {
-        let allowed_above = [Rung::Ip, Rung::WebRtc, Rung::Multihop]
+        let allowed_above = [Rung::Udp, Rung::WebRtc, Rung::Multihop]
             .into_iter()
             .any(|rung| rung < expected && self.allows(rung));
         if allowed_above {
@@ -215,7 +215,7 @@ impl Cell {
     /// Whether the transport list lets `rung` carry payload.
     fn allows(self, rung: Rung) -> bool {
         let transport = match rung {
-            Rung::Ip => Some(Transport::Udp),
+            Rung::Udp => Some(Transport::Udp),
             Rung::WebRtc => Some(Transport::WebRtc),
             Rung::Multihop => Some(Transport::Multihop),
             Rung::Relay => Some(Transport::Relay),
@@ -231,9 +231,9 @@ impl Cell {
         habilis_network_iroh_webrtc_transport::expected_rung(
             |rung| self.allows(rung),
             |rung| match rung {
-                Rung::Ip => self.blocked < Blocked::Ip,
-                Rung::WebRtc => self.blocked < Blocked::IpWebRtc,
-                Rung::Multihop => self.blocked < Blocked::IpWebRtcMultihop,
+                Rung::Udp => self.blocked < Blocked::Udp,
+                Rung::WebRtc => self.blocked < Blocked::UdpWebRtc,
+                Rung::Multihop => self.blocked < Blocked::UdpWebRtcMultihop,
                 Rung::Relay => true,
                 Rung::Other | _ => false,
             },
@@ -243,7 +243,7 @@ impl Cell {
 
 fn rung_name(rung: Rung) -> &'static str {
     match rung {
-        Rung::Ip => "ip",
+        Rung::Udp => "udp",
         Rung::WebRtc => "webrtc",
         Rung::Multihop => "multihop",
         Rung::Relay => "relay",
@@ -327,10 +327,10 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -561,14 +561,14 @@ async fn apply(cut: Cut, alice: &Member, bob: &Member, carol: &Member) {
             )
         });
     match cut {
-        Cut::IpApp => {
-            alice.block_ip_to(bob.ports()).await;
-            bob.block_ip_to(alice.ports()).await;
+        Cut::UdpApp => {
+            alice.block_udp_to(bob.ports()).await;
+            bob.block_udp_to(alice.ports()).await;
         }
-        Cut::IpUnderlays => {
+        Cut::UdpUnderlays => {
             for (from, _, ports) in underlays {
                 let from = from.expect("multihop is on");
-                habilis_network_iroh_webrtc_transport::block_ip_to(from, ports);
+                habilis_network_iroh_webrtc_transport::block_udp_to(from, ports);
             }
         }
         Cut::WebRtcUnderlays => block_underlay_rung(Rung::WebRtc, underlays),
@@ -701,9 +701,9 @@ const STAYS_ON_RELAY: (&str, &str) = (
 fn stays_on_relay(name: &str) -> bool {
     matches!(
         name,
-        "udp_webrtc_multihop_ip_webrtc_via_third"
-            | "udp_multihop_ip_webrtc_via_third"
-            | "webrtc_multihop_ip_webrtc_via_third"
+        "udp_webrtc_multihop_udp_webrtc_via_third"
+            | "udp_multihop_udp_webrtc_via_third"
+            | "webrtc_multihop_udp_webrtc_via_third"
     )
 }
 
@@ -729,7 +729,7 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
     );
     expect_triangle(name, &alice, &bob, &carol).await;
     if cell.has(Transport::Udp) {
-        alice.expect_rung("bob", "ip", name).await;
+        alice.expect_rung("bob", "udp", name).await;
     }
 
     for cut in cell.cuts() {
@@ -752,13 +752,13 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
                 if expected.is_none() {
                     // The cut takes effect when iroh re-runs the path selection, a short
                     // while after it. Until then the pooled connection is still on the path
-                    // it had before the cut (IP, or WebRTC when the list has no `udp`) and
+                    // it had before the cut (UDP, or WebRTC when the list has no `udp`) and
                     // carries the message: that is a payload on a rung that may carry it,
                     // and tells nothing about the rungs that may not.
                     let waiting = Instant::now();
                     while matches!(
                         alice.rung_to("bob").await,
-                        Some("ip" | "webrtc" | "multihop")
+                        Some("udp" | "webrtc" | "multihop")
                     ) {
                         assert!(
                             waiting.elapsed() < LEAVE_DIRECT_DEADLINE,
@@ -825,8 +825,8 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
     }
 }
 
-/// A frame that is accepted while IP goes arrives once the session is up. The sender has the
-/// higher id, so nobody but its own engine can see IP go. The lane reads `relay-only` only after
+/// A frame that is accepted while UDP goes arrives once the session is up. The sender has the
+/// higher id, so nobody but its own engine can see UDP go. The lane reads `relay-only` only after
 /// a probe proved that the pair has no direct path, so a frame that goes before that proof dials
 /// and waits for the session, and the session carries it when it attaches. Every probe that was
 /// sent before the rung read `webrtc`, and that the send accepted, must reach bob. A send that
@@ -834,7 +834,7 @@ async fn run(cell: Cell, name: &str, sender_id: SenderId) {
 /// rung changed the last one arrived.
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn udp_webrtc_ip_direct_sender_has_the_higher_id_carries_a_frame_sent_while_ip_goes() {
+fn udp_webrtc_udp_direct_sender_has_the_higher_id_carries_a_frame_sent_while_udp_goes() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         // One send: its text, whether the engine accepted it, how long it took, and whether the rung
@@ -848,13 +848,13 @@ fn udp_webrtc_ip_direct_sender_has_the_higher_id_carries_a_frame_sent_while_ip_g
             on_the_rung_before: bool,
             on_the_rung_after: bool,
         }
-        const NAME: &str = "udp_webrtc_ip_direct_carries_a_frame_sent_while_ip_goes";
+        const NAME: &str = "udp_webrtc_udp_direct_carries_a_frame_sent_while_udp_goes";
         const AFTER_THE_RUNG: Duration = Duration::from_secs(3);
         // The wait of a send for the path, `PATH_SELECT_TIMEOUT` of the engine (5 s).
         const PATH_WAIT: Duration = Duration::from_secs(5);
         let (_, cell) = CELLS
             .iter()
-            .find(|(cell, _)| *cell == "udp_webrtc_ip_direct")
+            .find(|(cell, _)| *cell == "udp_webrtc_udp_direct")
             .expect("the cell is in the table");
 
         let (relay, _server) = net::test_relay::spawn_plain().await.expect("local relay");
@@ -863,7 +863,7 @@ fn udp_webrtc_ip_direct_sender_has_the_higher_id_carries_a_frame_sent_while_ip_g
             rosters_hold(&[&alice, &bob, &carol], 2, Duration::from_mins(1)).await,
             "{NAME}: the three members never formed a mesh"
         );
-        alice.expect_rung("bob", "ip", NAME).await;
+        alice.expect_rung("bob", "udp", NAME).await;
         for cut in cell.cuts() {
             apply(cut, &alice, &bob, &carol).await;
         }
@@ -876,7 +876,7 @@ fn udp_webrtc_ip_direct_sender_has_the_higher_id_carries_a_frame_sent_while_ip_g
         // A frame goes and the rung is read every 20 ms, so that a frame lost at one moment of the
         // attach is caught: a probe of every second left whole attaches between two frames.
         while started.elapsed() < STEP_DEADLINE {
-            let text = format!("while ip goes {NAME} {}", sent.len());
+            let text = format!("while udp goes {NAME} {}", sent.len());
             let on_the_rung_before = on_the_rung_since.is_some();
             let sending = Instant::now();
             let accepted = alice.send("bob", &text).await.is_ok();
@@ -989,31 +989,31 @@ async fn wait_for_frames(bob: &mut Member, texts: &[&str], name: &str) {
     }
 }
 
-/// `udp_webrtc_ip_direct` with the order of the ids fixed: only the lower id offers a session,
-/// and a pair that loses IP while the higher id sends needs the higher id to offer by itself.
-fn udp_webrtc_ip_direct_with(sender_id: SenderId, name: &str) {
+/// `udp_webrtc_udp_direct` with the order of the ids fixed: only the lower id offers a session,
+/// and a pair that loses UDP while the higher id sends needs the higher id to offer by itself.
+fn udp_webrtc_udp_direct_with(sender_id: SenderId, name: &str) {
     let (_, cell) = CELLS
         .iter()
-        .find(|(cell, _)| *cell == "udp_webrtc_ip_direct")
+        .find(|(cell, _)| *cell == "udp_webrtc_udp_direct")
         .expect("the cell is in the table");
     run_cell(*cell, name, sender_id);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn udp_webrtc_ip_direct_sender_has_the_higher_id() {
-    udp_webrtc_ip_direct_with(
+fn udp_webrtc_udp_direct_sender_has_the_higher_id() {
+    udp_webrtc_udp_direct_with(
         SenderId::Higher,
-        "udp_webrtc_ip_direct_sender_has_the_higher_id",
+        "udp_webrtc_udp_direct_sender_has_the_higher_id",
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn udp_webrtc_ip_direct_sender_has_the_lower_id() {
-    udp_webrtc_ip_direct_with(
+fn udp_webrtc_udp_direct_sender_has_the_lower_id() {
+    udp_webrtc_udp_direct_with(
         SenderId::Lower,
-        "udp_webrtc_ip_direct_sender_has_the_lower_id",
+        "udp_webrtc_udp_direct_sender_has_the_lower_id",
     );
 }
 
@@ -1031,10 +1031,10 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_ip_direct",
+        "udp_udp_direct",
         Cell {
             transports: &[Transport::Udp],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1051,10 +1051,10 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "webrtc_ip_webrtc_direct",
+        "webrtc_udp_webrtc_direct",
         Cell {
             transports: &[Transport::WebRtc],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1071,20 +1071,20 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_webrtc_ip_direct",
+        "udp_webrtc_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_ip_webrtc_direct",
+        "udp_webrtc_udp_webrtc_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1101,30 +1101,30 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_multihop_ip_direct",
+        "udp_multihop_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::Multihop],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_multihop_ip_webrtc_multihop_direct",
+        "udp_multihop_udp_webrtc_multihop_direct",
         Cell {
             transports: &[Transport::Udp, Transport::Multihop],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_multihop_ip_webrtc_via_third",
+        "udp_multihop_udp_webrtc_via_third",
         Cell {
             transports: &[Transport::Udp, Transport::Multihop],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: true,
             target_full: false,
@@ -1141,10 +1141,10 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_relay_ip_direct",
+        "udp_relay_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::Relay],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1161,10 +1161,10 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "webrtc_relay_ip_webrtc_direct",
+        "webrtc_relay_udp_webrtc_direct",
         Cell {
             transports: &[Transport::WebRtc, Transport::Relay],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1181,40 +1181,40 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_webrtc_multihop_ip_direct",
+        "udp_webrtc_multihop_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_multihop_ip_webrtc_direct",
+        "udp_webrtc_multihop_udp_webrtc_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_multihop_ip_webrtc_multihop_direct",
+        "udp_webrtc_multihop_udp_webrtc_multihop_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_multihop_ip_webrtc_via_third",
+        "udp_webrtc_multihop_udp_webrtc_via_third",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: true,
             target_full: false,
@@ -1231,20 +1231,20 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_webrtc_relay_ip_direct",
+        "udp_webrtc_relay_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Relay],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_relay_ip_webrtc_direct",
+        "udp_webrtc_relay_udp_webrtc_direct",
         Cell {
             transports: &[Transport::Udp, Transport::WebRtc, Transport::Relay],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1261,20 +1261,20 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_multihop_relay_ip_direct",
+        "udp_multihop_relay_udp_direct",
         Cell {
             transports: &[Transport::Udp, Transport::Multihop, Transport::Relay],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_multihop_relay_ip_webrtc_multihop_direct",
+        "udp_multihop_relay_udp_webrtc_multihop_direct",
         Cell {
             transports: &[Transport::Udp, Transport::Multihop, Transport::Relay],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1296,7 +1296,7 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "udp_webrtc_multihop_relay_ip_direct",
+        "udp_webrtc_multihop_relay_udp_direct",
         Cell {
             transports: &[
                 Transport::Udp,
@@ -1304,14 +1304,14 @@ const CELLS: &[(&str, Cell)] = &[
                 Transport::Multihop,
                 Transport::Relay,
             ],
-            blocked: Blocked::Ip,
+            blocked: Blocked::Udp,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_multihop_relay_ip_webrtc_direct",
+        "udp_webrtc_multihop_relay_udp_webrtc_direct",
         Cell {
             transports: &[
                 Transport::Udp,
@@ -1319,14 +1319,14 @@ const CELLS: &[(&str, Cell)] = &[
                 Transport::Multihop,
                 Transport::Relay,
             ],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "udp_webrtc_multihop_relay_ip_webrtc_multihop_direct",
+        "udp_webrtc_multihop_relay_udp_webrtc_multihop_direct",
         Cell {
             transports: &[
                 Transport::Udp,
@@ -1334,7 +1334,7 @@ const CELLS: &[(&str, Cell)] = &[
                 Transport::Multihop,
                 Transport::Relay,
             ],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1351,30 +1351,30 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "webrtc_multihop_ip_webrtc_direct",
+        "webrtc_multihop_udp_webrtc_direct",
         Cell {
             transports: &[Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "webrtc_multihop_ip_webrtc_multihop_direct",
+        "webrtc_multihop_udp_webrtc_multihop_direct",
         Cell {
             transports: &[Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "webrtc_multihop_ip_webrtc_via_third",
+        "webrtc_multihop_udp_webrtc_via_third",
         Cell {
             transports: &[Transport::WebRtc, Transport::Multihop],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: true,
             target_full: false,
@@ -1391,20 +1391,20 @@ const CELLS: &[(&str, Cell)] = &[
         },
     ),
     (
-        "webrtc_multihop_relay_ip_webrtc_direct",
+        "webrtc_multihop_relay_udp_webrtc_direct",
         Cell {
             transports: &[Transport::WebRtc, Transport::Multihop, Transport::Relay],
-            blocked: Blocked::IpWebRtc,
+            blocked: Blocked::UdpWebRtc,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
         },
     ),
     (
-        "webrtc_multihop_relay_ip_webrtc_multihop_direct",
+        "webrtc_multihop_relay_udp_webrtc_multihop_direct",
         Cell {
             transports: &[Transport::WebRtc, Transport::Multihop, Transport::Relay],
-            blocked: Blocked::IpWebRtcMultihop,
+            blocked: Blocked::UdpWebRtcMultihop,
             kinds: &[Kind::Unicast],
             via_third: false,
             target_full: false,
@@ -1424,12 +1424,12 @@ fn udp_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_ip_direct() {
+fn udp_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_ip_direct")
+        .find(|(name, _)| *name == "udp_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_udp_direct", SenderId::Any);
 }
 
 #[test]
@@ -1444,12 +1444,12 @@ fn webrtc_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn webrtc_ip_webrtc_direct() {
+fn webrtc_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_ip_webrtc_direct")
+        .find(|(name, _)| *name == "webrtc_udp_webrtc_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "webrtc_ip_webrtc_direct", SenderId::Any);
+    run_cell(*cell, "webrtc_udp_webrtc_direct", SenderId::Any);
 }
 
 #[test]
@@ -1464,22 +1464,22 @@ fn udp_webrtc_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_ip_direct() {
+fn udp_webrtc_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_ip_direct")
+        .find(|(name, _)| *name == "udp_webrtc_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_ip_webrtc_direct() {
+fn udp_webrtc_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_ip_webrtc_direct")
+        .find(|(name, _)| *name == "udp_webrtc_udp_webrtc_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_ip_webrtc_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_udp_webrtc_direct", SenderId::Any);
 }
 
 #[test]
@@ -1494,36 +1494,36 @@ fn udp_multihop_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_multihop_ip_direct() {
+fn udp_multihop_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_multihop_ip_direct")
+        .find(|(name, _)| *name == "udp_multihop_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_multihop_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_multihop_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_multihop_ip_webrtc_multihop_direct() {
+fn udp_multihop_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_multihop_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "udp_multihop_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_multihop_ip_webrtc_multihop_direct",
+        "udp_multihop_udp_webrtc_multihop_direct",
         SenderId::Any,
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_multihop_ip_webrtc_via_third() {
+fn udp_multihop_udp_webrtc_via_third() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_multihop_ip_webrtc_via_third")
+        .find(|(name, _)| *name == "udp_multihop_udp_webrtc_via_third")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_multihop_ip_webrtc_via_third", SenderId::Any);
+    run_cell(*cell, "udp_multihop_udp_webrtc_via_third", SenderId::Any);
 }
 
 #[test]
@@ -1538,12 +1538,12 @@ fn udp_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_relay_ip_direct() {
+fn udp_relay_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_relay_ip_direct")
+        .find(|(name, _)| *name == "udp_relay_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_relay_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_relay_udp_direct", SenderId::Any);
 }
 
 #[test]
@@ -1558,12 +1558,12 @@ fn webrtc_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn webrtc_relay_ip_webrtc_direct() {
+fn webrtc_relay_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_relay_ip_webrtc_direct")
+        .find(|(name, _)| *name == "webrtc_relay_udp_webrtc_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "webrtc_relay_ip_webrtc_direct", SenderId::Any);
+    run_cell(*cell, "webrtc_relay_udp_webrtc_direct", SenderId::Any);
 }
 
 #[test]
@@ -1578,48 +1578,52 @@ fn udp_webrtc_multihop_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_ip_direct() {
+fn udp_webrtc_multihop_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_ip_direct")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_multihop_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_multihop_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_ip_webrtc_direct() {
+fn udp_webrtc_multihop_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_ip_webrtc_direct")
-        .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_multihop_ip_webrtc_direct", SenderId::Any);
-}
-
-#[test]
-#[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_ip_webrtc_multihop_direct() {
-    let (_, cell) = CELLS
-        .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_udp_webrtc_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_webrtc_multihop_ip_webrtc_multihop_direct",
+        "udp_webrtc_multihop_udp_webrtc_direct",
         SenderId::Any,
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_ip_webrtc_via_third() {
+fn udp_webrtc_multihop_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_ip_webrtc_via_third")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_webrtc_multihop_ip_webrtc_via_third",
+        "udp_webrtc_multihop_udp_webrtc_multihop_direct",
+        SenderId::Any,
+    );
+}
+
+#[test]
+#[ignore = "run by cargo task matrix and by the gate row"]
+fn udp_webrtc_multihop_udp_webrtc_via_third() {
+    let (_, cell) = CELLS
+        .iter()
+        .find(|(name, _)| *name == "udp_webrtc_multihop_udp_webrtc_via_third")
+        .expect("the cell is in the table");
+    run_cell(
+        *cell,
+        "udp_webrtc_multihop_udp_webrtc_via_third",
         SenderId::Any,
     );
 }
@@ -1636,22 +1640,22 @@ fn udp_webrtc_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_relay_ip_direct() {
+fn udp_webrtc_relay_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_relay_ip_direct")
+        .find(|(name, _)| *name == "udp_webrtc_relay_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_relay_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_relay_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_relay_ip_webrtc_direct() {
+fn udp_webrtc_relay_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_relay_ip_webrtc_direct")
+        .find(|(name, _)| *name == "udp_webrtc_relay_udp_webrtc_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_relay_ip_webrtc_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_relay_udp_webrtc_direct", SenderId::Any);
 }
 
 #[test]
@@ -1666,24 +1670,24 @@ fn udp_multihop_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_multihop_relay_ip_direct() {
+fn udp_multihop_relay_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_multihop_relay_ip_direct")
+        .find(|(name, _)| *name == "udp_multihop_relay_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_multihop_relay_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_multihop_relay_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_multihop_relay_ip_webrtc_multihop_direct() {
+fn udp_multihop_relay_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_multihop_relay_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "udp_multihop_relay_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_multihop_relay_ip_webrtc_multihop_direct",
+        "udp_multihop_relay_udp_webrtc_multihop_direct",
         SenderId::Any,
     );
 }
@@ -1704,38 +1708,38 @@ fn udp_webrtc_multihop_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_relay_ip_direct() {
+fn udp_webrtc_multihop_relay_udp_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_ip_direct")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_udp_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "udp_webrtc_multihop_relay_ip_direct", SenderId::Any);
+    run_cell(*cell, "udp_webrtc_multihop_relay_udp_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_relay_ip_webrtc_direct() {
+fn udp_webrtc_multihop_relay_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_ip_webrtc_direct")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_udp_webrtc_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_webrtc_multihop_relay_ip_webrtc_direct",
+        "udp_webrtc_multihop_relay_udp_webrtc_direct",
         SenderId::Any,
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix and by the gate row"]
-fn udp_webrtc_multihop_relay_ip_webrtc_multihop_direct() {
+fn udp_webrtc_multihop_relay_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "udp_webrtc_multihop_relay_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "udp_webrtc_multihop_relay_ip_webrtc_multihop_direct",
+        "udp_webrtc_multihop_relay_udp_webrtc_multihop_direct",
         SenderId::Any,
     );
 }
@@ -1757,36 +1761,36 @@ fn webrtc_multihop_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn webrtc_multihop_ip_webrtc_direct() {
+fn webrtc_multihop_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_multihop_ip_webrtc_direct")
+        .find(|(name, _)| *name == "webrtc_multihop_udp_webrtc_direct")
         .expect("the cell is in the table");
-    run_cell(*cell, "webrtc_multihop_ip_webrtc_direct", SenderId::Any);
+    run_cell(*cell, "webrtc_multihop_udp_webrtc_direct", SenderId::Any);
 }
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn webrtc_multihop_ip_webrtc_multihop_direct() {
+fn webrtc_multihop_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_multihop_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "webrtc_multihop_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "webrtc_multihop_ip_webrtc_multihop_direct",
+        "webrtc_multihop_udp_webrtc_multihop_direct",
         SenderId::Any,
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn webrtc_multihop_ip_webrtc_via_third() {
+fn webrtc_multihop_udp_webrtc_via_third() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_multihop_ip_webrtc_via_third")
+        .find(|(name, _)| *name == "webrtc_multihop_udp_webrtc_via_third")
         .expect("the cell is in the table");
-    run_cell(*cell, "webrtc_multihop_ip_webrtc_via_third", SenderId::Any);
+    run_cell(*cell, "webrtc_multihop_udp_webrtc_via_third", SenderId::Any);
 }
 
 #[test]
@@ -1801,28 +1805,28 @@ fn webrtc_multihop_relay_none_direct() {
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn webrtc_multihop_relay_ip_webrtc_direct() {
+fn webrtc_multihop_relay_udp_webrtc_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_multihop_relay_ip_webrtc_direct")
+        .find(|(name, _)| *name == "webrtc_multihop_relay_udp_webrtc_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "webrtc_multihop_relay_ip_webrtc_direct",
+        "webrtc_multihop_relay_udp_webrtc_direct",
         SenderId::Any,
     );
 }
 
 #[test]
 #[ignore = "run by cargo task matrix"]
-fn webrtc_multihop_relay_ip_webrtc_multihop_direct() {
+fn webrtc_multihop_relay_udp_webrtc_multihop_direct() {
     let (_, cell) = CELLS
         .iter()
-        .find(|(name, _)| *name == "webrtc_multihop_relay_ip_webrtc_multihop_direct")
+        .find(|(name, _)| *name == "webrtc_multihop_relay_udp_webrtc_multihop_direct")
         .expect("the cell is in the table");
     run_cell(
         *cell,
-        "webrtc_multihop_relay_ip_webrtc_multihop_direct",
+        "webrtc_multihop_relay_udp_webrtc_multihop_direct",
         SenderId::Any,
     );
 }
@@ -1857,16 +1861,16 @@ fn the_cells_cover_every_valid_transport_list_and_no_other() {
 const LOOKUP_ONLY: &str = "lookup only on this mesh";
 
 /// A pair that has no direct path, on a list without the relay, is refused with a clear error:
-/// no silence, no delivery. The pair is alice and bob with IP between them cut, on `udp` alone.
+/// no silence, no delivery. The pair is alice and bob with UDP between them cut, on `udp` alone.
 #[test]
 #[ignore = "run by cargo task matrix"]
 fn a_send_with_no_direct_path_fails_with_a_clear_error() {
     let guard = habilis_network_test_tracing::init();
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
-        const NAME: &str = "udp_ip_direct_clear_error";
+        const NAME: &str = "udp_udp_direct_clear_error";
         let (_, cell) = CELLS
             .iter()
-            .find(|(cell, _)| *cell == "udp_ip_direct")
+            .find(|(cell, _)| *cell == "udp_udp_direct")
             .expect("the cell is in the table");
 
         assert!(
@@ -1879,15 +1883,15 @@ fn a_send_with_no_direct_path_fails_with_a_clear_error() {
             rosters_hold(&[&alice, &bob, &carol], 2, Duration::from_mins(1)).await,
             "{NAME}: the three members never formed a mesh"
         );
-        alice.expect_rung("bob", "ip", NAME).await;
+        alice.expect_rung("bob", "udp", NAME).await;
         for cut in cell.cuts() {
             apply(cut, &alice, &bob, &carol).await;
         }
         let waiting = Instant::now();
-        while alice.rung_to("bob").await == Some("ip") {
+        while alice.rung_to("bob").await == Some("udp") {
             assert!(
                 waiting.elapsed() < LEAVE_DIRECT_DEADLINE,
-                "{NAME}: the pair never left IP after the cut"
+                "{NAME}: the pair never left UDP after the cut"
             );
             time::sleep(Duration::from_millis(250)).await;
         }
@@ -1917,7 +1921,7 @@ fn a_cell_through_a_third_member_cuts_the_underlay_edge_on_every_rung() {
     for (name, cell) in CELLS {
         let cuts = cell.cuts();
         for cut in [
-            Cut::IpUnderlays,
+            Cut::UdpUnderlays,
             Cut::WebRtcUnderlays,
             Cut::WebRtcBobToAlice,
         ] {

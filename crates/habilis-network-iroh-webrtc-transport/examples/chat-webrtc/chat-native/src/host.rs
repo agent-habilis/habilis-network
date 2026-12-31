@@ -57,7 +57,7 @@ pub async fn run(
     // selector skips paths it has no RTT sample for yet, which is every
     // freshly attached WebRTC path — so a connection would settle on the
     // relay and stay there for its whole life. This selector ranks
-    // ip > webrtc > relay, which is to say: the relay is a rendezvous, not
+    // udp > webrtc > relay, which is to say: the relay is a rendezvous, not
     // a data path.
     let selector = handle.path_selector();
     let endpoint = builder

@@ -11,6 +11,7 @@ mod membership_app;
 mod membership_event;
 
 pub use crate::daemon::SetupError;
+pub use crate::member_role::MemberRole;
 pub use crate::transport::SendError;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 pub use join_options::blind_new_members;

@@ -32,7 +32,7 @@ const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 /// The path of `iter` that the selection takes: the current path stays while it is in `iter` and no other path is
 /// faster than it by `RTT_SWITCHING_MIN`, and otherwise the lowest-RTT path.
 ///
-/// A host with several interfaces (a LAN, a VM bridge, a VPN) has several IP paths to one peer, and their RTTs
+/// A host with several interfaces (a LAN, a VM bridge, a VPN) has several UDP paths to one peer, and their RTTs
 /// differ by the noise of the measure. A selection that follows the lowest RTT moves at each event, and each move
 /// makes iroh close the paths that are not selected, so the path in use is never the one that stays open.
 ///
@@ -111,7 +111,7 @@ fn stays_at(kept: Duration, best: Duration) -> bool {
     kept.saturating_sub(best) < RTT_SWITCHING_MIN
 }
 
-/// One rung of the path ladder, best first: a direct IP path, then `WebRTC`, then
+/// One rung of the path ladder, best first: a direct UDP path, then `WebRTC`, then
 /// multihop, then the relay. A node with every rung climbs to the
 /// highest one it has, and falls one rung when that path goes away.
 ///
@@ -120,18 +120,18 @@ fn stays_at(kept: Duration, best: Duration) -> bool {
 ///
 /// # Examples
 ///
-/// The ladder tries the direct IP rung first.
+/// The ladder tries the direct UDP rung first.
 ///
 /// ```
 /// use habilis_network_iroh_transport_util::Rung;
 ///
-/// assert!(matches!(Rung::LADDER[0], Rung::Ip));
+/// assert!(matches!(Rung::LADDER[0], Rung::Udp));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Rung {
-    /// A direct IP path.
-    Ip,
+    /// A direct UDP path.
+    Udp,
     /// A `WebRTC` data channel.
     WebRtc,
     /// A path that hops through other members.
@@ -145,7 +145,7 @@ pub enum Rung {
 impl Rung {
     /// Every rung, best first.
     pub const LADDER: [Self; 5] = [
-        Self::Ip,
+        Self::Udp,
         Self::WebRtc,
         Self::Multihop,
         Self::Relay,
@@ -172,7 +172,7 @@ impl Rung {
 #[must_use]
 pub fn rung_of<Path: Candidate>(path: &Path, custom: impl Fn(u64) -> Rung) -> Rung {
     match path.network_path().remote() {
-        Addr::Ip(_) => Rung::Ip,
+        Addr::Ip(_) => Rung::Udp,
         Addr::Relay(..) => Rung::Relay,
         Addr::Custom(address) => custom(address.id()),
     }
@@ -248,7 +248,7 @@ pub fn expected_rung(
 /// use iroh::endpoint::transports::PathSelectionData;
 ///
 /// # fn demo<'a>(paths: &'a [PathSelectionData<'a>]) -> Option<&'a PathSelectionData<'a>> {
-/// climb(None, paths, custom_rung, |rung, _path| matches!(rung, Rung::Ip))
+/// climb(None, paths, custom_rung, |rung, _path| matches!(rung, Rung::Udp))
 /// # }
 /// ```
 #[must_use]
@@ -349,7 +349,7 @@ pub fn remote_id<Path: Candidate>(path: &Path) -> Option<iroh::EndpointId> {
 /// use iroh::endpoint::transports::PathSelectionData;
 ///
 /// # fn demo(local: iroh::EndpointId, path: &PathSelectionData<'_>) -> bool {
-/// blocked(local, Rung::Ip, path)
+/// blocked(local, Rung::Udp, path)
 /// # }
 /// ```
 #[must_use]
@@ -368,7 +368,7 @@ pub fn blocked<Path: Candidate>(local: iroh::EndpointId, rung: Rung, path: &Path
 /// use habilis_network_iroh_transport_util::{Rung, is_blocked};
 ///
 /// # fn demo(local: iroh::EndpointId) -> bool {
-/// is_blocked(local, Rung::Ip, None)
+/// is_blocked(local, Rung::Udp, None)
 /// # }
 /// ```
 #[cfg(not(feature = "test-hooks"))]
@@ -387,7 +387,7 @@ pub fn is_blocked(_local: iroh::EndpointId, _rung: Rung, _remote: Option<net::So
 /// use habilis_network_iroh_transport_util::{Rung, is_blocked_to};
 ///
 /// # fn demo(local: iroh::EndpointId, remote: iroh::EndpointId) -> bool {
-/// is_blocked_to(local, Rung::Ip, None, Some(remote))
+/// is_blocked_to(local, Rung::Udp, None, Some(remote))
 /// # }
 /// ```
 #[cfg(not(feature = "test-hooks"))]
@@ -405,7 +405,8 @@ pub fn is_blocked_to(
 mod hooks;
 #[cfg(feature = "test-hooks")]
 pub use hooks::{
-    block_ip_paths, block_ip_to, block_rung, block_rung_to, is_blocked, is_blocked_to,
+    block_rung, block_rung_to, block_udp_paths, block_udp_to, cut_udp_to, is_blocked,
+    is_blocked_to, restore_udp_to,
 };
 
 /// Undo a transmit's GSO batching: one QUIC datagram per element.
@@ -471,8 +472,8 @@ mod tests {
     use super::{Candidate, best_of, climb, custom_rung, stays_at};
     use crate::test_path::TestPath;
 
-    /// An IP path to `port` on the host.
-    fn ip(port: u16) -> FourTuple {
+    /// A UDP path to `port` on the host.
+    fn udp(port: u16) -> FourTuple {
         let remote: SocketAddr = ([127, 0, 0, 1], port).into();
         FourTuple::from_remote(Addr::Ip(remote))
     }
@@ -495,7 +496,7 @@ mod tests {
     #[test]
     fn the_current_path_stays_when_another_is_only_a_little_faster() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (slow, fast) = (ip(1), ip(2));
+        let (slow, fast) = (udp(1), udp(2));
         let paths = [candidate(&slow, Some(10)), candidate(&fast, Some(9))];
 
         let kept = chosen(Some(&slow), &paths);
@@ -512,7 +513,7 @@ mod tests {
     #[test]
     fn the_current_path_is_read_at_its_best_instance() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (current, other) = (ip(1), ip(2));
+        let (current, other) = (udp(1), udp(2));
         let paths = [
             candidate(&current, Some(30)),
             candidate(&current, Some(10)),
@@ -532,7 +533,7 @@ mod tests {
     #[test]
     fn a_path_that_is_much_faster_takes_the_selection() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (slow, fast) = (ip(1), ip(2));
+        let (slow, fast) = (udp(1), udp(2));
         let paths = [candidate(&slow, Some(30)), candidate(&fast, Some(10))];
 
         let taken = chosen(Some(&slow), &paths);
@@ -544,7 +545,7 @@ mod tests {
     #[test]
     fn the_best_path_is_taken_when_the_current_path_is_gone() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (gone, near, far) = (ip(1), ip(2), ip(3));
+        let (gone, near, far) = (udp(1), udp(2), udp(3));
         let paths = [candidate(&near, Some(5)), candidate(&far, Some(8))];
 
         let taken = chosen(Some(&gone), &paths);
@@ -560,7 +561,7 @@ mod tests {
     #[test]
     fn a_current_path_with_no_stats_stays() {
         let _guard = ::habilis_network_test_tracing::init();
-        let (fresh, measured) = (ip(1), ip(2));
+        let (fresh, measured) = (udp(1), udp(2));
         let paths = [candidate(&fresh, None), candidate(&measured, Some(1))];
 
         let kept = chosen(Some(&fresh), &paths);
@@ -568,12 +569,12 @@ mod tests {
         assert_eq!(kept, Some(&fresh), "an unmeasured current path is kept");
     }
 
-    /// The bug: 3 IP paths to one host, whose RTTs move by 1 ms from one event to the next, over 50 events. The
+    /// The bug: 3 UDP paths to one host, whose RTTs move by 1 ms from one event to the next, over 50 events. The
     /// selection is made once and changes 0 times after that. (The old rule changed it at almost each event.)
     #[test]
     fn the_selection_does_not_flap_over_paths_of_one_host_with_noisy_rtts() {
         let _guard = ::habilis_network_test_tracing::init();
-        let tuples = [ip(1), ip(2), ip(3)];
+        let tuples = [udp(1), udp(2), udp(3)];
         let mut current: Option<FourTuple> = None;
         let mut changes = 0_u32;
 
@@ -606,7 +607,7 @@ mod tests {
             url,
             iroh::EndpointId::from_bytes(&[0u8; 32]).expect("an id"),
         ));
-        let direct = ip(7);
+        let direct = udp(7);
         let paths = [candidate(&relay, Some(1)), candidate(&direct, Some(40))];
 
         let climbed = climb(Some(&relay), &paths, custom_rung, |_, _| true);

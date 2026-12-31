@@ -31,9 +31,9 @@ use iroh::EndpointAddr;
 /// tie-break `lifecycle` already applies to the gossip dial itself.
 /// Does this peer need the `WebRTC` lane to be reachable at all?
 ///
-/// True only when it advertises no IP transport whatsoever — the shape of a
+/// True only when it advertises no UDP transport whatsoever — the shape of a
 /// browser, which has no IP stack under wasm and so publishes relay addresses
-/// only, and of a native peer deliberately run with its IP transports cleared.
+/// only, and of a native peer deliberately run with its UDP transports cleared.
 ///
 /// A native peer still discovering its own addresses briefly advertises none.
 /// That reads as "unknown" rather than "browser", so no lane is opened for it,

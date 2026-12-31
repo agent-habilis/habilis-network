@@ -193,10 +193,10 @@ mod tests {
         );
     }
 
-    /// A peer with an IP path that no probe has proven direct is asked for too on a lookup-only
+    /// A peer with a UDP path that no probe has proven direct is asked for too on a lookup-only
     /// relay, but its direct path comes from the probe, so no session is wanted for it.
     #[test]
-    fn a_send_to_a_peer_with_an_ip_path_does_not_want_a_session() {
+    fn a_send_to_a_peer_with_an_udp_path_does_not_want_a_session() {
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, bob) = state_knowing_bob();
         state.direct.insert(bob, DirectState::RelayOnly);
@@ -221,7 +221,7 @@ mod tests {
 
         assert!(
             !state.lane_session_wanted(bob, clock::Instant::now()),
-            "a send to a peer on an ip path wants no session"
+            "a send to a peer on a udp path wants no session"
         );
     }
 
@@ -607,7 +607,7 @@ mod tests {
         }
     }
 
-    /// A pool on an endpoint with no IP socket, and a server on the same local relay that
+    /// A pool on an endpoint with no UDP socket, and a server on the same local relay that
     /// collects the frames it reads: the only path between them is the relay, and it stays so.
     /// The router keeps the server up.
     async fn relay_only_pair() -> (

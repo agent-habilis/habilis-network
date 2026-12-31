@@ -1,4 +1,4 @@
-//! The link to the rendezvous loses its IP path while it is up, and the link stays.
+//! The link to the rendezvous loses its UDP path while it is up, and the link stays.
 //!
 //! The relay policy closes a gossip link that stays on the relay for the probe
 //! deadline (15 s). The rendezvous link is such a link. The `WebRTC` session to
@@ -10,8 +10,8 @@
 //! no payload. The joiner holds
 //! the rendezvous link: it has one link, below the release count of three.
 //! UDP is taken away from every connection of the process, so both ends of the
-//! rendezvous link lose IP. The block is a selection block only: it removes no
-//! socket, so the IP path stays in iroh's list and is merely not selected.
+//! rendezvous link lose UDP. The block is a selection block only: it removes no
+//! socket, so the UDP path stays in iroh's list and is merely not selected.
 //!
 //! The test reads no path kind for the rendezvous link, because no reader
 //! exists for it. It does not need one: the relay watcher closes a link that
@@ -144,7 +144,7 @@ fn trace() -> String {
 }
 
 #[test]
-fn the_rendezvous_link_stays_up_when_ip_is_lost() {
+fn the_rendezvous_link_stays_up_when_udp_is_lost() {
     let guard = habilis_network_test_tracing::init_capturing(
         "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info",
     );
@@ -167,7 +167,7 @@ fn the_rendezvous_link_stays_up_when_ip_is_lost() {
             );
             time::sleep(Duration::from_millis(250)).await;
         }
-        // The roster is presence, not a gossip link. Cut IP only once the member pair is a
+        // The roster is presence, not a gossip link. Cut UDP only once the member pair is a
         // neighbor on both ends, or the test cuts a link that was never up.
         let member_gossip_links = || {
             let text = logs();
@@ -190,7 +190,7 @@ fn the_rendezvous_link_stays_up_when_ip_is_lost() {
 
         assert!(
             !went_down,
-            "the rendezvous link went down inside {WINDOW:?} of the IP loss: the \
+            "the rendezvous link went down inside {WINDOW:?} of the UDP loss: the \
          WebRTC session is offered only after the close\n{}",
             trace()
         );
@@ -205,7 +205,7 @@ fn the_rendezvous_link_stays_up_when_ip_is_lost() {
         assert!(
             logs().contains("webrtc session attached to the linked rendezvous")
                 || attached_to_rendezvous(),
-            "the rendezvous has no WebRTC session after the IP loss\n{}",
+            "the rendezvous has no WebRTC session after the UDP loss\n{}",
             trace()
         );
         for member in [alice, bob] {

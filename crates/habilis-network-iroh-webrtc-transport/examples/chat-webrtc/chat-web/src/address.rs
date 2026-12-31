@@ -16,7 +16,7 @@ pub(crate) fn label_of(address: &TransportAddr) -> String {
             String::from("webrtc")
         }
         TransportAddr::Custom(custom) => format!("custom({})", custom.id()),
-        TransportAddr::Ip(_) => String::from("ip"),
+        TransportAddr::Ip(_) => String::from("udp"),
         TransportAddr::Relay(_) => String::from("relay"),
         other => format!("{other:?}"),
     }

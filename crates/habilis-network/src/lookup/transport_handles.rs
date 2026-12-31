@@ -25,7 +25,7 @@ use crate::transport;
 /// A struct rather than more positional arguments because the set grows: each
 /// transport is independently optional, and several are host-only (they own
 /// UDP sockets), so the field list itself differs per target. `Default` is
-/// "IP and relay only".
+/// "UDP and relay only".
 ///
 /// # Examples
 ///

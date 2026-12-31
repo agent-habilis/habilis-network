@@ -4,6 +4,8 @@
 
 use bytes::Bytes;
 
+use super::FrameEffect;
+
 /// The wire bytes of one signed message. Its field is private and it has no constructor outside
 /// this crate, so a caller that holds one got it from a [`Verified`](super::Verified).
 ///
@@ -29,12 +31,15 @@ use bytes::Bytes;
 /// assert_eq!(frame.as_bytes(), SIGNED.as_bytes());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WireFrame(Bytes);
+pub struct WireFrame {
+    bytes: Bytes,
+    effect: FrameEffect,
+}
 
 impl WireFrame {
     /// The frame for `bytes` that a [`Verified`](super::Verified) serialized.
-    pub(crate) fn new(bytes: Bytes) -> Self {
-        Self(bytes)
+    pub(crate) fn new(bytes: Bytes, effect: FrameEffect) -> Self {
+        Self { bytes, effect }
     }
 
     /// The door for a test that must put exact bytes on the wire: an unsigned frame, or a
@@ -46,31 +51,37 @@ impl WireFrame {
     #[cfg(any(test, feature = "test-fixtures"))]
     #[must_use]
     pub fn fixture_raw(bytes: Bytes) -> Self {
-        Self(bytes)
+        Self::new(bytes, FrameEffect::Plumbing)
+    }
+
+    /// What the frame does to the mesh when a member sends it.
+    #[must_use]
+    pub fn effect(&self) -> FrameEffect {
+        self.effect
     }
 
     /// The number of bytes on the wire.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     /// Whether the frame has no bytes. Never true for a frame a `Verified` made.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bytes.is_empty()
     }
 
     /// The bytes, for a consumer that writes them.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
     /// The bytes as a `Bytes`, for a consumer that hands them to a socket.
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
-        self.0
+        self.bytes
     }
 }
 

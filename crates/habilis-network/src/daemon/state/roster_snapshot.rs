@@ -90,6 +90,7 @@ mod tests {
 
     use super::RosterSnapshot;
     use crate::daemon::state::{Reach, RosterEntry};
+    use crate::member_role::MemberRole;
     use crate::protocol::js_number::MAX_SAFE_INTEGER;
     use crate::protocol::{AuthorKey, Nickname};
     use crate::transport::Lane;
@@ -105,6 +106,7 @@ mod tests {
             quiet: false,
             reach: Reach::Direct,
             transport: Lane::Unicast,
+            role: MemberRole::Member,
         };
         let snapshot = RosterSnapshot {
             peers: vec![entry],

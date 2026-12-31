@@ -2,7 +2,7 @@
 //
 // usage: bun scripts/perf/underlay_report.ts <run dir> [<run dir> ...]
 //
-// Run the driver with MESH_BLOCK_UDP_AFTER_SECS=60 (phase 2 starts when a node takes IP
+// Run the driver with MESH_BLOCK_UDP_AFTER_SECS=60 (phase 2 starts when a node takes UDP
 // away from every connection of its process), the transport list with relay, and traffic
 // on. Two cells: the underlay leg on, and MESH_UNDERLAY_LEG=off as the control. Per node
 // the report reads two lines of n<i>.out:

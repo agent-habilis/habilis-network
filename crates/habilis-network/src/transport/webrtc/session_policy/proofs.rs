@@ -116,7 +116,7 @@ fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled(
     }
     if plan == SessionPlan::LeaveUnderUdp {
         assert!(
-            facts.kind == Some(PathKind::Ip) && !facts.needs_lane,
+            facts.kind == Some(PathKind::Udp) && !facts.needs_lane,
             "a pair is left under UDP only when UDP is selected and the lane is not needed"
         );
     }
@@ -217,7 +217,7 @@ fn witness_issue_127_two_ends_that_read_different_paths_leave_a_pair_with_no_off
     let lower = PairFacts {
         gate: Gate::Open,
         needs_lane: false,
-        kind: Some(PathKind::Ip),
+        kind: Some(PathKind::Udp),
         role: Role::Lower,
         ..any_facts()
     };

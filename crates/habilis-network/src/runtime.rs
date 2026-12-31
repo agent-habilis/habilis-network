@@ -26,6 +26,7 @@ pub use crate::daemon::{DaemonHolder, SetupError};
 #[cfg(feature = "host")]
 pub use crate::daemon::{OwnerPidError, validate_owner_pid};
 pub use crate::lookup::MdnsHandle;
+pub use crate::member_role::MemberRole;
 pub use crate::transport::SendError;
 pub use habilis_network_doc::SliceError;
 

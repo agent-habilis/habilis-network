@@ -510,7 +510,7 @@ struct ProberSpec {
 impl ProberSpec {
     fn of(params: &RendezvousParams, purpose: ProbePurpose) -> Self {
         let mut options = params.bind_options;
-        // A holder probe on a relay rung must traverse the relay on every probe: keeping IP
+        // A holder probe on a relay rung must traverse the relay on every probe: keeping UDP
         // transports enabled lets `MagicSock` cache our own beacon's local UDP address via
         // `ADD_ADDRESS` during probe 1, blinding subsequent reused probes to a rival on the relay.
         if purpose.is_ask_of_holder() && params.bootstrap_relay.is_some() {

@@ -94,7 +94,7 @@ pub async fn run(
         signal_endpoint = Some(signalling);
 
         // A *second* endpoint for the chat, on the same key, carrying nothing
-        // but the WebRTC transport (`preset()` is Minimal with the IP and relay
+        // but the WebRTC transport (`preset()` is Minimal with the UDP and relay
         // transports and the address lookup cleared).
         //
         // Why not reuse the one above: iroh only fans a connect's Initial out

@@ -36,6 +36,7 @@ pub(crate) struct CollectionSizes {
     pub(crate) seal_keys: usize,
     pub(crate) pending_seal_keys: usize,
     pub(crate) orphaned_endpoints: usize,
+    pub(crate) observers: usize,
 }
 
 /// A counter of the state as a gauge of the census, saturated at the width of this target: a
@@ -82,6 +83,7 @@ impl CollectionSizes {
         sizes.seal_keys = state.seal_keys.len();
         sizes.pending_seal_keys = state.pending_seal_key_count();
         sizes.orphaned_endpoints = state.orphaned_endpoints.len();
+        sizes.observers = state.observers.len();
         sizes
     }
 }
@@ -151,6 +153,20 @@ mod tests {
             CollectionSizes::read(&state).seal_keys,
             1,
             "the seal key is counted"
+        );
+    }
+
+    /// The observer book is a long-lived collection that a stranger can fill, so the census shows it.
+    #[test]
+    fn the_census_counts_the_marked_observers() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = fresh_state();
+        state.note_observer(test_key("ant"));
+
+        assert_eq!(
+            CollectionSizes::read(&state).observers,
+            1,
+            "the mark is counted"
         );
     }
 

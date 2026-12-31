@@ -52,7 +52,7 @@ impl Cell {
             | Self::HabilisNetworkSafariChrome
             | Self::HabilisNetworkNativeNativeWebRtc
             | Self::LadderWebRtc => "webrtc",
-            Self::HabilisNetworkNativeNative | Self::IrohNativeNative | Self::LadderUdp => "ip",
+            Self::HabilisNetworkNativeNative | Self::IrohNativeNative | Self::LadderUdp => "udp",
             Self::LadderMultihopDirect | Self::LadderMultihopThird => "multihop",
             Self::LadderRelay => "relay",
             Self::RawChromeChrome | Self::RawChromeChromeDatagram => "data-channel",
@@ -558,11 +558,11 @@ mod tests {
     fn measured(rtt: Option<Rtt>) -> Measured {
         Measured {
             negotiate_ms: 0.0,
-            path: "ip".to_owned(),
+            path: "udp".to_owned(),
             rounds: vec![Sample {
                 bytes: 1_000_000,
                 elapsed_ms: 10.0,
-                path: "ip".to_owned(),
+                path: "udp".to_owned(),
             }],
             rtt,
             extra: None,

@@ -2,7 +2,7 @@
 pub(crate) struct Sample {
     pub(crate) bytes: usize,
     pub(crate) elapsed_ms: f64,
-    /// `webrtc`, `ip`, `data-channel` or `other` — what carried it.
+    /// `webrtc`, `udp`, `data-channel` or `other` — what carried it.
     pub(crate) path: String,
 }
 

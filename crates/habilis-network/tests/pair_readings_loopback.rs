@@ -1,7 +1,7 @@
 //! The two ends of a pair read the same kind of path again soon after each change (issue #127).
 //!
 //! The lower id offers a `WebRTC` session only while it reads no direct path, and the higher id
-//! waits for that offer. When the lower id reads `Ip` and the higher id reads the relay with no
+//! waits for that offer. When the lower id reads `Udp` and the higher id reads the relay with no
 //! proof of a direct path, nobody offers. The pair leaves that row only when the two readings agree
 //! again, and this test bounds how long that takes.
 
@@ -62,8 +62,8 @@ impl Member {
             .ok()
     }
 
-    /// Blocks the IP paths to `peer`, or opens them again.
-    async fn block_ip_to(&self, peer: &Self, is_blocked: bool) {
+    /// Blocks the UDP paths to `peer`, or opens them again.
+    async fn block_udp_to(&self, peer: &Self, is_blocked: bool) {
         let remote_ports = if is_blocked {
             peer.membership.node.bound_ports().to_vec()
         } else {
@@ -71,7 +71,7 @@ impl Member {
         };
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports,
                     reply,
                 })
@@ -113,7 +113,7 @@ async fn watch(
         let (low, high) = tokio::join!(lower.reading_of(higher), higher.reading_of(lower));
         let low = low.expect("the lower id knows the higher id");
         let high = high.expect("the higher id knows the lower id");
-        let nobody_offers = low.kind.as_deref() == Some("Ip")
+        let nobody_offers = low.kind.as_deref() == Some("Udp")
             && !high.proven
             && matches!(high.kind.as_deref(), None | Some("Relay" | "None"));
         if nobody_offers {
@@ -129,7 +129,7 @@ async fn watch(
 }
 
 /// **A pair does not stay in the row where nobody offers a session**: not after the first link, not
-/// while the IP path is gone at both ends, and not after it comes back.
+/// while the UDP path is gone at both ends, and not after it comes back.
 #[test]
 fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
     ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -172,14 +172,14 @@ fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
         let linked = watch(pair, Duration::from_secs(6), &mut row_began).await;
 
         tokio::join!(
-            lower.block_ip_to(&higher, true),
-            higher.block_ip_to(&lower, true)
+            lower.block_udp_to(&higher, true),
+            higher.block_udp_to(&lower, true)
         );
         let lost = watch(pair, Duration::from_secs(12), &mut row_began).await;
 
         tokio::join!(
-            lower.block_ip_to(&higher, false),
-            higher.block_ip_to(&lower, false)
+            lower.block_udp_to(&higher, false),
+            higher.block_udp_to(&lower, false)
         );
         let back = watch(pair, Duration::from_secs(12), &mut row_began).await;
 
@@ -192,8 +192,8 @@ fn the_two_ends_of_a_pair_do_not_stay_on_readings_where_nobody_offers() {
 
         assert_ne!(
             lost.last.0.as_deref(),
-            Some("Ip"),
-            "the block takes the IP path away, or the test shows nothing: {lost:?}"
+            Some("Udp"),
+            "the block takes the UDP path away, or the test shows nothing: {lost:?}"
         );
         for (step, watched) in [("linked", linked), ("lost", lost), ("back", back)] {
             assert!(

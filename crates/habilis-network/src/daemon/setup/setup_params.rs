@@ -1,5 +1,6 @@
 use super::InjectedEndpoint;
 use crate::gossip::event::NodeSink;
+use crate::member_role::MemberRole;
 use std::path::PathBuf;
 
 use crate::protocol::Nickname;
@@ -68,6 +69,9 @@ pub struct SetupParams {
     /// the derived one; a directory session passes its own (see
     /// [`DIRECTORY_ADVERTISER_COHOST`](crate::daemon::config::DIRECTORY_ADVERTISER_COHOST)).
     pub cohost: Option<CoHostPolicy>,
+    /// What this node does in the mesh. It changes what the application may write, and nothing of
+    /// the transport.
+    pub role: MemberRole,
     /// The shared live-peer counter a directory advertiser re-broadcasts from.
     /// Supplied up front rather than patched onto the returned config, so the
     /// config is complete the moment it exists.
@@ -97,6 +101,7 @@ impl SetupParams {
             protocols: habilis_network_iroh_transport_util::ProtocolSet::default(),
             transports: lookup::TransportOpts::default(),
             cohost: None,
+            role: MemberRole::Member,
             live_count: None,
             keys_in_default_state: false,
         }
@@ -173,6 +178,12 @@ impl SetupParams {
             cohost: Some(cohost),
             ..self
         }
+    }
+
+    /// Set what this node does in the mesh.
+    #[must_use]
+    pub fn role(self, role: MemberRole) -> Self {
+        Self { role, ..self }
     }
 
     /// Set the shared live-peer counter a directory advertiser re-broadcasts from.

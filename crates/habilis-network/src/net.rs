@@ -56,7 +56,7 @@ pub mod direct {
     pub use habilis_network_iroh_webrtc_transport::WebRtcHandle;
     /// Tests only: take UDP away from every connection in the process.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
-    pub use habilis_network_iroh_webrtc_transport::block_ip_paths;
+    pub use habilis_network_iroh_webrtc_transport::block_udp_paths;
 }
 
 /// Snapshot the active transport paths to `node_id`, plus the relay URL

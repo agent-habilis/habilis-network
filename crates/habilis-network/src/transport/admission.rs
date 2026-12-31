@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     /// **Two live connections of one peer.** A session may be detached only when no connection
-    /// of the pair reads below IP. The table reads every live connection, not the first.
+    /// of the pair reads below UDP. The table reads every live connection, not the first.
     #[cfg(feature = "iroh-test-utils")]
     #[test]
     fn the_table_reads_every_live_connection_of_a_peer() {
@@ -1820,8 +1820,8 @@ mod tests {
                 let mut fixture = Fixture::new(4).await;
                 let (peer, first) = fixture.dial().await;
                 assert!(
-                    fixture.admission.any_connection_not_ip(peer),
-                    "one relay connection reads below IP"
+                    fixture.admission.any_connection_not_udp(peer),
+                    "one relay connection reads below UDP"
                 );
                 let relayed =
                     iroh::EndpointAddr::new(peer).with_relay_url(fixture.relay_url.clone());
@@ -1833,13 +1833,13 @@ mod tests {
                 first.close(0u32.into(), b"done");
                 first.closed().await;
                 assert!(
-                    fixture.admission.any_connection_not_ip(peer),
-                    "the second connection is still live and reads below IP"
+                    fixture.admission.any_connection_not_udp(peer),
+                    "the second connection is still live and reads below UDP"
                 );
                 second.close(0u32.into(), b"done");
                 second.closed().await;
                 assert!(
-                    !fixture.admission.any_connection_not_ip(peer),
+                    !fixture.admission.any_connection_not_udp(peer),
                     "no live connection is left"
                 );
                 fixture.shutdown().await;

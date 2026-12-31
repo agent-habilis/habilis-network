@@ -88,7 +88,7 @@ pub(crate) fn build_mesh(
     if let Some(acceptor) = unicast {
         builder = builder.accept(transport::UNICAST_ALPN, acceptor);
     }
-    // …and answers JSEP offers, so a peer that cannot reach us over IP can
+    // …and answers JSEP offers, so a peer that cannot reach us over UDP can
     // still open a direct data channel. Answering is unconditional: the role
     // rule (lower `EndpointId` offers) decides who *dials*, and a peer that
     // never answers can never be dialled by anyone.

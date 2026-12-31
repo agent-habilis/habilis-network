@@ -12,7 +12,7 @@ use crate::transport::LOG_TARGET;
 use crate::daemon::state;
 use crate::transport::probe;
 
-/// Whether a pair needs the lane: **either** end lacking IP is enough. The
+/// Whether a pair needs the lane: **either** end lacking UDP is enough. The
 /// remote is judged by its advertised address, this node by what it knows
 /// about itself.
 ///
@@ -48,7 +48,7 @@ pub(crate) fn wants_session(
     kind: Option<probe::PathKind>,
     proven: bool,
 ) -> bool {
-    let udp_selected = kind == Some(probe::PathKind::Ip);
+    let udp_selected = kind == Some(probe::PathKind::Udp);
     let proven = proven && !proof_is_stale(kind, proven);
     pair_needs_lane || !(udp_selected || proven)
 }
@@ -59,7 +59,7 @@ pub(crate) fn wants_session(
 pub(crate) struct PairFacts {
     /// The gate that stops a pair before any session is weighed.
     pub(crate) gate: Gate,
-    /// Either end lacks IP, so the lane is the only direct path of the pair.
+    /// Either end lacks UDP, so the lane is the only direct path of the pair.
     pub(crate) needs_lane: bool,
     /// The selected path of the pair, if known.
     pub(crate) kind: Option<probe::PathKind>,
@@ -145,7 +145,7 @@ pub(crate) fn session_plan(facts: PairFacts) -> SessionPlan {
         Gate::Open => {}
     }
     if !wants_session(facts.needs_lane, facts.kind, facts.proven) {
-        return if facts.kind == Some(probe::PathKind::Ip) {
+        return if facts.kind == Some(probe::PathKind::Udp) {
             SessionPlan::LeaveUnderUdp
         } else {
             SessionPlan::Leave(Leave::ProvenDirect)
@@ -186,8 +186,8 @@ pub(crate) fn detach_session_under_udp(
         return false;
     };
     if needs_lane
-        || state.pair_path_kind(peer) != Some(probe::PathKind::Ip)
-        || state.webrtc_admission.any_connection_not_ip(peer)
+        || state.pair_path_kind(peer) != Some(probe::PathKind::Udp)
+        || state.webrtc_admission.any_connection_not_udp(peer)
         || !handle.detach(&peer)
     {
         return false;
