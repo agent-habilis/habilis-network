@@ -1715,6 +1715,7 @@ mod tests {
                 until(|| server_hub.has_session(&client.id())).await,
                 "the first round must leave a session on the server"
             );
+            wait_answered(&admission, &server_hub, client.id()).await;
             let round = admission
                 .try_admit_offer(client.id(), &NoSessions)
                 .expect("an offer round of the server to the client");
