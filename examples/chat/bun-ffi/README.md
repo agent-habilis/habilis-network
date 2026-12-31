@@ -13,7 +13,7 @@ bun install                           # once, at the repo root
 
 bun run start --topic star-lake --nick ana     # join a public topic mesh
 bun run start --create --lookup mdns --nick ana  # or create; share the printed id
-bun run start --id <base58> --nick bo          # and join it by id
+bun run start --id <base64> --nick bo          # and join it by id
 ```
 
 `--lookup mdns,dht,relay` (any subset, `--create` only) says how members find

@@ -15,7 +15,7 @@ use std::time::Duration;
 // read per-member logs.
 
 // Mesh ids and tickets carry no sigil and no `://` separator: both are bare
-// Base58Check, told apart by the kind byte inside the payload (see
+// Base64Check, told apart by the kind byte inside the payload (see
 // `protocol::meshes`, `blob::ticket`, `invite::ticket`). Being pure ASCII, an
 // id drops into a path, a URL, or a shell word verbatim.
 
@@ -66,7 +66,7 @@ pub const MAX_SEALED_BODY_BYTES: usize = MAX_LOGICAL_BODY_BYTES + MAX_LOGICAL_BO
 // The reassembly store buffers *partial* multipart bodies until every shard
 // arrives. Its bounds are byte budgets (not shard counts), expressed as
 // multiples of [`MAX_LOGICAL_BODY_BYTES`] so they scale with the input
-// ceiling: sealing (base58) + JSON escaping inflate a body ~1.5×, hence the
+// ceiling: sealing (Base64) + JSON escaping inflate a body ~1.5×, hence the
 // 2× per-group headroom.
 
 /// Ceiling for one partial group's buffered bytes — a sealed max-size body
@@ -255,7 +255,7 @@ mod tests {
         );
     }
 
-    /// A sealed body gets one and a half times the ceiling: sealing inflates a body by about 1.37, and 1.5 keeps the limit that a caller sees.
+    /// A sealed body gets one and a half times the ceiling: sealing inflates a body by about 1.34, and 1.5 keeps the limit that a caller sees.
     #[test]
     fn a_sealed_body_has_one_and_a_half_times_the_ceiling() {
         let _guard = ::habilis_network_test_tracing::init();

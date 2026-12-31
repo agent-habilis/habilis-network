@@ -11,4 +11,4 @@ The crate depends on `iroh-base` only. It pulls no tokio, no QUIC, no
 TLS, and no DNS, so the wire vocabulary is cheap to take anywhere.
 
 See `src/lib.rs` for the API: `Message`, `MeshName`, `Password`, the
-derivation functions, and the base58check codec.
+derivation functions, and the base64check codec.

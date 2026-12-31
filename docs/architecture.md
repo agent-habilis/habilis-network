@@ -172,7 +172,7 @@ A joiner derives all of these locally, before any network contact.
 
 ### 4.3 The mesh id
 
-The mesh id is a bare Base58Check string, called the **join id** in user-facing text.
+The mesh id is a bare Base64Check string, called the **join id** in user-facing text.
 The decoded wire format is: one version byte, the 32-byte seed, the name length and name, the configuration length and configuration.
 No peer address is ever stored, so the mesh is creator-independent.
 The id carries the seed, so the id **is** the bearer credential.
@@ -207,7 +207,7 @@ A relay forwards the frame and can verify the signature, but it cannot open the 
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.
 On a passworded mesh the engine seals every broadcast body with the mesh key.
-A node tells its static key in its signed `PeerInfo`, as the Base58 text `seal`.
+A node tells its static key in its signed `PeerInfo`, as the Base64 text `seal`.
 The key is required: a node refuses a `PeerInfo` that names none.
 The engine keeps the key of each known author key, and `EventLoopState::seal_key_of` reads it.
 The key of a signer that is not known yet waits for its join: 64 keys at most, for 90 s at most.
