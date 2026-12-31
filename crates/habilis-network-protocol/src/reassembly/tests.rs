@@ -2,6 +2,7 @@
 
 use habilis_network_util::clock::Instant;
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::{
@@ -886,6 +887,7 @@ fn an_ask_is_due_after_the_idle_time_and_not_before() {
     );
     let tickets = asks(&mut store, start + REASSEMBLY_ASK_IDLE);
     assert_eq!(tickets.len(), 1, "one ask for one group");
+    assert!(!tickets[0].is_complete(), "a partial group is complete");
     assert_eq!(
         tickets[0].author,
         author_of("a"),
@@ -1040,6 +1042,7 @@ fn a_group_that_completes_says_so_once() {
     give(&mut store, UUID, 2, 3, start);
     let tickets: Vec<_> = store.take_completed().collect();
     assert_eq!(tickets.len(), 1, "another count of tickets than one");
+    assert!(tickets[0].is_complete(), "a whole group is not complete");
     assert_eq!(
         (tickets[0].held, tickets[0].total),
         (3, 3),
@@ -1122,9 +1125,11 @@ fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
         CacheReach::Broadcast,
         vec![frame(3, SHARD_CACHE_BUDGET_BYTES)],
     );
-    let evicted: Vec<_> = cache.frames(&first, &[0..=0]).collect();
+    let evicted: Vec<_> = cache.frames(&first, &[RangeInclusive::new(0, 0)]).collect();
     assert!(evicted.is_empty(), "old group evicted");
-    let kept: Vec<_> = cache.frames(&second, &[0..=0]).collect();
+    let kept: Vec<_> = cache
+        .frames(&second, &[RangeInclusive::new(0, 0)])
+        .collect();
     assert_eq!(kept.len(), 1, "the newest group always stays");
 }
 
@@ -1140,7 +1145,7 @@ fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_ea
         CacheReach::Private,
         vec![frame(SHARD_CACHE_BUDGET_BYTES)],
     );
-    let kept = cache.frames(&shared, &[0..=0]).count();
+    let kept = cache.frames(&shared, &[RangeInclusive::new(0, 0)]).count();
     assert_eq!(kept, 1, "a private group evicted the broadcast group");
     assert_eq!(
         cache.size(),
@@ -1156,7 +1161,7 @@ fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_ea
         cache.drop_broadcast(&shared),
         "the broadcast group was not found"
     );
-    let left = cache.frames(&shared, &[0..=0]).count();
+    let left = cache.frames(&shared, &[RangeInclusive::new(0, 0)]).count();
     assert_eq!(left, 0, "a dropped group is still served");
     assert_eq!(
         cache.size(),
@@ -1173,7 +1178,9 @@ fn one_ask_of_every_index_gets_the_most_shards_of_an_ask_and_no_more() {
     let frame = messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![0; 1]));
     cache.insert(shared.clone(), CacheReach::Broadcast, vec![frame; 1000]);
     let most = REASSEMBLY_ASK_MAX_SHARDS as usize;
-    let served = cache.frames(&shared, &[0..=u32::MAX]).count();
+    let served = cache
+        .frames(&shared, &[RangeInclusive::new(0, u32::MAX)])
+        .count();
     assert_eq!(served, most, "one ask got more than an ask may");
     let split = cache.frames(&shared, &[0..=199, 500..=999]).count();
     assert_eq!(split, most, "the limit counts each range on its own");
