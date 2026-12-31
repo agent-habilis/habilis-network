@@ -751,6 +751,53 @@ mod tests {
         });
     }
 
+    /// A leaver that has not meshed, with a link to the rendezvous alone, hands the `Left` to
+    /// gossip. The tombstones wait in the buffer: the rendezvous gets no message body.
+    #[test]
+    fn a_leaver_that_has_not_meshed_hands_gossip_the_left_alone() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::{QuitParams, shutdown};
+            use crate::daemon::state::RendezvousFlag;
+            use crate::protocol::{Message, MessageKind, PresenceSubtype};
+            use crate::testing::LaneNode;
+
+            let node = LaneNode::start().await;
+            let context = node.context();
+            let mut state = node.state();
+            state.rendezvous_flags.insert(RendezvousFlag::Linked);
+            let (inbound, _unread) = mpsc::channel(1);
+            let mut app = membership::MembershipApp::new(inbound);
+            let name = protocol::MeshName::try_new("test").expect("a name");
+            shutdown(
+                &mut state,
+                &mut app,
+                &context,
+                &QuitParams {
+                    name: &name,
+                    leave_label: "#test",
+                    exit_on_quit: false,
+                },
+            )
+            .await;
+
+            let frames = node.sender.broadcast_frames();
+            let parsed = frames
+                .iter()
+                .map(|frame| Message::parse(frame).expect("a frame that parses"));
+            let kinds: Vec<MessageKind> = parsed.map(|message| message.kind).collect();
+            assert!(
+                matches!(
+                    kinds.as_slice(),
+                    [MessageKind::Presence {
+                        subtype: PresenceSubtype::Left
+                    }]
+                ),
+                "gossip gets the `Left` and no tombstone: {kinds:?}"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// The test binary runs the signal test again, in a process of its own, with the signal to send
     /// in this variable.
     const SIGNAL_CHILD: &str = "HABILIS_TEST_EARLY_SIGNAL_CHILD";
