@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::{
     CacheReach, ReassemblyStore, RepairTicket, ShardIngest, escaped_char_len, probe_shard,
-    shard_body_budget, split_body,
+    shard_body_budget, slot_map, split_body,
 };
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
@@ -1015,6 +1015,17 @@ fn an_ask_names_at_most_256_shards_in_at_most_64_ranges() {
         vec![1..=100, 102..=257],
         "the ask names other shards than the lowest missing ones"
     );
+}
+
+/// The walk for the gaps ends where the ask is full, so one ask of a large group does not read
+/// every slot that the group holds.
+#[test]
+fn the_walk_for_gaps_ends_where_the_ask_is_full() {
+    let mut read = 0_u32;
+    let held = (0..20_000).step_by(2).inspect(|_| read += 1);
+    let ranges = slot_map::missing_ranges(held, 20_000, 256, 64);
+    assert_eq!(ranges.len(), 64, "another count of ranges than the limit");
+    assert_eq!(read, 66, "the walk read past the end of the ask");
 }
 
 #[test]
