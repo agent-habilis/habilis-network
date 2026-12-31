@@ -1,6 +1,8 @@
 //! The slots of one partial multipart body, behind a seam so a proof can use a small map.
 
 use std::collections::BTreeMap;
+use std::iter;
+use std::ops::RangeInclusive;
 
 /// The slots of a group, by index. Production holds a `BTreeMap`, which never allocates by `total`;
 /// a proof holds a small array.
@@ -63,12 +65,30 @@ pub(super) fn fill_slot<Slots: SlotMap>(
     }
 }
 
-/// The indexes below `total` that no slot holds, lowest first, and at most `cap` of them: the shards that a repair asks the author for.
-pub(super) fn missing_indexes<Slots: SlotMap>(slots: &Slots, total: u32, cap: usize) -> Vec<u32> {
-    (0..total)
-        .filter(|index| !slots.has(*index))
-        .take(cap)
-        .collect()
+/// The ranges of indexes below `total` that `held` does not name, lowest first: at most
+/// `max_ranges` ranges of at most `max_shards` indexes in all. `held` is in ascending order, and the
+/// walk ends where a limit is reached.
+pub(super) fn missing_ranges(
+    held: impl Iterator<Item = u32>,
+    total: u32,
+    max_shards: u32,
+    max_ranges: usize,
+) -> Vec<RangeInclusive<u32>> {
+    let mut ranges: Vec<RangeInclusive<u32>> = Vec::new();
+    let mut next = 0;
+    let mut left = max_shards;
+    for index in held.chain(iter::once(total)) {
+        if left == 0 || ranges.len() == max_ranges {
+            break;
+        }
+        if index > next {
+            let count = (index - next).min(left);
+            ranges.push(next..=next + (count - 1));
+            left -= count;
+        }
+        next = index.saturating_add(1);
+    }
+    ranges
 }
 
 #[cfg(kani)]

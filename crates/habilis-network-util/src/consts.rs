@@ -140,16 +140,19 @@ pub const REASSEMBLY_SLOT_OVERHEAD_BYTES: usize = 512;
 /// one occupies (envelope clone + map/key overhead).
 pub const REASSEMBLY_SLOT_MIN_CHARGE_BYTES: usize = 2048;
 
-/// How long a big (unlogged) partial group may sit without progress before
-/// the receiver asks the author to re-send its missing shards (`shard/repair`
-/// over the gossip RPC). Checked on the 1-minute prune tick; with the 300s
-/// idle TTL this yields several repair rounds before the group is reaped.
-pub const REASSEMBLY_REPAIR_IDLE: Duration = Duration::from_mins(1);
+/// How long a partial group with gaps gains no shard before the receiver asks the author for the
+/// missing shards (`shard/repair`), and how long after an ask that only brought some of them.
+pub const REASSEMBLY_ASK_IDLE: Duration = Duration::from_secs(2);
 
-/// Max missing indexes one repair request names (and the serve side honors) —
-/// bounds both the request body and the resend burst; a wider gap heals over
-/// successive rounds.
-pub const REASSEMBLY_REPAIR_MAX_IDXS: usize = 64;
+/// The longest wait between 2 asks of a group that no ask brings a shard for. The wait doubles
+/// from [`REASSEMBLY_ASK_IDLE`] up to this.
+pub const REASSEMBLY_ASK_MAX_WAIT: Duration = Duration::from_mins(1);
+
+/// The most shards that one ask names, and that the author sends for it.
+pub const REASSEMBLY_ASK_MAX_SHARDS: u32 = 256;
+
+/// The most ranges of missing shards that one ask holds.
+pub const REASSEMBLY_ASK_MAX_RANGES: usize = 64;
 
 /// Byte budget of the sender-side shard cache: the serialized frames of recent outbound groups,
 /// kept so a receiver's `shard/repair` request can be served. Every group is cached, and this cache

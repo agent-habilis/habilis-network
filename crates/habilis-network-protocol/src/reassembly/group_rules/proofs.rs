@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use habilis_network_util::consts::{
-    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_REPAIR_IDLE,
-    REASSEMBLY_STALE,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_WAIT, REASSEMBLY_GROUP_MAX_BYTES,
+    REASSEMBLY_MAX_GROUP_LIFETIME, REASSEMBLY_STALE,
 };
 
-use crate::reassembly::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
+use crate::reassembly::group_rules::{
+    self, AskState, GroupFacts, GroupFate, ShardFacts, ShardStep,
+};
 
 /// A shard that contradicts its group, or that fills a slot that is filled, is dropped and never admitted, so it never
 /// changes the group or refreshes it; a shard of a group that it would push past the byte cap evicts the group and is not
@@ -89,34 +91,53 @@ fn a_group_is_kept_only_under_the_stale_window_and_the_lifetime_ceiling() {
     );
 }
 
-/// A repair is due only after an idle window, and one just asked is not due again before a window has passed.
+/// An ask is due at once exactly when 3/4 of the asked burst came; else it waits the idle time at
+/// least and the longest wait at most, and only an ask that brought nothing waits longer than the
+/// idle time.
 #[kani::proof]
-fn a_repair_is_asked_once_for_each_idle_window() {
-    let idle_secs: u64 = kani::any();
-    let ago_secs: u64 = kani::any();
-    let asked: bool = kani::any();
-    kani::assume(idle_secs <= 1 << 40 && ago_secs <= 1 << 40);
-    let idle = Duration::from_secs(idle_secs);
-    let since_last = asked.then_some(Duration::from_secs(ago_secs));
+#[kani::unwind(34)]
+fn an_ask_waits_between_the_idle_time_and_the_longest_wait_unless_the_burst_came() {
+    let size: u32 = kani::any();
+    let came: u32 = kani::any();
+    let gained: bool = kani::any();
+    let silent: u32 = kani::any();
 
-    let due = group_rules::repair_due(idle, since_last);
+    let delay = group_rules::ask_delay(AskState::Asked {
+        size,
+        came,
+        gained,
+        silent,
+    });
 
-    if due {
-        assert!(
-            idle >= REASSEMBLY_REPAIR_IDLE,
-            "a repair is due before the idle window"
-        );
-        assert!(
-            since_last.is_none_or(|ago| ago >= REASSEMBLY_REPAIR_IDLE),
-            "a repair is due twice inside one window"
-        );
-    }
-    let at_once = group_rules::repair_due(idle, Some(Duration::ZERO));
-    assert!(!at_once, "a repair that was just asked is due again");
-    kani::cover!(due && !asked, "a first repair");
-    kani::cover!(due && asked, "a repair after a window");
-    kani::cover!(
-        !due && asked && idle >= REASSEMBLY_REPAIR_IDLE,
-        "a repair held back"
+    let most_came = u64::from(came) * 4 >= u64::from(size) * 3;
+    assert!(
+        (delay == Duration::ZERO) == most_came,
+        "only a burst that mostly came is followed at once"
     );
+    if !most_came {
+        assert!(
+            delay >= REASSEMBLY_ASK_IDLE && delay <= REASSEMBLY_ASK_MAX_WAIT,
+            "a wait outside its bounds"
+        );
+        if gained {
+            assert!(
+                delay == REASSEMBLY_ASK_IDLE,
+                "a group that gains is not backed off"
+            );
+        }
+    }
+    kani::cover!(most_came, "a next burst");
+    kani::cover!(delay == REASSEMBLY_ASK_MAX_WAIT, "the longest wait");
+    kani::cover!(!most_came && gained, "a burst that came in part");
+}
+
+/// A group that was not asked for waits the idle time.
+#[kani::proof]
+fn a_first_ask_waits_the_idle_time() {
+    let delay = group_rules::ask_delay(AskState::NotAsked);
+    assert!(
+        delay == REASSEMBLY_ASK_IDLE,
+        "a first ask that does not wait the idle time"
+    );
+    kani::cover!(delay == REASSEMBLY_ASK_IDLE, "a first ask");
 }

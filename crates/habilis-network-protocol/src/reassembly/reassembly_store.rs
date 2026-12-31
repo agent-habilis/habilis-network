@@ -2,19 +2,22 @@
 
 use super::budget_plan::{self, BudgetPlan, Budgets, Held};
 use super::byte_ledger::ByteLedger;
-use super::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
+use super::group_rules::{self, AskState, GroupFacts, GroupFate, ShardFacts, ShardStep};
 use super::slot_map::{self, SlotFill, SlotMap};
 use super::{RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
-use std::iter;
+use std::ops::RangeInclusive;
+use std::time::Duration;
+use std::{iter, mem};
 
 use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::consts::{
-    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_REPAIR_MAX_IDXS, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
-    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    REASSEMBLY_ASK_MAX_RANGES, REASSEMBLY_ASK_MAX_SHARDS, REASSEMBLY_AUTHOR_BUDGET_BYTES,
+    REASSEMBLY_SLOT_MIN_CHARGE_BYTES, REASSEMBLY_SLOT_OVERHEAD_BYTES,
+    REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 /// What one buffered shard costs against the byte budgets: its body plus the
@@ -59,7 +62,64 @@ pub(super) struct PartialGroup {
     /// Birth instant, for the absolute lifetime ceiling.
     created_at: Instant,
     /// When we last asked the author to re-send missing shards, if ever.
-    last_repair: Option<Instant>,
+    ask: Option<Ask>,
+}
+
+/// The last ask of a partial group.
+#[derive(Debug, Clone)]
+struct Ask {
+    at: Instant,
+    /// The ranges that the ask named, in order.
+    ranges: Vec<RangeInclusive<u32>>,
+    size: u32,
+    came: u32,
+    gained: bool,
+    silent: u32,
+}
+
+impl Ask {
+    /// Counts the shard `index` that the group gained after this ask.
+    fn count(&mut self, index: u32) {
+        self.gained = true;
+        let at = self.ranges.partition_point(|range| *range.end() < index);
+        if self
+            .ranges
+            .get(at)
+            .is_some_and(|range| range.contains(&index))
+        {
+            self.came += 1;
+        }
+    }
+}
+
+/// How many shards one range names.
+fn one_range_count(range: &RangeInclusive<u32>) -> u32 {
+    range.end() - range.start() + 1
+}
+
+/// How many shards `ranges` name.
+fn shard_count(ranges: &[RangeInclusive<u32>]) -> u32 {
+    ranges.iter().map(one_range_count).sum()
+}
+
+impl PartialGroup {
+    /// When the group next asks its author.
+    fn due(&self) -> Instant {
+        let (from, state) = match &self.ask {
+            None => (self.last_seen, AskState::NotAsked),
+            Some(ask) => (
+                self.last_seen.max(ask.at),
+                AskState::Asked {
+                    size: ask.size,
+                    came: ask.came,
+                    gained: ask.gained,
+                    silent: ask.silent,
+                },
+            ),
+        };
+        let delay: Duration = group_rules::ask_delay(state);
+        from + delay
+    }
 }
 
 /// Groups are keyed by `(author key, group)`: only the signer fills its own slots, so a
@@ -95,6 +155,10 @@ const BUDGETS: Budgets = Budgets {
 pub struct ReassemblyStore {
     pub(super) groups: HashMap<GroupKey, PartialGroup>,
     pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
+    /// The tickets of the groups that completed, until the next [`Self::take_asks`].
+    completed: Vec<RepairTicket>,
+    /// No group is due before this. It can be early, after a group gained or went.
+    wake: Option<Instant>,
 }
 
 impl ReassemblyStore {
@@ -155,7 +219,7 @@ impl ReassemblyStore {
                     bytes: 0,
                     last_seen: now,
                     created_at: now,
-                    last_repair: None,
+                    ask: None,
                 });
         group.last_seen = now;
         group.bytes += charge;
@@ -169,14 +233,32 @@ impl ReassemblyStore {
             group.header = Some(shard_msg.clone());
         }
         self.ledger.charge(key.0, charge);
+        if fill == SlotFill::Buffered
+            && let Some(ask) = group.ask.as_mut()
+        {
+            ask.count(shard.index);
+        }
 
         if fill != SlotFill::Complete {
+            let due = group.due();
+            self.wake_by(due);
             return ShardIngest::Buffered;
         }
         let group_id = &key.1;
         let complete = self.evict(&key).expect("just-completed group is stored");
+        let total = complete.total;
         match synthesize_logical(complete, group_id) {
-            Some(logical) => ShardIngest::Complete(Box::new(logical)),
+            Some(logical) => {
+                self.completed.push(RepairTicket {
+                    author: key.0,
+                    group: group_id.clone(),
+                    held: total,
+                    total,
+                    missing: Vec::new(),
+                });
+                self.wake_by(now);
+                ShardIngest::Complete(Box::new(logical))
+            }
             None => ShardIngest::Dropped,
         }
     }
@@ -279,30 +361,57 @@ impl ReassemblyStore {
         )
     }
 
-    /// The groups that stalled long enough to ask their author for the missing shards, each at most
-    /// once per `REASSEMBLY_REPAIR_IDLE` window. Every group qualifies, a small one included: no log
-    /// keeps its shards, so the repair is their only heal.
-    pub fn repair_tickets(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
-        let mut tickets = Vec::new();
+    fn wake_by(&mut self, due: Instant) {
+        self.wake = Some(self.wake.map_or(due, |wake| wake.min(due)));
+    }
+
+    /// When [`Self::take_asks`] may next give a ticket, or `None` when no partial group and no
+    /// ticket waits. It costs nothing: the time can be early, and that call then gives nothing.
+    #[must_use]
+    pub fn next_ask_at(&self) -> Option<Instant> {
+        self.wake
+    }
+
+    /// The tickets that are due at `now`: one for each group that completed since the last call, and
+    /// one for each partial group whose ask is due.
+    pub fn take_asks(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
+        let mut tickets = mem::take(&mut self.completed);
+        let mut wake: Option<Instant> = None;
         for ((author, group_id), group) in &mut self.groups {
-            let idle = now.duration_since(group.last_seen);
-            let since_last = group.last_repair.map(|at| now.duration_since(at));
-            if !group_rules::repair_due(idle, since_last) {
-                continue;
+            if group.due() <= now {
+                let missing = slot_map::missing_ranges(
+                    group.slots.keys().copied(),
+                    group.total,
+                    REASSEMBLY_ASK_MAX_SHARDS,
+                    REASSEMBLY_ASK_MAX_RANGES,
+                );
+                let silent = match &group.ask {
+                    Some(ask) if !ask.gained => ask.silent.saturating_add(1),
+                    Some(_) | None => 0,
+                };
+                group.ask = Some(Ask {
+                    at: now,
+                    size: shard_count(&missing),
+                    ranges: missing.clone(),
+                    came: 0,
+                    gained: false,
+                    silent,
+                });
+                tickets.push(RepairTicket {
+                    author: *author,
+                    group: group_id.clone(),
+                    held: u32::try_from(group.slots.len()).unwrap_or(group.total),
+                    total: group.total,
+                    missing,
+                });
             }
-            group.last_repair = Some(now);
-            let missing =
-                slot_map::missing_indexes(&group.slots, group.total, REASSEMBLY_REPAIR_MAX_IDXS);
-            tickets.push(RepairTicket {
-                author: *author,
-                group: group_id.clone(),
-                missing,
-            });
+            let due = group.due();
+            wake = Some(wake.map_or(due, |other| other.min(due)));
         }
+        self.wake = wake;
         tickets.into_iter()
     }
 
-    /// Remove a group and release its budget.
     fn evict(&mut self, key: &GroupKey) -> Option<PartialGroup> {
         let group = self.groups.remove(key)?;
         self.release(key.0, &group);
