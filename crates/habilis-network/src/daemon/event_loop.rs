@@ -4161,3 +4161,110 @@ mod rung_arm_tests {
         });
     }
 }
+
+/// A run that is refused its claim returns, also when a part of its close does not end.
+#[cfg(all(test, unix, feature = "host"))]
+mod refused_run_tests {
+    use std::future::{self, Future};
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use std::{env, fs, mem, process};
+
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use n0_future::time;
+    use tokio::sync::mpsc;
+    use tokio::time::pause;
+
+    use crate::daemon::registry::daemon_lock_path;
+    use crate::daemon::setup::{SetupKind, SetupParams, setup_mesh};
+    use crate::daemon::{DriverMode, EventLoopConfig};
+    use crate::protocol::{MeshConfig, MeshName, Nickname};
+    use crate::util::tuning::{RENDEZVOUS_CLOSE, router_shutdown};
+    use crate::{embed, membership};
+
+    const ALPN: &[u8] = b"habilis-test/refused/1";
+
+    /// Its shutdown never ends, and lets the thread go.
+    #[derive(Debug, Clone)]
+    struct NeverEnds;
+
+    impl ProtocolHandler for NeverEnds {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+
+        async fn shutdown(&self) {
+            future::pending::<()>().await;
+        }
+    }
+
+    /// The most that the close of a refused run can take by its own bounds, and a margin.
+    fn limit(margin: Duration) -> Duration {
+        router_shutdown() + RENDEZVOUS_CLOSE + margin
+    }
+
+    /// The config of a run that will be refused: its lock file is gone. Its router has `handler`.
+    async fn refused_config(
+        test: &str,
+        handler: impl ProtocolHandler,
+    ) -> (EventLoopConfig, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = env::temp_dir().join(format!("refused-{test}-{}", process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("a test folder");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("a private folder");
+        let nickname = Nickname::try_new("member").expect("a nickname");
+        let kind = SetupKind::Create {
+            name: MeshName::try_new("refused").expect("a name"),
+            config: MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh"),
+            advertise: None,
+            password: None,
+            invite_only: false,
+        };
+        let params: SetupParams =
+            SetupParams::new(nickname.clone(), embed::SilentSink).runtime_base(base.clone());
+        let mut config = setup_mesh(kind, params).await.expect("the setup");
+        let router = Router::builder(config.endpoints.endpoint.clone())
+            .accept(ALPN, handler)
+            .spawn();
+        drop(mem::replace(&mut config.endpoints.router, router));
+        fs::remove_file(daemon_lock_path(&base, &config.mesh.mesh, &nickname))
+            .expect("the lock file of the setup");
+        let (quit, quit_rx) = mpsc::channel(1);
+        // The sender lives as long as the run: a closed channel is a quit.
+        mem::forget(quit);
+        config.runtime.driver = DriverMode::InProcess {
+            msg_tx: None,
+            quit_rx,
+        };
+        (config, base)
+    }
+
+    fn app() -> membership::MembershipApp {
+        membership::MembershipApp::new(mpsc::channel(1).0)
+    }
+
+    #[test]
+    fn a_refused_run_returns_when_a_handler_shutdown_never_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let (config, base) = refused_config("never-ends", NeverEnds).await;
+            pause();
+            let ended = time::timeout(
+                limit(Duration::from_secs(1)),
+                Box::pin(super::run(config, app(), None, None)),
+            )
+            .await;
+            drop(fs::remove_dir_all(base));
+            let ended = ended.expect("the refused run did not return inside its own limits");
+            assert!(ended.is_err(), "the run was not refused");
+        });
+    }
+}

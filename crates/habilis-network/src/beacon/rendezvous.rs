@@ -265,3 +265,30 @@ fn close_detached(endpoint: Endpoint) {
         endpoint.close().await;
     }));
 }
+
+#[cfg(test)]
+mod bounded_close_tests {
+    use std::future;
+    use std::time::Duration;
+
+    use n0_future::time;
+    use tokio::time::pause;
+
+    use super::spawn_bounded_close;
+    use crate::util::tuning::RENDEZVOUS_CLOSE;
+
+    /// A close that never ends holds the sender of its receiver in a pending task. The end of a run
+    /// waits for that receiver with no limit of its own, so the bound of the task must end the wait.
+    #[test]
+    fn a_close_that_never_ends_answers_its_receiver_at_the_bound() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn("habilis_network", "shed beacon");
+            pause();
+            let closed = spawn_bounded_close(RENDEZVOUS_CLOSE, future::pending());
+
+            let answered = time::timeout(RENDEZVOUS_CLOSE + Duration::from_secs(1), closed).await;
+
+            assert_eq!(answered, Ok(Ok(())), "no answer at the bound of the close");
+        });
+    }
+}
