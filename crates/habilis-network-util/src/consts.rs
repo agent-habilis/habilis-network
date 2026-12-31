@@ -56,9 +56,8 @@ pub const MAX_SHARD_TOTAL: u32 = 65_536;
 pub const MAX_LOGICAL_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// Ceiling applied to an already-**sealed** directed body (task legs, RPC).
-/// Sealing base58-encodes the payload (~1.37× inflation), so checking a
-/// sealed body against the raw input ceiling would silently shrink the
-/// documented limit to ~46 `MiB` for directed sends only; 1.5× headroom keeps
+/// Sealing encodes the payload as Base64 text (~1.34× inflation), so checking a sealed body against the raw input
+/// ceiling would silently shrink the documented limit; 1.5× headroom keeps
 /// the caller-facing ceiling uniform at [`MAX_LOGICAL_BODY_BYTES`].
 pub const MAX_SEALED_BODY_BYTES: usize = MAX_LOGICAL_BODY_BYTES + MAX_LOGICAL_BODY_BYTES / 2;
 

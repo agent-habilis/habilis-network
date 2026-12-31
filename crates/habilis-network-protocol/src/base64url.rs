@@ -21,6 +21,25 @@ pub fn encode(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// The length of the text of `bytes` bytes: 4 characters for each 3 bytes, and 2 or 3 for a rest
+/// of 1 or 2. It saturates, so a count that passes the width of the target gives the largest
+/// length, not a wrapped one.
+///
+/// # Examples
+///
+/// ```
+/// use habilis_network_protocol::base64url;
+///
+/// assert_eq!(base64url::encoded_len(32), 43);
+/// assert_eq!(base64url::encoded_len(usize::MAX), usize::MAX);
+/// ```
+#[must_use]
+pub fn encoded_len(bytes: usize) -> usize {
+    (bytes / 3)
+        .saturating_mul(4)
+        .saturating_add((bytes % 3 * 4).div_ceil(3))
+}
+
 /// The bytes of a text that [`encode`] wrote.
 ///
 /// # Errors
@@ -41,7 +60,18 @@ pub fn decode(text: impl AsRef<[u8]>) -> Result<Vec<u8>, DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode};
+    use super::{decode, encode, encoded_len};
+
+    #[test]
+    fn the_length_is_that_of_the_text() {
+        for count in 0..=100 {
+            assert_eq!(
+                encoded_len(count),
+                encode(vec![0; count]).len(),
+                "{count} bytes"
+            );
+        }
+    }
 
     #[test]
     fn each_length_of_rest_comes_back() {
