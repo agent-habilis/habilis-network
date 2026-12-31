@@ -10,6 +10,8 @@ use iroh_base::EndpointId;
 /// End the session with a peer only if it is one that was live before. The doc test compiles it but does not run it.
 ///
 /// ```no_run
+/// # #[cfg(any(feature = "native", feature = "web"))]
+/// # mod with_a_backend {
 /// use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 /// use habilis_network_iroh_webrtc_transport::iroh_base::EndpointId;
 ///
@@ -17,6 +19,7 @@ use iroh_base::EndpointId;
 /// let held = handle.held_sessions();
 /// // Something slow happens, and the peer can open another session in the meantime.
 /// handle.detach_held(&peer, &held)
+/// # }
 /// # }
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
