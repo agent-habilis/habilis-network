@@ -18,6 +18,19 @@ use tokio::sync::mpsc;
 /// or while its runtime shuts down, has no such task, and a late request then stays in the channel.
 pub(crate) struct Requests<Request: Send + 'static>(pub(crate) Option<mpsc::Receiver<Request>>);
 
+#[cfg(all(feature = "host", feature = "mdns"))]
+impl<Request: Send + 'static> Requests<Request> {
+    /// The next request, or `None` when no more can come.
+    pub(crate) async fn recv(&mut self) -> Option<Request> {
+        self.0.as_mut()?.recv().await
+    }
+
+    /// The next request that is in the channel now.
+    pub(crate) fn try_recv(&mut self) -> Option<Request> {
+        self.0.as_mut()?.try_recv().ok()
+    }
+}
+
 impl<Request: Send + 'static> fmt::Debug for Requests<Request> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("Requests").field(&self.0).finish()

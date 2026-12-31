@@ -17,6 +17,7 @@ use tokio::task::unconstrained;
 
 use super::LanEvent;
 use super::mdns_handle::{MdnsHandle, Present};
+use crate::util::requests::Requests;
 
 use iroh::endpoint_info;
 use n0_future::task;
@@ -41,7 +42,7 @@ pub(super) async fn wire(endpoint: &Endpoint) -> Result<MdnsHandle> {
     let events = lookup.subscribe().await;
     let (resolves, from_endpoint) = mpsc::channel(64);
     let (present, handle) = watch::channel(HashMap::new());
-    task::spawn(write_down(events, from_endpoint, present));
+    task::spawn(write_down(events, Requests(Some(from_endpoint)), present));
     let services = endpoint
         .address_lookup()
         .map_err(|err| anyhow::anyhow!("{err:?}"))
@@ -85,7 +86,7 @@ fn note((found, caller): (Found, mpsc::Sender<Found>), present: &watch::Sender<P
 /// that is noted after its end would stay for good.
 async fn write_down(
     mut events: impl Stream<Item = DiscoveryEvent> + Unpin,
-    mut from_endpoint: mpsc::Receiver<Resolve>,
+    mut from_endpoint: Requests<Resolve>,
     present: watch::Sender<Present>,
 ) {
     let mut resolving: stream::SelectAll<Answers> = stream::SelectAll::new();
@@ -99,7 +100,7 @@ async fn write_down(
                 }
                 Some(DiscoveryEvent::Expired { endpoint_id }) => {
                     // Each answer that the lookup gave before this event is ready now.
-                    while let Ok(resolve) = from_endpoint.try_recv() {
+                    while let Some(resolve) = from_endpoint.try_recv() {
                         resolving.push(answers(resolve));
                     }
                     while let Some(Some(found)) = unconstrained(resolving.next()).now_or_never() {
@@ -221,6 +222,9 @@ mod tests {
     use n0_future::{task, time};
     use tokio::sync::{mpsc, watch};
     use tokio::task::yield_now;
+    use tokio::time::pause;
+
+    use crate::util::requests::Requests;
 
     use super::{LanEvent, MdnsHandle, Present, Resolve, spawn_lan_contacts, write_down};
 
@@ -305,7 +309,8 @@ mod tests {
                     };
                     let events = stream::iter([expired]).chain(stream::pending());
 
-                    let writer = task::spawn(write_down(events, from_endpoint, present));
+                    let writer =
+                        task::spawn(write_down(events, Requests(Some(from_endpoint)), present));
                     let answer = time::timeout(Duration::from_secs(1), answered.recv()).await;
 
                     assert!(
@@ -356,5 +361,29 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// The lookup stream of a resolve ends only when its caller channel closes.
+    #[test]
+    fn a_resolve_that_is_sent_as_the_reader_ends_closes_its_answers() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            pause();
+            let (present, _handle) = watch::channel(Present::new());
+            let (resolves, from_endpoint) = mpsc::channel(4);
+            let place = resolves.reserve().await.expect("the channel is open");
+            write_down(stream::empty(), Requests(Some(from_endpoint)), present).await;
+            let (caller, mut answers) = mpsc::channel(4);
+            place.send(Resolve {
+                items: Box::pin(stream::empty()),
+                caller,
+            });
+
+            let end = time::timeout(Duration::from_secs(5), answers.recv()).await;
+
+            assert!(
+                matches!(end, Ok(None)),
+                "the channel of the late resolve was never closed"
+            );
+        });
     }
 }
