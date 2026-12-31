@@ -30,6 +30,7 @@ mod tests {
     use crate::util::clock::Instant;
     use std::time::Duration;
 
+    use super::super::admission::ConnectionHook;
     use super::timeouts::DIAL_FAILURE_COOLDOWN;
     use crate::util::cooldown::Cooldown;
 
@@ -1209,6 +1210,78 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    /// An endpoint of the loopback, with the `hook` of an admission table if it has one.
+    async fn node(hook: Option<ConnectionHook>) -> iroh::Endpoint {
+        let builder =
+            iroh::Endpoint::builder(presets::Minimal).relay_mode(iroh::RelayMode::Disabled);
+        let builder = match hook {
+            Some(hook) => builder.hooks(hook),
+            None => builder,
+        };
+        builder.bind().await.expect("an endpoint")
+    }
+
+    /// **A send to a peer that connected to a full node takes no place of a member.** The inbound connection of the peer
+    /// is an extra. The send dials a connection of its own, or goes over one that is open. The frame arrives, the idle
+    /// member stays, and the peer is still an extra.
+    #[test]
+    fn a_send_to_a_peer_with_an_inbound_extra_takes_no_place_of_a_member() {
+        use super::super::admission::SignalAdmission;
+        use iroh::protocol::Router;
+
+        let guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            for is_open in [false, true] {
+                let row = format!("a connection of this node is open: {is_open}");
+                let admission = SignalAdmission::new(1);
+                let member = testing::endpoint_id(7);
+                admission.note_success(member);
+                let client: iroh::Endpoint = node(Some(admission.connection_hook())).await;
+                let full = Router::builder(client.clone())
+                    .accept(super::super::UNICAST_ALPN, HoldConnection)
+                    .spawn();
+                // shared between the test handler and the assertions
+                let frames = Arc::new(Mutex::new(Vec::new()));
+                let record = RecordFrames {
+                    frames: Arc::clone(&frames),
+                };
+                let server: iroh::Endpoint = node(None).await;
+                let peer = server.id();
+                lookup::add_peer_addr(&lookup::address_book(&client), server.addr());
+                let asking = server.connect(client.addr(), super::super::UNICAST_ALPN);
+                let inbound = asking.await.expect("the peer connects");
+                let asker = Router::builder(server).accept(super::super::UNICAST_ALPN, record);
+                let asker = asker.spawn();
+                wait_until(|| admission.is_extra(peer)).await;
+
+                let pool = super::UnicastPool::new(client.clone(), true);
+                pool.set_admission(admission.clone());
+                if is_open {
+                    let busy = admission.busy(member);
+                    pool.warm_or_dial(peer).await.expect("dial");
+                    assert!(admission.is_extra(peer), "no unit was free: {row}");
+                    drop(busy);
+                }
+                let frame = bytes::Bytes::from_static(b"send");
+                let sent = pool.dial_or_warm_send(peer, frame).await;
+
+                assert!(sent.is_ok(), "the send failed: {sent:?}; {row}");
+                wait_until(|| !frames.lock().expect("frames").is_empty()).await;
+                assert_eq!(pool.dials_to(peer), 1, "the dials of this node; {row}");
+                assert!(
+                    admission.last_use(member).is_some(),
+                    "the idle member went; {row}"
+                );
+                assert!(admission.is_extra(peer), "the peer took a unit; {row}");
+                assert_eq!(admission.direct_units(), 1, "the units; {row}");
+
+                drop(inbound);
+                asker.shutdown().await.expect("shutdown");
+                full.shutdown().await.expect("shutdown");
+            }
+        });
     }
 
     /// **A send waiting on an unprompted dial at a full ceiling rides the extra and evicts nobody.**

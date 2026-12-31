@@ -233,6 +233,11 @@ fn a_step_changes_the_link_that_it_names_and_keeps_a_unit() {
     if after.is_unit() {
         assert!(before.is_unit() || gives, "a unit that no step gave");
     }
+    let is_repeat = (matches!(step, Step::QuicOpened(_)) && before.has_quic())
+        || (matches!(step, Step::SessionOpened(_)) && before.has_session());
+    if is_repeat {
+        assert_eq!(after, before, "a second link of a kind changed the entry");
+    }
     if before.is_unit() && !after.is_unit() {
         let takes = matches!(step, Step::Demoted | Step::PinnedOpened);
         assert!(takes || after == Standing::Nothing, "a peer lost its unit");
@@ -240,6 +245,10 @@ fn a_step_changes_the_link_that_it_names_and_keeps_a_unit() {
     kani::cover!(
         !before.is_unit() && after.is_unit() && before != Standing::Nothing,
         "an extra that takes a unit"
+    );
+    kani::cover!(
+        is_repeat && before.is_extra(),
+        "a second connection or session of an extra"
     );
     kani::cover!(
         before.is_unit() && after.is_unit() && before != after,
