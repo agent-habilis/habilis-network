@@ -175,11 +175,11 @@ pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 #[cfg(feature = "host")]
 pub const MAX_BLOB_STORE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 
-/// Capacity of the unicast inbound channel — frames the `UNICAST_ALPN` acceptor
-/// forwards to the event loop for `gossip::ingest`. Bounded so a peer flooding a
-/// unicast stream can't back-pressure the loop; over the cap a frame is dropped
-/// (non-blocking `try_send`).
-pub const UNICAST_INBOX_CAP: usize = 256;
+/// The places of the unicast inbox: the frames that the `UNICAST_ALPN` acceptor holds for the
+/// event loop, of all connections together. The acceptor takes a place before it says that it holds
+/// a frame, and refuses the frame when there is none, so a flood of frames does not stall the loop.
+/// A frame is 4 `KiB` at most, so a full inbox is 4 `MiB` at most, also in a browser tab.
+pub const UNICAST_INBOX_CAP: usize = 1024;
 
 /// Max bytes for one IPC command line: a full logical body in a JSON envelope
 /// (mesh id, nickname, keys). The body travels JSON-escaped inside the line

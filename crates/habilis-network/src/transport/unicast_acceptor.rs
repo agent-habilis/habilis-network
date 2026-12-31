@@ -21,7 +21,7 @@ use n0_future::task::JoinSet;
 use tokio::sync::mpsc;
 
 use crate::transport::ceiling::EXTRA_IDLE;
-use crate::util::consts::MAX_MESSAGE_SIZE;
+use crate::util::consts::{MAX_MESSAGE_SIZE, UNICAST_INBOX_CAP};
 use crate::util::tuning::DIRECT_IDLE_BACKSTOP;
 
 use super::acknowledgement::Acknowledgement;
@@ -52,15 +52,31 @@ pub(crate) const DROPPED: u8 = 3;
 pub(crate) const HELD: u8 = 1;
 
 /// How many frames of one connection the receiver holds at once. The loop of the connection takes
-/// no new stream while it holds this many, which is back pressure by a rule and not by a timer. A
-/// held frame is up to [`MAX_UNICAST_FRAME`] bytes, so the memory of one connection is at most
-/// this number times that, and it takes this many places of the inbox. A sender that waits for
-/// each frame to be delivered holds one at a time. The idle timeout ends a connection whose held
-/// frames never commit: `SEND_ANSWER_TIMEOUT` (18 s) bounds the wait of a correct sender for the
-/// commit, and the idle timeout (15 min) is far above it. A peer that sends frames and never commits
-/// holds these places for the idle timeout at most, and no other frame of that connection takes
-/// them.
-const MAX_HELD_FRAMES: usize = 16;
+/// no new stream while it holds this many, which is back pressure by a rule and not by a timer. It
+/// bounds the rate of a connection too: a frame holds its place for about 1 round trip, so at 100 ms
+/// this number of frames goes each 100 ms. It is under the 100 bidirectional streams that QUIC
+/// lets a peer open at once.
+///
+/// A held frame is [`MAX_UNICAST_FRAME`] bytes at most (a longer length is refused before any
+/// byte of it is taken), so the frames that 1 connection holds are 256 `KiB` at most. QUIC also
+/// buffers what a peer sent and no task read yet, up to the receive window of the connection
+/// (`QUIC_CONNECTION_RECEIVE_WINDOW`, 16 `MiB`), whatever this number is.
+///
+/// Each held frame takes a place of the inbox, from before [`HELD`] until the loop takes it. A
+/// sender that waits for each frame to be delivered holds one at a time. `SEND_ANSWER_TIMEOUT`
+/// (18 s) bounds the wait of a correct sender for the commit. The idle timeout (15 min) ends a
+/// connection that opens no new stream, and gives back the places of the frames that never
+/// committed. A peer that goes on to open streams keeps them.
+const MAX_HELD_FRAMES: usize = 64;
+
+/// The connections that must all hold their most frames before the inbox is full. While it is
+/// full, each peer is told that its frame is not taken.
+const CONNECTIONS_OF_A_FULL_INBOX: usize = 16;
+
+const _: () = assert!(
+    UNICAST_INBOX_CAP == CONNECTIONS_OF_A_FULL_INBOX * MAX_HELD_FRAMES,
+    "the inbox holds the frames of 16 connections that hold their most"
+);
 
 /// One frame that a peer sent on a unidirectional stream, and the endpoint of the connection that
 /// carried it. The connection is authenticated, so `from` is the peer that opened the stream.
@@ -298,8 +314,6 @@ mod tests {
     use tokio::sync::Notify;
     use tokio::{task, time, time as tokio_time};
 
-    /// A reply of 16 shards is the largest burst of frames to one peer.
-    const BURST: usize = 16;
     /// A server accepting unicast with the given idle timeout, and a client
     /// connected to it.
     async fn connected(
@@ -922,20 +936,17 @@ mod tests {
 
     /// **The receiver holds as many frames as the bound before any of them commits.** With a loop that
     /// handles one stream at a time, the second sender waits for the commit of the first, and a
-    /// burst of frames costs one round trip for each. The 17th stream waits until one ends.
+    /// burst of frames costs one round trip for each. The stream past the bound waits until one ends.
     #[test]
     fn the_receiver_holds_as_many_frames_as_the_bound_and_no_more_before_any_commit() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (tx, mut frames) = mpsc::channel(64);
+            // Room for more than the bound, so that the bound of the connection is the only one.
+            let (tx, mut frames) = mpsc::channel(2 * MAX_HELD_FRAMES);
             let (connection, router, client) =
                 connected_to(UnicastAcceptor::for_test(tx, PayloadPath::RelayAllowed)).await;
 
-            assert_eq!(
-                MAX_HELD_FRAMES, BURST,
-                "the bound holds one burst of shards"
-            );
             let mut held = Vec::new();
-            for index in 0..BURST {
+            for index in 0..MAX_HELD_FRAMES {
                 let frame = format!("frame {index}");
                 let both = time::timeout(
                     Duration::from_secs(5),
@@ -961,7 +972,7 @@ mod tests {
             }
             assert_eq!(
                 frames_taken(&mut frames).await,
-                BURST,
+                MAX_HELD_FRAMES,
                 "every committed frame reached the loop"
             );
             router.shutdown().await.expect("shutdown");
