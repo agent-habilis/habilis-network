@@ -31,6 +31,7 @@ mod tests {
     use std::time::Duration;
 
     use super::super::admission::ConnectionHook;
+    use super::asker::Asker;
     use super::timeouts::DIAL_FAILURE_COOLDOWN;
     use crate::util::cooldown::Cooldown;
 
