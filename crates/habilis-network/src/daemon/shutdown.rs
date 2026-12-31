@@ -705,14 +705,14 @@ mod tests {
     fn the_left_is_the_first_frame_handed_to_gossip() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             use super::{QuitParams, shutdown};
-            use crate::daemon::state::RendezvousFlag;
+            use crate::daemon::state::Overlay;
             use crate::protocol::{Message, MessageKind, PresenceSubtype};
             use crate::testing::LaneNode;
 
             let node = LaneNode::start().await;
             let context = node.context();
             let mut state = node.state();
-            state.rendezvous_flags.insert(RendezvousFlag::Linked);
+            state.overlay = Overlay::Meshed;
             let (inbound, _unread) = mpsc::channel(1);
             let mut app = membership::MembershipApp::new(inbound);
             let name = protocol::MeshName::try_new("test").expect("a name");

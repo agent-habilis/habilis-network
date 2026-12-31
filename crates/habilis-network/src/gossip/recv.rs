@@ -91,8 +91,7 @@ pub(crate) async fn handle_gossip_event(
         // A link that a new subscription names again is not a new link.
         Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
             tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
-            // The rendezvous alone can reach nobody.
-            if node_id != context.rendezvous_id || state.reaches_a_peer() {
+            if node_id != context.rendezvous_id {
                 app.on_link_up(state, context).await;
             }
         }
@@ -108,15 +107,18 @@ pub(crate) async fn handle_gossip_event(
                 relay = relay_label,
                 "gossip neighbor up"
             );
-            // Announce on the first link, not at startup: a joiner's
-            // first link is the rendezvous relay, and `joined` is a
-            // one-shot — sending it before any link exists loses it.
+            // Announce on the first link to a peer, not at startup: `joined` is a
+            // one-shot, and sending it before that link exists loses it. The
+            // rendezvous gets no message body, so its link sends nothing: a
+            // flood for it would also take the window of the next one.
             // Later neighbors only get a `PeerInfo` re-send, and only once
             // per window since any flood: a flapping link must not
             // re-flood our address to the whole mesh on every up-transition
             // (the residual amplifier behind the soak's `neighbor up` storm).
             let now = Instant::now();
-            if state.standing.contains(&Standing::Announced) {
+            if node_id == context.rendezvous_id {
+                tracing::debug!(target: "habilis_network::gossip", "nothing to announce over the rendezvous link");
+            } else if state.standing.contains(&Standing::Announced) {
                 if state.neighbor_up_refloods_peerinfo(now) {
                     broadcast_peer_info(state, context).await;
                     state.last_sent_at = now;
@@ -150,9 +152,6 @@ pub(crate) async fn handle_gossip_event(
                 // This link settles the arbitration: someone holds the port
                 // a pending free verdict read as free.
                 state.forget_rendezvous_verdict();
-                if state.reaches_a_peer() {
-                    app.on_link_up(state, context).await;
-                }
             } else {
                 // `NeighborUp`/`NeighborDown` are the only writers of
                 // `linked_endpoints`: it must mirror the *live* overlay
@@ -2247,7 +2246,7 @@ mod arms_reclaim_tests {
 
 #[cfg(test)]
 mod first_contact_tests {
-    use crate::daemon::state::{Overlay, RendezvousFlag};
+    use crate::daemon::state::{Overlay, RendezvousFlag, Standing};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
     use crate::protocol::{Shard, ShardGroup, UnixSecs};
@@ -3410,17 +3409,15 @@ mod first_contact_tests {
         });
     }
 
-    /// A node with no link to a peer gossips through the rendezvous with a live member. A node
-    /// that is alone does not reach anyone over its own rendezvous.
+    /// The rendezvous gets no message body, so a node with a link to it alone reaches nobody, and
+    /// it keeps its arrival for the first link to a peer.
     #[test]
-    fn a_live_member_behind_the_rendezvous_is_reached() {
-        use crate::protocol::PresenceSubtype;
-
+    fn a_link_to_the_rendezvous_alone_reaches_nobody() {
         #[derive(Default)]
-        struct Reached(Vec<usize>);
+        struct Linked(Vec<usize>);
 
         #[async_trait::async_trait]
-        impl NodeApp for Reached {
+        impl NodeApp for Linked {
             fn classify(&self, _message: &Authored) -> AppClass {
                 AppClass::VALID
             }
@@ -3435,10 +3432,6 @@ mod first_contact_tests {
             }
 
             async fn on_link_up(&mut self, state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
-                assert!(
-                    state.reaches_a_peer(),
-                    "the call says that a peer is reached"
-                );
                 self.0.push(state.linked_peers());
             }
         }
@@ -3448,44 +3441,30 @@ mod first_contact_tests {
             let context = node.context();
             let mut state = fresh_state();
             state.rendezvous_id = Some(context.rendezvous_id);
-            let mut app = Reached::default();
+            let mut app = Linked::default();
             let up = || Some(Ok(Event::NeighborUp(context.rendezvous_id)));
-
-            // Alone, also after a resubscribe that names the link again.
-            handle_gossip_event(up(), &mut state, &mut app, &context).await;
-            state.await_link_confirmation(context.rendezvous_id);
-            handle_gossip_event(up(), &mut state, &mut app, &context).await;
-            assert!(!state.reaches_a_peer(), "a lone node");
-            assert!(app.0.is_empty(), "a lone node was told of a link");
-
             let member = Identity::generate();
-            let name = nick("swift-cedar");
-            state.names.insert(member.author_key(), name.clone());
+            state.names.insert(member.author_key(), nick("swift-cedar"));
             state.peers.insert(member.author_key());
-            assert!(state.reaches_a_peer(), "a live member");
+
             handle_gossip_event(up(), &mut state, &mut app, &context).await;
             state.await_link_confirmation(context.rendezvous_id);
             handle_gossip_event(up(), &mut state, &mut app, &context).await;
-            assert_eq!(
-                app.0,
-                [0, 0],
-                "a call for each link, with no link to a peer"
+            assert!(!state.reaches_a_peer(), "no link to a peer");
+            assert!(
+                !state.overlay_reachable(),
+                "a frame for the rendezvous alone waits"
+            );
+            assert!(app.0.is_empty(), "no link to a peer to tell of");
+            assert!(
+                !state.standing.contains(&Standing::Announced),
+                "the arrival waits for a link that carries it"
             );
 
-            let left = Message::new_left(&node.mesh, &name).sign(&member);
-            let observed = lifecycle::observe(&left, &mut state, &context);
-            lifecycle::handle_presence(
-                lifecycle::PresenceEvent {
-                    message: &left,
-                    subtype: PresenceSubtype::Left,
-                    observed: &observed,
-                },
-                &mut state,
-                &mut app,
-                &context,
-            )
-            .await;
-            assert!(!state.reaches_a_peer(), "the member said goodbye");
+            feed(Event::NeighborUp(endpoint_id(1)), &mut state, &context).await;
+            assert!(state.reaches_a_peer());
+            assert!(state.overlay_reachable());
+            assert!(state.standing.contains(&Standing::Announced));
             node.endpoint.close().await;
         });
     }

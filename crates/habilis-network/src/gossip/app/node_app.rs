@@ -95,11 +95,7 @@ pub trait NodeApp: Send {
     /// engine has sent what it held back. On the first link to a peer, [`Self::on_meshed`] runs
     /// before this.
     ///
-    /// The rendezvous is no peer and is not counted. Its link gives a call only when
-    /// [`EventLoopState::reaches_a_peer`] is true then: a live member is behind it. A node that
-    /// had no link to a peer yet still holds back its broadcasts then. A member can become live
-    /// behind a rendezvous link that is up already, with no call here: [`Self::on_peer_sync`]
-    /// shows that one.
+    /// The rendezvous is no peer: its link gives no call.
     ///
     /// Defaults to a no-op.
     async fn on_link_up(&mut self, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
