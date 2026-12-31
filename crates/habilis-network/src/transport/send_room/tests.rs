@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use std::{iter, thread};
@@ -14,7 +13,7 @@ use iroh_gossip::{
 use n0_future::future::poll_once;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use super::{People, SendRoom, SendRoomWatch, StalledPeer, judge};
 use crate::beacon::{DoorPlan, RendezvousParams, claim};
@@ -113,6 +112,11 @@ struct Hold {
 }
 
 async fn peer(topic: u8) -> Peer {
+    peer_with(topic, None).await
+}
+
+/// [`peer`], which also links to the beacon at the given address, and says when it did.
+async fn peer_with(topic: u8, beacon: Option<(iroh::EndpointAddr, oneshot::Sender<()>)>) -> Peer {
     let (hold, requests): (std_mpsc::Sender<Hold>, _) = std_mpsc::channel();
     let (ready, started) = oneshot::channel();
     thread::spawn(move || {
@@ -124,7 +128,14 @@ async fn peer(topic: u8) -> Peer {
             use n0_future::StreamExt as _;
 
             let node = node().await;
-            let (_sender, mut receiver) = alone(&node, topic).await;
+            let (sender, mut receiver) = alone(&node, topic).await;
+            let mut beacon_up = None;
+            if let Some((address, up)) = beacon {
+                let id = address.id;
+                node.book.add_endpoint_info(address);
+                sender.join_peers(vec![id]).await.expect("join");
+                beacon_up = Some((id, up));
+            }
             drop(ready.send(node.endpoint.addr()));
             loop {
                 match requests.try_recv() {
@@ -136,7 +147,12 @@ async fn peer(topic: u8) -> Peer {
                     Err(std_mpsc::TryRecvError::Empty) => {}
                     Err(std_mpsc::TryRecvError::Disconnected) => break,
                 }
-                drop(timeout(Duration::from_millis(5), receiver.next()).await);
+                if let Ok(Some(Ok(Event::NeighborUp(id)))) =
+                    timeout(Duration::from_millis(5), receiver.next()).await
+                    && let Some((_, up)) = beacon_up.take_if(|(wanted, _)| *wanted == id)
+                {
+                    up.send(()).expect("the test waits");
+                }
             }
             node.router.shutdown().await.expect("shutdown");
         });
@@ -173,6 +189,22 @@ async fn linked(node: &Node, peer: &Peer, topic: u8) -> (MeshSender, GossipRecei
         .expect("joined")
         .split();
     (MeshSender::new(sender), receiver)
+}
+
+/// Waits for the gossip link to `peer`.
+async fn linked_to(receiver: &mut GossipReceiver, peer: iroh::EndpointId) {
+    use n0_future::StreamExt as _;
+
+    let up = async {
+        loop {
+            if let Some(Ok(Event::NeighborUp(id))) = receiver.next().await
+                && id == peer
+            {
+                break;
+            }
+        }
+    };
+    timeout(WAIT, up).await.expect("a link in time");
 }
 
 /// Waits until the room is as `wanted` says.
@@ -409,63 +441,79 @@ fn a_topic_that_is_down_gives_no_room_and_keeps_the_watch() {
     });
 }
 
-/// The host and a slow joiner with the beacon of the topic beside them: the joiner stays eager at
-/// the host, so the host has no room while the joiner takes nothing.
+/// The host and a slow joiner, both linked to the beacon of the topic: the joiner stays eager at
+/// the host, so the host has no room while the joiner takes nothing. A beacon that got bodies was
+/// a second source for the joiner, which pruned one of the two, by which copy came first.
 #[test]
 fn a_slow_joiner_gives_no_room_beside_the_beacon() {
-    use n0_future::StreamExt as _;
-
     traced(async {
-        let secret = SecretKey::generate();
-        let params = RendezvousParams {
-            doors: DoorPlan::none(),
-            topic_id: TopicId::from_bytes([11; 32]),
-            id: secret.public(),
-            secret,
-            bind_ports: vec![0],
-            lookups: LookupOpts::loopback(),
-            bind_options: TransportOpts::default(),
-            relay_transport: PayloadPath::DirectOnly,
-            bootstrap_relay: None,
-            rung_tx: mpsc::unbounded_channel().0,
-            beacon_begun: BeaconBegun::default(),
-        };
-        let node = node().await;
-        let book = lookup::address_book(&node.endpoint);
-        let mut beacon = None;
-        assert!(
-            claim::claim(&params, &node.endpoint, &book, &mut beacon).await,
-            "the beacon binds"
-        );
-        let beacon = beacon.expect("the beacon");
-
-        let peer = peer(11).await;
-        let (sender, mut receiver) = linked(&node, &peer, 11).await;
-        node.book.add_endpoint_info(beacon.endpoint.addr());
-        sender.join_peers(vec![params.id]).await.expect("join");
-        let beacon_up = async {
-            loop {
-                if let Some(Ok(Event::NeighborUp(id))) = receiver.next().await
-                    && id == params.id
-                {
-                    break;
-                }
-            }
-        };
-        timeout(WAIT, beacon_up).await.expect("the beacon links");
-
-        let mut watch = sender.send_room();
-        until(&mut watch, |room| room.has_room).await;
-        let release = peer.hold();
-        fill(&sender, &mut watch).await;
-        assert_eq!(
-            beacon.bodies.load(Ordering::Relaxed),
-            0,
-            "bodies at the beacon"
-        );
-        drop(release);
-        until(&mut watch, |room| room.has_room).await;
-        beacon.shed_and_wait().await;
-        node.router.shutdown().await.expect("shutdown");
+        // With bodies at the beacon the joiner pruned the host in 1 round of 5 or more: 20 rounds
+        // miss that fault in about 1 run of 100.
+        for topic in 20..40 {
+            slow_joiner_round(topic).await;
+        }
     });
+}
+
+async fn slow_joiner_round(topic: u8) {
+    let secret = SecretKey::generate();
+    let params = RendezvousParams {
+        doors: DoorPlan::none(),
+        topic_id: TopicId::from_bytes([topic; 32]),
+        id: secret.public(),
+        secret,
+        bind_ports: vec![0],
+        lookups: LookupOpts::loopback(),
+        bind_options: TransportOpts::default(),
+        relay_transport: PayloadPath::DirectOnly,
+        bootstrap_relay: None,
+        rung_tx: mpsc::unbounded_channel().0,
+        beacon_begun: BeaconBegun::default(),
+    };
+    let node = node().await;
+    let book = lookup::address_book(&node.endpoint);
+    let mut beacon = None;
+    assert!(
+        claim::claim(&params, &node.endpoint, &book, &mut beacon).await,
+        "the beacon binds"
+    );
+    let beacon = beacon.expect("the beacon");
+
+    node.book.add_endpoint_info(beacon.endpoint.addr());
+    let (sender, mut receiver) = alone(&node, topic).await;
+    let sender = MeshSender::new(sender);
+    sender.join_peers(vec![params.id]).await.expect("join");
+    linked_to(&mut receiver, params.id).await;
+
+    // The joiner knows the beacon alone, as a real one does, while the host sends.
+    let (up, peer_at_beacon) = oneshot::channel();
+    let joining = peer_with(topic, Some((beacon.endpoint.addr(), up)));
+    tokio::pin!(joining);
+    let peer = loop {
+        tokio::select! {
+            peer = &mut joining => break peer,
+            () = sleep(Duration::from_millis(5)) => {
+                sender.broadcast(plumbing(3000)).await.expect("broadcast");
+            }
+        }
+    };
+    linked_to(&mut receiver, peer.address.id).await;
+    timeout(WAIT, peer_at_beacon)
+        .await
+        .expect("in time")
+        .expect("the joiner links to the beacon");
+    // A node prunes one of two sources of a frame: give the joiner frames to do it with.
+    for _ in 0..20 {
+        sender.broadcast(plumbing(3000)).await.expect("broadcast");
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut watch = sender.send_room();
+    until(&mut watch, |room| room.has_room).await;
+    let release = peer.hold();
+    fill(&sender, &mut watch).await;
+    drop(release);
+    until(&mut watch, |room| room.has_room).await;
+    beacon.shed_and_wait().await;
+    node.router.shutdown().await.expect("shutdown");
 }
