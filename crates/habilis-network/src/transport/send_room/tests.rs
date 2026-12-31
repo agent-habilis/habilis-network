@@ -7,9 +7,8 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
 use iroh_gossip::{ALPN, Gossip, GossipReceiver, GossipSender, SendRoom as TopicSendRoom, TopicId};
-use n0_future::StreamExt as _;
 use n0_future::future::poll_once;
-use tokio::runtime::Builder as RuntimeBuilder;
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -38,9 +37,9 @@ fn plumbing(bytes: usize) -> WireFrame {
 
 /// A frame that writes to the mesh, as an app broadcast or a State slice.
 fn write() -> WireFrame {
-    let body: String = iter::repeat_with(rand::random::<u32>)
+    let body: String = iter::repeat_with(rand::random)
         .take(3)
-        .map(|word| word.to_string())
+        .map(|word: u32| word.to_string())
         .collect();
     let (mesh, author) = (
         MeshId::from("test"),
@@ -65,7 +64,7 @@ struct Node {
 
 async fn node() -> Node {
     let book = MemoryLookup::new();
-    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+    let endpoint: iroh::Endpoint = iroh::Endpoint::builder(presets::Minimal)
         .bind()
         .await
         .expect("bind a local endpoint");
@@ -74,7 +73,7 @@ async fn node() -> Node {
         .expect("open endpoint")
         .add(book.clone());
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let router = Router::builder(endpoint.clone())
+    let router: Router = Router::builder(endpoint.clone())
         .accept(ALPN, gossip.clone())
         .spawn();
     Node {
@@ -96,7 +95,7 @@ async fn alone(node: &Node, topic: u8) -> (GossipSender, GossipReceiver) {
 
 /// A member on its own runtime and thread, which stops while the test holds it.
 struct Peer {
-    addr: iroh::EndpointAddr,
+    address: iroh::EndpointAddr,
     hold: std_mpsc::Sender<Hold>,
 }
 
@@ -107,14 +106,16 @@ struct Hold {
 }
 
 async fn peer(topic: u8) -> Peer {
-    let (hold, requests) = std_mpsc::channel::<Hold>();
-    let (ready, addr) = oneshot::channel();
+    let (hold, requests): (std_mpsc::Sender<Hold>, _) = std_mpsc::channel();
+    let (ready, started) = oneshot::channel();
     thread::spawn(move || {
-        let runtime = RuntimeBuilder::new_current_thread()
+        let runtime: Runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime");
         runtime.block_on(async move {
+            use n0_future::StreamExt as _;
+
             let node = node().await;
             let (_sender, mut receiver) = alone(&node, topic).await;
             drop(ready.send(node.endpoint.addr()));
@@ -134,7 +135,7 @@ async fn peer(topic: u8) -> Peer {
         });
     });
     Peer {
-        addr: addr.await.expect("the peer started"),
+        address: started.await.expect("the peer started"),
         hold,
     }
 }
@@ -156,9 +157,9 @@ impl Peer {
 
 /// A sender on `topic` of `node` with `peer` as its neighbor.
 async fn linked(node: &Node, peer: &Peer, topic: u8) -> (MeshSender, GossipReceiver) {
-    node.book.add_endpoint_info(peer.addr.clone());
+    node.book.add_endpoint_info(peer.address.clone());
     let topic = TopicId::from_bytes([topic; 32]);
-    let joined = node.gossip.subscribe_and_join(topic, vec![peer.addr.id]);
+    let joined = node.gossip.subscribe_and_join(topic, vec![peer.address.id]);
     let (sender, receiver) = timeout(WAIT, joined)
         .await
         .expect("joined in time")
@@ -241,7 +242,7 @@ fn the_watch_follows_a_resubscribe() {
             }
         });
         closed.await.expect("closed in time");
-        assert!(!watch.current().has_room);
+        assert!(!watch.current().has_room, "a closed mesh");
         drop(release);
         node.router.shutdown().await.expect("shutdown");
     });
@@ -255,7 +256,7 @@ fn a_room_from_before_a_broadcast_of_any_clone_is_no_room() {
         let (gossip, _receiver) = alone(&node, 4).await;
         let sender = MeshSender::new(gossip);
         let mut watch = sender.send_room();
-        assert!(watch.current().has_room);
+        assert!(watch.current().has_room, "nothing was broadcast");
         for frame in [write(), plumbing(10)] {
             let effect = frame.effect();
             sender.clone().broadcast(frame).await.expect("broadcast");
@@ -277,7 +278,7 @@ fn a_refused_write_of_an_observer_leaves_the_room() {
         let mut watch = sender.send_room();
         let refused = sender.broadcast(write()).await;
         assert!(matches!(refused, Err(SendError::Observer)), "{refused:?}");
-        assert!(watch.current().has_room);
+        assert!(watch.current().has_room, "nothing was handed in");
         sender.broadcast(plumbing(10)).await.expect("broadcast");
         assert!(!watch.current().has_room, "its presence counts");
         until(&mut watch, |room| room.has_room).await;
@@ -294,7 +295,8 @@ fn a_stalled_member_has_its_name_and_an_unknown_endpoint_is_not_listed() {
     let people = People::from([(known, bob.clone())]);
     let mut topic = TopicSendRoom::default();
     topic.stalled = vec![unknown, known];
-    assert_eq!(judge(&topic, 0, &people).stalled, [bob]);
+    let stalled = judge(&topic, 0, &people).stalled;
+    assert_eq!(stalled, [bob], "the known one alone");
 }
 
 /// The whole way, with a peer that takes nothing for the 10 s of the gossip.
@@ -305,13 +307,13 @@ fn a_peer_that_takes_nothing_is_listed_by_name_and_the_node_has_room() {
         let peer = peer(6).await;
         let (sender, _receiver) = linked(&node, &peer, 6).await;
         let bob = person("bob");
-        sender.name_people(People::from([(peer.addr.id, bob.clone())]));
+        sender.name_people(People::from([(peer.address.id, bob.clone())]));
         let mut watch = sender.send_room();
         let release = peer.hold();
         fill(&sender, &mut watch).await;
         let room = until(&mut watch, |room| !room.stalled.is_empty()).await;
-        assert_eq!(room.stalled, [bob]);
-        assert!(room.has_room);
+        assert_eq!(room.stalled, [bob], "by its name");
+        assert!(room.has_room, "a stalled member does not count");
         drop(release);
         node.router.shutdown().await.expect("shutdown");
     });
@@ -333,7 +335,7 @@ fn a_sender_of_a_live_topic_starts_from_its_count() {
         let (second, _second_events) = alone(&node, 7).await;
         let second = MeshSender::new(second);
         let mut of_second = second.send_room();
-        assert!(of_second.current().has_room);
+        assert!(of_second.current().has_room, "the count before it");
         second.broadcast(plumbing(10)).await.expect("broadcast");
         assert!(!of_second.current().has_room, "not yet taken in");
         until(&mut of_second, |room| room.has_room).await;
@@ -378,7 +380,7 @@ fn a_topic_that_is_down_gives_no_room_and_keeps_the_watch() {
         let (gossip, _receiver) = alone(&node, 9).await;
         let mut sender = MeshSender::new(gossip);
         let mut watch = sender.send_room();
-        assert!(watch.current().has_room);
+        assert!(watch.current().has_room, "a live topic");
         sender.topic_down();
         assert!(!watch.current().has_room, "no topic");
         let waits = timeout(Duration::from_millis(200), watch.changed()).await;
@@ -395,7 +397,7 @@ fn a_topic_that_is_down_gives_no_room_and_keeps_the_watch() {
             }
         });
         gone.await.expect("an error once the sender is gone");
-        assert!(!watch.current().has_room);
+        assert!(!watch.current().has_room, "no sender");
         node.router.shutdown().await.expect("shutdown");
     });
 }

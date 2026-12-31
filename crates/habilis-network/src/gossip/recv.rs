@@ -3392,14 +3392,15 @@ mod first_contact_tests {
                 handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;
                 counts.push(state.linked_peers());
             }
-            assert_eq!(counts, [0, 1, 0, 1]);
-            assert_eq!(app.0, ["meshed", "link up", "link up"]);
+            assert_eq!(counts, [0, 1, 0, 1], "the rendezvous is no peer");
+            assert_eq!(app.0, ["meshed", "link up", "link up"], "each link");
 
             // A resubscribe: the link waits for the new topic to name it, and its name is news.
             state.await_link_confirmation(context.rendezvous_id);
             handle_gossip_event(Some(Ok(up(peer))), &mut state, &mut app, &context).await;
-            assert_eq!(state.linked_peers(), 1);
-            assert_eq!(app.0, ["meshed", "link up", "link up", "link up"]);
+            assert_eq!(state.linked_peers(), 1, "one link, named again");
+            let told = ["meshed", "link up", "link up", "link up"];
+            assert_eq!(app.0, told, "a confirmed link is news");
             node.endpoint.close().await;
         });
     }
@@ -3412,14 +3413,14 @@ mod first_contact_tests {
             let context = node.context();
             let mut state = fresh_state();
             let mut watch = context.sender.send_room();
-            assert!(watch.current().has_room);
+            assert!(watch.current().has_room, "a live topic");
             // The line that the end of the stream is logged with, and the test asserts that too.
             ::habilis_network_test_tracing::expect_warn(
                 "habilis_network::gossip",
                 "gossip stream ended",
             );
             handle_gossip_event(None, &mut state, &mut Inert, &context).await;
-            assert!(!watch.current().has_room);
+            assert!(!watch.current().has_room, "the stream ended");
             node.endpoint.close().await;
         });
     }

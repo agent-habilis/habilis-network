@@ -2126,19 +2126,16 @@ impl EventLoopState {
     /// The member behind each of `endpoints` that has one, for
     /// [`SendRoom::stalled`](crate::ops::SendRoom::stalled). The rendezvous is no member.
     pub(crate) fn people_at(&self, endpoints: &[EndpointId]) -> People {
-        let others = endpoints
-            .iter()
-            .filter(|id| Some(**id) != self.rendezvous_id);
-        others
-            .filter_map(|id| {
-                let key = *self.names.keys().find(|key| {
-                    self.address_of(key)
-                        .is_some_and(|address| address.id == *id)
-                })?;
-                let nickname = self.names.get(&key)?.clone();
-                Some((*id, StalledPeer::new(key, nickname)))
-            })
-            .collect()
+        let mut people = People::new();
+        for (key, nickname) in &self.names {
+            let Some(id) = self.address_of(key).map(|address| address.id) else {
+                continue;
+            };
+            if endpoints.contains(&id) && self.rendezvous_id != Some(id) {
+                people.insert(id, StalledPeer::new(*key, nickname.clone()));
+            }
+        }
+        people
     }
 
     /// The key that a send by nickname goes to: the one live key that uses `nickname`, as

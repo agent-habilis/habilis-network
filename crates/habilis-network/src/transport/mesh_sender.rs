@@ -42,8 +42,10 @@ pub struct MeshSender {
     tally: WireOutTally,
     role: MemberRole,
     /// The topic of now, for each [`SendRoomWatch`].
+    // Each clone of the sender tells the same watches.
     topics: Arc<watch::Sender<TopicNow>>,
     /// The names of the stalled endpoints, see [`MeshSender::name_people`].
+    // The loop names them on its clone, and every watch reads them.
     people: Arc<watch::Sender<People>>,
     /// The bytes of every broadcast frame, in order, so a test can count what a node puts on the
     /// wire.
@@ -55,6 +57,7 @@ impl MeshSender {
     pub(crate) fn new(gossip: GossipSender) -> Self {
         let topic = Topic::new(gossip);
         Self {
+            // Shared by every clone, as the gossip below.
             topics: Arc::new(watch::Sender::new(TopicNow::Live(topic.live()))),
             people: Arc::default(),
             // the sender is shared by the mesh handles, which swap the gossip under it
@@ -183,6 +186,7 @@ impl MeshSender {
 #[derive(Debug, Clone)]
 struct Topic {
     gossip: GossipSender,
+    // Shared by every clone of the sender, which all count into the one topic.
     handed: Arc<watch::Sender<u64>>,
 }
 

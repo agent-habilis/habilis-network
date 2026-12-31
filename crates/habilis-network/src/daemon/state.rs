@@ -1403,7 +1403,7 @@ mod tests {
             .iter()
             .map(|(id, person)| (*id, person.key, person.nickname.clone()))
             .collect();
-        assert_eq!(names, [(bobs, bob, nick("bob"))]);
+        assert_eq!(names, [(bobs, bob, nick("bob"))], "the member alone");
     }
 
     /// A nickname maps to the one live key that uses it. It names no key when no live key uses
