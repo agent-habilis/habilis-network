@@ -1136,6 +1136,30 @@ fn a_group_that_completes_says_so_once() {
     );
 }
 
+/// Two keys use one nickname. Each stalls a group, and each ask names the key that sent the
+/// shards, so it goes to the key that holds them.
+#[test]
+fn an_ask_of_a_twin_nickname_goes_to_the_key_that_sent_the_shards() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let old_group = group("00000000-0000-4000-8000-0000000000a1");
+    let new_group = group("00000000-0000-4000-8000-0000000000a2");
+    for (key, shard_group) in [("old", &old_group), ("new", &new_group)] {
+        let shard = Shard::new(shard_group.clone(), 20);
+        ingest(&mut store, &shard_msg("body", key, shard), start);
+    }
+
+    let mut tickets = asks(&mut store, start + REASSEMBLY_ASK_IDLE);
+    tickets.sort_by_key(|ticket| ticket.group.to_string());
+
+    let authors: Vec<AuthorKey> = tickets.iter().map(|ticket| ticket.author).collect();
+    assert_eq!(
+        authors,
+        [author_of("old"), author_of("new")],
+        "an ask names a key other than the one that sent the shards"
+    );
+}
+
 #[test]
 fn complete_is_said_again_at_most_once_in_the_idle_time() {
     let start = Instant::now();
