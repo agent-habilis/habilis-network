@@ -2608,10 +2608,11 @@ mod tests {
 
                 drop(busy);
                 let _third = fixture.dial().await;
-                assert!(
-                    fixture.next_closed(Duration::from_secs(10)).await.is_some(),
-                    "once the send has ended an admission evicts again"
-                );
+                let (evicted, _) = fixture
+                    .next_closed(Duration::from_secs(10))
+                    .await
+                    .expect("once the send has ended an admission evicts again");
+                assert_eq!(evicted, first, "the extra is not the victim");
                 fixture.shutdown().await;
             },
         );
