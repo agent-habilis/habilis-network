@@ -30,6 +30,7 @@ mod gate;
 mod kani;
 mod matrix;
 mod mutants;
+mod quick;
 mod scope;
 mod selection;
 mod util;
@@ -54,6 +55,12 @@ struct Cli {
 // drift out of step with the code.
 #[derive(Subcommand)]
 enum Task {
+    /// The fast loop of an edit: clippy of the libraries and binaries, and the unit tests of a
+    /// name. Not the gate.
+    Quick {
+        /// Also run each unit test whose name holds this text. A name with no match is an error.
+        name: Option<String>,
+    },
     /// Run the whole gate: fmt, clippy, doc links, the check matrix, wasm, tests.
     Ci {
         #[command(flatten)]
@@ -176,7 +183,8 @@ fn main() -> ExitCode {
     // cargo needs files of the target folder while cargo holds no lock of its own.
     let claim = match cli.task {
         Task::Test { .. } | Task::Ci { .. } => Some(Claim::CleanFirst),
-        Task::Lint { .. }
+        Task::Quick { .. }
+        | Task::Lint { .. }
         | Task::Check { .. }
         | Task::Doc { .. }
         | Task::Wasm { .. }
@@ -201,6 +209,7 @@ fn main() -> ExitCode {
 fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
     match task {
         Task::Warm { checkout } => warm::run(sh, &checkout),
+        Task::Quick { name } => quick::run(sh, name.as_deref()),
         Task::Ci { scope } => scoped(sh, &scope, dev::ci),
         Task::Fmt { check, scope } => {
             let Some(scope) = scope.resolve(sh)? else {

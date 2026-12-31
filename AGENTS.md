@@ -8,15 +8,16 @@ This file guides work on the code. The README of each crate describes what that 
 
 After each edit, run the smallest check that can fail. Run the full gate 1 time, before the push.
 
-1. 1 unit test, for a change that the test covers: `cargo test -p habilis-network --lib <name>`. After a 1-line edit in `habilis-network` it takes about 5 s.
-2. 1 test file, for a change of behavior between members: `cargo test -p habilis-network --test creator_state_write_loopback`. It is the smallest mesh test: 1 test. After a 1-line edit in `habilis-network` it takes about 4 s. For a file that needs `iroh-test-utils`, add `--features iroh-test-utils`.
-3. Lint after your uncommitted edit: `cargo task lint --changed --base HEAD`. Cargo gets `--workspace` and compiles only what the edit made stale. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
-4. Tests of the crates that your edit selects: `cargo task test --changed --base HEAD`. It runs the test programs of those crates only, and the doc tests of the whole workspace. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
-5. The full gate, before the push: `cargo task ci`.
+1. The quick loop, while you write: `cargo task quick` lints the libraries and binaries of the workspace, and `cargo task quick <name>` also runs each unit test whose name holds `<name>`. After a 1-line edit in `habilis-network` they take about 4 s and about 13 s. A name with no match is an error. `cargo task lint --changed --base HEAD` and then step 2 take about 62 s for the same edit.
+2. 1 unit test, for a change that the test covers: `cargo test -p habilis-network --lib <name>`. After a 1-line edit in `habilis-network` it takes about 8 s.
+3. 1 test file, for a change of behavior between members: `cargo test -p habilis-network --test creator_state_write_loopback`. It is the smallest mesh test: 1 test. After a 1-line edit in `habilis-network` it takes about 4 s. For a file that needs `iroh-test-utils`, add `--features iroh-test-utils`.
+4. Lint after your uncommitted edit: `cargo task lint --changed --base HEAD`. Cargo gets `--workspace` and compiles only what the edit made stale. After a 1-line edit it takes about 3 s in `habilis-network-stream-cli` and about 43 s in `habilis-network`.
+5. Tests of the crates that your edit selects: `cargo task test --changed --base HEAD`. It runs the test programs of those crates only, and the doc tests of the whole workspace. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
+6. The full gate, before the push: `cargo task ci`.
 
-A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
+A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1, 2 or 3 while you write, and step 4 and 5 when the change is complete.
 
-A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
+A fast step is not the gate. Step 1 lints no test code, runs no mesh test and turns on no feature that is off. Steps 2 and 3 build 1 feature set and lint nothing. Step 4 runs no test and no wasm32 build. No step before step 6 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.
 
 A step that says `running 0 tests` checked nothing: a test file behind a feature compiles empty without that feature.
 
