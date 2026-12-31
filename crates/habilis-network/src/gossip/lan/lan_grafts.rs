@@ -133,9 +133,18 @@ impl LanGrafts {
         record.contact = LanContact::asked_first(earlier);
     }
 
-    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again.
-    pub(crate) fn forget(&mut self, id: &EndpointId) {
-        self.records.remove(id);
+    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again. It
+    /// gives the address that the member announced last.
+    pub(crate) fn forget(&mut self, id: &EndpointId) -> Option<EndpointAddr> {
+        self.records.remove(id).map(|record| record.address)
+    }
+
+    /// The addresses that the member announced before and that `address`, its new announcement, does not name: each
+    /// announcement names all of them.
+    pub(crate) fn withdrawn_by(&self, address: &EndpointAddr) -> Option<EndpointAddr> {
+        let mut old = self.records.get(&address.id)?.address.clone();
+        old.addrs.retain(|before| !address.addrs.contains(before));
+        (!old.addrs.is_empty()).then_some(old)
     }
 }
 
