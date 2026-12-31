@@ -414,7 +414,7 @@ impl Forwarder {
     }
 
     /// Insert and spawn a fresh writer task for `dst`, replacing any dead entry.
-    /// `None` once [`MAX_WRITERS`] are live.
+    /// `None` once [`MAX_WRITERS`](super::MAX_WRITERS) are live.
     ///
     /// Refusing rather than evicting is deliberate: a flood of cells for invented destinations must not walk the
     /// real neighbours out of the map. Each spawned writer gives up after `DIAL_ATTEMPTS` and removes its own
