@@ -26,6 +26,10 @@ use tokio::{sync, time};
 /// joiners. Each joiner ends with five links, above the release count of three.
 const GROUP: usize = 6;
 
+/// The 1 log filter of the binary: the subscriber is installed once, by the test that starts first.
+const LOG_FILTER: &str = "habilis_network=info,habilis_network::transport=debug,\
+    habilis_network::beacon=debug,habilis_network::gossip=info,habilis_ladder=trace";
+
 fn serial() -> &'static sync::Mutex<()> {
     static SERIAL: OnceLock<sync::Mutex<()>> = OnceLock::new();
     SERIAL.get_or_init(|| sync::Mutex::new(()))
@@ -371,10 +375,7 @@ async fn leave_all(members: Vec<Member>) {
 /// through it.
 #[test]
 fn a_late_joiner_finds_a_mesh_where_every_member_let_go_of_the_rendezvous() {
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
-             habilis_ladder=trace",
-    );
+    let guard = habilis_network_test_tracing::init_capturing(LOG_FILTER);
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
@@ -397,10 +398,7 @@ fn a_late_joiner_finds_a_mesh_where_every_member_let_go_of_the_rendezvous() {
 /// that may host it.
 #[test]
 fn the_beacon_holder_leaving_is_replaced_though_every_other_member_let_go_of_it() {
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
-             habilis_ladder=trace",
-    );
+    let guard = habilis_network_test_tracing::init_capturing(LOG_FILTER);
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
@@ -429,9 +427,7 @@ fn the_beacon_holder_leaving_is_replaced_though_every_other_member_let_go_of_it(
 fn one_other_member_takes_the_beacon_when_the_lowest_one_cannot() {
     /// The last turn: three steps of 2 s and a random part of one more.
     const LAST_TURN: Duration = Duration::from_secs(8);
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network=info,habilis_network::beacon=debug,habilis_network::gossip=info",
-    );
+    let guard = habilis_network_test_tracing::init_capturing(LOG_FILTER);
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
@@ -473,10 +469,7 @@ fn one_other_member_takes_the_beacon_when_the_lowest_one_cannot() {
 /// the heal brings it back once the direct path returns.
 #[test]
 fn a_link_left_on_the_relay_is_closed_and_the_heal_brings_it_back() {
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
-             habilis_ladder=trace",
-    );
+    let guard = habilis_network_test_tracing::init_capturing(LOG_FILTER);
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
@@ -549,10 +542,7 @@ fn refs(members: &[Member]) -> Vec<&Member> {
 /// cut.
 #[test]
 fn a_cut_between_two_members_closes_their_link_and_leaves_the_others() {
-    let guard = habilis_network_test_tracing::init_capturing(
-        "habilis_network=info,habilis_network::transport=debug,habilis_network::gossip=info,\
-             habilis_ladder=trace",
-    );
+    let guard = habilis_network_test_tracing::init_capturing(LOG_FILTER);
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let _serial = serial().lock().await;
         habilis_network_test_tracing::clear_captured_logs();
@@ -634,12 +624,17 @@ fn a_cut_between_two_members_closes_their_link_and_leaves_the_others() {
             ladder_lines(cut_at, &one_id, &two),
             ladder_lines(cut_at, &two_id, &one)
         );
+        let unseen = [(&one_id, &two), (&two_id, &one)]
+            .iter()
+            .any(|(local, remote)| ladder_lines(cut_at, local, remote).is_empty());
+        let why = if unseen {
+            "the log has no ladder line of a member about the other since the cut"
+        } else {
+            "the ladder of the pair still chose a UDP path"
+        };
         dump_logs();
         leave_all(members).await;
-        assert!(
-            cut_took,
-            "the cut never took: the ladder of the pair still chose a UDP path\n{ladder}\n{trace}"
-        );
+        assert!(cut_took, "the cut never took: {why}\n{ladder}\n{trace}");
         assert!(closed, "the cut link was never closed\n{trace}");
         assert!(others, "the cut reached nodes it did not name\n{trace}");
         assert!(healed, "the link never came back after the cut\n{trace}");

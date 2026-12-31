@@ -95,6 +95,13 @@ pub(crate) const STEPS: &[Step] = &[
         scope: Scope::Crate("habilis-network"),
         args: &["--features", "iroh-test-utils"],
     },
+    // The workspace rows compile the tests with the features that other members turn on. This
+    // row gives each target of the package `iroh-test-utils` alone.
+    Step {
+        kind: Kind::Check,
+        scope: Scope::Crate("habilis-network"),
+        args: &["--features", "iroh-test-utils", "--all-targets"],
+    },
     Step {
         kind: Kind::Check,
         scope: Scope::Crate("habilis-network-iroh-webrtc-transport"),
@@ -304,17 +311,6 @@ pub(crate) const STEPS: &[Step] = &[
         kind: Kind::Test,
         scope: Scope::Crate("tasks"),
         args: &["--features", "bench,mesh"],
-    },
-    // The workspace row already runs the relay-policy proofs
-    // (`tests/relay_lookup_only_*.rs`, `tests/mesh_transport_lists.rs`):
-    // habilis-network-stream's dev-dependency on habilis-network
-    // (`crates/habilis-network-stream/Cargo.toml`) turns on `iroh-test-utils`, and cargo
-    // unifies features across the workspace. This row compiles them without
-    // that help, so they cannot rot if habilis-network-stream drops the feature.
-    Step {
-        kind: Kind::Test,
-        scope: Scope::Crate("habilis-network"),
-        args: &["--features", "iroh-test-utils", "--all-targets", "--no-run"],
     },
     // The two gate cells of the send ladder matrix (`tests/send_ladder_matrix.rs`):
     // the default list with UDP blocked, and the pair that goes through a third
@@ -666,6 +662,33 @@ mod tests {
                 "no libtest argument and no `--no-run` in a workspace test row: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn ci_and_the_gate_check_each_test_with_the_feature_alone() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        let row = STEPS
+            .iter()
+            .find(|step| {
+                step.kind == Kind::Check
+                    && matches!(step.scope, Scope::Crate("habilis-network"))
+                    && step.args == ["--features", "iroh-test-utils", "--all-targets"]
+            })
+            .expect("a check row for each target with the feature alone");
+        let command = format!("cargo {}", row.command(Packages::Workspace).join(" "));
+
+        assert_eq!(
+            command,
+            "cargo check -p habilis-network --features iroh-test-utils --all-targets"
+        );
+        assert!(!row.skipped_in_ci(), "no other row does its work");
+        assert!(
+            workflow
+                .lines()
+                .any(|line| line.trim().strip_prefix("run: ") == Some(command.as_str())),
+            "`ci.yml` does not run {command}"
+        );
     }
 
     #[test]
