@@ -5,14 +5,15 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::{
-    ReassemblyStore, RepairTicket, ShardIngest, escaped_char_len, probe_shard, shard_body_budget,
-    split_body,
+    CacheReach, ReassemblyStore, RepairTicket, ShardIngest, escaped_char_len, probe_shard,
+    shard_body_budget, split_body,
 };
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
 use habilis_network_util::consts::{
     MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_ASK_IDLE, REASSEMBLY_AUTHOR_BUDGET_BYTES,
     REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
+    SHARD_CACHE_BUDGET_BYTES,
 };
 
 use crate::messages;
@@ -1084,13 +1085,16 @@ fn a_message_that_is_no_shard_gives_no_ask_and_no_timer() {
 
 #[test]
 fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
-    use habilis_network_util::consts::SHARD_CACHE_BUDGET_BYTES;
     let _guard = ::habilis_network_test_tracing::init();
     let mut cache = super::ShardCache::default();
     let first = group("00000000-0000-4000-8000-0000000000c1");
     let frame =
         |tag: u8, len: usize| messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![tag; len]));
-    cache.insert(first.clone(), vec![frame(1, 10), frame(2, 10)]);
+    cache.insert(
+        first.clone(),
+        CacheReach::Broadcast,
+        vec![frame(1, 10), frame(2, 10)],
+    );
     let served: Vec<_> = cache.frames(&first, &[1, 7]).collect();
     assert_eq!(served.len(), 1, "out-of-range idx skipped");
     assert_eq!(
@@ -1101,11 +1105,52 @@ fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
 
     // A budget-filling newcomer evicts the oldest group whole.
     let second = group("00000000-0000-4000-8000-0000000000c2");
-    cache.insert(second.clone(), vec![frame(3, SHARD_CACHE_BUDGET_BYTES)]);
+    cache.insert(
+        second.clone(),
+        CacheReach::Broadcast,
+        vec![frame(3, SHARD_CACHE_BUDGET_BYTES)],
+    );
     let evicted: Vec<_> = cache.frames(&first, &[0]).collect();
     assert!(evicted.is_empty(), "old group evicted");
     let kept: Vec<_> = cache.frames(&second, &[0]).collect();
     assert_eq!(kept.len(), 1, "the newest group always stays");
+}
+
+#[test]
+fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_early() {
+    let mut cache = super::ShardCache::default();
+    let shared = group("00000000-0000-4000-8000-0000000000d1");
+    let private = group("00000000-0000-4000-8000-0000000000d2");
+    let frame = |len: usize| messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![0; len]));
+    cache.insert(shared.clone(), CacheReach::Broadcast, vec![frame(10)]);
+    cache.insert(
+        private.clone(),
+        CacheReach::Private,
+        vec![frame(SHARD_CACHE_BUDGET_BYTES)],
+    );
+    let kept = cache.frames(&shared, &[0]).count();
+    assert_eq!(kept, 1, "a private group evicted the broadcast group");
+    assert_eq!(
+        cache.size(),
+        (2, SHARD_CACHE_BUDGET_BYTES + 10),
+        "both groups count"
+    );
+
+    assert!(
+        !cache.drop_broadcast(&private),
+        "a private group was dropped as a broadcast one"
+    );
+    assert!(
+        cache.drop_broadcast(&shared),
+        "the broadcast group was not found"
+    );
+    let left = cache.frames(&shared, &[0]).count();
+    assert_eq!(left, 0, "a dropped group is still served");
+    assert_eq!(
+        cache.size(),
+        (1, SHARD_CACHE_BUDGET_BYTES),
+        "the dropped bytes still count"
+    );
 }
 
 #[test]
