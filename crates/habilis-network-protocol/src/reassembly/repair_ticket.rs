@@ -17,8 +17,12 @@ use crate::{AuthorKey, ShardGroup};
 /// ```
 /// use habilis_network_protocol::reassembly::RepairTicket;
 ///
-/// fn complete(ticket: &RepairTicket) -> bool {
-///     ticket.missing.is_empty()
+/// fn note(ticket: &RepairTicket) -> &'static str {
+///     if ticket.is_complete() {
+///         "whole"
+///     } else {
+///         "asking"
+///     }
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,4 +38,12 @@ pub struct RepairTicket {
     pub total: u32,
     /// Some of the missing positions, the lowest first, as ranges in order.
     pub missing: Vec<RangeInclusive<u32>>,
+}
+
+impl RepairTicket {
+    /// Whether the receiver holds the whole group.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.held == self.total
+    }
 }

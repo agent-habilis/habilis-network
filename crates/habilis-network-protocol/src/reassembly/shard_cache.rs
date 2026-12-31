@@ -1,8 +1,11 @@
 //! The sender-side re-serve source for big outbound groups.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
-use habilis_network_util::consts::SHARD_CACHE_BUDGET_BYTES;
+use habilis_network_util::consts::{
+    REASSEMBLY_ASK_MAX_RANGES, REASSEMBLY_ASK_MAX_SHARDS, SHARD_CACHE_BUDGET_BYTES,
+};
 
 use crate::ShardGroup;
 use crate::messages::WireFrame;
@@ -140,20 +143,25 @@ impl ShardCache {
         true
     }
 
-    /// The cached frames for `group` at the requested indexes (missing or
-    /// out-of-range indexes are skipped; empty when the group was evicted).
+    /// The cached frames for `group` in `ranges` of shard indexes, in the order that they are named.
+    /// It reads [`REASSEMBLY_ASK_MAX_RANGES`] ranges and [`REASSEMBLY_ASK_MAX_SHARDS`] indexes at
+    /// most, whatever a peer asks for. An index that the group does not have gives nothing, and
+    /// nothing comes of an evicted group.
     pub fn frames<'a>(
         &'a self,
         group: &ShardGroup,
-        idxs: &'a [u32],
+        ranges: &'a [RangeInclusive<u32>],
     ) -> impl Iterator<Item = WireFrame> + 'a {
         let held = self
             .broadcast
             .find(group)
             .or_else(|| self.private.find(group));
         held.into_iter().flat_map(move |cached| {
-            idxs.iter()
-                .filter_map(move |index| cached.frames.get(*index as usize).cloned())
+            let asked = ranges.iter().take(REASSEMBLY_ASK_MAX_RANGES);
+            let indexes = asked.flat_map(Clone::clone);
+            indexes
+                .take(REASSEMBLY_ASK_MAX_SHARDS as usize)
+                .filter_map(|index| cached.frames.get(index as usize).cloned())
         })
     }
 }

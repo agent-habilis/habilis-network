@@ -11,9 +11,9 @@ use super::{
 use crate::messages::Verified;
 use crate::{AppFrameParams, AuthorKey, MeshId, Message, MessageBody, Nickname, Shard, ShardGroup};
 use habilis_network_util::consts::{
-    MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_ASK_IDLE, REASSEMBLY_AUTHOR_BUDGET_BYTES,
-    REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE, REASSEMBLY_TOTAL_BUDGET_BYTES,
-    SHARD_CACHE_BUDGET_BYTES,
+    MAX_MESSAGE_SIZE, MAX_SHARD_TOTAL, REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_SHARDS,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_GROUP_MAX_BYTES, REASSEMBLY_STALE,
+    REASSEMBLY_TOTAL_BUDGET_BYTES, SHARD_CACHE_BUDGET_BYTES,
 };
 
 use crate::messages;
@@ -1107,7 +1107,7 @@ fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
         CacheReach::Broadcast,
         vec![frame(1, 10), frame(2, 10)],
     );
-    let served: Vec<_> = cache.frames(&first, &[1, 7]).collect();
+    let served: Vec<_> = cache.frames(&first, &[1..=1, 7..=7]).collect();
     assert_eq!(served.len(), 1, "out-of-range idx skipped");
     assert_eq!(
         served[0].as_bytes()[0],
@@ -1122,9 +1122,9 @@ fn shard_cache_serves_requested_frames_and_evicts_whole_groups() {
         CacheReach::Broadcast,
         vec![frame(3, SHARD_CACHE_BUDGET_BYTES)],
     );
-    let evicted: Vec<_> = cache.frames(&first, &[0]).collect();
+    let evicted: Vec<_> = cache.frames(&first, &[0..=0]).collect();
     assert!(evicted.is_empty(), "old group evicted");
-    let kept: Vec<_> = cache.frames(&second, &[0]).collect();
+    let kept: Vec<_> = cache.frames(&second, &[0..=0]).collect();
     assert_eq!(kept.len(), 1, "the newest group always stays");
 }
 
@@ -1140,7 +1140,7 @@ fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_ea
         CacheReach::Private,
         vec![frame(SHARD_CACHE_BUDGET_BYTES)],
     );
-    let kept = cache.frames(&shared, &[0]).count();
+    let kept = cache.frames(&shared, &[0..=0]).count();
     assert_eq!(kept, 1, "a private group evicted the broadcast group");
     assert_eq!(
         cache.size(),
@@ -1156,13 +1156,27 @@ fn a_full_private_group_evicts_no_broadcast_group_and_a_broadcast_group_drops_ea
         cache.drop_broadcast(&shared),
         "the broadcast group was not found"
     );
-    let left = cache.frames(&shared, &[0]).count();
+    let left = cache.frames(&shared, &[0..=0]).count();
     assert_eq!(left, 0, "a dropped group is still served");
     assert_eq!(
         cache.size(),
         (1, SHARD_CACHE_BUDGET_BYTES),
         "the dropped bytes still count"
     );
+}
+
+/// A peer names the ranges, so the cache bounds what one ask reads.
+#[test]
+fn one_ask_of_every_index_gets_the_most_shards_of_an_ask_and_no_more() {
+    let mut cache = super::ShardCache::default();
+    let shared = group("00000000-0000-4000-8000-0000000000e1");
+    let frame = messages::WireFrame::fixture_raw(bytes::Bytes::from(vec![0; 1]));
+    cache.insert(shared.clone(), CacheReach::Broadcast, vec![frame; 1000]);
+    let most = REASSEMBLY_ASK_MAX_SHARDS as usize;
+    let served = cache.frames(&shared, &[0..=u32::MAX]).count();
+    assert_eq!(served, most, "one ask got more than an ask may");
+    let split = cache.frames(&shared, &[0..=199, 500..=999]).count();
+    assert_eq!(split, most, "the limit counts each range on its own");
 }
 
 #[test]
