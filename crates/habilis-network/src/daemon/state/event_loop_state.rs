@@ -16,11 +16,12 @@ use super::{EarlyVector, ParkedLinkStates};
 use crate::daemon::DoorLinks;
 use crate::daemon::join_retry::JoinRetry;
 use crate::daemon::probe_backoff::ProbeBackoff;
-use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
+use crate::daemon::reassembly::{Reaped, ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
 use crate::transport::{People, StalledPeer};
+use crate::util::consts::REASSEMBLY_STALE;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -62,8 +63,9 @@ use habilis_network_protocol::ContentHash;
 use habilis_network_protocol::digest::{DigestPage, DigestRoot};
 
 use crate::util::tuning::{
-    KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP, REASSEMBLED_GROUPS_CAP,
-    RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED, UNSUPPORTED_VERSION_CAP,
+    EXPIRED_GROUPS_CAP, KNOWN_ENDPOINTS_CAP, LANE_WANTED, PENDING_OUTBOUND_CAP, QUIET_CAP,
+    REASSEMBLED_GROUPS_CAP, RECLAIM_WINDOW, REGRAFT_AFTER, RELINK_COOLDOWN, SEEN_IDS_CAP, STARVED,
+    UNSUPPORTED_VERSION_CAP,
 };
 
 use crate::gossip::lan;
@@ -464,9 +466,10 @@ pub(crate) struct ReceiveMemory {
     /// a group uuid is chosen by its author, so another author may reuse it. A body is surfaced once
     /// even if its shard is served again.
     pub(crate) reassembled_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
-    /// Shard groups that were reaped before they completed. A late shard of one starts no group,
-    /// which would ask its author for the whole body again.
-    pub(crate) reaped_groups: BoundedFifoSet<(AuthorKey, ShardGroup)>,
+    /// Shard groups that outlived their lifetime while they still gained, each with when. A shard of
+    /// one starts no group for `REASSEMBLY_STALE`: the same send still runs, and a new group would
+    /// ask its author for the whole body again. A group that stalled is not here.
+    pub(crate) expired_groups: HashMap<(AuthorKey, ShardGroup), Instant>,
     /// The protocol versions of frames that did not parse, each one named once in an error line.
     /// The set stops at [`UNSUPPORTED_VERSION_CAP`] and evicts nothing, so a sender that makes up
     /// versions cannot get a line for each frame.
@@ -497,9 +500,9 @@ impl ReceiveMemory {
 }
 
 impl ReceiveMemory {
-    /// Whether no shard of `group` is taken any more: it completed, or it was reaped.
+    /// Whether no shard of `group` is taken: it completed, or it expired a short time ago.
     pub(crate) fn group_is_over(&self, group: &(AuthorKey, ShardGroup)) -> bool {
-        self.reassembled_groups.contains(group) || self.reaped_groups.contains(group)
+        self.reassembled_groups.contains(group) || self.expired_groups.contains_key(group)
     }
 }
 
@@ -507,7 +510,7 @@ impl Default for ReceiveMemory {
     fn default() -> Self {
         Self {
             reassembled_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
-            reaped_groups: BoundedFifoSet::new(REASSEMBLED_GROUPS_CAP),
+            expired_groups: HashMap::new(),
             refused_versions: HashSet::new(),
             many_versions_told: false,
         }
@@ -2787,10 +2790,21 @@ impl EventLoopState {
 
     /// Reaps the partial groups that stalled or grew too old, and returns how many.
     pub(crate) fn sweep_reassembly(&mut self, now: Instant) -> usize {
+        let expired = &mut self.receive_memory.expired_groups;
+        expired.retain(|_, at| now.saturating_duration_since(*at) < REASSEMBLY_STALE);
         let mut reaped = 0;
-        for group in self.reassembly.sweep_stale(now) {
-            self.receive_memory.reaped_groups.insert(group);
+        for (author, group, why) in self.reassembly.sweep_stale(now) {
             reaped += 1;
+            if why != Reaped::Expired {
+                continue;
+            }
+            if expired.len() >= EXPIRED_GROUPS_CAP {
+                let first = expired.iter().min_by_key(|(_, at)| **at);
+                if let Some(first) = first.map(|(key, _)| key.clone()) {
+                    expired.remove(&first);
+                }
+            }
+            expired.insert((author, group), now);
         }
         reaped
     }

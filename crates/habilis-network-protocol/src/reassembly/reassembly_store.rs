@@ -4,7 +4,7 @@ use super::budget_plan::{self, BudgetPlan, Budgets, Held};
 use super::byte_ledger::ByteLedger;
 use super::group_rules::{self, AskState, GroupFacts, GroupFate, ShardFacts, ShardStep};
 use super::slot_map::{self, SlotFill, SlotMap};
-use super::{RepairTicket, ShardIngest};
+use super::{Reaped, RepairTicket, ShardIngest};
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
@@ -277,12 +277,12 @@ impl ReassemblyStore {
     /// Reap partial groups that made no progress for `REASSEMBLY_STALE`
     /// or outlived `REASSEMBLY_MAX_GROUP_LIFETIME` outright (a trickle
     /// of one shard per idle window must not pin its bytes forever). It returns
-    /// the groups that it dropped. The caller remembers them: a late shard of
-    /// one must not start it again.
+    /// the groups that it dropped, each with why. A group that stalled gives
+    /// [`Reaped::Stale`], also when it is past the lifetime.
     pub fn sweep_stale(
         &mut self,
         now: Instant,
-    ) -> impl Iterator<Item = (AuthorKey, ShardGroup)> + use<> {
+    ) -> impl Iterator<Item = (AuthorKey, ShardGroup, Reaped)> + use<> {
         let stale: Vec<(GroupKey, PartialGroup)> = self
             .groups
             .extract_if(|_, group| {
@@ -294,7 +294,16 @@ impl ReassemblyStore {
         for (key, group) in &stale {
             self.release(key.0, group);
         }
-        stale.into_iter().map(|(key, _)| key)
+        stale.into_iter().map(move |((author, group_id), group)| {
+            let idle = now.duration_since(group.last_seen);
+            let age = now.duration_since(group.created_at);
+            let why = if group_rules::group_fate(idle, age) == GroupFate::Expired {
+                Reaped::Expired
+            } else {
+                Reaped::Stale
+            };
+            (author, group_id, why)
+        })
     }
 
     /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The

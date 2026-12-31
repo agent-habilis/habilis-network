@@ -7646,10 +7646,10 @@ mod first_contact_tests {
         });
     }
 
-    /// A group that was reaped is over, as a completed one is: a late shard of it starts no group, so
-    /// nothing asks its author for the whole body once more.
+    /// A group that was reaped because it stalled completes when its author sends it again. The later shard arrived
+    /// after the reap, and the repeat of the first shard reaches the store, which completes the group.
     #[test]
-    fn a_late_shard_of_a_reaped_group_starts_no_group() {
+    fn a_stale_shard_group_completes_when_its_first_shard_is_served_again() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let node = Node::spawn().await;
             let context = node.context();
@@ -7688,13 +7688,74 @@ mod first_contact_tests {
             ingest(wire(&first), &mut state, &mut app, &context).await;
 
             assert_eq!(
+                *delivered.lock().expect("no poison"),
+                ["hello world".to_owned()],
+                "the reaped group did not complete when its first shard was served again"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A group that was reaped because of its age is over for the stale window: it still gains, so
+    /// a late shard would start it again at once. After that window a shard starts it anew.
+    #[test]
+    fn a_shard_of_an_expired_group_starts_none_within_the_stale_window() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 64).index(index));
+                message.sign(&author)
+            };
+            let wire = || shard(0).serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            let born = clock::Instant::now();
+            let step = consts::REASSEMBLY_STALE.saturating_sub(Duration::from_secs(1));
+            // Each step brings a new shard, so the group gains until it expires.
+            let mut at = born;
+            let mut index = 0;
+            while at.duration_since(born) < consts::REASSEMBLY_MAX_GROUP_LIFETIME {
+                state.reassembly.ingest(&shard(index), at);
+                index += 1;
+                at += step;
+            }
+            let reaped_at = born + consts::REASSEMBLY_MAX_GROUP_LIFETIME;
+            assert_eq!(
+                state.sweep_reassembly(reaped_at),
+                1,
+                "the group did not expire"
+            );
+
+            state.sweep_reassembly(reaped_at + step);
+            ingest(wire(), &mut state, &mut app, &context).await;
+            assert_eq!(
                 state.reassembly.size(),
                 (0, 0),
-                "a late shard started the reaped group again"
+                "a shard started the expired group again"
             );
-            let surfaced: Vec<String> = delivered.lock().expect("no poison").clone();
-            let nothing: Vec<String> = Vec::new();
-            assert_eq!(surfaced, nothing, "a reaped group was surfaced");
+
+            state.sweep_reassembly(reaped_at + consts::REASSEMBLY_STALE);
+            ingest(wire(), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.reassembly.size().0,
+                1,
+                "the group is refused after the stale window"
+            );
             node.endpoint.close().await;
         });
     }

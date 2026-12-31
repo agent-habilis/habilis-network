@@ -303,7 +303,7 @@ pub(crate) fn tick_collection_census(state: &EventLoopState) {
         col_proofs_bound_refused = sizes.proofs_bound_refused,
         col_proofs_gate_refused = sizes.proofs_gate_refused,
         col_reassembled_groups = sizes.reassembled_groups,
-        col_reaped_groups = sizes.reaped_groups,
+        col_expired_groups = sizes.expired_groups,
         col_pending_outbound = sizes.pending_outbound,
         col_reassembly = sizes.reassembly,
         col_reassembly_bytes = sizes.reassembly_bytes,
