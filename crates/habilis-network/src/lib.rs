@@ -98,6 +98,9 @@ pub(crate) mod transport;
 #[cfg(test)]
 pub(crate) mod testing;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_node;
+
 /// Host helpers. The bulk lives in the leaf crate `habilis-network-util`, which
 /// has no engine or iroh dependency; it is re-exported here so both consumers
 /// and engine code keep reaching it as `util::…`. The `logging` facade stays

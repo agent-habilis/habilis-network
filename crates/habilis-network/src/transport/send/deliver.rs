@@ -9,6 +9,8 @@ use super::route::Route;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::AuthorKey;
 use crate::protocol::messages::{Verified, WireFrame, sole_addressee};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node;
 use crate::transport::outbox::Resend;
 use crate::transport::pool::{COOLDOWN_REFUSED, UnicastPool, WarmSend};
 use crate::transport::probe::{self, PathKind};
@@ -66,6 +68,14 @@ pub async fn deliver(
             Ok(Delivered::Done)
         }
         Resend::Unicast(eid, bytes) => {
+            #[cfg(any(test, feature = "test-fixtures"))]
+            if let Some(wire) = &state.test_wire {
+                return Ok(Delivered::Pending(test_node::hand_over(
+                    wire,
+                    eid,
+                    bytes.into_bytes(),
+                )));
+            }
             announce_directed_send(state, eid);
             send_unicast(eid, bytes, &state.unicast_pool, || {
                 probe::route_to(state, eid)
@@ -158,6 +168,14 @@ pub async fn deliver_to(
     state: &EventLoopState,
 ) -> Result<Delivered, SendError> {
     let (eid, bytes) = resolve_to(to, message, state)?;
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(wire) = &state.test_wire {
+        return Ok(Delivered::Pending(test_node::hand_over(
+            wire,
+            eid,
+            bytes.into_bytes(),
+        )));
+    }
     announce_directed_send(state, eid);
     send_unicast(eid, bytes, &state.unicast_pool, || {
         probe::route_to(state, eid)

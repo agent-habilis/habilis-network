@@ -23,6 +23,8 @@ use crate::daemon::takeover::Takeover;
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
 use crate::daemon::key_lock::KeyLock;
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node::WireSink;
 use crate::transport::UdpTransport;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(test)]
@@ -564,6 +566,9 @@ use crate::{beacon, gossip, protocol, transport};
 /// ```
 #[derive(Debug)]
 pub struct EventLoopState {
+    /// Where the directed frames of a [`crate::test_node::TestNode`] go, in place of the unicast pool.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) test_wire: Option<WireSink>,
     /// Transport layer: the **live** gossip neighbor links, written only
     /// by `NeighborUp`/`NeighborDown` (a received `PeerInfo` is a dial
     /// hint, not a link). Link *truth* matters: the silent-partition WARN
@@ -1158,6 +1163,8 @@ impl EventLoopState {
         // secret. `None` (passwordless): the docs and the broadcast chat stay plaintext.
         let [state_key, meta_key, broadcast_key, chunk_key] = Self::channel_keys(mesh_key.as_ref());
         Self {
+            #[cfg(any(test, feature = "test-fixtures"))]
+            test_wire: None,
             linked_endpoints: HashSet::new(),
             orphaned_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
             departed_endpoints: BoundedFifoSet::new(ORPHANED_ENDPOINTS_MAX),
