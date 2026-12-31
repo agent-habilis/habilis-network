@@ -299,3 +299,124 @@ pub(crate) fn node_graft_needs_session(
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{Gate, Leave, MemberLink, PairFacts, Role, Session, SessionPlan, session_plan};
+    use crate::transport::probe::PathKind;
+    use crate::transport::webrtc::offer::Offer;
+
+    /// The plan of the lower id with an open gate, for each path, proof and session, by hand.
+    #[test]
+    fn the_lower_id_plans_each_pair_as_the_table_says() {
+        const fn offers(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: false,
+                nudge: false,
+            }
+        }
+        const fn demotes(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: true,
+                nudge: false,
+            }
+        }
+        const fn nudges(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: false,
+                nudge: true,
+            }
+        }
+        const RACE: SessionPlan = offers(Offer::UdpRace);
+        const LANE: SessionPlan = offers(Offer::Lane);
+        const UDP: SessionPlan = SessionPlan::LeaveUnderUdp;
+        const DONE: SessionPlan = SessionPlan::Leave(Leave::ProvenDirect);
+        let _guard = ::habilis_network_test_tracing::init();
+        // The path and the proof, then the plan with no session and with one: first for a pair with UDP on both ends,
+        // then for a pair that needs the lane.
+        let table = [
+            (None, false, [RACE, RACE], [LANE, LANE]),
+            (None, true, [DONE, DONE], [LANE, LANE]),
+            (Some(PathKind::Ip), false, [UDP, UDP], [LANE, LANE]),
+            (Some(PathKind::Ip), true, [UDP, UDP], [LANE, LANE]),
+            (Some(PathKind::WebRtc), false, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::WebRtc), true, [DONE, DONE], [LANE, LANE]),
+            (Some(PathKind::Multihop), false, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::Multihop), true, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::Relay), false, [RACE, RACE], [LANE, LANE]),
+            (
+                Some(PathKind::Relay),
+                true,
+                [demotes(Offer::AfterLoss), nudges(Offer::UdpRace)],
+                [demotes(Offer::Lane), nudges(Offer::Lane)],
+            ),
+        ];
+        for (kind, proven, with_udp, with_lane) in table {
+            for (needs_lane, row) in [(false, with_udp), (true, with_lane)] {
+                let plans = [Session::Absent, Session::Attached].map(|session| {
+                    session_plan(PairFacts {
+                        gate: Gate::Open,
+                        needs_lane,
+                        kind,
+                        proven,
+                        role: Role::Lower,
+                        wanted: false,
+                        member_link: MemberLink::Up,
+                        session,
+                    })
+                });
+                assert_eq!(plans, row, "{kind:?}, proven {proven}, lane {needs_lane}");
+            }
+        }
+    }
+
+    /// A closed gate comes before every other fact, and the higher id waits only with no reason of its own.
+    #[test]
+    fn a_closed_gate_and_the_wait_of_the_higher_id_come_before_an_offer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let higher = PairFacts {
+            gate: Gate::Open,
+            needs_lane: true,
+            kind: Some(PathKind::Relay),
+            proven: false,
+            role: Role::Higher,
+            wanted: false,
+            member_link: MemberLink::Up,
+            session: Session::Absent,
+        };
+        let wants_it = PairFacts {
+            wanted: true,
+            ..higher
+        };
+        for (facts, plan) in [
+            (higher, SessionPlan::Leave(Leave::WaitsForTheOffer)),
+            (
+                wants_it,
+                SessionPlan::Offer {
+                    offer: Offer::Lane,
+                    demote: false,
+                    nudge: false,
+                },
+            ),
+            (
+                PairFacts {
+                    gate: Gate::Pinned,
+                    ..wants_it
+                },
+                SessionPlan::Leave(Leave::Pinned),
+            ),
+            (
+                PairFacts {
+                    gate: Gate::HeldBack,
+                    ..wants_it
+                },
+                SessionPlan::Leave(Leave::HeldBack),
+            ),
+        ] {
+            assert_eq!(session_plan(facts), plan, "{facts:?}");
+        }
+    }
+}

@@ -56,69 +56,70 @@ fn any_facts() -> PairFacts {
     }
 }
 
-/// What the plan says of any pair, from the facts of this node. A pair that wants a session and is
-/// neither pinned nor cold gets an offer, unless this end is the higher id that waits to be dialled; a
-/// node that wants the session never waits; a demotion takes the proof back only when no session is attached, and
-/// then the offer is not a UDP race; a nudge needs the session that it moves the connection onto; the plan
-/// leaves a pair under UDP only when UDP is selected and the pair does not need the lane.
+/// Whether the pair has a use for a session: always when it needs the lane, never while UDP carries it, and always on
+/// a path that a session ranks above. On a session, or on no known path, it has one until a direct path was proven.
+fn has_a_use_for_a_session(facts: PairFacts) -> bool {
+    if facts.needs_lane {
+        return true;
+    }
+    match facts.kind {
+        Some(PathKind::Ip) => false,
+        Some(PathKind::Relay | PathKind::Multihop) => true,
+        Some(PathKind::WebRtc | PathKind::None) | None => !facts.proven,
+    }
+}
+
+/// Whether this end lets the other one offer: the higher id does, when it has no reason of its own to offer.
+fn lets_the_other_end_offer(facts: PairFacts) -> bool {
+    let is_off_its_proven_path =
+        facts.proven && matches!(facts.kind, Some(PathKind::Relay | PathKind::Multihop));
+    let has_its_own_reason =
+        facts.wanted || facts.member_link == MemberLink::Absent || is_off_its_proven_path;
+    facts.role == Role::Higher && !has_its_own_reason
+}
+
+/// The offer to a pair. A proven pair that fell to the relay lost its direct path: with a session, its connection
+/// moves onto that session, and with none its proof is taken back. Multihop is peer to peer, so the proof stays.
+fn offer_to(facts: PairFacts) -> SessionPlan {
+    let fell_to_the_relay = facts.proven && facts.kind == Some(PathKind::Relay);
+    let (demote, nudge) = match facts.session {
+        Session::Absent => (fell_to_the_relay, false),
+        Session::Attached => (false, fell_to_the_relay),
+    };
+    let offer = match (facts.needs_lane, demote) {
+        (true, _) => Offer::Lane,
+        (false, true) => Offer::AfterLoss,
+        (false, false) => Offer::UdpRace,
+    };
+    SessionPlan::Offer {
+        offer,
+        demote,
+        nudge,
+    }
+}
+
+/// The plan of any pair is the one that the rules above give from the facts alone. They call no function of the
+/// policy, so a fault in `wants_session` or in `waits_for_the_offer` shows here too.
 #[kani::proof]
-fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled() {
+fn the_plan_of_every_pair_is_the_one_of_the_rules() {
     let facts = any_facts();
 
     let plan = session_policy::session_plan(facts);
 
-    let wants = session_policy::wants_session(facts.needs_lane, facts.kind, facts.proven);
-    let waits = session_policy::waits_for_the_offer(facts);
-    if facts.gate == Gate::Open && wants && !waits {
-        assert!(
-            matches!(plan, SessionPlan::Offer { .. }),
-            "a pair that wants a session, and that this end does not wait for, is offered one"
-        );
-    }
-    if facts.gate == Gate::Open && wants && facts.wanted {
-        assert!(
-            matches!(plan, SessionPlan::Offer { .. }),
-            "a node that wants the session is never made to wait for an offer"
-        );
-    }
-    if let SessionPlan::Offer {
-        offer,
-        demote,
-        nudge,
-    } = plan
-    {
-        assert!(
-            !(demote && nudge),
-            "a demotion and a nudge exclude each other"
-        );
-        if demote {
-            assert!(
-                facts.session == Session::Absent,
-                "the proof is taken back only with no session attached"
-            );
-            assert!(
-                offer != Offer::UdpRace,
-                "after a loss the round is not a race"
-            );
+    let expected = match facts.gate {
+        Gate::Pinned => SessionPlan::Leave(Leave::Pinned),
+        Gate::HeldBack => SessionPlan::Leave(Leave::HeldBack),
+        Gate::Open if has_a_use_for_a_session(facts) => {
+            if lets_the_other_end_offer(facts) {
+                SessionPlan::Leave(Leave::WaitsForTheOffer)
+            } else {
+                offer_to(facts)
+            }
         }
-        if nudge {
-            assert!(
-                facts.session == Session::Attached,
-                "a nudge needs the session that the connection moves onto"
-            );
-        }
-        assert_eq!(
-            offer == Offer::Lane,
-            facts.needs_lane,
-            "the lane offer is for the pair that needs it"
-        );
-    }
-    if plan == SessionPlan::LeaveUnderUdp {
-        assert!(
-            facts.kind == Some(PathKind::Ip) && !facts.needs_lane,
-            "a pair is left under UDP only when UDP is selected and the lane is not needed"
-        );
-    }
+        Gate::Open if facts.kind == Some(PathKind::Ip) => SessionPlan::LeaveUnderUdp,
+        Gate::Open => SessionPlan::Leave(Leave::ProvenDirect),
+    };
+    assert_eq!(plan, expected, "the plan of a pair left the rules");
     kani::cover!(
         matches!(plan, SessionPlan::Offer { demote: true, .. }),
         "a demotion is reachable"
@@ -134,6 +135,10 @@ fn the_plan_offers_to_a_pair_that_wants_a_session_unless_it_waits_to_be_dialled(
     kani::cover!(
         plan == SessionPlan::Leave(Leave::WaitsForTheOffer),
         "a wait for the offer is reachable"
+    );
+    kani::cover!(
+        plan == SessionPlan::Leave(Leave::ProvenDirect),
+        "a proven pair that is left alone is reachable"
     );
 }
 
