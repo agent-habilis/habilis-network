@@ -1049,6 +1049,39 @@ mod tests {
         });
     }
 
+    /// **A courtesy reply takes the connection that another caller opened after its own was lost.** The peer is an
+    /// extra at a full ceiling, so no new dial has a place, and the open connection needs none.
+    #[test]
+    fn a_courtesy_reply_at_the_ceiling_is_sent_again_on_an_open_connection() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            use super::super::admission::SignalAdmission;
+            let (pool, server, router, client) = pool_with_idle(Duration::from_secs(300)).await;
+            pool.warm_or_dial(server)
+                .await
+                .expect("another caller opens a connection");
+            let admission = SignalAdmission::new(1);
+            admission.note_success(testing::endpoint_id(7));
+            pool.set_admission(admission.clone());
+            let dials = pool.dials_to(server);
+            let reply = bytes::Bytes::from_static(b"hi");
+            let lost = anyhow::anyhow!("the first connection was lost");
+
+            let sent = pool
+                .redial_and_send(server, reply, Asker::Courtesy, &lost)
+                .await;
+
+            let units = admission.direct_units();
+            router.shutdown().await.expect("shutdown");
+            client.close().await;
+            assert!(
+                sent.is_ok(),
+                "an open connection takes the frame, with no place for a dial: {sent:?}"
+            );
+            assert_eq!(pool.dials_to(server), dials, "the reply dials nobody");
+            assert_eq!(units, 1, "the reply takes no unit");
+        });
+    }
+
     /// **A probe that waited for a dial evicts nobody.** The ceiling fills while the probe waits,
     /// then the dialer drops: at the ceiling the probe must not take over and dial.
     #[test]

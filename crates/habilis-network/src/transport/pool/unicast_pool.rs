@@ -318,15 +318,22 @@ impl UnicastPool {
     /// had committed the frame, the peer can have taken it, so whatever the second send says, the
     /// result is [`SendVerdict::Unconfirmed`] unless the second send delivered. Only a first fault
     /// before the commit lets the result of the second send stand as it is.
-    async fn redial_and_send(
+    pub(in crate::transport::pool) async fn redial_and_send(
         &self,
         eid: EndpointId,
         bytes: Bytes,
         asker: Asker,
         first: &anyhow::Error,
     ) -> Result<()> {
-        let outcome = match self.place_again(eid, asker) {
-            Err(error) => Err(error),
+        let outcome: Result<()> = match self.place_again(eid, asker) {
+            // The place is for a new dial, and an open connection needs none. The pool is read after the refusal: a
+            // dial pools its connection before it leaves the registry, so one that ended by now is found here.
+            Err(refusal) => match self.open_pooled(eid, asker).await {
+                Some(connection) if self.allows_payload(&connection).await => {
+                    self.send_on(eid, &connection, &bytes).await
+                }
+                _ => Err(refusal),
+            },
             Ok(place) => match self.connection_for_send(place, eid, asker).await {
                 Ok(connection) => self.send_on(eid, &connection, &bytes).await,
                 Err(error) => Err(error),
