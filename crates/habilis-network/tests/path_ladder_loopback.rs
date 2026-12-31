@@ -97,6 +97,14 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -370,6 +378,8 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.membership.node.underlay_ports().iter().copied(),
         );
     }
+    first.reselect_underlay().await;
+    second.reselect_underlay().await;
 }
 
 /// Take the `WebRTC` rung away from both ends, on the application endpoint and on
@@ -388,6 +398,8 @@ async fn cut_webrtc_between(first: &Member, second: &Member) {
             .expect("multihop is on");
         habilis_network_iroh_webrtc_transport::block_rung(underlay, Rung::WebRtc, true);
     }
+    first.reselect_underlay().await;
+    second.reselect_underlay().await;
 }
 
 /// With UDP and `WebRTC` gone between alice and bob, the pair is carried by the

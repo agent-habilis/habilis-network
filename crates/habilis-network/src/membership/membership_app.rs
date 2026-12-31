@@ -7,6 +7,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+#[cfg(all(
+    feature = "iroh-test-utils",
+    feature = "multihop",
+    not(target_arch = "wasm32")
+))]
+use futures_util::future;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::embed::{
@@ -742,6 +748,15 @@ pub enum Blocking {
         /// The ports of the remote side.
         remote_ports: Vec<u16>,
         /// Gets `()` when the request is done.
+        reply: oneshot::Sender<()>,
+    },
+    /// Tests only: make iroh select the path again on each underlay connection of this node.
+    ///
+    /// A block in the tables drops no packet: it only takes a path away from the selector, and
+    /// iroh asks the selector at a path event only. A lost path gives such an event, and a block
+    /// gives none. So a test that writes a block for an underlay sends this after it.
+    ReselectUnderlay {
+        /// Gets `()` when every peer was nudged.
         reply: oneshot::Sender<()>,
     },
     /// Tests only: take one rung of the path ladder away from this node alone
@@ -1566,6 +1581,10 @@ impl MembershipApp {
                 let _ = reply.send(());
                 false
             }
+            Blocking::ReselectUnderlay { reply } => {
+                reselect_underlay(state, reply);
+                false
+            }
             Blocking::BlockRung {
                 rung,
                 blocked,
@@ -1767,6 +1786,36 @@ impl fmt::Display for UnknownPeer {
 
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
 impl error::Error for UnknownPeer {}
+
+/// Nudges the underlay of each member from the underlay endpoint of this node, and replies when
+/// every nudge ended. The nudge is a connection, and a new connection makes iroh ask its path
+/// selector again. See [`Blocking::ReselectUnderlay`].
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+fn reselect_underlay(state: &EventLoopState, reply: oneshot::Sender<()>) {
+    #[cfg(feature = "multihop")]
+    if let (Some(underlay), Some(handle)) = (&state.underlay_webrtc, state.multihop()) {
+        let endpoint = underlay.endpoint.clone();
+        let peers: Vec<iroh::EndpointId> = state
+            .member_addresses()
+            .iter()
+            .filter_map(|member| {
+                handle.underlay_addr_of(habilis_network_iroh_multihop_transport::AppId::new(
+                    member.id,
+                ))
+            })
+            .map(|address| address.id)
+            .collect();
+        task::spawn(async move {
+            let nudges = peers
+                .into_iter()
+                .map(|peer| webrtc::nudge_acceptor::nudge(&endpoint, peer));
+            future::join_all(nudges).await;
+            let _ = reply.send(());
+        });
+        return;
+    }
+    let _ = reply.send(());
+}
 
 /// The address of the member `peer`, or [`UnknownPeer`]. The requests of the tests that name a
 /// member resolve it here, so that none of them answers for a member it does not know.

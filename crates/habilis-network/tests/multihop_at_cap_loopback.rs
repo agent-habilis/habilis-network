@@ -155,6 +155,14 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -326,6 +334,10 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
     }
     far.block_udp_to(far_app_ports).await;
     habilis_network_iroh_webrtc_transport::block_udp_to(far.underlay_id(), far_underlay_ports);
+    far.reselect_underlay().await;
+    for (_, other) in others {
+        other.reselect_underlay().await;
+    }
 }
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no
@@ -346,6 +358,8 @@ async fn cut_relay_between(first: &Member, second: &Member) {
             true,
         );
     }
+    first.reselect_underlay().await;
+    second.reselect_underlay().await;
 }
 
 /// What the members counted, for the message of a failure.

@@ -102,6 +102,14 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
+    /// Make iroh select again on the underlay, after a block that the test wrote for it.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Blocking(Blocking::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
+    }
+
     async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
@@ -333,7 +341,12 @@ async fn cut_application_udp_from_alice(alice: &Member, bob: &Member, carol: &Me
 
 /// UDP: alice to bob, and with `with_carol` alice to carol too, on the underlay of
 /// each member. Carol and bob keep it to each other.
-fn cut_underlay_udp_from_alice(alice: &Member, bob: &Member, carol: &Member, with_carol: bool) {
+async fn cut_underlay_udp_from_alice(
+    alice: &Member,
+    bob: &Member,
+    carol: &Member,
+    with_carol: bool,
+) {
     let mut from_alice = bob.underlay_ports();
     if with_carol {
         from_alice.extend(carol.underlay_ports());
@@ -344,6 +357,9 @@ fn cut_underlay_udp_from_alice(alice: &Member, bob: &Member, carol: &Member, wit
     }
     habilis_network_iroh_webrtc_transport::block_udp_to(alice.underlay_id(), from_alice);
     habilis_network_iroh_webrtc_transport::block_udp_to(bob.underlay_id(), alice.underlay_ports());
+    for member in [alice, bob, carol] {
+        member.reselect_underlay().await;
+    }
 }
 
 /// `WebRTC` between alice and bob, both ways, on the application endpoints and on
@@ -365,6 +381,8 @@ async fn cut_webrtc_between_alice_and_bob(alice: &Member, bob: &Member) {
         alice.underlay_id(),
         true,
     );
+    alice.reselect_underlay().await;
+    bob.reselect_underlay().await;
 }
 
 /// The same mesh of three, with UDP cut on the application endpoints only: the
@@ -389,6 +407,9 @@ fn the_underlay_opens_a_session_to_carol_when_only_the_application_udp_is_cut() 
     });
 }
 
+/// Longer than the rounds of hole punching that follow a new session.
+const QUIET_BEFORE_CUT: Duration = Duration::from_secs(20);
+
 /// The WARN of the cut alice-bob pair: its target and a part of its text.
 const STAYS_ON_RELAY: (&str, &str) = (
     "habilis_network_iroh_multihop_transport::underlay",
@@ -411,7 +432,7 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
         // (on demand, from a send that a payload path carries; a pair with no such
         // path would never be offered one).
         cut_webrtc_between_alice_and_bob(&alice, &bob).await;
-        cut_underlay_udp_from_alice(&alice, &bob, &carol, false);
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, false).await;
         cut_application_udp_from_alice(&alice, &bob, &carol).await;
         alice
             .wait_for_rung("carol", "webrtc", "alice to carol")
@@ -430,7 +451,10 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
 
         // Then the underlay of alice and carol loses UDP too: the edge between them is
         // the WebRTC session, and the only way from alice to bob is carol.
-        cut_underlay_udp_from_alice(&alice, &bob, &carol, true);
+        // The cut comes in a quiet time, when iroh has no path event left that would
+        // make it select again by chance.
+        time::sleep(QUIET_BEFORE_CUT).await;
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, true).await;
         alice
             .wait_for_rung(
                 "bob",
