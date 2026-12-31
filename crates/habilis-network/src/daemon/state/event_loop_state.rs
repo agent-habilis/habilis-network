@@ -2116,6 +2116,12 @@ impl EventLoopState {
         by_key.chain(unowned.map(|(_, address)| address.clone()))
     }
 
+    /// How many peers have a gossip link to this node now. The rendezvous is not one of them.
+    #[must_use]
+    pub fn linked_peers(&self) -> usize {
+        self.linked_endpoints.len()
+    }
+
     /// The key that a send by nickname goes to: the one live key that uses `nickname`, as
     /// [`key_of`](Self::key_of) gives it, or, when no live key uses it, the one quiet key that
     /// does, because a peer that went quiet may return and was sent to before a frame named a key.

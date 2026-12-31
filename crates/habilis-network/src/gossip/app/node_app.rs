@@ -90,6 +90,16 @@ pub trait NodeApp: Send {
         let _ = (state, context);
     }
 
+    /// A gossip link to a peer came up: each link, also a second one to a peer that was linked
+    /// before. The rendezvous is no peer and gives no call. The link is in the state, so
+    /// [`EventLoopState::linked_peers`] counts it, and the engine has sent what it held back.
+    /// On the first link, [`Self::on_meshed`] runs before this.
+    ///
+    /// Defaults to a no-op.
+    async fn on_link_up(&mut self, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
+        let _ = (state, context);
+    }
+
     /// A peer broadcast a graceful `Left` and was removed from the roster.
     /// Fired once for every key of the roster that says goodbye, whether or not
     /// the arrival of the peer was shown, and whatever the stamp of the goodbye:

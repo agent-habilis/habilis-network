@@ -91,6 +91,8 @@ pub(crate) async fn handle_gossip_event(
         // A link that a new subscription names again is not a new link.
         Some(Ok(Event::NeighborUp(node_id))) if state.unconfirmed_links.remove(&node_id) => {
             tracing::debug!(target: "habilis_network::gossip", endpoint_id = %node_id, "gossip link confirmed");
+            // Of the new topic, and only peers wait to be confirmed.
+            app.on_link_up(state, context).await;
         }
         Some(Ok(Event::NeighborUp(node_id))) => {
             let (connection, relay) = net::conn_path(context.endpoint, node_id).await;
@@ -188,6 +190,7 @@ pub(crate) async fn handle_gossip_event(
                 if !state.overlay.is_meshed() {
                     mesh_on_first_link(state, app, context).await;
                 }
+                app.on_link_up(state, context).await;
                 // The vector names the address of our underlay, and a neighbor that holds it
                 // can offer a session at once: it does not wait for the 15 s tick, which would
                 // leave the first session for the moment that the relay watcher closes the
@@ -3341,6 +3344,57 @@ mod first_contact_tests {
     /// Feed one gossip event to the handler, as the loop does.
     async fn feed(event: Event, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
         handle_gossip_event(Some(Ok(event)), state, &mut Inert, context).await;
+    }
+
+    /// Each link to a peer is told to the app, the second one of a peer too, and the first one
+    /// after the node is meshed. The rendezvous is no peer: no call, and no count.
+    #[test]
+    fn the_app_hears_of_each_link_to_a_peer_and_not_of_the_rendezvous() {
+        #[derive(Default)]
+        struct Links(Vec<&'static str>);
+
+        #[async_trait::async_trait]
+        impl NodeApp for Links {
+            fn classify(&self, _message: &Authored) -> AppClass {
+                AppClass::VALID
+            }
+
+            async fn on_app_frame(
+                &mut self,
+                _frame: InboundApp<'_>,
+                _state: &mut EventLoopState,
+                _ctx: &HandlerCtx<'_>,
+            ) -> bool {
+                false
+            }
+
+            async fn on_meshed(&mut self, _state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
+                self.0.push("meshed");
+            }
+
+            async fn on_link_up(&mut self, state: &mut EventLoopState, _ctx: &HandlerCtx<'_>) {
+                assert_eq!(state.linked_peers(), 1, "the link is in the state");
+                self.0.push("link up");
+            }
+        }
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut app = Links::default();
+            let (up, down) = (Event::NeighborUp, Event::NeighborDown);
+            let rendezvous = context.rendezvous_id;
+            let peer = endpoint_id(1);
+            let mut counts = Vec::new();
+            for event in [up(rendezvous), up(peer), down(peer), up(peer)] {
+                handle_gossip_event(Some(Ok(event)), &mut state, &mut app, &context).await;
+                counts.push(state.linked_peers());
+            }
+            assert_eq!(counts, [0, 1, 0, 1]);
+            assert_eq!(app.0, ["meshed", "link up", "link up"]);
+            node.endpoint.close().await;
+        });
     }
 
     /// A frame parked while the links were down is sent at the next `NeighborUp`. The
