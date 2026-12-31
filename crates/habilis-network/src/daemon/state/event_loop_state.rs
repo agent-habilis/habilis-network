@@ -857,15 +857,15 @@ pub struct EventLoopState {
     /// Independent of `linked_endpoints` by design (unicast can reach a
     /// non-neighbor). See [`crate::transport`].
     pub(crate) unicast_pool: transport::UnicastPool,
+    /// The watch over the interfaces of this computer, which names the place of a direct path.
+    /// `None` until the loop starts it, and where the operating system gives none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) own_networks: Option<OwnNetworks>,
     /// The multi-hop transport handle, when the mesh policy registered it
     /// on the peer endpoint. Owns the routing table (fed from received
     /// `LinkState` frames) and the underlay endpoint. `None` when multihop is off
     /// or on a non-peer (beacon/rendezvous) endpoint. See
     /// [`habilis_network_iroh_multihop_transport`].
-    /// The watch over the interfaces of this computer, which names the place of a direct path.
-    /// `None` until the loop starts it, and where the operating system gives none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) own_networks: Option<OwnNetworks>,
     #[cfg(feature = "multihop")]
     pub(crate) multihop: Option<habilis_network_iroh_multihop_transport::MultihopHandle>,
     /// The `WebRTC` leg of the multihop underlay: its handle, admission table and

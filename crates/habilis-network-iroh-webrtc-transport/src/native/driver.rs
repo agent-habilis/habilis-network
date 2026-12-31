@@ -28,15 +28,10 @@ use tokio::time;
 /// genuinely stopped reading. Any successful receive resets the count.
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 32;
 
-/// How often str0m reports the selected candidate pair of a session.
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
-
 pub(crate) fn build_rtc(now: Instant) -> Rtc {
     Rtc::builder()
         // the TLS provider is shared by every connection the driver makes
         .set_crypto_provider(Arc::new(str0m_aws_lc_rs::default_provider()))
-        // The events say where each session sends now (`RemoteWatch`).
-        .set_stats_interval(Some(STATS_INTERVAL))
         .build(now)
 }
 
@@ -474,6 +469,7 @@ async fn pump_outputs(
         match output {
             Output::Timeout(wake) => return Ok(wake),
             Output::Transmit(transmit) => {
+                watch.sent(transmit.destination, &transmit.contents);
                 let _ = socket
                     .send_to(&transmit.contents, transmit.destination)
                     .await;
@@ -506,13 +502,9 @@ async fn pump_outputs(
                 };
                 *disconnected_at = disconnected_since(phase, *disconnected_at, Instant::now());
             }
-            Output::Event(Event::PeerStats(stats)) => {
-                if let Some(pair) = stats.selected_candidate_pair {
-                    watch.note(pair.remote.addr);
-                }
-            }
             Output::Event(
                 Event::Connected
+                | Event::PeerStats(_)
                 | Event::MediaAdded(_)
                 | Event::MediaData(_)
                 | Event::MediaChanged(_)

@@ -48,6 +48,8 @@ The direct connection is named `udp` everywhere, as the mesh transport option th
 
 The snapshot names each open path of a peer with its round trip and its place. The place of a path says where its far end is: `local` (this computer), `network` (a link-local address, or one in the subnet of an own interface, by its real prefix) or `internet`. The relay is always `internet`, a route through other members has none, and a place that is not known is absent, never a word. Only the engine reads the address, and it gives no address out.
 
+The engine runs its own netwatch monitor for the interfaces, a second one beside the one of iroh, because iroh gives no door to its own.
+
 Code: `EventLoopState::peer_path`, `PathFacts::of`, `PathPlace::of`, `OwnNetworks`.
 
 ### peer

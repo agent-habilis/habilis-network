@@ -14,7 +14,8 @@ pub(crate) struct RemoteWatch {
 }
 
 impl RemoteWatch {
-    /// A watch for the session whose far side sent `sdp`.
+    /// A watch for the session whose far side sent `sdp`. There is no trickle: a candidate that
+    /// is not in `sdp` never arrives, and if ICE sends to it all the same, it reads as direct.
     pub(crate) fn of_sdp(sdp: &str) -> Self {
         Self {
             relays: relay_candidates(sdp),
@@ -22,8 +23,14 @@ impl RemoteWatch {
         }
     }
 
-    /// ICE sends to `address` now.
-    pub(crate) fn note(&self, address: SocketAddr) {
+    /// The session sends `datagram` to `address`. ICE sends its checks to every candidate, and
+    /// every other datagram to the selected one only, so one that is no STUN names it. No timer
+    /// runs for this.
+    pub(crate) fn sent(&self, address: SocketAddr, datagram: &[u8]) {
+        // RFC 7983: a STUN datagram starts with a byte of 0 to 3.
+        if datagram.first().is_none_or(|first| *first <= 3) {
+            return;
+        }
         let relayed = self.relays.contains(&address);
         *self.selected.lock().expect("selected remote poisoned") =
             Some(SelectedRemote::new(address, relayed));
@@ -71,6 +78,20 @@ mod tests {
         text.parse().expect("an address")
     }
 
+    /// The first byte of a DTLS handshake record.
+    const DTLS: &[u8] = &[22];
+    /// The first bytes of a STUN binding request.
+    const STUN: &[u8] = &[0, 1];
+
+    #[test]
+    fn a_check_names_no_selected_remote() {
+        let watch = RemoteWatch::of_sdp(SDP);
+
+        watch.sent(address("192.168.1.9:5000"), STUN);
+
+        assert_eq!(watch.selected(), None, "a check goes to every candidate");
+    }
+
     #[test]
     fn only_a_relay_candidate_of_the_far_side_reads_as_relayed() {
         let watch = RemoteWatch::of_sdp(SDP);
@@ -81,7 +102,7 @@ mod tests {
             ("192.168.1.9:5000", false),
             ("198.51.100.3:6000", false),
         ] {
-            watch.note(address(text));
+            watch.sent(address(text), DTLS);
 
             let selected = watch.selected().expect("noted");
             assert_eq!(selected.address(), address(text), "{text}");
