@@ -7516,6 +7516,87 @@ mod first_contact_tests {
         });
     }
 
+    /// A node that lost the flood of an author holds shards of it and can seal no ask. The card
+    /// that the author sends to it alone is enough, also when another peer carries it here.
+    #[test]
+    fn a_directed_peer_info_gives_the_seal_key_of_a_partial_groups_author() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let receiver = Node::spawn().await;
+            let mut sender = Node::spawn().await;
+            sender.author = nick("bob");
+            let context = receiver.context();
+            let author = sender.identity.author_key();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let mut shard = Message::new_app(
+                &sender.mesh,
+                &sender.author,
+                AppFrameParams::new(
+                    protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                    None,
+                    None,
+                    MessageBody::from("x"),
+                ),
+            );
+            shard.shard = Some(Shard::new(group, 2).index(0));
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+
+            let shard = shard.sign(&sender.identity);
+            ingest(wire(&shard), &mut state, &mut app, &context).await;
+            assert_eq!(state.reassembly.size().0, 1, "a group waits for a shard");
+            assert!(state.seal_key_of(&author).is_none(), "no card came yet");
+
+            let mut author_state = fresh_state();
+            author_state.identity = Arc::new(sender.identity.clone());
+            let card = merge_ctx::peer_info_frame(
+                &sender.endpoint.addr(),
+                &mut author_state,
+                &sender.context(),
+            );
+            state.unicast_arrival = Some(endpoint_id(23));
+            ingest(wire(&card), &mut state, &mut app, &context).await;
+
+            assert_eq!(
+                state.seal_key_of(&author),
+                Some(&sender.identity.seal_public()),
+                "the ask can be sealed now"
+            );
+            receiver.endpoint.close().await;
+            sender.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn a_peer_info_for_one_key_is_no_flood() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let mut other = Node::spawn().await;
+            other.author = nick("bob");
+            let context = node.context();
+            let key = other.identity.author_key();
+            let mut state = fresh_state();
+            state.identity = Arc::new(node.identity.clone());
+
+            assert!(
+                !merge_ctx::send_peer_info_to(&key, &mut state, &context).await,
+                "there is no endpoint to send to"
+            );
+            // A member whose address is known.
+            state.peers.insert(key);
+            state.names.insert(key, other.author.clone());
+            state.place_endpoint(key, &other.author, other.endpoint.addr());
+            assert!(
+                merge_ctx::send_peer_info_to(&key, &mut state, &context).await,
+                "the send did not start"
+            );
+            assert!(state.peerinfo_flood.is_none(), "the flood window moved");
+            node.endpoint.close().await;
+            other.endpoint.close().await;
+        });
+    }
+
     /// An app that keeps the ranges of each ask.
     struct Asked(Vec<Vec<RangeInclusive<u32>>>);
 
