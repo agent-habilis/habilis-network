@@ -1403,10 +1403,18 @@ mod tests {
                 let victim_closed = victim_connection.close_reason();
                 let target_is_extra = admission.is_extra(target_server.id());
                 let units_after = admission.direct_units();
-                let delivered: bool = {
-                    let recorded = frames.lock().expect("frames");
-                    recorded.iter().any(|frame| frame.as_slice() == b"demand")
+                // The server ends the stream before it records the frame, so the send can return first.
+                let recorded = || {
+                    let frames = frames.lock().expect("frames");
+                    frames.iter().any(|frame| frame.as_slice() == b"demand")
                 };
+                let delivered = time::timeout(Duration::from_secs(5), async {
+                    while !recorded() {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok();
 
                 victim_router.shutdown().await.expect("shutdown victim");
                 target_router.shutdown().await.expect("shutdown target");
