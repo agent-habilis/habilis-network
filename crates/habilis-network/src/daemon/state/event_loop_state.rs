@@ -20,6 +20,7 @@ use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
+use crate::transport::{People, StalledPeer};
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -2120,6 +2121,24 @@ impl EventLoopState {
     #[must_use]
     pub fn linked_peers(&self) -> usize {
         self.linked_endpoints.len()
+    }
+
+    /// The member behind each of `endpoints` that has one, for
+    /// [`SendRoom::stalled`](crate::ops::SendRoom::stalled). The rendezvous is no member.
+    pub(crate) fn people_at(&self, endpoints: &[EndpointId]) -> People {
+        let others = endpoints
+            .iter()
+            .filter(|id| Some(**id) != self.rendezvous_id);
+        others
+            .filter_map(|id| {
+                let key = *self.names.keys().find(|key| {
+                    self.address_of(key)
+                        .is_some_and(|address| address.id == *id)
+                })?;
+                let nickname = self.names.get(&key)?.clone();
+                Some((*id, StalledPeer::new(key, nickname)))
+            })
+            .collect()
     }
 
     /// The key that a send by nickname goes to: the one live key that uses `nickname`, as

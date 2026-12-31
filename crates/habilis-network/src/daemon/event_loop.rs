@@ -15,6 +15,7 @@ use crate::daemon::state::TestHold;
 use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
+use crate::transport::SendRoomWatch;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip as net;
 use n0_future::boxed::BoxStream;
@@ -1378,6 +1379,9 @@ struct Loop<'node, Driver: NodeDriver> {
     parts: CtxParts<'node>,
     sender: MeshSender,
     receiver: gossip::split::MeshReceiver<GossipReceiver>,
+    /// The room of the sender, and the endpoints that it counted as stalled at the last look.
+    room: SendRoomWatch,
+    stalled: Vec<EndpointId>,
     gossip: net::Gossip,
     mesh_name: MeshName,
     leave_label: String,
@@ -1431,6 +1435,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// Releases the beacon and the endpoints that the loop owns, then exits the process when the
     /// run asked for it. An error ends the run as it returns.
     async fn finish(mut self, outcome: Result<bool>) -> Result<()> {
+        self.sender.close_room();
         ending("the beacon and the endpoints");
         release_rendezvous(
             &mut self.rendezvous,
@@ -1779,8 +1784,15 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
 
     /// The build of a seed of the state channel is done: sign the chain and send it, root first.
     /// A node that cannot reach the overlay keeps the frames for when it meshes.
+    /// Tells the sender who its stalled endpoints are.
+    fn name_stalled(&self) {
+        self.sender.name_people(self.state.people_at(&self.stalled));
+    }
+
     async fn alive(&mut self) {
         self.state.idle.alive += 1;
+        // A name that came after the stall.
+        self.name_stalled();
         let context = self.parts.handler_ctx(&self.sender);
         alive_arm(&mut self.anchors, &mut self.state, &context).await;
         // Retry WebRTC negotiation for any peer we still have no
@@ -2513,6 +2525,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
     // A CLI quit sets it: the process exits once the beacon and the endpoints are released.
     let mut lp = Loop {
         parts,
+        room: sender.send_room(),
+        stalled: Vec::new(),
         sender,
         receiver,
         gossip,
@@ -2597,6 +2611,10 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.gossip_event(event).await;
             }
             Some(outcome) = lp.direct_rx.recv() => { lp.direct_outcome(outcome).await; },
+            stalled = lp.room.stalled_changed(&lp.stalled) => {
+                lp.stalled = stalled;
+                lp.name_stalled();
+            },
             () = wakes.slot_freed.notified() => { lp.top_up_lanes().await; },
             () = wakes.underlay_slot_freed.notified() => {
                 lp.state.idle.ext.other += 1;

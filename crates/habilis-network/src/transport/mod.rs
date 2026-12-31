@@ -61,6 +61,7 @@ pub(crate) mod underlay_webrtc;
 pub(crate) type IpcMessage<Cmd> = (Cmd, oneshot::Sender<String>);
 mod mesh_sender;
 mod send;
+mod send_room;
 
 #[cfg(test)]
 pub(crate) use admission::Sessions;
@@ -85,6 +86,8 @@ pub use send::{
 pub(crate) use send::{
     ask_lane, can_unicast, directed_endpoint, lane_for, send_best_effort, send_dialing_back,
 };
+pub(crate) use send_room::People;
+pub use send_room::{SendRoom, SendRoomClosed, SendRoomWatch, StalledPeer};
 pub(crate) use unicast_acceptor::{UnicastAcceptor, UnicastFrame};
 pub(crate) use webrtc::{IceProfile, MESH_WEBRTC_SIGNAL_ALPN, UdpTransport, WebRtcSignalAcceptor};
 

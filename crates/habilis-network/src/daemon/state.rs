@@ -1384,6 +1384,28 @@ mod tests {
         }
     }
 
+    /// The endpoint of a member stands for that member. The rendezvous and an endpoint that no
+    /// member proved stand for nobody.
+    #[test]
+    fn a_stalled_endpoint_is_named_only_when_a_member_proved_it() {
+        let mut state = fresh_state();
+        let (bob, beacon) = (test_key("bob"), test_key("beacon"));
+        seat(&mut state, bob, "bob", true);
+        seat(&mut state, beacon, "beacon", true);
+        let endpoint = |seed| iroh::SecretKey::from_bytes(&[seed; 32]).public();
+        let (bobs, rendezvous, stray) = (endpoint(1), endpoint(2), endpoint(3));
+        state.rendezvous_id = Some(rendezvous);
+        state.note_proven_endpoint(bob, bobs, UnixSecs::from(1));
+        state.note_proven_endpoint(beacon, rendezvous, UnixSecs::from(1));
+
+        let people = state.people_at(&[bobs, rendezvous, stray]);
+        let names: Vec<_> = people
+            .iter()
+            .map(|(id, person)| (*id, person.key, person.nickname.clone()))
+            .collect();
+        assert_eq!(names, [(bobs, bob, nick("bob"))]);
+    }
+
     /// A nickname maps to the one live key that uses it. It names no key when no live key uses
     /// it, and none when two or more do: the engine never picks one of them.
     #[test]

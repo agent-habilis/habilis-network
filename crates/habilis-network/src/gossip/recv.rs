@@ -223,6 +223,7 @@ pub(crate) async fn handle_gossip_event(
             tracing::warn!(target: "habilis_network::gossip", %error, "gossip error");
         }
         None => {
+            context.sender.topic_down();
             // Terminal: the actor closed this subscription or died. The heal arm re-subscribes; meanwhile
             // IPC msg/poll keep serving the local buffer.
             //
@@ -3393,6 +3394,32 @@ mod first_contact_tests {
             }
             assert_eq!(counts, [0, 1, 0, 1]);
             assert_eq!(app.0, ["meshed", "link up", "link up"]);
+
+            // A resubscribe: the link waits for the new topic to name it, and its name is news.
+            state.await_link_confirmation(context.rendezvous_id);
+            handle_gossip_event(Some(Ok(up(peer))), &mut state, &mut app, &context).await;
+            assert_eq!(state.linked_peers(), 1);
+            assert_eq!(app.0, ["meshed", "link up", "link up", "link up"]);
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The end of the subscription is the end of its room, until the next one.
+    #[test]
+    fn a_gossip_stream_that_ends_leaves_no_send_room() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let mut state = fresh_state();
+            let mut watch = context.sender.send_room();
+            assert!(watch.current().has_room);
+            // The line that the end of the stream is logged with, and the test asserts that too.
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "gossip stream ended",
+            );
+            handle_gossip_event(None, &mut state, &mut Inert, &context).await;
+            assert!(!watch.current().has_room);
             node.endpoint.close().await;
         });
     }
