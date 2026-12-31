@@ -6,8 +6,7 @@
 
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::protocol::base64url;
 
 use iroh_gossip as proto;
 use iroh_gossip::Gossip;
@@ -297,7 +296,7 @@ fn the_announce_bytes_follow_the_address_and_the_seal_key_that_each_frame_carrie
             .len()
     };
     let (long, short) = (address_on("127.0.0.1:54321"), address_on("127.0.0.1:5432"));
-    let seal = URL_SAFE_NO_PAD.encode([0xff_u8; 32]);
+    let seal = base64url::encode([0xff_u8; 32]);
     assert_eq!(seal.len(), 43, "32 bytes are 43 characters");
     let frames = vec![
         frame(&long, &seal),

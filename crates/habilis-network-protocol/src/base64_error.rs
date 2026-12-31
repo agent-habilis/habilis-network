@@ -18,9 +18,9 @@
 
 use std::fmt;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::Sha256;
+
+use crate::base64url;
 
 use std::error;
 /// Why a `Base64Check` text does not decode. `what` names the text, for example
@@ -92,7 +92,7 @@ fn checksum(bytes: &[u8]) -> [u8; 4] {
 pub fn encode(payload: &[u8]) -> String {
     let mut with_checksum = payload.to_vec();
     with_checksum.extend_from_slice(&checksum(payload));
-    URL_SAFE_NO_PAD.encode(with_checksum)
+    base64url::encode(with_checksum)
 }
 
 /// Decode `encoded` and verify its checksum, returning the payload alone.
@@ -121,7 +121,7 @@ pub fn encode(payload: &[u8]) -> String {
 /// assert!(decode(&damaged, "mesh identifier").is_err());
 /// ```
 pub fn decode(encoded: &str, what: &str) -> Result<Vec<u8>, Base64Error> {
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(encoded) else {
+    let Ok(decoded) = base64url::decode(encoded) else {
         return Err(Base64Error::Alphabet(what.to_owned()));
     };
     if decoded.len() < 4 {

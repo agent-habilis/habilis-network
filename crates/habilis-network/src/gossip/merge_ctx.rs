@@ -8,8 +8,7 @@
 use crate::daemon::state::{Latch, PeerInfoFlood, RendezvousFlag};
 use std::fmt;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::protocol::base64url;
 
 use crate::transport::MeshSender;
 
@@ -784,7 +783,7 @@ pub(crate) fn peer_info_json(
 ) -> serde_json::Value {
     let mut json = peer_addr_error::endpoint_addr_to_json(address);
     json["proof"] = serde_json::Value::String(proof);
-    json["seal"] = serde_json::Value::String(URL_SAFE_NO_PAD.encode(seal.as_bytes()));
+    json["seal"] = serde_json::Value::String(base64url::encode(seal.as_bytes()));
     if holds_beacon {
         json["beacon"] = serde_json::Value::Bool(true);
     }
@@ -803,7 +802,7 @@ pub(crate) fn peer_info_is_observer(json: &serde_json::Value) -> bool {
 /// not the Base64 of 32 bytes.
 pub(crate) fn peer_info_seal_key(json: &serde_json::Value) -> Option<x25519_dalek::PublicKey> {
     let text = json["seal"].as_str()?;
-    let decoded = URL_SAFE_NO_PAD.decode(text).ok()?;
+    let decoded = base64url::decode(text).ok()?;
     let bytes: [u8; 32] = decoded.try_into().ok()?;
     Some(x25519_dalek::PublicKey::from(bytes))
 }
@@ -933,7 +932,7 @@ mod tests {
     use crate::protocol::identity::Identity;
     use crate::protocol::seal_error::SEAL_SYMMETRIC_OVERHEAD;
     use crate::protocol::{
-        Channel, MeshId, Message, MessageBody, Nickname, SymmetricKey, seal_to_body,
+        Channel, MeshId, Message, MessageBody, Nickname, SymmetricKey, base64url, seal_to_body,
     };
     use crate::testing::{
         endpoint_id, fresh_state, fresh_state_with_mesh_key, longest_mesh_id, nick, stop_gossip,
@@ -943,8 +942,6 @@ mod tests {
     use crate::transport::{PayloadPath, SendError, deliver_in_background};
     use crate::util::consts::MAX_MESSAGE_SIZE;
     use crate::util::tuning::SLICE_VALUE_UNITS_MAX;
-    use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use habilis_network_doc::SliceError;
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -1448,8 +1445,8 @@ mod tests {
     #[test]
     fn a_seal_text_that_is_not_32_bytes_of_base64_names_no_key() {
         let _guard = ::habilis_network_test_tracing::init();
-        let short = URL_SAFE_NO_PAD.encode([7u8; 31]);
-        let long = URL_SAFE_NO_PAD.encode([7u8; 33]);
+        let short = base64url::encode([7u8; 31]);
+        let long = base64url::encode([7u8; 33]);
         for (bad, why) in [
             (serde_json::json!({ "seal": short }), "31 bytes"),
             (serde_json::json!({ "seal": long }), "33 bytes"),

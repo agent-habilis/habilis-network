@@ -354,15 +354,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bs58"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
-dependencies = [
- "tinyvec",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1301,7 +1292,6 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64",
  "bytes",
  "futures-util",
  "habilis-network-browser-tokio",
@@ -1359,7 +1349,6 @@ dependencies = [
 name = "habilis-network-doc"
 version = "0.15.0"
 dependencies = [
- "bs58",
  "habilis-network-chunks",
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1462,7 +1451,6 @@ dependencies = [
  "anyhow",
  "argon2",
  "base64",
- "bs58",
  "bytes",
  "chacha20poly1305",
  "getrandom 0.2.17",
