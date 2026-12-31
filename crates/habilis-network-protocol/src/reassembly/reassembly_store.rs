@@ -460,6 +460,7 @@ impl ReassemblyStore {
         tickets.into_iter()
     }
 
+    /// Remove a group and release its budget.
     fn evict(&mut self, key: &GroupKey) -> Option<PartialGroup> {
         let group = self.groups.remove(key)?;
         self.release(key.0, &group);
