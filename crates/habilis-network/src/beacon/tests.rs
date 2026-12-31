@@ -4245,7 +4245,10 @@ fn the_beacon_introduces_the_members_and_gets_no_message_body() {
         let peer = loopback_endpoint().await;
         let book = lookup::address_book(&peer);
         let mut slot = None;
-        assert!(claim::claim(&params, &peer, &book, &mut slot).await);
+        assert!(
+            claim::claim(&params, &peer, &book, &mut slot).await,
+            "the beacon binds"
+        );
         let beacon = slot.expect("the beacon");
 
         let (first_router, first, _first_events) = member_of(&params, &beacon).await;
@@ -4275,7 +4278,11 @@ fn the_beacon_introduces_the_members_and_gets_no_message_body() {
             .await
             .expect("the second member hears the first one");
 
-        assert_eq!(beacon.bodies.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            beacon.bodies.load(Ordering::Relaxed),
+            0,
+            "bodies at the beacon"
+        );
         first_router.shutdown().await.expect("shutdown");
         second_router.shutdown().await.expect("shutdown");
         beacon.shed_and_wait().await;

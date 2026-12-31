@@ -3462,9 +3462,12 @@ mod first_contact_tests {
             );
 
             feed(Event::NeighborUp(endpoint_id(1)), &mut state, &context).await;
-            assert!(state.reaches_a_peer());
-            assert!(state.overlay_reachable());
-            assert!(state.standing.contains(&Standing::Announced));
+            assert!(state.reaches_a_peer(), "a link to a peer");
+            assert!(state.overlay_reachable(), "a link to a peer");
+            assert!(
+                state.standing.contains(&Standing::Announced),
+                "the arrival goes out on the peer link"
+            );
             node.endpoint.close().await;
         });
     }

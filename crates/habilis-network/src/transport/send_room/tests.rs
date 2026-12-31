@@ -433,7 +433,10 @@ fn a_slow_joiner_gives_no_room_beside_the_beacon() {
         let node = node().await;
         let book = lookup::address_book(&node.endpoint);
         let mut beacon = None;
-        assert!(claim::claim(&params, &node.endpoint, &book, &mut beacon).await);
+        assert!(
+            claim::claim(&params, &node.endpoint, &book, &mut beacon).await,
+            "the beacon binds"
+        );
         let beacon = beacon.expect("the beacon");
 
         let peer = peer(11).await;
@@ -455,7 +458,11 @@ fn a_slow_joiner_gives_no_room_beside_the_beacon() {
         until(&mut watch, |room| room.has_room).await;
         let release = peer.hold();
         fill(&sender, &mut watch).await;
-        assert_eq!(beacon.bodies.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            beacon.bodies.load(Ordering::Relaxed),
+            0,
+            "bodies at the beacon"
+        );
         drop(release);
         until(&mut watch, |room| room.has_room).await;
         beacon.shed_and_wait().await;

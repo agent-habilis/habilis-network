@@ -250,6 +250,7 @@ fn stand_up_rendezvous(
     let (arrivals_tx, arrivals) = mpsc::channel(32);
 
     #[cfg(test)]
+    // Shared with the gossip task, which counts.
     let bodies = Arc::new(AtomicUsize::new(0));
     #[cfg(test)]
     let seen_bodies = Arc::clone(&bodies);

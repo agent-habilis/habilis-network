@@ -60,6 +60,7 @@ pub(crate) struct Rendezvous {
     pub(crate) arrivals: mpsc::Receiver<EndpointId>,
     /// The message bodies that the beacon got. It asks for none, see `stand_up_rendezvous`.
     #[cfg(test)]
+    // The gossip task counts, the test reads.
     pub(crate) bodies: Arc<AtomicUsize>,
     /// Set by the release paths, which close the endpoint themselves. A drop with it unset is a
     /// beacon that nobody released, and closes the endpoint on its own.
