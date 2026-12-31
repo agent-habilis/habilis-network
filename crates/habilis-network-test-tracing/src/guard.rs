@@ -24,7 +24,7 @@ use std::sync;
 use std::task::Poll;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::runtime;
-static INSTALLED: OnceLock<Mode> = OnceLock::new();
+static INSTALLED: OnceLock<(Mode, String)> = OnceLock::new();
 // the live list holds a handle to each slot, and its guard holds the same handle
 static LIVE: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 static LATE: Mutex<Late> = Mutex::new(Late {
@@ -99,12 +99,12 @@ impl io::Write for CapturedStderr {
 
 /// Like [`init`], but the events go to a buffer that [`captured_logs`] returns,
 /// for a test that asserts on a log line. `RUST_LOG` wins; without it the
-/// filter is `default_directives`. The buffer is shared by the tests of the
-/// binary.
+/// filter is `default_directives`. The buffer and the filter are shared by the
+/// tests of the binary, so each test of a binary passes the same directives.
 ///
 /// # Panics
 ///
-/// Panics under the same conditions as [`init`].
+/// Panics under the same conditions as [`init`], and if the binary has a second filter.
 #[must_use = "the guard fails the test when it drops; bind it to a local"]
 pub fn init_capturing(default_directives: &str) -> Guard {
     install(Mode::Capture, default_directives, Capture);
@@ -117,7 +117,7 @@ pub fn init_capturing(default_directives: &str) -> Guard {
 ///
 /// # Panics
 ///
-/// Panics under the same conditions as [`init`].
+/// Panics under the same conditions as [`init`], and if the binary has a second filter.
 #[must_use = "the guard fails the test when it drops; bind it to a local"]
 pub fn init_with_writer<Writer>(default_directives: &str, writer: Writer) -> Guard
 where
@@ -337,7 +337,7 @@ where
     use tracing_subscriber::util::SubscriberInitExt as _;
     #[cfg(not(target_arch = "wasm32"))]
     fail_the_binary_on_a_late_event_at_exit();
-    let installed = *INSTALLED.get_or_init(|| {
+    let installed = INSTALLED.get_or_init(|| {
         let filter = EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(default_directives));
         let print = tracing_fmt::layer()
@@ -350,11 +350,15 @@ where
         layers
             .try_init()
             .expect("another global tracing subscriber is installed");
-        mode
+        (mode, default_directives.to_owned())
     });
     assert_eq!(
-        installed, mode,
+        installed.0, mode,
         "two of init, init_capturing and init_with_writer in the same test binary"
+    );
+    assert_eq!(
+        installed.1, default_directives,
+        "2 log filters in 1 test binary: the filter of the first test is the filter of all"
     );
 }
 
@@ -504,7 +508,7 @@ const LINES_AFTER: usize = 20;
 /// these are the last lines. The buffer is shared by the tests of a binary, so the lines can come from a test that
 /// runs beside this one.
 fn captured_context(event_at: Option<usize>) -> String {
-    if INSTALLED.get() != Some(&Mode::Capture) {
+    if INSTALLED.get().map(|(mode, _)| *mode) != Some(Mode::Capture) {
         return String::new();
     }
     let captured = CAPTURED.lock();
