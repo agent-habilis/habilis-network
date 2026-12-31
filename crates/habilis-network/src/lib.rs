@@ -103,6 +103,8 @@ pub(crate) mod testing;
 /// and engine code keep reaching it as `util::…`. The `logging` facade stays
 /// on this side because it fronts the engine's own log sink.
 pub mod util {
+    pub(crate) mod requests;
+
     // Listed rather than a glob, for the reason given on [`protocol`].
     pub use habilis_network_util::{
         bounded_fifo_set, bounded_queue, clock, consts, cooldown, jitter, js_number,
