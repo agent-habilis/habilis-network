@@ -131,7 +131,8 @@ impl WebRtcTransport {
         self.registry.clear()
     }
 
-    /// Where the session with `remote` sends now. For the engine.
+    /// Where the session with `remote` sends now, or `None` until the first datagram after the
+    /// attach. For the engine.
     #[doc(hidden)]
     #[must_use]
     pub fn selected_remote(&self, remote: &EndpointId) -> Option<SelectedRemote> {
@@ -229,6 +230,7 @@ impl Preset for ExclusivePreset {
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
     use iroh::SecretKey;
     use tokio::time;
 
@@ -269,16 +271,25 @@ mod tests {
                 .attach(near_id, far.expect("the answerer connects"))
                 .expect("attach the answerer");
 
-            let selected = time::timeout(Duration::from_secs(20), async {
-                loop {
-                    if let Some(selected) = near_transport.selected_remote(&far_id) {
-                        return selected;
-                    }
-                    time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("str0m reports the selected pair");
+            // A session says where it sends with its first datagram, so one goes each way. The
+            // driver notes the address before it sends, so it is there once the datagram is.
+            let ends = [(&near_transport, far_id), (&far_transport, near_id)];
+            for (transport, remote) in ends {
+                let sent = transport.registry.with_live(&remote, |session| {
+                    session.out_tx.try_send(Bytes::from_static(b"datagram"))
+                });
+                sent.expect("an attached session").expect("a free queue");
+            }
+            for (transport, _) in ends {
+                let receiver = transport.inbound_rx.lock().expect("receiver").take();
+                let mut receiver = receiver.expect("the transport is not bound");
+                let arrived = time::timeout(Duration::from_secs(20), receiver.recv()).await;
+                let packet = arrived.expect("in time").expect("a datagram");
+                assert_eq!(&packet.payload[..], b"datagram", "what the far side sent");
+            }
+            let selected = near_transport
+                .selected_remote(&far_id)
+                .expect("named by the first datagram");
 
             assert!(
                 selected.address().ip().is_loopback(),

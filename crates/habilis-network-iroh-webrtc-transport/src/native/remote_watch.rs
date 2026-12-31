@@ -36,7 +36,7 @@ impl RemoteWatch {
             Some(SelectedRemote::new(address, relayed));
     }
 
-    /// The far end that ICE selected, or `None` before it said.
+    /// The far end that ICE selected, or `None` until the first datagram after the attach.
     pub(crate) fn selected(&self) -> Option<SelectedRemote> {
         *self.selected.lock().expect("selected remote poisoned")
     }

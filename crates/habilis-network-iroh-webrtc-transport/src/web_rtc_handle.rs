@@ -134,7 +134,8 @@ impl WebRtcHandle {
         self.inner.abort_sessions()
     }
 
-    /// Where the session with `remote` sends now. For the engine.
+    /// Where the session with `remote` sends now, or `None` until the first datagram after the
+    /// attach. For the engine.
     #[doc(hidden)]
     #[must_use]
     pub fn selected_remote(&self, remote: &iroh_base::EndpointId) -> Option<SelectedRemote> {
