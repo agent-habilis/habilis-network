@@ -6,6 +6,9 @@
 //! relay by construction and punches a direct path inside the connection
 //! like any peer link. iroh-gossip's dialer has no handshake timeout, so the
 //! far side simply waits.
+//!
+//! The end that dials keeps the same rule in its connection hook: the connect returns to
+//! iroh-gossip only once the gate admits the connection or closes it.
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::endpoint::Connection;
