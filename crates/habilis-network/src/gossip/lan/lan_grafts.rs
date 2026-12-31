@@ -1,7 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::mem;
 use std::time::Duration;
 
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 
 use super::lan_contact::{LanContact, Sight};
 use crate::util::clock::Instant;
@@ -24,6 +25,8 @@ pub(super) const MAX_ASKS_PER_MEMBER: usize = 2;
 #[derive(Debug, Clone)]
 pub(super) struct Record {
     address: EndpointAddr,
+    /// The addresses of the member that a request wrote into the book, and that the book did not hold before.
+    written: BTreeSet<TransportAddr>,
     /// When the LAN showed it first.
     seen: Instant,
     contact: LanContact,
@@ -98,6 +101,7 @@ impl LanGrafts {
     fn keep(&mut self, address: &EndpointAddr, contact: LanContact, now: Instant) {
         let record = self.records.entry(address.id).or_insert_with(|| Record {
             address: address.clone(),
+            written: BTreeSet::new(),
             seen: now,
             contact,
         });
@@ -133,18 +137,36 @@ impl LanGrafts {
         record.contact = LanContact::asked_first(earlier);
     }
 
-    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again. It
-    /// gives the address that the member announced last.
-    pub(crate) fn forget(&mut self, id: &EndpointId) -> Option<EndpointAddr> {
-        self.records.remove(id).map(|record| record.address)
+    /// A request wrote `addresses` of the member `id` into the book, which did not hold them before.
+    pub(super) fn note_written(
+        &mut self,
+        id: &EndpointId,
+        addresses: impl IntoIterator<Item = TransportAddr>,
+    ) {
+        if let Some(record) = self.records.get_mut(id) {
+            record.written.extend(addresses);
+        }
     }
 
-    /// The addresses that the member announced before and that `address`, its new announcement, does not name: each
-    /// announcement names all of them.
-    pub(crate) fn withdrawn_by(&self, address: &EndpointAddr) -> Option<EndpointAddr> {
-        let mut old = self.records.get(&address.id)?.address.clone();
-        old.addrs.retain(|before| !address.addrs.contains(before));
-        (!old.addrs.is_empty()).then_some(old)
+    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again. It
+    /// gives the addresses that the requests to the member wrote.
+    pub(crate) fn forget(&mut self, id: &EndpointId) -> BTreeSet<TransportAddr> {
+        self.records
+            .remove(id)
+            .map_or_default(|record| record.written)
+    }
+
+    /// Takes the written addresses that `address`, the new announcement of the member, does not name out of its record:
+    /// each announcement names all of them.
+    pub(super) fn take_withdrawn(&mut self, address: &EndpointAddr) -> BTreeSet<TransportAddr> {
+        let Some(record) = self.records.get_mut(&address.id) else {
+            return BTreeSet::new();
+        };
+        let (kept, withdrawn) = mem::take(&mut record.written)
+            .into_iter()
+            .partition(|written| address.addrs.contains(written));
+        record.written = kept;
+        withdrawn
     }
 }
 

@@ -236,8 +236,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
 /// (one that knocked after it lost its links, whose directed messages can ride its session with
 /// us), or a later rung waits to join it.
 fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
-    let named = state.member_address_of(peer).is_some() || state.endpoint_is_bound(peer);
-    state.holder_is_in_mesh(peer) || named || state.later_rungs.join_wanted.contains(&peer)
+    state.holder_is_in_mesh(peer)
+        || state.is_named(peer)
+        || state.later_rungs.join_wanted.contains(&peer)
 }
 
 /// Whether the book holds an address of `peer` that a session with it published.

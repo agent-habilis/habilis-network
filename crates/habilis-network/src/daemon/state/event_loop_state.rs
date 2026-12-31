@@ -1851,6 +1851,11 @@ impl EventLoopState {
         hinted.chain(retained).any(|address| address.id == endpoint)
     }
 
+    /// Whether a member goes by `endpoint`: a dial hint of a nickname names it, or the address of a member does.
+    pub(crate) fn is_named(&self, endpoint: EndpointId) -> bool {
+        self.endpoint_is_bound(endpoint) || self.member_address_of(endpoint).is_some()
+    }
+
     /// Drop the state of an endpoint that no nickname binds any more. A linked endpoint keeps its
     /// proof, direct path and backoff for the regraft after the link loss. The path watch goes:
     /// nothing names this endpoint, and a stale entry nudges it on each tick. A later sweep drops
@@ -2320,8 +2325,7 @@ impl EventLoopState {
     /// and ids are free. The sweep drops them, unless a nickname binds it by then.
     pub(crate) fn unlink(&mut self, peer: EndpointId) {
         self.linked_endpoints.remove(&peer);
-        let named = self.endpoint_is_bound(peer) || self.member_address_of(peer).is_some();
-        if !named && self.rendezvous_id != Some(peer) {
+        if !self.is_named(peer) && self.rendezvous_id != Some(peer) {
             self.insert_orphan(peer);
         }
         if self.linked_endpoints.is_empty() {

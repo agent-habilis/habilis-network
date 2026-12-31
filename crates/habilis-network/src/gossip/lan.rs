@@ -1,4 +1,6 @@
-use iroh::EndpointAddr;
+use std::collections::BTreeSet;
+
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
@@ -20,8 +22,9 @@ pub(crate) async fn on_lan_event(
 ) {
     match event {
         LanEvent::Seen(address) => {
-            if let Some(old) = state.lan_grafts.withdrawn_by(&address) {
-                take_back(&old, state);
+            if may_take_back(address.id, state) {
+                let withdrawn = state.lan_grafts.take_withdrawn(&address);
+                take_back(address.id, &withdrawn, state);
             }
             let linked = state.linked_endpoints.contains(&address.id);
             if !linked {
@@ -32,27 +35,30 @@ pub(crate) async fn on_lan_event(
             }
         }
         LanEvent::Gone(id) => {
-            if let Some(old) = state.lan_grafts.forget(&id) {
-                take_back(&old, state);
+            let written = state.lan_grafts.forget(&id);
+            if may_take_back(id, state) {
+                take_back(id, &written, state);
             }
         }
     }
 }
 
-/// Take addresses that the LAN gave for a member, and does not give any more, out of the book. An address that a session or a
-/// knock wrote stays, and so does every dial and connection of the member. A member that has a name
-/// or a link keeps the entry: it goes with the name, or in the sweep after the link ends.
-fn take_back(old: &EndpointAddr, state: &EventLoopState) {
-    if state.linked_endpoints.contains(&old.id) || state.endpoint_is_bound(old.id) {
-        return;
-    }
-    let Some(info) = state.address_book.get_endpoint_info(old.id) else {
+/// Whether the addresses of `peer` can leave the book when the LAN does not give them any more. A member that has a name
+/// or a link keeps its entry: it goes with the name, or in the sweep after the link ends.
+fn may_take_back(peer: EndpointId, state: &EventLoopState) -> bool {
+    !state.linked_endpoints.contains(&peer) && !state.is_named(peer)
+}
+
+/// Take `written`, the addresses that only the LAN gave for `peer`, out of the book. An address that a session, a knock or
+/// another source wrote stays, and so does every dial and connection of the member.
+fn take_back(peer: EndpointId, written: &BTreeSet<TransportAddr>, state: &EventLoopState) {
+    let Some(info) = state.address_book.get_endpoint_info(peer) else {
         return;
     };
     let mut kept = info.into_endpoint_addr();
-    kept.addrs.retain(|address| !old.addrs.contains(address));
+    kept.addrs.retain(|address| !written.contains(address));
     if kept.addrs.is_empty() {
-        state.address_book.remove_endpoint_info(old.id);
+        state.address_book.remove_endpoint_info(peer);
     } else {
         state.address_book.set_endpoint_info(kept);
     }
@@ -74,6 +80,10 @@ pub(crate) async fn ask_unlinked_again(state: &mut EventLoopState, context: &Han
 /// member is asked again when its wait is over.
 async fn ask(address: EndpointAddr, state: &mut EventLoopState, context: &HandlerCtx<'_>) {
     let peer = address.id;
+    let info = state.address_book.get_endpoint_info(peer);
+    let held = info.map_or_default(|info| info.into_endpoint_addr().addrs);
+    let new = address.addrs.difference(&held).cloned();
+    state.lan_grafts.note_written(&peer, new);
     lookup::add_peer_addr(&state.address_book, address);
     if let Err(error) = context.sender.neighbor_peers(vec![peer]).await {
         tracing::warn!(
@@ -718,6 +728,107 @@ mod tests {
                 [],
                 "the pool closes no connection of the member"
             );
+            node.stop_gossip().await;
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The LAN writes only an address that the book did not hold. One that another source wrote before is not its own, also
+    /// when the LAN names it too: a dial of the member needs it after the end of the mDNS record.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_address_that_another_source_wrote_stays_when_the_lan_member_is_gone() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = LaneNode::start().await;
+            let context = node.context();
+            let mut state = node.state();
+            let first: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let second: SocketAddr = "192.0.2.2:4000".parse().expect("an address");
+            let [gone, moved] = [1, 2].map(|seed| member(seed).with_ip_addr(first));
+            for address in [&gone, &moved] {
+                lookup::add_peer_addr(&state.address_book, address.clone());
+                super::on_lan_event(LanEvent::Seen(address.clone()), &mut state, &context).await;
+            }
+
+            super::on_lan_event(LanEvent::Gone(gone.id), &mut state, &context).await;
+            let elsewhere = member(2).with_ip_addr(second);
+            super::on_lan_event(LanEvent::Seen(elsewhere), &mut state, &context).await;
+            super::on_lan_event(LanEvent::Gone(moved.id), &mut state, &context).await;
+
+            for address in [&gone, &moved] {
+                assert_eq!(
+                    booked(&state, address.id),
+                    [TransportAddr::Ip(first)],
+                    "the address of the other source"
+                );
+            }
+            node.stop_gossip().await;
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A member can have a dial address with no hint of its nickname: the proof of its endpoint gives it. It is a member of
+    /// the roster like each other one, so it keeps its entry.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_member_of_the_roster_with_no_hint_keeps_its_address_when_the_lan_loses_it() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = LaneNode::start().await;
+            let context = node.context();
+            let mut state = node.state();
+            let port: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let address = member(1).with_ip_addr(port);
+            super::on_lan_event(LanEvent::Seen(address.clone()), &mut state, &context).await;
+            let key = testing::test_key("carol");
+            state.names.insert(key, testing::nick("carol"));
+            state.peers.insert(key);
+            state.proven_endpoints.trust(key, address.id);
+            assert!(
+                !state.endpoint_is_bound(address.id),
+                "no hint names the endpoint"
+            );
+            assert!(
+                state.member_address_of(address.id).is_some(),
+                "the roster names the endpoint"
+            );
+
+            super::on_lan_event(LanEvent::Gone(address.id), &mut state, &context).await;
+
+            assert_eq!(
+                booked(&state, address.id),
+                [TransportAddr::Ip(port)],
+                "the address of a member of the roster"
+            );
+            node.stop_gossip().await;
+            node.endpoint.close().await;
+        });
+    }
+
+    /// A linked member that moves keeps the address of its link. When the link ended and the LAN lost the member, the
+    /// address that it had before the move goes too.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_member_that_moved_while_it_was_linked_leaves_no_address() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = LaneNode::start().await;
+            let context = node.context();
+            let mut state = node.state();
+            let first: SocketAddr = "192.0.2.1:4000".parse().expect("an address");
+            let second: SocketAddr = "192.0.2.2:4000".parse().expect("an address");
+            let [before, after] = [first, second].map(|port| member(1).with_ip_addr(port));
+            super::on_lan_event(LanEvent::Seen(before.clone()), &mut state, &context).await;
+            state.linked_endpoints.insert(before.id);
+            super::on_lan_event(LanEvent::Seen(after), &mut state, &context).await;
+            assert_eq!(
+                booked(&state, before.id),
+                [TransportAddr::Ip(first)],
+                "the address of the link"
+            );
+            state.unlink(before.id);
+
+            super::on_lan_event(LanEvent::Gone(before.id), &mut state, &context).await;
+
+            assert_eq!(booked(&state, before.id), [], "a member that is gone");
             node.stop_gossip().await;
             node.endpoint.close().await;
         });
