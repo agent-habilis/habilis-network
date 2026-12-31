@@ -574,10 +574,19 @@ fn test_hook_drops(state: &EventLoopState, verified: &Verified) -> bool {
                 subtype: PresenceSubtype::Left,
             }
         );
-    if slice || left {
+    let lost = state.unicast_arrival.is_none()
+        && state
+            .lost_by_gossip
+            .as_ref()
+            .is_some_and(|(author, shard)| {
+                let card = matches!(verified.kind, MessageKind::PeerInfo);
+                let slot = verified.shard.as_ref().map(|header| header.index);
+                verified.author == *author && (card || slot == Some(*shard))
+            });
+    if slice || left || lost {
         tracing::debug!(target: "habilis_network::gossip", "test hook: dropped a frame after the dedup gate");
     }
-    slice || left
+    slice || left || lost
 }
 
 /// Counts a frame that the dedup dropped as a repeat, on the plane that it arrived on: the unicast

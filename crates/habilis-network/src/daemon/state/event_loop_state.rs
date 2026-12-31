@@ -704,6 +704,9 @@ pub struct EventLoopState {
     /// the gossip layer and the loop does. The gossip layer has counted it as delivered.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) test_drop: Option<TestDrop>,
+    /// The nickname and the shard index of [`Self::lose_by_gossip`].
+    #[cfg(feature = "iroh-test-utils")]
+    pub(crate) lost_by_gossip: Option<(Nickname, u32)>,
     /// Tests only: how many frames the hook dropped.
     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
     pub(crate) test_drops_fired: u32,
@@ -1212,6 +1215,8 @@ impl EventLoopState {
             regraft_at: HashMap::new(),
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drop: None,
+            #[cfg(feature = "iroh-test-utils")]
+            lost_by_gossip: None,
             #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
             test_drops_fired: 0,
             peers: HashSet::new(),
@@ -2056,6 +2061,13 @@ impl EventLoopState {
     #[cfg(feature = "iroh-test-utils")]
     pub fn drop_left_from(&mut self, author: Option<AuthorKey>) {
         self.drop_left_from = author;
+    }
+
+    /// Makes this node lose what gossip brings from `author`: each `PeerInfo`, and the shard at
+    /// `shard` of each group. What comes by unicast arrives.
+    #[cfg(feature = "iroh-test-utils")]
+    pub fn lose_by_gossip(&mut self, author: Nickname, shard: u32) {
+        self.lost_by_gossip = Some((author, shard));
     }
 
     /// A quiet key keeps its address, so a peer that returns keeps its route. A key that left the
