@@ -2267,7 +2267,7 @@ mod tests {
             }
         }
 
-        /// The node dials a new server on the unicast protocol.
+        /// The node dials a new server on the unicast protocol, as a send does: with a planned dial.
         async fn dial(&mut self) -> (EndpointId, Connection) {
             self.dial_with(None).await
         }
@@ -2299,6 +2299,7 @@ mod tests {
                 .accept(UNICAST_ALPN, Report(id, reports))
                 .spawn();
             let relayed = iroh::EndpointAddr::new(id).with_relay_url(self.relay_url.clone());
+            self.admission.plan_dial(id, false, DialReason::Demand);
             let connection = self
                 .node
                 .connect(relayed, UNICAST_ALPN)
