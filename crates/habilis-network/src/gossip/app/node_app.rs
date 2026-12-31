@@ -136,7 +136,12 @@ pub trait NodeApp: Send {
     /// The engine asks the app to tell authors about their multipart groups: the shards that this
     /// node lacks of a group that stopped growing, and each group that it now holds whole. The app
     /// sends each ticket to [`RepairTicket::author`]. The engine times the asks, so the app polls
-    /// nothing.
+    /// nothing. A whole group comes in the loop turn that completed it.
+    ///
+    /// A lost ask needs nothing: the engine asks again. The ticket of a whole group comes once and
+    /// is not repeated. An app whose send of it does not start keeps it and sends it again while the
+    /// author is in the roster. An author that gets no word from this node counts it as not
+    /// reached, so a lost ticket can give a false "not reached", never a false success.
     ///
     /// Defaults to a no-op: an app that sends no multipart message leaves it empty.
     async fn on_shard_asks(

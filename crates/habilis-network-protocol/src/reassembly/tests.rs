@@ -1032,34 +1032,35 @@ fn the_walk_for_gaps_ends_where_the_ask_is_full() {
 fn a_group_that_completes_says_so_once() {
     let start = Instant::now();
     let mut store = partial(UUID, &[0, 1], 3, start);
+    assert_eq!(
+        store.take_completed().count(),
+        0,
+        "a partial group is not complete"
+    );
     give(&mut store, UUID, 2, 3, start);
-    assert_eq!(
-        store.next_ask_at().map(|at| at <= start),
-        Some(true),
-        "the store wakes at another time than the ask is due"
-    );
-    let tickets = asks(&mut store, start);
-    assert_eq!(
-        tickets.len(),
-        1,
-        "another count of tickets or ranges than expected"
-    );
+    let tickets: Vec<_> = store.take_completed().collect();
+    assert_eq!(tickets.len(), 1, "another count of tickets than one");
     assert_eq!(
         (tickets[0].held, tickets[0].total),
         (3, 3),
-        "the ticket counts other shards than the store holds"
+        "the ticket counts other shards than the whole group"
     );
     assert_eq!(
         tickets[0].missing,
         Vec::new(),
-        "a ticket or a missing range where none is due"
+        "a whole group lacks a shard"
     );
+    assert_eq!(store.take_completed().count(), 0, "complete came twice");
     assert_eq!(
         asks(&mut store, start + Duration::from_hours(1)),
         Vec::new(),
-        "a ticket or a missing range where none is due"
+        "a whole group is asked for"
     );
-    assert_eq!(store.next_ask_at(), None, "no group, so no timer");
+    assert_eq!(
+        store.next_ask_at(),
+        None,
+        "no group waits, so the store sets no timer"
+    );
 }
 
 #[test]

@@ -7435,6 +7435,66 @@ mod first_contact_tests {
         }
     }
 
+    /// A shard that comes again after its group completed starts no group: nothing is asked for it,
+    /// and the group is not said to be complete a second time.
+    #[test]
+    fn a_late_shard_of_a_completed_group_starts_no_group() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32, text: &str| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from(text),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 2).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            // The app and the test share the frames it records.
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let mut app = Recorded(Arc::clone(&delivered));
+            let mut state = fresh_state();
+
+            let second = shard(1, "world");
+            ingest(wire(&shard(0, "hello ")), &mut state, &mut app, &context).await;
+            ingest(wire(&second), &mut state, &mut app, &context).await;
+            assert_eq!(
+                state.reassembly.take_completed().count(),
+                1,
+                "the group did not complete"
+            );
+            ingest(wire(&second), &mut state, &mut app, &context).await;
+
+            assert_eq!(
+                state.reassembly.size(),
+                (0, 0),
+                "the late shard started the group again"
+            );
+            assert_eq!(state.reassembly.next_ask_at(), None, "an ask waits for it");
+            assert_eq!(
+                state.reassembly.take_completed().count(),
+                0,
+                "complete came twice"
+            );
+            assert_eq!(
+                *delivered.lock().expect("no poison"),
+                ["hello world".to_owned()],
+                "the body was not surfaced exactly once"
+            );
+            node.endpoint.close().await;
+        });
+    }
+
     /// A reaped group completes when its author serves the first shard again. The later shard arrived
     /// after the reap, and the repeat of the first shard reaches the store, which completes the group.
     #[test]

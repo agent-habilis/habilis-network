@@ -155,7 +155,7 @@ const BUDGETS: Budgets = Budgets {
 pub struct ReassemblyStore {
     pub(super) groups: HashMap<GroupKey, PartialGroup>,
     pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
-    /// The tickets of the groups that completed, until the next [`Self::take_asks`].
+    /// The tickets of the groups that completed, until the next [`Self::take_completed`].
     completed: Vec<RepairTicket>,
     /// No group is due before this. It can be early, after a group gained or went.
     wake: Option<Instant>,
@@ -256,7 +256,6 @@ impl ReassemblyStore {
                     total,
                     missing: Vec::new(),
                 });
-                self.wake_by(now);
                 ShardIngest::Complete(Box::new(logical))
             }
             None => ShardIngest::Dropped,
@@ -365,17 +364,24 @@ impl ReassemblyStore {
         self.wake = Some(self.wake.map_or(due, |wake| wake.min(due)));
     }
 
-    /// When [`Self::take_asks`] may next give a ticket, or `None` when no partial group and no
-    /// ticket waits. It costs nothing: the time can be early, and that call then gives nothing.
+    /// The tickets of the groups that completed since the last call, one for each.
+    pub fn take_completed(&mut self) -> impl Iterator<Item = RepairTicket> {
+        mem::take(&mut self.completed).into_iter()
+    }
+
+    /// When [`Self::take_asks`] may next give a ticket, or `None` when no partial group waits. It
+    /// costs nothing: the time can be early, and that call then gives nothing.
     #[must_use]
     pub fn next_ask_at(&self) -> Option<Instant> {
+        if self.groups.is_empty() {
+            return None;
+        }
         self.wake
     }
 
-    /// The tickets that are due at `now`: one for each group that completed since the last call, and
-    /// one for each partial group whose ask is due.
+    /// The asks that are due at `now`: one for each partial group whose ask is due.
     pub fn take_asks(&mut self, now: Instant) -> impl Iterator<Item = RepairTicket> {
-        let mut tickets = mem::take(&mut self.completed);
+        let mut tickets = Vec::new();
         let mut wake: Option<Instant> = None;
         for ((author, group_id), group) in &mut self.groups {
             if group.due() <= now {

@@ -1482,6 +1482,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// The checks of every turn before the loop waits: the beacon's own flags, the arrivals on
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
+        self.shard_completed().await;
         self.end_claim_for_the_new_holder();
         // A round ends at once at a link to a member, and when this node takes the beacon.
         if self.state.has_member_link() || self.rendezvous.is_some() {
@@ -1781,6 +1782,16 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     async fn shard_asks(&mut self) {
         self.state.idle.ext.deadlines += 1;
         let asks: Vec<RepairTicket> = self.state.reassembly.take_asks(Instant::now()).collect();
+        self.tell_authors(asks).await;
+    }
+
+    /// Hands the app each group that the last arm completed.
+    async fn shard_completed(&mut self) {
+        let completed: Vec<RepairTicket> = self.state.reassembly.take_completed().collect();
+        self.tell_authors(completed).await;
+    }
+
+    async fn tell_authors(&mut self, asks: Vec<RepairTicket>) {
         if asks.is_empty() {
             return;
         }
