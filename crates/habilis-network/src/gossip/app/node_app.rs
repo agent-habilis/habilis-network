@@ -2,6 +2,7 @@ use super::{AppClass, InboundApp};
 use crate::daemon::handler_ctx::HandlerCtx;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::messages::Authored;
+use crate::protocol::reassembly::RepairTicket;
 use crate::protocol::{AppTag, AuthorKey, Nickname};
 
 /// The seam the engine drives for application-payload handling. The engine
@@ -130,6 +131,21 @@ pub trait NodeApp: Send {
         context: &HandlerCtx<'_>,
     ) {
         let _ = (key, nickname, state, context);
+    }
+
+    /// The engine asks the app to tell authors about their multipart groups: the shards that this
+    /// node lacks of a group that stopped growing, and each group that it now holds whole. The app
+    /// sends each ticket to [`RepairTicket::author`]. The engine times the asks, so the app polls
+    /// nothing.
+    ///
+    /// Defaults to a no-op: an app that sends no multipart message leaves it empty.
+    async fn on_shard_asks(
+        &mut self,
+        asks: Vec<RepairTicket>,
+        state: &mut EventLoopState,
+        context: &HandlerCtx<'_>,
+    ) {
+        let _ = (asks, state, context);
     }
 
     /// A roster peer synced with this node, either by sending its unicast

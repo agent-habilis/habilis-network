@@ -5,9 +5,13 @@
 //! Bob completes the group and surfaces the message once. Carol holds shard 0 as a partial group, and she
 //! never gets shard 1, so she never completes the group and surfaces nothing. A repair by `deliver` would
 //! flood shard 1, and Carol would surface the message too.
+//!
+//! The engine of Bob tells his app what to ask: the lacking shard once the group stops growing, and
+//! that the group is whole once it is.
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +20,7 @@ use habilis_network::embed::{
 };
 use habilis_network::ops::{deliver_to, send_app};
 use habilis_network::protocol::messages::Authored;
+use habilis_network::protocol::reassembly::RepairTicket;
 use habilis_network::protocol::{
     AppFrameParams, AppTag, AuthorKey, LookupOpts, Message, MessageBody, MessageKind, Nickname,
     PresenceSubtype, Shard, ShardGroup, Verified,
@@ -52,7 +57,12 @@ enum Request {
 struct Recorder {
     // The node's loop writes it, and the test reads it.
     received: Arc<Mutex<Vec<String>>>,
+    // The node's loop writes it, and the test reads it.
+    asks: Arc<Mutex<Vec<Ask>>>,
 }
+
+/// What an ask says: the held and total shards, and the missing ranges.
+type Ask = (u32, u32, Vec<RangeInclusive<u32>>);
 
 #[habilis_network::async_trait]
 impl NodeApp for Recorder {
@@ -71,6 +81,18 @@ impl NodeApp for Recorder {
             .expect("no poison")
             .push(frame.message.body.to_string());
         false
+    }
+
+    async fn on_shard_asks(
+        &mut self,
+        asks: Vec<RepairTicket>,
+        _state: &mut EventLoopState,
+        _ctx: &HandlerCtx<'_>,
+    ) {
+        let told = asks
+            .into_iter()
+            .map(|ask| (ask.held, ask.total, ask.missing));
+        self.asks.lock().expect("no poison").extend(told);
     }
 }
 
@@ -179,6 +201,8 @@ struct Member {
     saw: Arc<Joined>,
     // The node's app writes the bodies, and the test reads them.
     received: Arc<Mutex<Vec<String>>>,
+    // The node's app writes the asks, and the test reads them.
+    asks: Arc<Mutex<Vec<Ask>>>,
 }
 
 impl Member {
@@ -198,13 +222,17 @@ impl Member {
         )
         .await
         .expect("setup_mesh on a loopback mesh must not touch the network");
+        // Shared with the app of the node, and read by the test.
+        let asks = Arc::new(Mutex::new(Vec::new()));
         let app = Recorder {
             received: Arc::clone(&received),
+            asks: Arc::clone(&asks),
         };
         Self {
             node: Node::spawn(config, app, None),
             saw,
             received,
+            asks,
         }
     }
 
@@ -238,6 +266,18 @@ async fn surfaced_within(member: &Member, want: usize, bound: Duration) -> usize
         let count = member.surfaced().len();
         if count >= want || started.elapsed() > bound {
             return count;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether `member` was told to send `ask` within the bound.
+async fn asked_within(member: &Member, ask: &Ask, bound: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        let told = member.asks.lock().expect("no poison").contains(ask);
+        if told || started.elapsed() > bound {
+            return told;
         }
         time::sleep(Duration::from_millis(100)).await;
     }
@@ -314,6 +354,10 @@ fn a_repaired_shard_reaches_the_requester_alone() {
         flood_rx.await.expect("alice broadcasts shard 0");
         let requester = bob.key().await;
         assert!(
+            asked_within(&bob, &(1, 2, vec![RangeInclusive::new(1, 1)]), REPAIR_BOUND).await,
+            "bob was never told to ask for shard 1"
+        );
+        assert!(
             repaired_within(&alice, &requester, ENDPOINT_BOUND)
                 .await
                 .is_ok(),
@@ -329,6 +373,10 @@ fn a_repaired_shard_reaches_the_requester_alone() {
         assert_eq!(
             at_bob, 1,
             "bob surfaces the repaired message within the bound"
+        );
+        assert!(
+            asked_within(&bob, &(2, 2, Vec::new()), REPAIR_BOUND).await,
+            "bob was never told to say that he holds the whole group"
         );
         time::sleep(FLOOD_WAIT).await;
 

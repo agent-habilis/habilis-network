@@ -52,6 +52,7 @@ use crate::gossip::event::{NodeEvent, NodeSink};
 use crate::gossip::join_stall::{JoinWatch, StallFacts, is_directory};
 use crate::protocol::meshes::{LookupOpts, MeshName, RelayChoice};
 use crate::protocol::messages::Authored;
+use crate::protocol::reassembly::RepairTicket;
 use crate::protocol::{Mesh, MeshId, Nickname, UnixSecs};
 use crate::transport::{IpcMessage, MeshSender};
 use crate::util::clock::{Instant, SystemTime, millis_saturating};
@@ -1776,6 +1777,19 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         chunk_fetch::Holder::serve(&mut self.state, ask, Instant::now()).await;
     }
 
+    /// Hands the app the shard asks that are due.
+    async fn shard_asks(&mut self) {
+        self.state.idle.ext.deadlines += 1;
+        let asks: Vec<RepairTicket> = self.state.reassembly.take_asks(Instant::now()).collect();
+        if asks.is_empty() {
+            return;
+        }
+        let context = self.parts.handler_ctx(&self.sender);
+        self.app
+            .on_shard_asks(asks, &mut self.state, &context)
+            .await;
+    }
+
     fn prune(&mut self) {
         self.state.idle.prune += 1;
         timers::tick_prune(&mut self.state, self.parts.sink);
@@ -2597,6 +2611,7 @@ async fn run_loop<Driver: NodeDriver>(
             }
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
+            () = sleep_until_opt(shard_ask_due_at(&lp.state)) => { lp.shard_asks().await; },
             () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
             ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
                 None => { lp.ipc_rx = None; },
@@ -2759,6 +2774,12 @@ fn spawn_ipc_rx<Cmd: de::DeserializeOwned + Send + 'static>(
 /// When something of the takeover is due, on the clock of the loop's timers.
 fn takeover_due_at(state: &EventLoopState) -> Option<TokioInstant> {
     let due = state.takeover.due_at()?;
+    Some(TokioInstant::now() + due.saturating_duration_since(Instant::now()))
+}
+
+/// When the next shard ask may be due. No partial group, no timer.
+fn shard_ask_due_at(state: &EventLoopState) -> Option<TokioInstant> {
+    let due = state.reassembly.next_ask_at()?;
     Some(TokioInstant::now() + due.saturating_duration_since(Instant::now()))
 }
 
