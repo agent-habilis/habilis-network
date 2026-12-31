@@ -1100,6 +1100,40 @@ fn a_gaining_group_with_few_holes_is_not_asked() {
     );
 }
 
+/// A group that fills its holes while an ask is out is not behind any more, so it waits again
+/// until it stops gaining.
+#[test]
+fn a_group_that_catches_up_while_an_ask_is_out_waits_to_stop_gaining() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    give(&mut store, UUID, 400, 1000, start);
+    let asked = start + REASSEMBLY_ASK_IDLE;
+    let first = asks(&mut store, asked);
+    assert_eq!(
+        first[0].missing,
+        [RangeInclusive::new(0, 255)],
+        "another first ask"
+    );
+
+    let gained = asked + Duration::from_secs(1);
+    for index in 0..=150 {
+        give(&mut store, UUID, index, 1000, gained);
+    }
+    let behind_due = asked + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, behind_due).len(),
+        0,
+        "asked while it gains"
+    );
+    let due = gained + REASSEMBLY_ASK_IDLE;
+    assert_eq!(
+        asks(&mut store, just_before(due)).len(),
+        0,
+        "asked too soon"
+    );
+    assert_eq!(asks(&mut store, due).len(), 1, "not asked after it stopped");
+}
+
 #[test]
 fn a_group_that_completes_says_so_once() {
     let start = Instant::now();
