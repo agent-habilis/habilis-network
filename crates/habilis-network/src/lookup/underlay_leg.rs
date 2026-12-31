@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 /// Tests only: while set, no node of this process gets a `WebRTC` leg on its
 /// underlay, which gives a harness the control cell of a measurement of what the
-/// leg costs. A flag of the process, like `block_ip_paths`: set it before the node
+/// leg costs. A flag of the process, like `block_udp_paths`: set it before the node
 /// starts.
 #[cfg(all(feature = "multihop", feature = "iroh-test-utils"))]
 static UNDERLAY_LEG_OFF: atomic::AtomicBool = atomic::AtomicBool::new(false);

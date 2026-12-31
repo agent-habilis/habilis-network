@@ -7,9 +7,10 @@ carries. A relay is used to swap the JSEP offer and answer, and for nothing else
 
 ## Decision
 
-There are 2 faults here. That the page stops is the browser's doing, and the library adds no
-keep-alive for it. That a connection can then stay open for good is a separate fault, whose cause is
-not known.
+That the page stops is the browser's doing, and the library adds no keep-alive for it. This example
+also showed connections that stayed open for good. In 60 s runs the cause was in the example's own
+page, which let go of its link, not in a suspension. That this also explains the 5 min runs, where
+the fault was first seen, is inferred (see *The missing close*).
 
 - A page that was visible first: `WKWebView` stops the page and its worker about 244 s after it is
   hidden, until it is shown. The connection is then lost, also with a 5 min QUIC idle timeout.
@@ -19,12 +20,12 @@ not known.
 - A longer QUIC idle timeout did not help (variant B): the native end ends the `WebRTC` session about
   33 s after the page stops. Longer ICE limits were not measured. Our judgement: longer limits would
   also keep the state of peers that are gone, and hide that they are dead.
-- The application has to connect again, and must not wait for `Connection::closed()` to tell it: after
-  the stop, a page saw no close for 180 s in 2 of 2 runs that logged that long (see below). The viewer of
-  [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) did so in 6 of 6 runs, 2.6 to 4.8 s
-  after the window came back, with its content unchanged. In those runs `WebKit` had suspended the
-  page 3 to 4 s after it was hidden, on a locked screen, so the page stayed `hidden` after the return.
-  A reconnect after the stop at 244 s was not measured.
+- The application has to connect again. Whether `Connection::closed()` reports the loss after the stop
+  at 244 s is not shown. The viewer of
+  [agent-tunnel](https://github.com/agent-habilis/agent-tunnel) connected again in 6 of 6 runs, 2.6 to
+  4.8 s after the window came back, with its content unchanged. In those runs `WebKit` had suspended
+  the page 3 to 4 s after it was hidden, on a locked screen, so the page stayed `hidden` after the
+  return. A reconnect after the stop at 244 s was not measured.
 
 ## Run it
 
@@ -130,6 +131,8 @@ and `disconnected` in the other 3 (run 3 of A turned `disconnected` 5 s after th
 
 The one close that the page saw (A, run 1) came from the 15 s stall above, not from the stop at 244 s. So
 after that stop the page saw no close in any run of A, up to 25 s after the return, where its log ends.
+These runs used a page that did not keep its link, so this says nothing about `closed()` (see *The
+missing close*).
 
 ### The missing close
 
@@ -149,17 +152,49 @@ In runs 2 and 3 the native end closed at 251 s. So:
 - The idle timeout was not moved far out by a late acknowledgement: nothing arrived, and the
   round-trip time did not grow.
 - It did not close and it sent nothing, although its idle timeout had passed and the `n0_future`
-  sleep of the beat fired. Whether the driver of the connection ran is not known.
+  sleep of the beat fired.
 
 In runs 2 and 3 the page received nothing after 240 s (its datagram log, the connection's receive
 count and the native end's count agree) and ran on to 244 s. In that time it sent 1 datagram, which
-the native end did not get. So the page's network stopped about 4 s before the page. Whether the
-connection itself still worked in those 4 s is not shown: a working connection with a silent peer sent
-1 datagram per 2 s in run 1.
+the native end did not get.
 
 In run 1 the page stalled for 13 s, about 11 s after the hide, and saw `timed out` 40 s after the hide
 (1 run, screen locked). So a close is delivered while the page runs, and a hidden page can lose its
 connection well before 244 s, as with the 15 s stall above.
+
+#### The cause: the page let go of its link
+
+The page of these runs, and of every run before the code of the wake test was added, did not use its
+`link` after the join. `WebKit` can then collect it. The finalizer that `wasm-bindgen` registers for it frees
+the Rust value, which drops both endpoints without `close()`. A dropped endpoint refuses every send,
+and `noq`'s connection driver returns on that error without ending the connection. A connection that
+has another handle, as the one of the beat, then never reports a close. Measured: the finalizer ran,
+the driver exited on the send error, and no close came. Read in the code: the free drops both
+endpoints, a dropped endpoint refuses sends, and the driver returns without ending the connection. On
+wasm the abort of iroh's runtime does nothing, so the driver lives on to meet the send error.
+Natively it is cancelled.
+
+Measured on 2026-12-30, `WKWebView`, variant A, 60 s, the screen locked, transparent windows that
+reported the page `visible`, the page as it was before the code of the wake test, with logging added to
+`noq` and a probe that notes the finalizer, batches of 4 that alternated between the 2 pages:
+
+| Page | Connects | Stuck | Link finalized |
+|---|---|---|---|
+| as it was | 12 | 6 | 6, the same 6 |
+| one statement more, which keeps `link` | 12 | 0 | 0 |
+
+A connect is stuck when the beats go on, the sent datagram count does not move over the last 8 s, and
+there is no close. In the 6 stuck connects the connection driver had exited on the send error. Headless
+Chrome did not finalize the link in 24 connects, with garbage collection forced.
+
+The 6 of 12 belongs to these conditions (logging in `noq`, the probe, transparent windows, a locked
+screen) and is not the rate of the example: the same page kept its connection in the earlier 60 s
+runs of this document, 6 of 6, 6 of 6 and 3 of 3. When `WebKit` collects the link is not shown.
+
+That this is also why the connections of the runs above stayed open is an inference. 1 attempt to run
+the 5 min test with both pages decided nothing: the 2 pages as they were never reached a visible page
+with data, and the 2 that kept the link closed with `timed out` while still hidden, 30 to 35 s after
+the hide.
 
 ### Screen locked, occlusion detection off
 
@@ -209,7 +244,7 @@ say nothing about a connection.
 ### The wake test
 
 2 more runs of A with `--occlusion restore` and `--wake true`, on macOS 27.3.1, at commit
-`6a4244a60` plus the wake code, which `d7540f5c6` then committed. 20 s after the return the page sends
+`6a4244a60` plus the wake code, which `d7540f5c6` then committed (both on the branch `feat-hidden-tab`). 20 s after the return the page sends
 1 datagram, and 60 s after the return it closes the connection if it is still open.
 
 It did not test what it was for. In both runs the connection closed with `timed out` at once when the
@@ -227,8 +262,9 @@ In all runs with a beat or a datagram log, then:
 
 So in all 6 stuck runs the page had received nothing for about 4 s when it stopped, and had data
 unanswered: the counts show it in 2, and in the other 4 we infer it from the 2 s keep-alive. In the 2
-runs that closed it had none. Why the datagrams stop 4 s before the page in most runs, and not in
-these 2, is not known.
+runs that closed it had none. The 6 ran a page that did not keep its link, and the 2 ran one that did,
+through the wake code. So we infer that this, and not the timing of the datagrams, is what tells them
+apart (see *The cause* above).
 
 ### Which row of the issue's table
 
@@ -265,9 +301,7 @@ activity `Page updates its title`, and the suspended ones did not.
 - A hidden browser tab in `WebKit` that is the **provider**. If it stops, it may stop serving every
   peer.
 - Why `WebKit` stops a page after about 244 s.
-- Why the connection of variant A did not process its timers after that stop, and whether a datagram
-  sent on return, or `close()`, gets rid of the stuck connection. The wake test did not meet one.
-- The next step: a `tracing` subscriber in the page that keeps the `drive` and `timeout` lines of
-  `noq`. It shows whether the driver is polled and whether it finds the idle timer.
+- The 5 min test with a page that keeps its link, to a result. So it is not shown that `closed()`
+  resolves in every run after the stop at 244 s.
 
 The raw logs of a run are `page.json`, `peer.log` and `harness.json` under `out/`, which git ignores.

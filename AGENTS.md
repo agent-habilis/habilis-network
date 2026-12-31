@@ -44,6 +44,12 @@ An iroh `EndpointId`, and the gossip neighbor link to it. The node id is plumbin
 
 State: `linked_endpoints` in `daemon/state.rs`.
 
+The path of a connection is read from its open connections, never from a memory of one. A peer with an open connection has a path: the best selected one, while none is selected the last one read if it is still open, and else the best open one. A peer with no open connection has no path, and no word stands for that. `peer_path` and the topology snapshot read the same function.
+
+The direct connection is named `udp` everywhere, as the mesh transport option that allows it is: `PathLabel::Udp`, `PathKind::Udp`, `Rung::Udp` and `Transport::Udp`. "IP" means an address, a network header or iroh's own names, never this connection. QUIC runs over every path, so it names none.
+
+Code: `EventLoopState::peer_path`, `PathFacts::of`.
+
 ### peer
 
 Layer: membership. Keyed by author key.
@@ -51,6 +57,14 @@ Layer: membership. Keyed by author key.
 A member of the mesh other than yourself. One author key is one peer. A member key binds the nickname that it proved: a second member with another member key under that nickname is no peer, and it gets the join error. A nickname that no member key proved (a client with no member key) is only a label, so two live keys that use it are two peers. The roster is the set of peers. The live count includes you and each peer whose arrival was shown, so it is the number of shown peers plus one. A roster peer whose arrival was not shown is not counted.
 
 State: `peers`. Code: `lifecycle/membership.rs`.
+
+### observer
+
+Layer: membership. Keyed by author key.
+
+A member that is a full member for the transport and writes nothing in the application. It sends no broadcast of its application and changes no `state` or `meta`: each of those sends refuses with `SendError::Observer`, by the `FrameEffect` of the wire frame. Everything that carries the mesh stays as for a member: it forwards broadcasts, sends its link vector, forwards multihop cells, co-hosts the rendezvous by the same policy, and answers digest pages, slice pulls, proof requests, chunk requests and pings. It relays and serves the slices of other members, and a receiver judges a slice by its author, never by who sent it. Directed frames, presence and `PeerInfo` stay. Its `PeerInfo` carries `observer: true`. A member marks only the key that signed it, keeps the mark until the key says goodbye or leaves the roster, and drops every slice of a marked key, the ones that came before the mark too. The role is fixed for a run, and a run has its own session key. The mark is a statement of the observer about itself, not a permission: a member that wants to write leaves it out.
+
+Code: `MemberRole`, `ObserverBook`, `EventLoopState::note_observer`.
 
 ### directed send
 

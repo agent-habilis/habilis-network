@@ -10,9 +10,13 @@ use super::timeouts::{
     PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::topology::PathLabel;
 use crate::transport::admission::{BusyGuard, SignalAdmission};
 use crate::transport::ceiling::DialPlan;
 use crate::transport::payload_path;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+use crate::transport::probe;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -496,7 +500,7 @@ impl UnicastPool {
     /// answer for a pair that linked through the rendezvous.
     pub(crate) async fn udp_won(&self, eid: EndpointId) -> bool {
         let won = match self.probe_connection(eid).await {
-            Ok(connection) => payload_path::wait_ip(&connection, PATH_SELECT_TIMEOUT).await,
+            Ok(connection) => payload_path::wait_udp(&connection, PATH_SELECT_TIMEOUT).await,
             Err(_) => false,
         };
         self.probe_done(eid).await;
@@ -561,6 +565,19 @@ impl UnicastPool {
             .is_ok_and(|addrs| addrs.contains_key(&eid))
     }
 
+    /// Tests only: the selected path of the pooled connection to `eid`, the one that a send writes
+    /// on. `None` with no open pooled connection, while no path of it is selected, and on a
+    /// contended lock.
+    #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+    pub(crate) fn pooled_path(&self, eid: EndpointId) -> Option<PathLabel> {
+        let conns = self.inner.conns.try_lock().ok()?;
+        let pooled = conns.get(&eid)?;
+        let open = probe::open_paths(&pooled.connection);
+        open.into_iter()
+            .find(|path| path.selected)
+            .map(|path| path.label)
+    }
+
     /// The open pooled connection to `eid`, whoever opened it. A contended lock
     /// reads as none.
     #[cfg(test)]
@@ -589,11 +606,11 @@ impl UnicastPool {
     /// offer decisions read the admission table instead, which sees every
     /// connection of the peer and not only the pooled one.
     #[cfg(test)]
-    pub(crate) fn selected_is_ip(&self, eid: EndpointId) -> bool {
+    pub(crate) fn selected_is_udp(&self, eid: EndpointId) -> bool {
         self.inner.conns.try_lock().is_ok_and(|conns| {
             conns.get(&eid).is_some_and(|pooled| {
                 pooled.connection.close_reason().is_none()
-                    && payload_path::selected_is_ip(&pooled.connection)
+                    && payload_path::selected_is_udp(&pooled.connection)
             })
         })
     }

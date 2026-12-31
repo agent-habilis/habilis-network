@@ -2,6 +2,7 @@
 //! embedding runs.
 
 use crate::daemon::SetupError;
+use crate::member_role::MemberRole;
 use std::sync::Arc;
 
 use crate::embed::NodeSink;
@@ -91,6 +92,8 @@ pub struct JoinOptions {
     /// Cap on the direct connections of the node, and the size of the gossip active view. An
     /// absent value is the engine default of 16. A number below 8, `0` too, is a setup error.
     pub max_connections: JsUint,
+    /// What the node does in the mesh: `member`, the default, or `observer`. See [`MemberRole`].
+    pub role: MemberRole,
     /// Where the node listens. Tests only: a node of the product listens on every interface. A
     /// test that runs on one machine keeps its members off the network with `Bind::Loopback`.
     #[cfg(feature = "iroh-test-utils")]
@@ -115,6 +118,7 @@ impl Default for JoinOptions {
             transport: Vec::new(),
             relay_urls: Vec::new(),
             max_connections: JsUint::saturating_usize(tuning::MAX_CONNECTIONS),
+            role: MemberRole::Member,
             #[cfg(feature = "iroh-test-utils")]
             bind: Bind::default(),
             #[cfg(feature = "iroh-test-utils")]
@@ -221,6 +225,13 @@ impl JoinOptions {
     #[must_use]
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = JsUint::saturating_usize(max_connections);
+        self
+    }
+
+    /// Set what the node does in the mesh.
+    #[must_use]
+    pub fn role(mut self, role: MemberRole) -> Self {
+        self.role = role;
         self
     }
 }
@@ -353,6 +364,7 @@ pub async fn join<S: NodeSink + 'static>(
     let cap: usize = options.max_connections.to_usize().unwrap_or(usize::MAX);
     let params = SetupParams::new(author, sink)
         .max_connections(cap)
+        .role(options.role)
         .transports(transports);
     let config = setup_mesh(kind, params).await?;
 

@@ -7,7 +7,7 @@
 //! A selector does not know its remote: `PathSelectionContext` of iroh carries no endpoint id. A
 //! multihop path names it, because its address is the application id of the remote
 //! ([`multihop_remote_of`]), and so does a relay or a `WebRTC` path, so a selector finds the remote
-//! of a set of paths from any of them. A set with an IP path alone names nobody.
+//! of a set of paths from any of them. A set with a UDP path alone names nobody.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -195,14 +195,14 @@ pub fn climb_pinned<'a, Path: Candidate>(
 ///
 /// # Examples
 ///
-/// A pinned connection refuses an IP path, and an unpinned one keeps every rung.
+/// A pinned connection refuses a UDP path, and an unpinned one keeps every rung.
 ///
 /// ```
 /// use habilis_network_iroh_transport_util::{Rung, pin_allows};
 ///
-/// assert!(!pin_allows(true, Rung::Ip), "a pinned connection refuses IP");
+/// assert!(!pin_allows(true, Rung::Udp), "a pinned connection refuses UDP");
 /// assert!(pin_allows(true, Rung::Multihop), "a pinned connection takes multihop");
-/// assert!(pin_allows(false, Rung::Ip), "an unpinned connection keeps IP");
+/// assert!(pin_allows(false, Rung::Udp), "an unpinned connection keeps UDP");
 /// ```
 #[must_use]
 pub fn pin_allows(
@@ -264,13 +264,13 @@ mod tests {
         unpin(local, remote);
         assert_eq!(
             unpinned,
-            Some(Rung::Ip),
-            "control: a node with no pin takes the direct IP path"
+            Some(Rung::Udp),
+            "control: a node with no pin takes the direct UDP path"
         );
         assert_eq!(
             pinned,
             Some(Rung::Multihop),
-            "a pinned peer stays on multihop though an IP and a WebRTC path are usable"
+            "a pinned peer stays on multihop though a UDP and a WebRTC path are usable"
         );
     }
 
@@ -295,11 +295,11 @@ mod tests {
     }
 
     /// The limit of the pin in the selector. iroh gives a selector no remote id, and an IP address
-    /// names none, so a set of paths that holds only IP paths is not recognized as pinned. A pinned
-    /// dial takes the route alone as its address, so a set holds an IP path only when a lookup
+    /// names none, so a set of paths that holds only UDP paths is not recognized as pinned. A pinned
+    /// dial takes the route alone as its address, so a set holds a UDP path only when a lookup
     /// adds one. The relay and a `WebRTC` path name the remote, and any of them pins the set.
     #[test]
-    fn a_set_of_ip_paths_alone_names_no_remote_and_is_not_pinned() {
+    fn a_set_of_udp_paths_alone_names_no_remote_and_is_not_pinned() {
         let _guard = ::habilis_network_test_tracing::init();
         let (local, remote) = (node(57), node(58));
         let tuples = [FourTuple::from_remote(Addr::Ip(
@@ -310,8 +310,8 @@ mod tests {
         unpin(local, remote);
         assert_eq!(
             chosen,
-            Some(Rung::Ip),
-            "a set with an IP path alone names nobody: the pin cannot hold it"
+            Some(Rung::Udp),
+            "a set with a UDP path alone names nobody: the pin cannot hold it"
         );
     }
 
@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn a_pinned_connection_takes_the_multihop_rung_only() {
         let _guard = ::habilis_network_test_tracing::init();
-        for rung in [Rung::Ip, Rung::WebRtc, Rung::Relay, Rung::Other] {
+        for rung in [Rung::Udp, Rung::WebRtc, Rung::Relay, Rung::Other] {
             assert!(
                 !pin_allows(true, rung),
                 "a pinned connection refuses {rung:?}"

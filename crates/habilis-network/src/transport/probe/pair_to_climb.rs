@@ -41,7 +41,7 @@ pub(crate) fn plan_relay_dials(
     } in pairs
     {
         let input = StepInput {
-            kind,
+            kind: Some(kind),
             has_session,
             route: route.clone(),
         };

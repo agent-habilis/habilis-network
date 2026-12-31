@@ -7,9 +7,9 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, Overlay, PingRound,
-    QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing, StateInit,
-    Syncing, key_of_error, watchdog,
+    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, ObserverBook, Overlay,
+    PingRound, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing,
+    StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -19,6 +19,7 @@ use crate::daemon::probe_backoff::ProbeBackoff;
 use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
+use crate::member_role::MemberRole;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -730,6 +731,10 @@ pub struct EventLoopState {
     /// at most, and a key older than `PENDING_SEAL_KEY_TTL` is dropped when a join looks for its key.
     /// With no join, a stale key stays until the cap pushes it out: the memory is bounded by the cap.
     pending_seal_keys: VecDeque<(AuthorKey, x25519_dalek::PublicKey, Instant)>,
+    /// What this node does in the mesh. Setup sets it once.
+    pub(crate) role: MemberRole,
+    /// The keys that named themselves observers.
+    pub(crate) observers: ObserverBook,
     /// The keys of `refused_endpoints`, oldest first, at most the cap. A key that leaves the map leaves
     /// this set too, so the two hold the same keys and a key has one place, the newest.
     refused_keys: BoundedFifoSet<AuthorKey>,
@@ -842,7 +847,7 @@ pub struct EventLoopState {
     pub(crate) rendezvous_release_links: usize,
     /// The wait between two rival probes started on the heal tick; see `ProbeBackoff`.
     pub(crate) probe_backoff: ProbeBackoff,
-    /// Whether this node runs IP transports (`TransportOpts::ip`, and never
+    /// Whether this node runs UDP transports (`TransportOpts::udp`, and never
     /// on wasm). The local half of every `WebRTC` lane decision — read from
     /// here, not from the endpoint address, which is empty whenever the relay
     /// link is down.
@@ -1213,6 +1218,8 @@ impl EventLoopState {
             refused_endpoints: HashMap::new(),
             seal_keys: HashMap::new(),
             pending_seal_keys: VecDeque::new(),
+            role: MemberRole::default(),
+            observers: ObserverBook::default(),
             refused_keys: BoundedFifoSet::new(REFUSED_ENDPOINTS_CAP),
             peer_stamp: HashMap::new(),
             clock_evidence: ClockEvidence::default(),
@@ -1391,6 +1398,13 @@ impl EventLoopState {
         let heard_at = |key: &AuthorKey| -> Option<&Instant> { self.heard.real(key) };
         let lane = |key: &AuthorKey| transport::lane_for(key, self);
         let member_of = |key: &AuthorKey, nick: &Nickname| self.proofs.member_of(key, nick);
+        let role_of = |key: &AuthorKey| {
+            if self.observers.holds(key) {
+                MemberRole::Observer
+            } else {
+                MemberRole::Member
+            }
+        };
         let shown = self
             .peers
             .iter()
@@ -1410,6 +1424,7 @@ impl EventLoopState {
                     quiet: false,
                     reach: self.reach_of(key),
                     transport: lane(key),
+                    role: role_of(key),
                 })
             })
             .chain(self.quiet.iter().filter_map(|key| {
@@ -1427,6 +1442,7 @@ impl EventLoopState {
                     quiet: true,
                     reach: Reach::Gossip,
                     transport: lane(key),
+                    role: role_of(key),
                 })
             }))
             .collect();
@@ -1979,6 +1995,7 @@ impl EventLoopState {
         self.seal_keys.remove(&key);
         self.pending_seal_keys
             .retain(|(waiting, _, _)| *waiting != key);
+        self.observers.forget(&key);
         self.rival_holders.remove(&key);
         self.names.remove(&key);
         self.clock_evidence.name_stamp.remove(&key);
@@ -3103,6 +3120,24 @@ impl EventLoopState {
     /// How many seal keys wait for the join of their signer.
     pub(crate) fn pending_seal_key_count(&self) -> usize {
         self.pending_seal_keys.len()
+    }
+
+    /// Keep that `key` named itself an observer in its signed `PeerInfo`, and drop every slice that
+    /// it wrote before this was known. So a slice that came before the `PeerInfo` of its author and
+    /// one that came after it end the same way. Returns whether the mark is new.
+    pub(crate) fn note_observer(&mut self, key: AuthorKey) -> bool {
+        if self.key_said_goodbye(key) {
+            return false;
+        }
+        let (peers, quiet, names) = (&self.peers, &self.quiet, &self.names);
+        let is_member = |held: &AuthorKey| {
+            peers.contains(held) || quiet.contains(held) || names.contains_key(held)
+        };
+        let new: bool = self.observers.mark(key, is_member);
+        if new {
+            self.docs.release(&key);
+        }
+        new
     }
 
     /// Bind the endpoint that the meta card of `key` names as its dial hint, as the `PeerInfo` of

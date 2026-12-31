@@ -158,7 +158,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     let has_webrtc = transports.webrtc.is_some();
     builder = super::install_transports(builder, transports);
     // Tests only: the underlay is an endpoint of its own, and a test that takes
-    // paths away from a pair (`habilis_network_iroh_webrtc_transport::block_ip_to`)
+    // paths away from a pair (`habilis_network_iroh_webrtc_transport::block_udp_to`)
     // needs a selector on it that reads the same tables. An underlay with a
     // `WebRtcHandle` already runs `WebRtcPreferred` (see `install_transports`),
     // which reads them. This one is for an underlay without a handle, which would
@@ -171,7 +171,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
             ),
         );
     }
-    // Data-plane exclusivity: with IP cleared, a WebRTC-only peer cannot
+    // Data-plane exclusivity: with UDP cleared, a WebRTC-only peer cannot
     // silently fall back onto a hole-punched path, so a run that *claims* to be
     // WebRTC-only can be shown to be one. The relay is left alone on purpose —
     // it is the rendezvous, not a data path, and clearing it would leave the
@@ -190,7 +190,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         // rung). Clearing the lookup store leaves the peer unable to dial
         // anything at all — it sat at `link_len=0, meshed=false` while still
         // seeing the roster through the beacon, which reads like a NAT problem
-        // and is not one. The IP *discovery* legs are skipped further down
+        // and is not one. The UDP *discovery* legs are skipped further down
         // instead, where mDNS and DHT are wired.
         builder = builder.clear_ip_transports();
         if !matches!(
@@ -199,12 +199,12 @@ pub(crate) async fn build_endpoint_keeping_mdns(
         ) {
             tracing::info!(
                 target: "habilis_network::lookup",
-                "IP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
+                "UDP transports cleared; data must ride WebRTC (relay kept for rendezvous)"
             );
         }
     }
 
-    // A door has no IP path, so neither has a use for it: there is no port to map, and the portal
+    // A door has no UDP path, so neither has a use for it: there is no port to map, and the portal
     // check is an HTTP request on each full report. The HTTPS probes stay: they choose the relay.
     #[cfg(not(target_arch = "wasm32"))]
     if role == super::EndpointRole::Door {
@@ -249,7 +249,7 @@ pub(crate) async fn build_endpoint_keeping_mdns(
     // These are wired *after* bind (iroh 1.0 moved them to companion crates
     // that need the bound endpoint's id), so `clear_address_lookup` above does
     // not reach them — they have to be skipped here as well. Both exist to find
-    // IP paths, so an instance with IP off has no use for either.
+    // UDP paths, so an instance with UDP off has no use for either.
     // A dialer dials an address that it is given, so it resolves nothing and wires no lookup.
     let dials_only = matches!(
         role,

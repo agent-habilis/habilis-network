@@ -1,23 +1,23 @@
-//! A pair that cannot use IP or `WebRTC` to each other reaches each other through a
+//! A pair that cannot use UDP or `WebRTC` to each other reaches each other through a
 //! third member, on the multihop rung, and a message arrives.
 //!
 //! Three native members on a local relay, with the list `udp,webrtc,multihop`: no relay
 //! carries payload. `bob` and `carol` deny each other (`Blocking::DenyPeer`, on the
 //! application endpoint and on the underlay, as a tab that has no direct session would
-//! look to a native) and lose IP to each other, so every packet of the pair takes the
+//! look to a native) and lose UDP to each other, so every packet of the pair takes the
 //! route bob -> alice -> carol. The test shows whether a message crosses that route and
 //! whether `alice` forwards cells for it. It is the native counterpart of the browser
 //! cell of the multihop e2e: a green run here puts the fault on the browser side, a red
 //! run on the multihop data path after a deny.
 //!
 //! What the run does and does not show:
-//! - Bob and carol are IP pairs to the engine. Only the lower id of a pair has a path watcher.
+//! - Bob and carol are UDP pairs to the engine. Only the lower id of a pair has a path watcher.
 //!   The lower id climbs to multihop through the `Multihop` branch of `on_path_change`. The
 //!   higher id has no watcher, and the send proves it by the proof rule of the sweep
 //!   (`prove_addressee`), so no send is held until the next sweep tick. A green run says
 //!   nothing about the sweep tick itself, and a red run is below the engine.
-//! - The IP cuts only take IP away from selection: the IP paths exist and cannot be
-//!   selected. A browser pair has no IP path at all.
+//! - The UDP cuts only take UDP away from selection: the UDP paths exist and cannot be
+//!   selected. A browser pair has no UDP path at all.
 //! - `before`, the count of the cells that alice forwarded, is read right before the payload
 //!   is sent, because the probes that were flushed add cells.
 
@@ -107,10 +107,10 @@ impl Member {
         self.membership.node.underlay_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -208,12 +208,15 @@ async fn counters_of(alice: &Member, bob: &Member, carol: &Member) -> String {
     )
 }
 
-/// IP between the two, on the application endpoints and on the underlays, both ways.
-async fn cut_ip_between(first: &Member, second: &Member) {
-    first.block_ip_to(second.ports()).await;
-    second.block_ip_to(first.ports()).await;
+/// UDP between the two, on the application endpoints and on the underlays, both ways.
+async fn cut_udp_between(first: &Member, second: &Member) {
+    first.block_udp_to(second.ports()).await;
+    second.block_udp_to(first.ports()).await;
     for (from, to) in [(first, second), (second, first)] {
-        habilis_network_iroh_webrtc_transport::block_ip_to(from.underlay_id(), to.underlay_ports());
+        habilis_network_iroh_webrtc_transport::block_udp_to(
+            from.underlay_id(),
+            to.underlay_ports(),
+        );
     }
 }
 
@@ -231,11 +234,11 @@ fn a_pair_that_denied_each_other_still_gets_a_message_through_a_third_member() {
             "the three members never formed a mesh"
         );
 
-        // Bob and carol deny each other at both ends, then lose IP to each other: the only way
+        // Bob and carol deny each other at both ends, then lose UDP to each other: the only way
         // between them is alice.
         bob.deny_peer("carol").await;
         carol.deny_peer("bob").await;
-        cut_ip_between(&bob, &carol).await;
+        cut_udp_between(&bob, &carol).await;
 
         // The rung is read on bob's pooled connection to carol. A probe goes out each second,
         // because it is traffic that makes the engine try a better path.

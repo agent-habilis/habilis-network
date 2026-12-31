@@ -1,6 +1,6 @@
 //! End-to-end proof that the multihop transport carries a *real* iroh
 //! connection: two application endpoints that share **only** the multihop custom
-//! transport (IP and relay cleared) still open a bidirectional QUIC stream and
+//! transport (UDP and relay cleared) still open a bidirectional QUIC stream and
 //! echo bytes, with every packet relayed hop-by-hop through intermediate peers'
 //! underlay endpoints.
 
@@ -60,7 +60,7 @@ fn multihop_paths(connection: &Connection) -> usize {
         .count()
 }
 
-/// A plain loopback underlay endpoint: real IP on 127.0.0.1, no relay/discovery,
+/// A plain loopback underlay endpoint: real UDP on 127.0.0.1, no relay/discovery,
 /// on the key derived from the peer's own.
 async fn underlay_endpoint(peer: &SecretKey) -> Endpoint {
     let loopback: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");

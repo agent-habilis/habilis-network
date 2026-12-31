@@ -20,7 +20,7 @@ use crate::transport;
 use iroh_gossip as api;
 use n0_future::task;
 /// Pure: may a peer be grafted, from what is known right now? A `WebRTC`
-/// pair needs its session attached; an IP pair needs a proven direct path.
+/// pair needs its session attached; a UDP pair needs a proven direct path.
 pub(crate) fn may_graft(known_direct: bool, has_session: bool, needs_webrtc: bool) -> bool {
     if needs_webrtc {
         has_session
@@ -66,7 +66,7 @@ pub(crate) struct PeerFacts {
     pub(crate) known: Option<DirectState>,
     /// The relay may carry payload.
     pub(crate) relay_allowed: bool,
-    /// Either end of the pair lacks IP, so the lane is the only direct path.
+    /// Either end of the pair lacks UDP, so the lane is the only direct path.
     pub(crate) needs_webrtc: bool,
     /// What the node holds of the `WebRTC` session of the peer.
     pub(crate) session: LaneSession,
@@ -162,7 +162,7 @@ pub(crate) fn ensure_direct_from(
             return Ensured::Graft;
         }
         DirectPlan::Wait { want_session } => {
-            // A browser peer proves itself through `negotiate_session`; an IP peer's probe is already
+            // A browser peer proves itself through `negotiate_session`; a UDP peer's probe is already
             // running. A graft is the one proactive reason for a session (the exception of plan D4 for
             // gossip links), as a held frame is: a cold pair that nobody sends to would stay `Pending`
             // for ever, and no member would link to another.

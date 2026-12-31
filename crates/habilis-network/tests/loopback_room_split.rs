@@ -12,7 +12,7 @@
 //!   both reads silence (`Beacons::BlindRungProbes`). One of them binds the first rung. The
 //!   other stays a peer of it: silence does not bind a second rung. Two joiners follow, one by
 //!   one.
-//! - **D**: two released holders, with no IP block. Case E's setup gives a room of five old
+//! - **D**: two released holders, with no UDP block. Case E's setup gives a room of five old
 //!   members that hold their claims back, and a new holder with four joiners of its own, both
 //!   sides released. Then one old member, with three links or more, reads its rung probe as
 //!   "not ours" and binds the next rung: a holder on a higher rung, with two meshes that share

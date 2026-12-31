@@ -9,7 +9,7 @@ use super::path_kind::PathKind;
 /// and the multihop route that the topology has now (`None` if it has none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StepInput {
-    pub(crate) kind: PathKind,
+    pub(crate) kind: Option<PathKind>,
     pub(crate) has_session: bool,
     pub(crate) route: Option<iroh::TransportAddr>,
 }
@@ -39,10 +39,10 @@ pub(crate) fn step(input: StepInput) -> Step {
     } = input;
     let action = path_action(kind, has_session);
     let route = match kind {
-        PathKind::Relay | PathKind::None => route,
-        PathKind::Ip | PathKind::WebRtc | PathKind::Multihop => None,
+        None | Some(PathKind::Relay) => route,
+        Some(PathKind::Udp | PathKind::WebRtc | PathKind::Multihop) => None,
     };
-    let climbing = matches!(kind, PathKind::Relay | PathKind::None | PathKind::Multihop);
+    let climbing = matches!(kind, None | Some(PathKind::Relay | PathKind::Multihop));
     let nudge = (climbing && (has_session || route.is_some())).then_some(NudgeAddrs {
         session: has_session,
         route,

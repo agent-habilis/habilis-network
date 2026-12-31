@@ -122,10 +122,10 @@ impl Member {
         self.membership.node.bound_ports().to_vec()
     }
 
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -457,7 +457,7 @@ async fn measure_race<Participant: Peer>(
     if in_time { Ok(()) } else { Err(line) }
 }
 
-/// Three members of the membership app on a local relay. `cut` takes IP away between the two
+/// Three members of the membership app on a local relay. `cut` takes UDP away between the two
 /// joiners, so that neither is a neighbor of the other and each has the creator as its only real
 /// peer. `transport: Vec::new()` is the default list.
 fn membership_race(
@@ -475,8 +475,8 @@ fn membership_race(
         let j1 = Member::join("joiner-one", &creator).await;
         let j2 = Member::join("joiner-two", &creator).await;
         if cut {
-            j1.block_ip_to(j2.ports()).await;
-            j2.block_ip_to(j1.ports()).await;
+            j1.block_udp_to(j2.ports()).await;
+            j2.block_udp_to(j1.ports()).await;
         }
         run_race(name, delay, expected, settle, [creator, j1, j2]).await;
     });

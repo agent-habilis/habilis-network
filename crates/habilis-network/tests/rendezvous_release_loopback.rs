@@ -53,11 +53,11 @@ fn logs_since(since: usize) -> String {
 }
 
 /// Whether, since `since`, the ladder of `local` considered a path of the member that bound
-/// `remote_ports` (an IP path with one of these ports is in the list the ladder saw) and chose
-/// something that is not an IP path: nothing, or a relay path. The port names the remote, as it does
+/// `remote_ports` (a UDP path with one of these ports is in the list the ladder saw) and chose
+/// something that is not a UDP path: nothing, or a relay path. The port names the remote, as it does
 /// in the block itself; the line carries no span of the remote, because the test's log filter drops the
 /// spans of iroh.
-fn left_ip(since: usize, local: &EndpointId, remote_ports: &[u16]) -> bool {
+fn left_udp(since: usize, local: &EndpointId, remote_ports: &[u16]) -> bool {
     let local = local.fmt_short().to_string();
     logs_since(since).lines().any(|line| {
         line.contains("habilis_ladder: path selection")
@@ -67,7 +67,7 @@ fn left_ip(since: usize, local: &EndpointId, remote_ports: &[u16]) -> bool {
     })
 }
 
-/// Whether the ladder line lists an IP path with one of `ports`.
+/// Whether the ladder line lists a UDP path with one of `ports`.
 fn sees_port(line: &str, ports: &[u16]) -> bool {
     ports
         .iter()
@@ -75,7 +75,7 @@ fn sees_port(line: &str, ports: &[u16]) -> bool {
 }
 
 /// The last ladder lines of `local` that list a path with one of `remote_ports`, since `since`, for
-/// the text of a failure: they say whether the cut left no candidate or the IP path was still chosen.
+/// the text of a failure: they say whether the cut left no candidate or the UDP path was still chosen.
 fn ladder_lines(since: usize, local: &EndpointId, remote_ports: &[u16]) -> String {
     let local = local.fmt_short().to_string();
     let lines: Vec<String> = logs_since(since)
@@ -270,10 +270,10 @@ impl Member {
     }
 
     /// Take UDP away from this member alone, to the nodes bound on `ports`.
-    async fn block_ip_to(&self, ports: Vec<u16>) {
+    async fn block_udp_to(&self, ports: Vec<u16>) {
         self.membership
             .request(|reply| {
-                Request::Blocking(Blocking::BlockIpTo {
+                Request::Blocking(Blocking::BlockUdpTo {
                     remote_ports: ports,
                     reply,
                 })
@@ -526,7 +526,7 @@ fn refs(members: &[Member]) -> Vec<&Member> {
     members.iter().collect()
 }
 
-/// The cut between two chosen nodes (`Blocking::BlockIpTo`): they lose UDP to
+/// The cut between two chosen nodes (`Blocking::BlockUdpTo`): they lose UDP to
 /// each other and to no one else. Their link falls back to the relay, which
 /// carries no payload on this mesh, so it is closed after 15 seconds; the heal
 /// brings it back once the cut is lifted. The process-wide block of the test
@@ -534,8 +534,8 @@ fn refs(members: &[Member]) -> Vec<&Member> {
 /// the two nodes are left alone.
 ///
 /// The fall back needs the relay in the book of the pair: with none, the ladder
-/// has no candidate once IP is blocked, it chooses nothing, and iroh keeps the
-/// old IP path. The test first waits for the ladder of both members to choose no IP
+/// has no candidate once UDP is blocked, it chooses nothing, and iroh keeps the
+/// old UDP path. The test first waits for the ladder of both members to choose no UDP
 /// path, which shows that the block took, and then for the close of their link.
 /// It reads the log only from the cut on and only for the two members: the close
 /// of the link of any other member, the rendezvous host included, is not the
@@ -584,12 +584,12 @@ fn a_cut_between_two_members_closes_their_link_and_leaves_the_others() {
         );
         let (one, two) = (members[1].ports(), members[2].ports());
         let cut_at = logs().lines().count();
-        members[1].block_ip_to(two.clone()).await;
-        members[2].block_ip_to(one.clone()).await;
-        // The cut took when the ladder of each member, with the other's IP path in view, chooses no IP
+        members[1].block_udp_to(two.clone()).await;
+        members[2].block_udp_to(one.clone()).await;
+        // The cut took when the ladder of each member, with the other's UDP path in view, chooses no UDP
         // path. That is the block working; it does not say that the link moved. The close below does.
         let cut_took = eventually(Duration::from_secs(30), || {
-            left_ip(cut_at, &one_id, &two) && left_ip(cut_at, &two_id, &one)
+            left_udp(cut_at, &one_id, &two) && left_udp(cut_at, &two_id, &one)
         })
         .await;
         let closed = cut_took
@@ -604,8 +604,8 @@ fn a_cut_between_two_members_closes_their_link_and_leaves_the_others() {
         })
         .await;
 
-        members[1].block_ip_to(Vec::new()).await;
-        members[2].block_ip_to(Vec::new()).await;
+        members[1].block_udp_to(Vec::new()).await;
+        members[2].block_udp_to(Vec::new()).await;
         members[1].send("after the cut").await;
         let mut healed = false;
         let started = Instant::now();
@@ -630,7 +630,7 @@ fn a_cut_between_two_members_closes_their_link_and_leaves_the_others() {
         let why = if unseen {
             "the log has no ladder line of a member about the other since the cut"
         } else {
-            "the ladder of the pair still chose an IP path"
+            "the ladder of the pair still chose a UDP path"
         };
         dump_logs();
         leave_all(members).await;

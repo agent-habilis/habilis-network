@@ -1,5 +1,5 @@
 //! Path selection that makes the relay a **rendezvous**, not a transport:
-//! prefer a direct IP path, then `WebRTC`, then multihop, and fall to the relay
+//! prefer a direct UDP path, then `WebRTC`, then multihop, and fall to the relay
 //! only when none of them is available.
 //!
 //! # Why a selector at all
@@ -31,7 +31,7 @@ use iroh::endpoint::transports::{
 };
 
 use iroh::endpoint::transports;
-/// Prefers, in order: direct IP, `WebRTC`, multihop, relay.
+/// Prefers, in order: direct UDP, `WebRTC`, multihop, relay.
 ///
 /// On a browser target the first rung is always empty — iroh's whole IP stack
 /// is `cfg(not(wasm_browser))`, and ICE *is* the tab's hole punch. A browser has
@@ -104,7 +104,7 @@ impl PathSelector for WebRtcPreferred {
 
 #[cfg(feature = "test-hooks")]
 pub use habilis_network_iroh_transport_util::{
-    block_ip_paths, block_ip_to, block_rung, block_rung_to,
+    block_rung, block_rung_to, block_udp_paths, block_udp_to, cut_udp_to, restore_udp_to,
 };
 
 #[cfg(test)]

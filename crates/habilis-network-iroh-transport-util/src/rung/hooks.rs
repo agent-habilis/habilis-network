@@ -10,11 +10,15 @@ use std::{net, sync};
 
 use super::Rung;
 
-static IP_BLOCKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+static UDP_BLOCKED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 type PortBlocks = sync::Mutex<Option<HashMap<iroh::EndpointId, HashSet<u16>>>>;
 
-static IP_BLOCKED_TO: PortBlocks = sync::Mutex::new(None);
+static UDP_BLOCKED_TO: PortBlocks = sync::Mutex::new(None);
+
+/// The ports that [`cut_udp_to`] took away, each with the endpoints that keep it.
+static UDP_CUT: sync::Mutex<Option<HashMap<u16, HashSet<iroh::EndpointId>>>> =
+    sync::Mutex::new(None);
 
 static RUNGS_BLOCKED: sync::Mutex<Option<HashSet<(iroh::EndpointId, Rung)>>> =
     sync::Mutex::new(None);
@@ -39,7 +43,7 @@ static RUNGS_BLOCKED_TO: sync::Mutex<Option<HashSet<(iroh::EndpointId, Rung, iro
 /// use habilis_network_iroh_transport_util::{Rung, is_blocked};
 ///
 /// # fn demo(local: iroh::EndpointId) -> bool {
-/// is_blocked(local, Rung::Ip, None)
+/// is_blocked(local, Rung::Udp, None)
 /// # }
 /// ```
 #[must_use]
@@ -63,7 +67,7 @@ pub fn is_blocked(local: iroh::EndpointId, rung: Rung, remote: Option<net::Socke
 /// use habilis_network_iroh_transport_util::{Rung, is_blocked_to};
 ///
 /// # fn demo(local: iroh::EndpointId, remote: iroh::EndpointId) -> bool {
-/// is_blocked_to(local, Rung::Ip, None, Some(remote))
+/// is_blocked_to(local, Rung::Udp, None, Some(remote))
 /// # }
 /// ```
 #[must_use]
@@ -91,16 +95,22 @@ pub fn is_blocked_to(
     if remote_blocked {
         return true;
     }
-    rung == Rung::Ip
-        && (IP_BLOCKED.load(Ordering::SeqCst)
+    rung == Rung::Udp
+        && (UDP_BLOCKED.load(Ordering::SeqCst)
             || remote.is_some_and(|remote| {
-                let guard = IP_BLOCKED_TO.lock().expect("ip blocks");
+                let guard = UDP_BLOCKED_TO.lock().expect("udp blocks");
                 let ports = guard.as_ref().and_then(|blocks| blocks.get(&local));
                 ports.is_some_and(|set| set.contains(&remote.port()))
+            })
+            || remote.is_some_and(|remote| {
+                let guard = UDP_CUT.lock().expect("udp cuts");
+                let exempt: Option<&HashSet<iroh::EndpointId>> =
+                    guard.as_ref().and_then(|cuts| cuts.get(&remote.port()));
+                exempt.is_some_and(|set| !set.contains(&local))
             }))
 }
 
-/// Tests only: while set, no IP path is selected, in every endpoint of the
+/// Tests only: while set, no UDP path is selected, in every endpoint of the
 /// process. iroh re-runs selection on its path-stat updates, so a live
 /// connection leaves UDP within a few seconds and returns once it is cleared.
 ///
@@ -109,20 +119,20 @@ pub fn is_blocked_to(
 /// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
 ///
 /// ```no_run
-/// use habilis_network_iroh_transport_util::block_ip_paths;
+/// use habilis_network_iroh_transport_util::block_udp_paths;
 ///
 /// # fn demo() {
-/// block_ip_paths(false);
+/// block_udp_paths(false);
 /// # }
 /// ```
-pub fn block_ip_paths(
-    // true blocks every IP path, false clears the block
+pub fn block_udp_paths(
+    // true blocks every UDP path, false clears the block
     blocked: bool,
 ) {
-    IP_BLOCKED.store(blocked, Ordering::SeqCst);
+    UDP_BLOCKED.store(blocked, Ordering::SeqCst);
 }
 
-/// Tests only: from now on the endpoint `local` selects no IP path whose remote
+/// Tests only: from now on the endpoint `local` selects no UDP path whose remote
 /// port is one of `remote_ports`. It replaces the node's earlier set, and an
 /// empty set clears it. Another node of the process is not affected, which is
 /// what lets a test cut one group of nodes from another while each group keeps
@@ -139,15 +149,15 @@ pub fn block_ip_paths(
 /// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
 ///
 /// ```no_run
-/// use habilis_network_iroh_transport_util::block_ip_to;
+/// use habilis_network_iroh_transport_util::block_udp_to;
 ///
 /// # fn demo(local: iroh::EndpointId) {
-/// block_ip_to(local, [7000]);
+/// block_udp_to(local, [7000]);
 /// # }
 /// ```
-pub fn block_ip_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item = u16>) {
+pub fn block_udp_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item = u16>) {
     let ports: HashSet<u16> = remote_ports.into_iter().collect();
-    let mut blocks = IP_BLOCKED_TO.lock().expect("ip blocks");
+    let mut blocks = UDP_BLOCKED_TO.lock().expect("udp blocks");
     let blocks = blocks.get_or_insert_with(HashMap::new);
     if ports.is_empty() {
         blocks.remove(&local);
@@ -156,8 +166,61 @@ pub fn block_ip_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item
     }
 }
 
+/// Tests only: from now on no endpoint of the process selects a UDP path whose remote port
+/// is one of `remote_ports`, but the endpoints of `exempt`. [`block_udp_to`] names the endpoint
+/// that loses the paths, so it cannot name one that does not exist yet. This cut covers it: a
+/// node that starts later loses the paths too. [`restore_udp_to`] ends it.
+///
+/// # Panics
+///
+/// Panics if another thread panicked while it held the block table.
+///
+/// # Examples
+///
+/// It changes the block list of the test hooks for the whole process, so the doc test compiles it but does not run it.
+///
+/// ```no_run
+/// use habilis_network_iroh_transport_util::{cut_udp_to, restore_udp_to};
+///
+/// # fn demo(keeper: iroh::EndpointId) {
+/// cut_udp_to(&[7000], [keeper]);
+/// restore_udp_to(&[7000]);
+/// # }
+/// ```
+pub fn cut_udp_to(remote_ports: &[u16], exempt: impl IntoIterator<Item = iroh::EndpointId>) {
+    let keepers: HashSet<iroh::EndpointId> = exempt.into_iter().collect();
+    let mut cuts = UDP_CUT.lock().expect("udp cuts");
+    let cuts = cuts.get_or_insert_with(HashMap::new);
+    for port in remote_ports {
+        cuts.insert(*port, keepers.clone());
+    }
+}
+
+/// Tests only: end the [`cut_udp_to`] of `remote_ports`.
+///
+/// # Panics
+///
+/// Panics if another thread panicked while it held the block table.
+///
+/// # Examples
+///
+/// See [`cut_udp_to`].
+///
+/// ```no_run
+/// use habilis_network_iroh_transport_util::restore_udp_to;
+///
+/// restore_udp_to(&[7000]);
+/// ```
+pub fn restore_udp_to(remote_ports: &[u16]) {
+    let mut cuts = UDP_CUT.lock().expect("udp cuts");
+    let cuts = cuts.get_or_insert_with(HashMap::new);
+    for port in remote_ports {
+        cuts.remove(port);
+    }
+}
+
 /// Tests only: while `blocked`, the endpoint `local` selects no path of `rung`,
-/// whoever the remote is. With [`block_ip_to`] it takes a node down the ladder
+/// whoever the remote is. With [`block_udp_to`] it takes a node down the ladder
 /// one rung at a time, so a test can show each step. A path of a custom
 /// transport carries no remote id that a selector can read for multihop, so a
 /// rung is blocked whole, and another node of the process is not affected.
@@ -174,7 +237,7 @@ pub fn block_ip_to(local: iroh::EndpointId, remote_ports: impl IntoIterator<Item
 /// use habilis_network_iroh_transport_util::{Rung, block_rung};
 ///
 /// # fn demo(local: iroh::EndpointId) {
-/// block_rung(local, Rung::Ip, false);
+/// block_rung(local, Rung::Udp, false);
 /// # }
 /// ```
 pub fn block_rung(
@@ -211,7 +274,7 @@ pub fn block_rung(
 /// use habilis_network_iroh_transport_util::{Rung, block_rung_to};
 ///
 /// # fn demo(local: iroh::EndpointId, remote: iroh::EndpointId) {
-/// block_rung_to(local, Rung::Ip, remote, false);
+/// block_rung_to(local, Rung::Udp, remote, false);
 /// # }
 /// ```
 pub fn block_rung_to(

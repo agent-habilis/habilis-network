@@ -94,7 +94,7 @@ pub(crate) enum Cell {
     HabilisNetworkSafariChrome,
     /// Two native endpoints wired as the engine wires them: the `WebRTC`
     /// transport registered, direct UDP available and preferred. Expected on
-    /// `ip`, so it reads as the engine-shaped twin of the iroh baseline.
+    /// `udp`, so it reads as the engine-shaped twin of the iroh baseline.
     HabilisNetworkNativeNative,
     /// Two native endpoints with `WebRTC` as their only transport — str0m at
     /// both ends, the one cell that isolates the native double encryption.
@@ -117,7 +117,7 @@ pub(crate) enum Cell {
     LadderMultihopDirect,
     /// The ladder's multihop rung through a third member.
     LadderMultihopThird,
-    /// The ladder's relay rung: no IP transport, a local relay between.
+    /// The ladder's relay rung: no UDP transport, a local relay between.
     LadderRelay,
 }
 
