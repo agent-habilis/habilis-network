@@ -362,7 +362,8 @@ impl UnicastPool {
     }
 
     /// The place of a direct-path probe of `eid`. A probe evicts nobody, so it has none while no unit of
-    /// the ceiling is free, or soon after the peer evicted our connection.
+    /// the ceiling is free, or soon after the peer evicted our connection. A probe that finds a dial in flight
+    /// waits for it, also at a full node: the wait ends with that dial, after [`DIAL_TIMEOUT`] at most.
     fn probe_place(&self, eid: EndpointId) -> Result<Registration> {
         let evicted_us = self
             .inner

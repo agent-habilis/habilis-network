@@ -1189,6 +1189,45 @@ mod tests {
         });
     }
 
+    /// **A probe at a full node waits for the dial that is in flight, and ends with it.** The dial of a send to a peer
+    /// that never answers runs into its own timeout. The probe makes no dial, and its wait is not longer.
+    #[test]
+    fn a_probe_behind_a_dial_at_a_full_node_ends_with_that_dial() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                use super::super::admission::SignalAdmission;
+                let (pool, peer, endpoint, _silent) = pool_with_silent_peer().await;
+                let admission = SignalAdmission::new(1);
+                admission.note_success(testing::endpoint_id(7));
+                pool.set_admission(admission);
+                let sending = pool.clone();
+                let send = tokio::spawn(async move {
+                    let frame = bytes::Bytes::from_static(b"one");
+                    sending.dial_and_send(peer, frame).await
+                });
+                wait_until(|| pool.dials_to(peer) == 1).await;
+
+                let limit = super::DIAL_TIMEOUT + Duration::from_secs(1);
+                let probe = time::timeout(limit, pool.probe_connection(peer))
+                    .await
+                    .expect("the wait of the probe ends with the dial");
+                let refusal = probe.expect_err("nobody answers").to_string();
+                let sent = send.await.expect("the send ends");
+                endpoint.close().await;
+
+                assert!(sent.is_err(), "the peer never answers the send");
+                assert_ne!(
+                    refusal,
+                    super::timeouts::AT_CEILING,
+                    "the probe waited for the dial"
+                );
+                assert_eq!(pool.dials_to(peer), 1, "the probe dials nobody");
+            },
+        );
+    }
+
     /// **A courtesy reply with a route whose unit was taken while its dial ran evicts nobody.**
     /// One unit is free when the courtesy reply plans its dial with a route, so it takes a direct
     /// plan. A neighbor then fills the ceiling before the dial completes. When the connection opens,
