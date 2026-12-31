@@ -30,7 +30,6 @@ habilis-network-util = { path = "../habilis-network-util", default-features = fa
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-bs58.workspace = true
 habilis-network-chunks = { path = "../habilis-network-chunks" }
 
 [dev-dependencies]

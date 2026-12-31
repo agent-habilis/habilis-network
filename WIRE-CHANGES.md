@@ -83,3 +83,5 @@ newest last: the date, the file, the reason.
 2026-12-31 crates/habilis-network/wire-vectors/peerinfo-endpoint-proof-v1-signature.hex: the proof signs the text of the mesh id, which is Base64.
 2026-12-31 crates/habilis-network/wire-vectors/state-file-bare.json: ids and tickets are URL-safe Base64, not Base58.
 2026-12-31 crates/habilis-network/wire-vectors/state-file-full.json: ids and tickets are URL-safe Base64, not Base58.
+2026-12-31 crates/habilis-network-protocol/wire-vectors/seal-envelope-v1-directed.json: replaced by seal-envelope-v2-directed.json: the fields of a sealed directed body are URL-safe Base64 with no padding, not Base58, and the envelope version is x25519-chacha20poly1305/2. A member of the old version and one of this version do not open the directed bodies of each other.
+2026-12-31 crates/habilis-network-doc/wire-vectors/doc-sealed-body-v1-enc.json: replaced by doc-sealed-body-v2-enc.json: the `d` of a sealed state or meta body is URL-safe Base64 with no padding, not Base58. A member of the old version and one of this version do not open the sealed bodies of each other.
