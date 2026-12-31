@@ -15,9 +15,9 @@ use crate::messages::{Authored, Verified};
 use crate::{AuthorKey, Message, MessageBody, MessageId, MessageKind, ShardGroup};
 use habilis_network_util::clock::Instant;
 use habilis_network_util::consts::{
-    REASSEMBLY_ASK_MAX_RANGES, REASSEMBLY_ASK_MAX_SHARDS, REASSEMBLY_AUTHOR_BUDGET_BYTES,
-    REASSEMBLY_SLOT_MIN_CHARGE_BYTES, REASSEMBLY_SLOT_OVERHEAD_BYTES,
-    REASSEMBLY_TOTAL_BUDGET_BYTES,
+    REASSEMBLY_ASK_IDLE, REASSEMBLY_ASK_MAX_RANGES, REASSEMBLY_ASK_MAX_SHARDS,
+    REASSEMBLY_AUTHOR_BUDGET_BYTES, REASSEMBLY_SLOT_MIN_CHARGE_BYTES,
+    REASSEMBLY_SLOT_OVERHEAD_BYTES, REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
 
 /// What one buffered shard costs against the byte budgets: its body plus the
@@ -167,6 +167,8 @@ pub struct ReassemblyStore {
     pub(super) ledger: ByteLedger<HashMap<AuthorKey, usize>>,
     /// The tickets of the groups that completed, until the next [`Self::take_asks`].
     completed: Vec<RepairTicket>,
+    /// When each group was last said to be complete once more, for those of the last idle time.
+    told_again: HashMap<GroupKey, Instant>,
     /// No group is due before this. It can be early, after a group gained or went.
     wake: Option<Instant>,
 }
@@ -376,6 +378,32 @@ impl ReassemblyStore {
 
     fn wake_by(&mut self, due: Instant) {
         self.wake = Some(self.wake.map_or(due, |wake| wake.min(due)));
+    }
+
+    /// Says once more that the group is complete, in the next [`Self::take_asks`]: its author still
+    /// sends shards of it, so it did not hear. It says so at most once in
+    /// `REASSEMBLY_ASK_IDLE` for a group.
+    pub fn complete_again(
+        &mut self,
+        author: AuthorKey,
+        group: ShardGroup,
+        total: u32,
+        now: Instant,
+    ) {
+        self.told_again
+            .retain(|_, at| now.saturating_duration_since(*at) < REASSEMBLY_ASK_IDLE);
+        let key = (author, group);
+        if self.told_again.contains_key(&key) {
+            return;
+        }
+        self.completed.push(RepairTicket {
+            author,
+            group: key.1.clone(),
+            held: total,
+            total,
+            missing: Vec::new(),
+        });
+        self.told_again.insert(key, now);
     }
 
     /// When [`Self::take_asks`] may next give the ask of a partial group, or `None` when no partial

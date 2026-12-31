@@ -1137,6 +1137,25 @@ fn a_group_that_completes_says_so_once() {
 }
 
 #[test]
+fn complete_is_said_again_at_most_once_in_the_idle_time() {
+    let start = Instant::now();
+    let mut store = ReassemblyStore::default();
+    let again = |told: &mut ReassemblyStore, now: Instant| {
+        told.complete_again(author_of("a"), group(UUID), 3, now);
+        asks(told, now).len()
+    };
+    assert_eq!(again(&mut store, start), 1, "the author was not told again");
+    let soon = just_before(start + REASSEMBLY_ASK_IDLE);
+    assert_eq!(
+        again(&mut store, soon),
+        0,
+        "told twice inside the idle time"
+    );
+    let later = start + REASSEMBLY_ASK_IDLE;
+    assert_eq!(again(&mut store, later), 1, "not told after the idle time");
+}
+
+#[test]
 fn a_message_that_is_no_shard_gives_no_ask_and_no_timer() {
     let mut store = ReassemblyStore::default();
     let start = Instant::now();

@@ -597,9 +597,16 @@ fn note_repeat(state: &mut EventLoopState, shape: &FrameShape<'_>) {
 fn dedup_of(verified: &Verified, state: &mut EventLoopState) -> Dedup {
     if let Some(shard) = verified.shard.as_ref() {
         let group = (verified.key(), shard.group.clone());
-        Dedup::Shard {
-            group_done: state.receive_memory.group_is_over(&group),
+        let group_done = state.receive_memory.group_is_over(&group);
+        if state.unicast_arrival.is_some()
+            && state.receive_memory.reassembled_groups.contains(&group)
+        {
+            let now = Instant::now();
+            state
+                .reassembly
+                .complete_again(group.0, group.1, shard.total, now);
         }
+        Dedup::Shard { group_done }
     } else if take_pulled_answer(verified, state, Instant::now()) {
         Dedup::Pulled
     } else {
@@ -7451,6 +7458,53 @@ mod first_contact_tests {
             self.0.lock().expect("no poison").push(text);
             true
         }
+    }
+
+    /// An author that still sends shards of a completed group did not hear that it is complete, so
+    /// it is told once more. A shard by gossip says nothing of the author.
+    #[test]
+    fn a_shard_by_unicast_of_a_completed_group_says_complete_again() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let node = Node::spawn().await;
+            let context = node.context();
+            let author = Identity::generate();
+            let group = ShardGroup::parse_uuid("550e8400-e29b-41d4-a716-446655440000")
+                .expect("a valid group");
+            let shard = |index: u32| {
+                let mut message = Message::new_app(
+                    &node.mesh,
+                    &nick("bob"),
+                    AppFrameParams::new(
+                        protocol::AppTag::try_new("app_msg").expect("a valid app tag"),
+                        None,
+                        None,
+                        MessageBody::from("x"),
+                    ),
+                );
+                message.shard = Some(Shard::new(group.clone(), 2).index(index));
+                message.sign(&author)
+            };
+            let wire = |frame: &Verified| frame.serialize().expect("serialize").into_bytes();
+            let mut app = Asked(Vec::new());
+            let mut state = fresh_state();
+            let told = |state: &mut EventLoopState| {
+                let tickets = state.reassembly.take_asks(clock::Instant::now());
+                tickets.filter(RepairTicket::is_complete).count()
+            };
+
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 1, "the group did not complete");
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "a shard by gossip told the author");
+
+            state.unicast_arrival = Some(node.endpoint.id());
+            ingest(wire(&shard(1)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 1, "the author was not told again");
+            ingest(wire(&shard(0)), &mut state, &mut app, &context).await;
+            assert_eq!(told(&mut state), 0, "the author was told twice in 2 s");
+            node.endpoint.close().await;
+        });
     }
 
     /// An app that keeps the ranges of each ask.
