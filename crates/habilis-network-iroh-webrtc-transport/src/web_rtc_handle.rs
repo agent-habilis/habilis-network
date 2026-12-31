@@ -1,6 +1,6 @@
 use iroh::endpoint::transports;
 
-use crate::{AttachError, web_rtc_preferred};
+use crate::{AttachError, SelectedRemote, web_rtc_preferred};
 #[cfg(all(feature = "web", not(feature = "native")))]
 use crate::{BrowserHubTransport, BrowserSessionGuard, DataChannelCounters, SessionCounts};
 #[cfg(feature = "native")]
@@ -133,6 +133,13 @@ impl WebRtcHandle {
     pub fn abort_sessions(&self) -> usize {
         self.inner.abort_sessions()
     }
+
+    /// Where the session with `remote` sends now. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, remote: &iroh_base::EndpointId) -> Option<SelectedRemote> {
+        self.inner.selected_remote(remote)
+    }
 }
 
 #[cfg(all(feature = "web", not(feature = "native")))]
@@ -264,6 +271,13 @@ impl WebRtcHandle {
     #[must_use]
     pub fn session_counters(&self, remote: &iroh_base::EndpointId) -> Option<SessionCounts> {
         self.inner.session_counters(remote)
+    }
+
+    /// The browser does not say where a session sends, so this is `None`. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, _remote: &iroh_base::EndpointId) -> Option<SelectedRemote> {
+        None
     }
 
     /// Tear down the session for `remote`, if any.

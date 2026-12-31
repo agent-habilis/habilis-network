@@ -1,3 +1,4 @@
+use crate::SelectedRemote;
 use std::io;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -94,6 +95,7 @@ impl WebRtcTransport {
             .reserve(remote)
             .ok_or(AttachError::AlreadyAttached(remote))?;
         let generation = reservation.generation();
+        let watch = session.remote.clone();
         let task = tokio::spawn(driver::drive_session(
             session,
             remote,
@@ -107,7 +109,7 @@ impl WebRtcTransport {
         // generation while this spawn was returning. The handle drops, which
         // aborts the task rather than recording a session nothing pumps.
         let guard = reservation
-            .fulfil(SessionHandle::new(out_tx, dropped_tx, task))
+            .fulfil(SessionHandle::new(out_tx, dropped_tx, watch, task))
             .ok_or(AttachError::Retired(remote))?;
         guard.commit();
         tracing::debug!(%remote, "webrtc session attached");
@@ -127,6 +129,16 @@ impl WebRtcTransport {
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
         self.registry.clear()
+    }
+
+    /// Where the session with `remote` sends now. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, remote: &EndpointId) -> Option<SelectedRemote> {
+        let selected = self
+            .registry
+            .with_live(remote, |handle| handle.remote.selected());
+        selected.flatten()
     }
 
     /// Whether a session with `remote` is open.
@@ -210,5 +222,69 @@ impl Preset for ExclusivePreset {
             .clear_relay_transports();
         base.clear_address_lookup()
             .add_custom_transport(self.factory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::SecretKey;
+    use tokio::time;
+
+    use super::WebRtcTransport;
+    use crate::native::ice_config::IceConfig;
+    use crate::native::{pending_answer, pending_offer};
+
+    /// An attached session says where it sends: here the loopback candidate of the far side.
+    #[test]
+    fn an_attached_session_names_the_remote_of_its_selected_pair() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ice = IceConfig::loopback_only();
+            let near_id = SecretKey::generate().public();
+            let far_id = SecretKey::generate().public();
+            let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+                .await
+                .expect("offer");
+            let (answer, answer_envelope) =
+                pending_answer::answer_with(far_id, &offer_envelope, &ice)
+                    .await
+                    .expect("answer");
+            let deadline = Duration::from_secs(30);
+            let (near, far) = tokio::join!(
+                offer.complete(&answer_envelope, deadline),
+                answer.complete(deadline),
+            );
+            let near_transport = WebRtcTransport::new(near_id);
+            let far_transport = WebRtcTransport::new(far_id);
+            assert_eq!(
+                near_transport.selected_remote(&far_id),
+                None,
+                "no session, no remote"
+            );
+            near_transport
+                .attach(far_id, near.expect("the offerer connects"))
+                .expect("attach the offerer");
+            far_transport
+                .attach(near_id, far.expect("the answerer connects"))
+                .expect("attach the answerer");
+
+            let selected = time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(selected) = near_transport.selected_remote(&far_id) {
+                        return selected;
+                    }
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("str0m reports the selected pair");
+
+            assert!(
+                selected.address().ip().is_loopback(),
+                "the far side is here"
+            );
+            assert!(!selected.is_relayed(), "no TURN server is in play");
+        });
     }
 }

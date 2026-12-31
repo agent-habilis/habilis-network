@@ -1,6 +1,6 @@
 //! The sessions the admission counts against the cap.
 
-use habilis_network_iroh_webrtc_transport::WebRtcHandle;
+use habilis_network_iroh_webrtc_transport::{SelectedRemote, WebRtcHandle};
 use iroh::EndpointId;
 
 /// What the table needs from a `WebRTC` hub. A trait so a test can stand in
@@ -11,6 +11,10 @@ pub(crate) trait Sessions: Send + Sync + 'static {
     fn live_peers(&self) -> Vec<EndpointId>;
     /// End the session of `peer`. `true` if there was one.
     fn detach(&self, peer: &EndpointId) -> bool;
+    /// Where the session of `peer` sends now, when the hub knows it.
+    fn selected_remote(&self, _peer: &EndpointId) -> Option<SelectedRemote> {
+        None
+    }
 }
 
 impl Sessions for WebRtcHandle {
@@ -24,5 +28,9 @@ impl Sessions for WebRtcHandle {
 
     fn detach(&self, peer: &EndpointId) -> bool {
         WebRtcHandle::detach(self, peer)
+    }
+
+    fn selected_remote(&self, peer: &EndpointId) -> Option<SelectedRemote> {
+        WebRtcHandle::selected_remote(self, peer)
     }
 }

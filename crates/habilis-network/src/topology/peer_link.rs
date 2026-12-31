@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::PathLabel;
+use super::{PathLabel, PathPlace};
 use crate::protocol::AuthorKey;
 use crate::util::js_number::JsUint;
 
@@ -51,4 +51,9 @@ pub struct PeerLink {
     /// best path in use. Absent while nothing came back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<JsUint>,
+    /// Where the far end of the path in use is, the path that [`Self::path`] and
+    /// [`Self::rtt_ms`] are about. Absent for a route through other members, while no
+    /// connection is open, and where the node cannot tell, as in a browser for a direct path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub place: Option<PathPlace>,
 }

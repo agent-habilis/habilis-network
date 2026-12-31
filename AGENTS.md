@@ -46,7 +46,9 @@ The path of a connection is read from its open connections, never from a memory 
 
 The direct connection is named `udp` everywhere, as the mesh transport option that allows it is: `PathLabel::Udp`, `PathKind::Udp`, `Rung::Udp` and `Transport::Udp`. "IP" means an address, a network header or iroh's own names, never this connection. QUIC runs over every path, so it names none.
 
-Code: `EventLoopState::peer_path`, `PathFacts::of`.
+The place of a path says where its far end is: `local` (this computer), `network` (a link-local address, or one in the subnet of an own interface, by its real prefix) or `internet`. The relay is always `internet`, a route through other members has none, and a place that is not known is absent, never a word. Only the engine reads the address, and it gives no address out.
+
+Code: `EventLoopState::peer_path`, `PathFacts::of`, `PathPlace::of`, `OwnNetworks`.
 
 ### peer
 

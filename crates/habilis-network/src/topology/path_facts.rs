@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use super::PathPlace;
+
 use super::PathLabel;
 
 /// The order of the labels, best first: it is the order in which the engine prefers a path.
@@ -20,6 +22,8 @@ pub(crate) struct OpenPath {
     pub(crate) selected: bool,
     /// The smoothed round trip of the path, or `None` while nothing came back on it.
     pub(crate) rtt: Option<Duration>,
+    /// Where the far end of the path is, or `None` where the node cannot tell.
+    pub(crate) place: Option<PathPlace>,
 }
 
 /// What the open paths to one peer say together.
@@ -31,6 +35,8 @@ pub(crate) struct PathFacts {
     pub(crate) rtt: Option<Duration>,
     /// The path in use, one of `kinds`: `None` only when no path is open.
     pub(crate) in_use: Option<PathLabel>,
+    /// The place of the path in use. `None` for a route through other members.
+    pub(crate) place: Option<PathPlace>,
 }
 
 impl PathFacts {
@@ -56,6 +62,13 @@ impl PathFacts {
         });
         let kept = last.filter(|label| facts.kinds.contains(label));
         facts.in_use = selected.or(kept).or_else(|| facts.kinds.first().copied());
+        // Of the paths of that kind, a selected one, and of those the fastest: the one that
+        // `rtt` is about.
+        let carrier: Option<&OpenPath> = paths
+            .iter()
+            .filter(|path| Some(path.label) == facts.in_use)
+            .min_by_key(|path| (!path.selected, path.rtt.is_none(), path.rtt));
+        facts.place = carrier.and_then(|path| path.place);
         facts
     }
 }
@@ -65,13 +78,14 @@ mod tests {
     use std::time::Duration;
 
     use super::{OpenPath, PathFacts};
-    use crate::topology::PathLabel;
+    use crate::topology::{PathLabel, PathPlace};
 
     fn path(label: PathLabel, selected: bool, millis: Option<u64>) -> OpenPath {
         OpenPath {
             label,
             selected,
             rtt: millis.map(Duration::from_millis),
+            place: None,
         }
     }
 
@@ -193,5 +207,30 @@ mod tests {
             None,
             "no open path, no path, whatever was read before"
         );
+    }
+
+    #[test]
+    fn the_place_is_that_of_the_selected_and_fastest_path_of_the_kind_in_use() {
+        let at = |label, selected, millis, place| OpenPath {
+            place: Some(place),
+            ..path(label, selected, millis)
+        };
+
+        let facts = PathFacts::of(
+            &[
+                at(PathLabel::Udp, false, Some(1), PathPlace::Local),
+                at(PathLabel::Udp, true, Some(40), PathPlace::Internet),
+                at(PathLabel::Udp, true, Some(5), PathPlace::Network),
+                at(PathLabel::Relay, false, Some(1), PathPlace::Internet),
+            ],
+            None,
+        );
+
+        assert_eq!(
+            facts.place,
+            Some(PathPlace::Network),
+            "the path of the round trip"
+        );
+        assert_eq!(PathFacts::of(&[], None).place, None, "no path has no place");
     }
 }

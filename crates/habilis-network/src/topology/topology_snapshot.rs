@@ -10,7 +10,10 @@ use habilis_network_iroh_multihop_transport::{AppId, TopologyView};
 
 #[cfg(feature = "multihop")]
 use super::TopologyLink;
-use super::{PathFacts, PathLabel, PeerLink, TopologyGraph};
+use super::{OwnNet, PathFacts, PathLabel, PeerLink, TopologyGraph};
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::OwnNetworks;
 use crate::daemon::state::EventLoopState;
 use crate::transport::LedgerView;
 use crate::transport::probe::PathKind;
@@ -53,13 +56,13 @@ impl EventLoopState {
     /// one. `None` means that no connection to the peer is open, so there is no path to name.
     #[must_use]
     pub fn peer_path(&self, peer: EndpointId) -> Option<PathLabel> {
-        self.path_facts(peer).in_use
+        self.path_facts(peer, None).in_use
     }
 
     /// What the open paths to `peer` say now. [`Self::peer_path`] and the snapshot both read it.
-    fn path_facts(&self, peer: EndpointId) -> PathFacts {
+    fn path_facts(&self, peer: EndpointId, own: Option<&[OwnNet]>) -> PathFacts {
         let watched: Option<PathKind> = self.path_kinds.get(&peer).copied();
-        let open = self.webrtc_admission.open_paths(peer);
+        let open = self.webrtc_admission.open_paths(peer, own);
         PathFacts::of(&open, watched.map(PathLabel::from))
     }
 
@@ -71,9 +74,11 @@ impl EventLoopState {
         ids.extend(&ledger.quic_peers);
         ids.extend(&ledger.session_peers);
         ids.extend(&self.linked_endpoints);
+        let own: Option<Vec<OwnNet>> = self.own_nets();
+        let own_nets: Option<&[OwnNet]> = own.as_deref();
         let peers: Vec<PeerLink> = ids
             .into_iter()
-            .map(|id| self.peer_link(id, &ledger))
+            .map(|id| self.peer_link(id, &ledger, own_nets))
             .collect();
         let self_id: Option<String> = ledger.local.map(|id| id.to_string());
         TopologySnapshot {
@@ -88,8 +93,21 @@ impl EventLoopState {
         }
     }
 
-    fn peer_link(&self, peer: EndpointId, ledger: &LedgerView) -> PeerLink {
-        let facts: PathFacts = self.path_facts(peer);
+    /// The addresses of this computer now. A browser does not tell them.
+    fn own_nets(&self) -> Option<Vec<OwnNet>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.own_networks.as_ref().map(OwnNetworks::read)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    fn peer_link(&self, peer: EndpointId, ledger: &LedgerView, own: Option<&[OwnNet]>) -> PeerLink {
+        let facts: PathFacts = self.path_facts(peer, own);
         let via: Option<String> = if facts.in_use == Some(PathLabel::Multihop) {
             self.first_hop(peer)
         } else {
@@ -110,6 +128,7 @@ impl EventLoopState {
             endpoint: peer.to_string(),
             nickname,
             path: facts.in_use,
+            place: facts.place,
             via,
             neighbor,
             pinned,
