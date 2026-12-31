@@ -418,7 +418,7 @@ impl Captured {
 }
 
 thread_local! {
-    /// The place after the last line that this thread captured.
+    /// The place after the line of the event that this thread logs now, or nothing if the filter drops that line.
     static LINE_END: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
@@ -670,6 +670,12 @@ struct Late {
 struct Catch;
 
 impl<S: Subscriber> Layer<S> for Catch {
+    /// Runs before any layer writes the event, so the place of an earlier line does not stay for an event with no line.
+    fn event_enabled(&self, _event: &Event<'_>, _ctx: Context<'_, S>) -> bool {
+        LINE_END.set(None);
+        true
+    }
+
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
@@ -688,7 +694,8 @@ impl<S: Subscriber> Layer<S> for Catch {
         if level == Level::WARN && of_the_host {
             return;
         }
-        // This thread wrote the line of the event just before, and other threads can have written since.
+        // This thread wrote the line of the event just before, and other threads can have written since. An event with
+        // no line has the end of the text as its place.
         let captured_at: usize = LINE_END.get().unwrap_or_else(|| CAPTURED.lock().end());
         let logged = || Logged {
             level,
