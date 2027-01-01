@@ -154,6 +154,21 @@ impl<T> Registry<T> {
         live
     }
 
+    /// [`Self::clear`], with `last` run on each live payload under the same lock, so that no
+    /// session attaches between the two.
+    #[cfg(all(feature = "native", feature = "test-hooks"))]
+    pub(crate) fn clear_after(&self, last: impl Fn(&T)) -> usize {
+        let mut slots = self.lock();
+        let payloads = slots.map.values().filter_map(|slot| slot.value.as_ref());
+        payloads.for_each(last);
+        let live = slots.clear();
+        drop(slots);
+        if live > 0 {
+            self.ring_ended();
+        }
+        live
+    }
+
     fn lock(&self) -> sync::MutexGuard<'_, SlotTable<T, HashMap<EndpointId, Slot<T>>>> {
         self.slots.lock().expect("session registry poisoned")
     }

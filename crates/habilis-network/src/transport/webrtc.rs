@@ -1506,6 +1506,9 @@ mod tests {
         )
         .await;
         assert!(first.is_ok(), "the first round must attach a session");
+        // The old half dies as a process does: the server keeps its session and hears no close.
+        assert_eq!(client_hub.abort_sessions(), 1, "the old half dies");
+        client.close().await;
         let dial = || async {
             dial_signal::dial_signal_with(
                 &restarted,
@@ -1567,7 +1570,6 @@ mod tests {
         }
         router.shutdown().await.expect("shutdown");
         server.close().await;
-        client.close().await;
         restarted.close().await;
         SecondOffer {
             kept_while_crossing,
