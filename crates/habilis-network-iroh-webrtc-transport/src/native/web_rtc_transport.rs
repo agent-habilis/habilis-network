@@ -126,6 +126,9 @@ impl WebRtcTransport {
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
+        for remote in self.registry.live_ids() {
+            let _cut: Option<()> = self.registry.with_live(&remote, SessionHandle::cut);
+        }
         self.registry.clear()
     }
 
@@ -210,5 +213,56 @@ impl Preset for ExclusivePreset {
             .clear_relay_transports();
         base.clear_address_lookup()
             .add_custom_transport(self.factory)
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::SecretKey;
+    use tokio::time;
+
+    use super::WebRtcTransport;
+    use crate::native::ice_config::IceConfig;
+    use crate::native::{pending_answer, pending_offer};
+
+    /// A process that died sends no close: the far side keeps its session until ICE consent
+    /// times out, which takes far longer than a close takes to arrive.
+    #[test]
+    fn an_aborted_session_sends_no_close() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ice = IceConfig::loopback_only();
+            let near_id = SecretKey::generate().public();
+            let far_id = SecretKey::generate().public();
+            let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+                .await
+                .expect("offer");
+            let (answer, answer_envelope) =
+                pending_answer::answer_with(far_id, &offer_envelope, &ice)
+                    .await
+                    .expect("answer");
+            let deadline = Duration::from_secs(30);
+            let (near, far) = tokio::join!(
+                offer.complete(&answer_envelope, deadline),
+                answer.complete(deadline),
+            );
+            let near_transport = WebRtcTransport::new(near_id);
+            let far_transport = WebRtcTransport::new(far_id);
+            near_transport
+                .attach(far_id, near.expect("the offerer connects"))
+                .expect("attach the offerer");
+            far_transport
+                .attach(near_id, far.expect("the answerer connects"))
+                .expect("attach the answerer");
+
+            assert_eq!(near_transport.abort_sessions(), 1, "one session to abort");
+
+            time::sleep(Duration::from_secs(3)).await;
+            assert!(
+                far_transport.has_session(&near_id),
+                "a close reached the far side"
+            );
+        });
     }
 }

@@ -1,5 +1,7 @@
 //! The send side of one session, and the guard that stops its driver.
 
+#[cfg(feature = "test-hooks")]
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -59,5 +61,14 @@ impl SessionHandle {
             dropped_tx,
             _task: AbortOnDrop(task),
         }
+    }
+
+    /// Stops the driver with no close to the far side, as the end of the process does.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn cut(&self) {
+        // The driver closes the session when its queue closes. One sender that never drops keeps
+        // the queue open, so a driver that runs at this moment sends no close either.
+        mem::forget(self.out_tx.clone());
+        self._task.0.abort();
     }
 }
