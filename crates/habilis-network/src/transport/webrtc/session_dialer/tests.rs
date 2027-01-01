@@ -66,7 +66,7 @@ async fn pair(turn_away: usize) -> Pair {
         offers: Arc::clone(&offers),
         turn_away,
     };
-    let router = Router::builder(server.clone())
+    let router: Router = Router::builder(server.clone())
         .accept(MESH_WEBRTC_SIGNAL_ALPN, acceptor)
         // The dialer dials it once its session is attached.
         .accept(NUDGE_ALPN, NudgeAcceptor)
