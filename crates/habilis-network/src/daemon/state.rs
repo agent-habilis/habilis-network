@@ -1,6 +1,4 @@
 mod collection_sizes;
-#[cfg(feature = "host")]
-mod discovery;
 mod event_loop_state;
 mod exposure;
 
