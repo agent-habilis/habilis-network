@@ -43,6 +43,7 @@ pub(crate) mod nudge_gate;
 pub(crate) mod offer;
 pub(crate) mod rendezvous;
 pub(crate) mod retry;
+pub(crate) mod session_dialer;
 pub(crate) mod session_policy;
 pub(crate) mod signal_deadlines;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -51,9 +52,9 @@ pub(crate) mod udp_transport;
 pub(crate) mod web_rtc_signal_acceptor;
 
 pub use consts::{MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN};
-pub use dial_signal::dial_signal;
 pub use ice_profile::IceProfile;
 pub use nudge_acceptor::NudgeAcceptor;
+pub use session_dialer::SessionDialer;
 pub use session_policy::pair_needs_lane;
 pub use udp_transport::UdpTransport;
 pub use web_rtc_signal_acceptor::WebRtcSignalAcceptor;
@@ -85,13 +86,14 @@ mod tests {
     use iroh::protocol::Router;
     use iroh::{RelayMap, RelayMode, SecretKey};
 
+    use super::dial_signal::{self, dial_signal};
     #[cfg(feature = "iroh-test-utils")]
     use super::nudge_acceptor;
     use super::signal_deadlines::SignalDeadlines;
     use super::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, dial_signal, lane_needs, negotiate_session, rendezvous, retry,
-        session_policy, web_rtc_signal_acceptor,
+        WebRtcSignalAcceptor, lane_needs, negotiate_session, rendezvous, retry, session_policy,
+        web_rtc_signal_acceptor,
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
@@ -779,7 +781,7 @@ mod tests {
     /// Like [`endpoint`], but with the address-lookup store intact, so
     /// `add_peer_addr` has somewhere to register and a bare-id dial has
     /// something to resolve through.
-    async fn endpoint_with_lookup() -> (Endpoint, WebRtcHandle) {
+    pub(crate) async fn endpoint_with_lookup() -> (Endpoint, WebRtcHandle) {
         endpoint_with_lookup_of(SecretKey::generate()).await
     }
 

@@ -7,8 +7,8 @@ use habilis_network::iroh::address_lookup::memory::MemoryLookup;
 use habilis_network::iroh::protocol::Router;
 use habilis_network::net::direct::{
     IceProfile, MAX_CONNECTIONS, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor,
-    PROBE_DEADLINE, PayloadPath, SignalAdmission, UdpTransport, WebRtcHandle, WebRtcSignalAcceptor,
-    build_peer_webrtc, dial_signal, pair_needs_lane, wait_direct,
+    PROBE_DEADLINE, PayloadPath, SessionDialer, SignalAdmission, UdpTransport,
+    WebRtcSignalAcceptor, build_peer_webrtc, pair_needs_lane, wait_direct,
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
@@ -51,13 +51,12 @@ use n0_future::time;
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
     router: Router,
-    webrtc: WebRtcHandle,
+    dialer: SessionDialer,
     // the node shares the registry with its producers and its acceptor
     registry: Arc<Registry>,
     lookups: LookupOpts,
     pub(super) transport: TransportPolicy,
     pub(super) transports: TransportOpts,
-    ice: IceProfile,
     /// The address book of the endpoint: the producers this node has opened, and
     /// the peers of its `WebRTC` sessions.
     producers: MemoryLookup,
@@ -138,15 +137,15 @@ impl StreamNode {
             router = router.accept(NUDGE_ALPN, NudgeAcceptor::new());
         }
         let router = router.spawn();
+        let dialer = SessionDialer::new(endpoint.clone(), producers.clone(), webrtc, ice);
         Ok(Self {
             endpoint,
             router,
-            webrtc,
+            dialer,
             registry,
             lookups,
             transport,
             transports,
-            ice,
             producers,
         })
     }
@@ -194,8 +193,6 @@ impl StreamNode {
         let lane_allowed = self.transports.webrtc && hash.transport.allows(Transport::WebRtc);
         let lane_state = if !lane_allowed {
             LaneState::Unavailable
-        } else if needs_lane && self.webrtc.has_session(&hash.address.id) {
-            LaneState::Open
         } else {
             LaneState::Ready
         };
@@ -221,14 +218,7 @@ impl StreamNode {
         // path in the address book and can start on the data channel, rather
         // than on the relay a later attach would have to move it off.
         if lane != LanePlan::Skip
-            && let Err(error) = dial_signal(
-                &self.endpoint,
-                &self.producers,
-                hash.address.clone(),
-                &self.webrtc,
-                self.ice,
-            )
-            .await
+            && let Err(error) = self.dialer.ensure_session(hash.address.clone()).await
             && lane == LanePlan::Require
         {
             if matches!(error, EndpointError::CapRefused { .. }) {

@@ -661,3 +661,104 @@ fn a_hash_names_a_live_relay_when_the_first_relay_is_down() {
         assert_eq!(early, vec![live], "the hash names the live relay");
     });
 }
+
+const PIECES: usize = 10;
+const PIECE: usize = 4 * 1024;
+
+async fn node_on_relay(url: &str, transport: &[Transport]) -> StreamNode {
+    let options = StreamOpts::default()
+        .lookup(vec![Lookup::Relay])
+        .transport(transport.to_vec())
+        .relay_urls(vec![url.to_owned()]);
+    StreamNode::bind(&options).await.expect("bind a relay node")
+}
+
+/// A producer node and a consumer node with no UDP, so each open needs the data channel.
+async fn lane_pair(url: &str, relay: bool) -> (StreamNode, StreamNode) {
+    let extra: &[Transport] = if relay { &[Transport::Relay] } else { &[] };
+    let producer = [&[Transport::Udp, Transport::WebRtc], extra].concat();
+    let consumer = [&[Transport::WebRtc], extra].concat();
+    (
+        node_on_relay(url, &producer).await,
+        node_on_relay(url, &consumer).await,
+    )
+}
+
+/// A new stream that is written slowly, so that it is still open when a later open arrives.
+async fn slow_stream(node: &StreamNode) -> StreamHash {
+    let mut producer = node.create().await;
+    let hash = producer.hash().clone();
+    tokio::spawn(async move {
+        for _ in 0..PIECES {
+            if producer.write(&[7; PIECE]).await.is_err() {
+                return;
+            }
+            time::sleep(Duration::from_millis(30)).await;
+        }
+        let _ = producer.close().await;
+    });
+    hash
+}
+
+async fn open_after(node: &StreamNode, hash: &StreamHash, delay: Duration) -> usize {
+    time::sleep(delay).await;
+    let mut reader = time::timeout(BUDGET, node.open(hash))
+        .await
+        .expect("the open ends")
+        .expect("the open succeeds");
+    let read = time::timeout(BUDGET, read_all(&mut reader))
+        .await
+        .expect("the read ends");
+    read.expect("the read succeeds").len()
+}
+
+/// Two opens to one producer at the same time, or close behind each other, make one data channel.
+#[test]
+fn two_opens_to_one_producer_both_read_their_stream() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
+        let url = url.to_string();
+        for relay in [false, true] {
+            for gap_ms in [0, 10, 20, 25, 30] {
+                let (producer, consumer) = lane_pair(&url, relay).await;
+                let first = slow_stream(&producer).await;
+                let second = slow_stream(&producer).await;
+                let read = tokio::join!(
+                    open_after(&consumer, &first, Duration::ZERO),
+                    open_after(&consumer, &second, Duration::from_millis(gap_ms)),
+                );
+                assert_eq!(
+                    read,
+                    (PIECES * PIECE, PIECES * PIECE),
+                    "both streams arrive whole: gap {gap_ms} ms, relay {relay}"
+                );
+                consumer.close().await;
+                producer.close().await;
+            }
+        }
+    });
+}
+
+/// An open that its caller drops in the middle does not spoil the next one.
+#[test]
+fn an_open_after_a_dropped_open_reads_its_stream() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
+        let url = url.to_string();
+        for cut_ms in [5, 20] {
+            let (producer, consumer) = lane_pair(&url, false).await;
+            let first = slow_stream(&producer).await;
+            let second = slow_stream(&producer).await;
+            let _ = time::timeout(Duration::from_millis(cut_ms), consumer.open(&first)).await;
+            assert_eq!(
+                open_after(&consumer, &second, Duration::ZERO).await,
+                PIECES * PIECE,
+                "the second stream arrives whole: first open dropped after {cut_ms} ms"
+            );
+            consumer.close().await;
+            producer.close().await;
+        }
+    });
+}

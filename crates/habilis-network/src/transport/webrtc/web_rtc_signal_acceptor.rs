@@ -207,7 +207,9 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
 
         // An offer from a peer we already hold a session with is itself the
         // proof that *their* half is gone: a peer with a working session
-        // never re-offers (admission's `HaveSession` refuses its dialer).
+        // never re-offers. In a mesh, admission's `HaveSession` refuses its
+        // dialer; a node with no mesh offers through `SessionDialer`, which
+        // takes the session it holds and makes 1 attempt per peer at a time.
         // Without this, the recovery from a half-attached session cost the
         // offerer two stale ticks plus our session's idle-out per round —
         // observed as ~2 minutes of "InFlight"/refused re-offers to a

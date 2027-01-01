@@ -16,7 +16,7 @@ use crate::lookup::EndpointError;
 
 use n0_future::{task, time};
 /// Offer a session to `peer` and attach it. The caller decides *whether* to
-/// dial (see the role rule in `lifecycle`); this only performs the exchange.
+/// dial (see the role rule in `lifecycle` and `SessionDialer`); this only performs the exchange.
 ///
 /// After the attach it nudges the peer, so that a connection that the endpoint
 /// holds moves onto the session. The nudge runs in the background.
@@ -25,22 +25,9 @@ use n0_future::{task, time};
 /// The signalling dial fails, the peer refuses, or the negotiation does not
 /// complete before the deadline.
 ///
-/// # Examples
 ///
-/// It dials a peer over the signal to open a `WebRTC` session with it. The doc test compiles it but does not run it.
-///
-/// ```no_run
-/// use habilis_network::iroh::{Endpoint, EndpointAddr};
-/// use habilis_network::net::{EndpointError, address_book};
-/// use habilis_network::net::direct::{IceProfile, dial_signal};
-/// use habilis_network::net::direct::WebRtcHandle;
-///
-/// # async fn demo(endpoint: &Endpoint, peer: EndpointAddr, handle: &WebRtcHandle, ice: IceProfile) -> Result<(), EndpointError> {
-/// let book = address_book(endpoint);
-/// dial_signal(endpoint, &book, peer, handle, ice).await
-/// # }
-/// ```
-pub async fn dial_signal(
+/// A node that runs no mesh calls it through `SessionDialer`, which decides whether to offer.
+pub(crate) async fn dial_signal(
     endpoint: &Endpoint,
     book: &MemoryLookup,
     peer: EndpointAddr,
