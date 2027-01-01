@@ -32,10 +32,14 @@ pub(crate) async fn dial_signal(
     book: &MemoryLookup,
     peer: EndpointAddr,
     handle: &WebRtcHandle,
+    deadlines: SignalDeadlines,
     ice: IceProfile,
 ) -> Result<(), EndpointError> {
     let remote = peer.id;
-    Box::pin(offer_session(endpoint, book, peer, handle, ice)).await?;
+    Box::pin(dial_signal_with(
+        endpoint, book, peer, handle, deadlines, ice,
+    ))
+    .await?;
     let endpoint = endpoint.clone();
     task::spawn(async move { nudge_acceptor::nudge_session(&endpoint, remote).await });
     Ok(())

@@ -9,14 +9,32 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use n0_future::time;
+use tokio::sync::watch;
 
-use super::{MAX_PEERS_IN_WORK, PeersInWork, SessionDialer};
+use super::{MAX_ATTEMPTS, SessionDialer};
 use crate::lookup;
 use crate::transport::SignalAdmission;
+use crate::transport::webrtc::signal_deadlines::SignalDeadlines;
 use crate::transport::webrtc::{
     IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, WebRtcSignalAcceptor, tests,
 };
+use crate::util::clock::Instant;
 use crate::util::tuning::MAX_CONNECTIONS;
+
+/// A peer that takes a signal connection and never answers it.
+#[derive(Debug, Clone)]
+struct Stalling {
+    // The test reads the count that the router adds to.
+    offers: Arc<AtomicUsize>,
+}
+
+impl ProtocolHandler for Stalling {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        self.offers.fetch_add(1, Ordering::SeqCst);
+        connection.closed().await;
+        Ok(())
+    }
+}
 
 /// The real acceptor, which turns away its first `turn_away` offers and counts them all.
 #[derive(Debug, Clone)]
@@ -92,7 +110,7 @@ impl Pair {
     /// Whether the table gets empty: an attempt gives its place up when its task ends.
     async fn nothing_in_work(&self) -> bool {
         for _ in 0..100 {
-            if self.dialer.in_work.peers.lock().is_empty() {
+            if self.dialer.attempts.lock().is_empty() {
                 return true;
             }
             time::sleep(Duration::from_millis(20)).await;
@@ -131,18 +149,58 @@ fn two_calls_at_once_make_one_offer() {
 }
 
 #[test]
-fn a_caller_that_waits_for_a_failed_attempt_makes_its_own() {
+fn a_call_after_a_failed_attempt_ended_makes_its_own() {
     run(async {
         let pair = pair(1).await;
         let both = tokio::join!(pair.ensure(), pair.ensure());
         assert_eq!(
-            u8::from(both.0) + u8::from(both.1),
-            1,
-            "the first attempt is turned away and the second attaches: {both:?}"
+            both,
+            (false, false),
+            "the caller that waited gets the failure of the attempt"
         );
+        assert_eq!(pair.offers.load(Ordering::SeqCst), 1, "1 offer for 2 calls");
+        assert!(pair.ensure().await, "a later call makes a new attempt");
         assert_eq!(pair.offers.load(Ordering::SeqCst), 2, "2 offers");
         assert!(pair.nothing_in_work().await, "no entry stays");
         pair.close().await;
+    });
+}
+
+#[test]
+fn calls_behind_a_stalled_attempt_end_with_it() {
+    run(async {
+        let (server, _server_hub) = tests::endpoint_with_lookup().await;
+        let offers = Arc::new(AtomicUsize::new(0));
+        let stalling = Stalling {
+            // The router and the test share the count.
+            offers: Arc::clone(&offers),
+        };
+        let router: Router = Router::builder(server.clone())
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, stalling)
+            .spawn();
+        let (client, client_hub) = tests::endpoint_with_lookup().await;
+        let book = lookup::address_book(&client);
+        let mut dialer = SessionDialer::new(client, book, client_hub, HOST_ONLY);
+        let round = Duration::from_secs(2);
+        dialer.deadlines = SignalDeadlines {
+            exchange: round,
+            round,
+        };
+        let started = Instant::now();
+        let call = || Box::pin(dialer.ensure_session(server.addr()));
+        let all = tokio::join!(call(), call(), call());
+        let took = started.elapsed();
+        assert!(
+            all.0.is_err() && all.1.is_err() && all.2.is_err(),
+            "every call fails: {all:?}"
+        );
+        assert!(
+            took < round.saturating_mul(2),
+            "the calls end with the one attempt, not one after another: {took:?}"
+        );
+        assert_eq!(offers.load(Ordering::SeqCst), 1, "1 offer for 3 calls");
+        let _ = router.shutdown().await;
+        dialer.endpoint.close().await;
     });
 }
 
@@ -164,20 +222,16 @@ fn a_dropped_call_leaves_its_attempt_to_the_next_caller() {
 }
 
 #[test]
-fn the_table_of_peers_in_work_is_bounded_and_empties() {
-    // The test shares it with the code under test.
-    let table = Arc::new(PeersInWork::default());
-    let peer = || -> EndpointId { SecretKey::generate().public() };
-    let first = peer();
-    let mut places: Vec<_> = (1..MAX_PEERS_IN_WORK)
-        .map(|_| PeersInWork::enter(&table, peer()).expect("there is room"))
-        .collect();
-    places.push(PeersInWork::enter(&table, first).expect("the last one"));
-    assert!(
-        PeersInWork::enter(&table, peer()).is_none(),
-        "one more peer is refused"
-    );
-    places.push(PeersInWork::enter(&table, first).expect("a peer in work takes more callers"));
-    drop(places);
-    assert!(table.peers.lock().is_empty(), "no entry stays");
+fn a_dialer_at_its_bound_refuses_one_more_peer() {
+    run(async {
+        let pair = pair(0).await;
+        let (_end, attempt) = watch::channel(None);
+        for _ in 0..MAX_ATTEMPTS {
+            let other: EndpointId = SecretKey::generate().public();
+            pair.dialer.attempts.lock().insert(other, attempt.clone());
+        }
+        assert!(!pair.ensure().await, "one more peer is refused");
+        assert_eq!(pair.offers.load(Ordering::SeqCst), 0, "nothing is offered");
+        pair.close().await;
+    });
 }

@@ -1099,7 +1099,7 @@ A wrong secret reads the same as an unknown id, so the refusal tells an attacker
 The relay policy comes from the hash.
 With a policy that has no `relay` transport, the producer refuses a consumer whose only path is the relay.
 When one end has no UDP path, the consumer negotiates the WebRTC lane over the relay before it connects, because iroh does not move a live connection onto a transport added later.
-A node makes 1 attempt per producer at a time, and a second open waits for it and uses its session, because a producer takes a second offer as the proof that the consumer lost the first session.
+A node makes 1 attempt per producer at a time, and a second open waits for it and takes its result, because a producer takes a second offer as the proof that the consumer lost the first session.
 QUIC flow control paces the producer to the consumer.
 
 Either end closes the connection with one of five codes. The reader sends `DONE` at the end of the stream, and a consumer whose own probe finds only the relay sends `RELAY_REFUSED`:

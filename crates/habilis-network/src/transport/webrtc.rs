@@ -525,6 +525,7 @@ mod tests {
                     &book,
                     server.addr(),
                     &client_hub,
+                    SignalDeadlines::DEFAULT,
                     IceProfile { host_only: true },
                 )
                 .await
@@ -598,9 +599,16 @@ mod tests {
                     if let Ok(guard) = admission.try_admit_offer(server.id(), &client_hub) {
                         offers += 1;
                         let ice = IceProfile { host_only: true };
-                        let _ = dial_signal(&client, &book, server.addr(), &client_hub, ice)
-                            .await
-                            .expect_err("the answerer takes no offer");
+                        let _ = dial_signal(
+                            &client,
+                            &book,
+                            server.addr(),
+                            &client_hub,
+                            SignalDeadlines::DEFAULT,
+                            ice,
+                        )
+                        .await
+                        .expect_err("the answerer takes no offer");
                         drop(guard);
                     }
                     time::sleep(Duration::from_millis(10)).await;
@@ -1286,6 +1294,7 @@ mod tests {
                         &lookup::address_book(&client),
                         server.addr(),
                         &client_hub,
+                        SignalDeadlines::DEFAULT,
                         IceProfile { host_only: true },
                     ))
                     .await
@@ -1384,6 +1393,7 @@ mod tests {
                     &lookup::address_book(&client),
                     relay_addr,
                     &client_hub,
+                    SignalDeadlines::DEFAULT,
                     IceProfile { host_only: true },
                 ))
                 .await

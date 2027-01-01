@@ -566,6 +566,7 @@ mod tests {
                 &book,
                 server.addr(),
                 &handle,
+                webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
                 IceProfile { host_only: true },
             )
             .await
@@ -588,6 +589,7 @@ mod tests {
                     &book,
                     server.addr(),
                     &handle,
+                    webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
                     IceProfile { host_only: true },
                 ),
             )
