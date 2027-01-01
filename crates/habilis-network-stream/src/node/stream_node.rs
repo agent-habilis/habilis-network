@@ -191,10 +191,10 @@ impl StreamNode {
         // the bytes only if both lists allow it: the producer enforces its own, so
         // this side enforces the consumer's.
         let lane_allowed = self.transports.webrtc && hash.transport.allows(Transport::WebRtc);
-        let lane_state = if !lane_allowed {
-            LaneState::Unavailable
-        } else {
+        let lane_state = if lane_allowed {
             LaneState::Ready
+        } else {
+            LaneState::Unavailable
         };
         let relay_ok: bool =
             self.transport.allows(Transport::Relay) && hash.transport.allows(Transport::Relay);

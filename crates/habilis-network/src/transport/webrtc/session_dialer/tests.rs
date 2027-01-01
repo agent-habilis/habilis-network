@@ -13,8 +13,9 @@ use n0_future::time;
 use super::{MAX_PEERS_IN_WORK, PeersInWork, SessionDialer};
 use crate::lookup;
 use crate::transport::SignalAdmission;
-use crate::transport::webrtc::tests::endpoint_with_lookup;
-use crate::transport::webrtc::{IceProfile, MESH_WEBRTC_SIGNAL_ALPN, WebRtcSignalAcceptor};
+use crate::transport::webrtc::{
+    IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, WebRtcSignalAcceptor, tests,
+};
 use crate::util::tuning::MAX_CONNECTIONS;
 
 /// The real acceptor, which turns away its first `turn_away` offers and counts them all.
@@ -48,8 +49,9 @@ struct Pair {
 const HOST_ONLY: IceProfile = IceProfile { host_only: true };
 
 async fn pair(turn_away: usize) -> Pair {
-    let (server, server_hub) = endpoint_with_lookup().await;
-    let (client, client_hub) = endpoint_with_lookup().await;
+    let (server, server_hub) = tests::endpoint_with_lookup().await;
+    let (client, client_hub) = tests::endpoint_with_lookup().await;
+    // The test shares it with the code under test.
     let offers = Arc::new(AtomicUsize::new(0));
     let acceptor = Counting {
         inner: WebRtcSignalAcceptor::new(
@@ -66,6 +68,8 @@ async fn pair(turn_away: usize) -> Pair {
     };
     let router = Router::builder(server.clone())
         .accept(MESH_WEBRTC_SIGNAL_ALPN, acceptor)
+        // The dialer dials it once its session is attached.
+        .accept(NUDGE_ALPN, NudgeAcceptor)
         .spawn();
     let book = lookup::address_book(&client);
     let dialer = SessionDialer::new(client, book, client_hub, HOST_ONLY);
@@ -161,6 +165,7 @@ fn a_dropped_call_leaves_its_attempt_to_the_next_caller() {
 
 #[test]
 fn the_table_of_peers_in_work_is_bounded_and_empties() {
+    // The test shares it with the code under test.
     let table = Arc::new(PeersInWork::default());
     let peer = || -> EndpointId { SecretKey::generate().public() };
     let first = peer();

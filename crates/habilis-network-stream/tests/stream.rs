@@ -666,8 +666,8 @@ const PIECES: usize = 10;
 const PIECE: usize = 4 * 1024;
 
 async fn node_on_relay(url: &str, transport: &[Transport]) -> StreamNode {
-    let options = StreamOpts::default()
-        .lookup(vec![Lookup::Relay])
+    let relayed: StreamOpts = StreamOpts::default().lookup(vec![Lookup::Relay]);
+    let options: StreamOpts = relayed
         .transport(transport.to_vec())
         .relay_urls(vec![url.to_owned()]);
     StreamNode::bind(&options).await.expect("bind a relay node")
