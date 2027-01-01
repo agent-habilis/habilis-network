@@ -1437,6 +1437,7 @@ dependencies = [
  "n0-future",
  "n0-mainline",
  "netdev",
+ "netwatch",
  "parking_lot",
  "rand 0.9.4",
  "rustix",

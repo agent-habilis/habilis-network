@@ -572,7 +572,7 @@ impl UnicastPool {
     pub(crate) fn pooled_path(&self, eid: EndpointId) -> Option<PathLabel> {
         let conns = self.inner.conns.try_lock().ok()?;
         let pooled = conns.get(&eid)?;
-        let open = probe::open_paths(&pooled.connection);
+        let open = probe::open_paths(&pooled.connection, &probe::Places::default());
         open.into_iter()
             .find(|path| path.selected)
             .map(|path| path.label)

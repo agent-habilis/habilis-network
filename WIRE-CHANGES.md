@@ -16,3 +16,4 @@ newest last: the date, the file, the reason.
 2026-12-30 crates/habilis-network/wire-vectors/topology-path-labels.json: the label of the direct connection is "udp", not "ip": one word for the transport option and the path it gives. The snapshot goes only to the local application, so no peer is affected.
 2026-12-30 crates/habilis-network/wire-vectors/topology-snapshot.json: the same: `path` of a peer reads "udp". The snapshot goes only to the local application, so no peer is affected.
 2026-12-30 crates/habilis-network/wire-vectors/topology-snapshot-paths.json: the same: `path` and `paths` read "udp". The snapshot goes only to the local application, so no peer is affected.
+2026-12-31 crates/habilis-network/wire-vectors/topology-snapshot-paths.json: each entry of `paths` is an object (`path`, `rtt_ms`, `place`), not a label. The snapshot goes only to the local application, so no peer is affected.

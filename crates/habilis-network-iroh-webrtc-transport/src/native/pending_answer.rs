@@ -10,6 +10,7 @@ use super::ice_config::IceConfig;
 use super::jsep_error::JsepError;
 use super::negotiated_session::NegotiatedSession;
 use super::negotiating::{Negotiating, start};
+use super::remote_watch::RemoteWatch;
 use crate::SignalEnvelope;
 
 /// Answerer-side JSEP state between sending the answer and the channel
@@ -29,6 +30,7 @@ use crate::SignalEnvelope;
 #[derive(Debug)]
 pub struct PendingAnswer {
     inner: Negotiating,
+    remote: RemoteWatch,
 }
 
 /// Answers a remote offer. Send the returned envelope back over the same
@@ -99,7 +101,8 @@ pub async fn answer_with(
         .accept_offer(sdp_offer)
         .map_err(JsepError::sdp("accept SDP offer"))?;
     let envelope = SignalEnvelope::answer(local, &sdp_answer.to_sdp_string());
-    Ok((PendingAnswer { inner }, envelope))
+    let remote = RemoteWatch::of_sdp(sdp);
+    Ok((PendingAnswer { inner, remote }, envelope))
 }
 
 impl PendingAnswer {
@@ -110,7 +113,7 @@ impl PendingAnswer {
     /// [`JsepError::Engine`] when str0m fails, or [`JsepError::Timeout`] when the
     /// data channel does not open before `deadline`.
     pub async fn complete(self, deadline: Duration) -> Result<NegotiatedSession, JsepError> {
-        let Self { mut inner } = self;
+        let Self { mut inner, remote } = self;
         let channel_id = driver::drive_until_channel_ready(
             &mut inner.rtc,
             &inner.socket,
@@ -124,6 +127,7 @@ impl PendingAnswer {
             socket: inner.socket,
             channel_id,
             advertised: inner.advertised,
+            remote,
         })
     }
 }

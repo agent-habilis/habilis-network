@@ -20,6 +20,8 @@ use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::topology::OwnNetworks;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -855,6 +857,10 @@ pub struct EventLoopState {
     /// Independent of `linked_endpoints` by design (unicast can reach a
     /// non-neighbor). See [`crate::transport`].
     pub(crate) unicast_pool: transport::UnicastPool,
+    /// The watch over the interfaces of this computer, which names the place of a direct path.
+    /// `None` until the loop starts it, and where the operating system gives none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) own_networks: Option<OwnNetworks>,
     /// The multi-hop transport handle, when the mesh policy registered it
     /// on the peer endpoint. Owns the routing table (fed from received
     /// `LinkState` frames) and the underlay endpoint. `None` when multihop is off
@@ -1233,6 +1239,8 @@ impl EventLoopState {
             probe_backoff: ProbeBackoff::default(),
             local_udp_transport: UdpTransport::Present,
             unicast_pool: transport::UnicastPool::disconnected(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_networks: None,
             #[cfg(feature = "multihop")]
             multihop: None,
             #[cfg(feature = "multihop")]

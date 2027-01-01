@@ -3,6 +3,8 @@
 #[cfg(feature = "test-hooks")]
 use std::mem;
 use std::sync::Arc;
+
+use crate::native::remote_watch::RemoteWatch;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
@@ -45,6 +47,8 @@ pub(crate) struct SessionHandle {
     pub(crate) out_tx: mpsc::Sender<Bytes>,
     // the session drop counter, shared with the registry
     pub(crate) dropped_tx: Arc<AtomicU64>,
+    /// Where the driver says that the session sends.
+    pub(crate) remote: RemoteWatch,
     /// Aborts the driver when the registry drops this handle.
     _task: AbortOnDrop,
 }
@@ -54,11 +58,13 @@ impl SessionHandle {
         out_tx: mpsc::Sender<Bytes>,
         // the session drop counter, shared with the registry
         dropped_tx: Arc<AtomicU64>,
+        remote: RemoteWatch,
         task: JoinHandle<()>,
     ) -> Self {
         Self {
             out_tx,
             dropped_tx,
+            remote,
             _task: AbortOnDrop(task),
         }
     }

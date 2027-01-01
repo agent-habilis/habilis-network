@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::PathLabel;
+use super::{PathLabel, PeerLinkPath};
 use crate::protocol::AuthorKey;
 use crate::util::js_number::JsUint;
 
@@ -42,11 +42,12 @@ pub struct PeerLink {
     /// the endpoint is its own, and for the rendezvous.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<AuthorKey>,
-    /// Each kind of path that is open to the peer now, over every connection to it, best first:
-    /// `udp` and `relay` together mean a direct path with the relay kept beside it. [`Self::path`]
-    /// is the one in use. Empty, and absent from the JSON, when no connection is open.
+    /// Each kind of path that is open to the peer now, over every connection to it, best first,
+    /// with its round trip and its place: `udp` and `relay` together mean a direct path with the
+    /// relay kept beside it. [`Self::path`] is the one in use. Empty, and absent from the JSON,
+    /// when no connection is open.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<PathLabel>,
+    pub paths: Vec<PeerLinkPath>,
     /// The smoothed round trip to the peer in milliseconds, as the transport measured it on the
     /// best path in use. Absent while nothing came back.
     #[serde(skip_serializing_if = "Option::is_none")]

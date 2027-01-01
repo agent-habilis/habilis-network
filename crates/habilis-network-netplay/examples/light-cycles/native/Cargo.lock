@@ -1321,6 +1321,7 @@ dependencies = [
  "memchr",
  "n0-future",
  "netdev",
+ "netwatch",
  "parking_lot",
  "rand 0.9.5",
  "rustix 1.1.6",

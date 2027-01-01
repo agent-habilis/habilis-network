@@ -9,7 +9,9 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use super::{PathLabel, PeerLink, TopologyGraph, TopologyLink, TopologySnapshot};
+use super::{
+    PathLabel, PathPlace, PeerLink, PeerLinkPath, TopologyGraph, TopologyLink, TopologySnapshot,
+};
 use crate::protocol::AuthorKey;
 use crate::util::js_number::JsUint;
 
@@ -26,6 +28,32 @@ struct Row {
 /// The id of an endpoint, from a byte: 64 lowercase hex digits.
 fn id(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
+}
+
+/// One open path, as a row holds it.
+fn open_path(path: PathLabel, rtt_ms: Option<u32>, place: Option<PathPlace>) -> PeerLinkPath {
+    PeerLinkPath {
+        path,
+        rtt_ms: rtt_ms.map(JsUint::from),
+        place,
+    }
+}
+
+/// The JSON that one open path is, written out from its fields.
+fn expected_path(open: &PeerLinkPath) -> Value {
+    let PeerLinkPath {
+        path,
+        rtt_ms,
+        place,
+    } = open;
+    let mut row = json!({ "path": label_text(*path) });
+    if let Some(rtt_ms) = rtt_ms {
+        row["rtt_ms"] = json!(rtt_ms);
+    }
+    if let Some(place) = place {
+        row["place"] = json!(place_text(*place));
+    }
+    row
 }
 
 /// The rows, in the order of the folder.
@@ -99,7 +127,35 @@ const ROWS: &[Row] = &[
                 pinned: false,
                 extra: false,
                 key: Some(AuthorKey::from([4u8; 32])),
-                paths: vec![PathLabel::Udp, PathLabel::Relay],
+                paths: vec![
+                    open_path(PathLabel::Udp, Some(3), Some(PathPlace::Local)),
+                    open_path(PathLabel::Relay, None, Some(PathPlace::Internet)),
+                ],
+                rtt_ms: Some(JsUint::from(3)),
+            }],
+            graph: None,
+        },
+    },
+    Row {
+        file: "topology-snapshot-place.json",
+        text: include_str!("../../wire-vectors/topology-snapshot-place.json"),
+        value: || TopologySnapshot {
+            self_id: Some(id(1)),
+            max_connections: JsUint::from(16),
+            direct_units: JsUint::from(1),
+            over_ceiling: JsUint::from(0),
+            connected_peers: JsUint::from(1),
+            connected_cap: JsUint::from(24),
+            peers: vec![PeerLink {
+                endpoint: id(2),
+                nickname: None,
+                path: Some(PathLabel::Udp),
+                via: None,
+                neighbor: true,
+                pinned: false,
+                extra: false,
+                key: None,
+                paths: vec![open_path(PathLabel::Udp, Some(3), Some(PathPlace::Network))],
                 rtt_ms: Some(JsUint::from(3)),
             }],
             graph: None,
@@ -186,8 +242,8 @@ fn expected(snapshot: &TopologySnapshot) -> Value {
             row["key"] = json!(key.to_string());
         }
         if !paths.is_empty() {
-            let texts: Vec<&str> = paths.iter().map(|label| label_text(*label)).collect();
-            row["paths"] = json!(texts);
+            let open: Vec<Value> = paths.iter().map(expected_path).collect();
+            row["paths"] = json!(open);
         }
         if let Some(rtt_ms) = rtt_ms {
             row["rtt_ms"] = json!(rtt_ms);
@@ -237,6 +293,31 @@ fn label_text(label: PathLabel) -> &'static str {
         PathLabel::Multihop => "multihop",
         PathLabel::Relay => "relay",
     }
+}
+
+/// The text of a place: a full match, as for a path label.
+fn place_text(place: PathPlace) -> &'static str {
+    match place {
+        PathPlace::Local => "local",
+        PathPlace::Network => "network",
+        PathPlace::Internet => "internet",
+    }
+}
+
+/// Every place serializes as its text, one fixture for the three.
+#[test]
+fn the_places_serialize_as_their_text() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let places = [PathPlace::Local, PathPlace::Network, PathPlace::Internet];
+    let mut texts: Vec<&str> = Vec::new();
+    for place in places {
+        let json = serde_json::to_string(&place).expect("a place serializes");
+        assert_eq!(json, format!("\"{}\"", place_text(place)), "{place:?}");
+        texts.push(place_text(place));
+    }
+    let fixture = include_str!("../../wire-vectors/topology-path-places.json");
+    let parsed: Vec<String> = serde_json::from_str(fixture).expect("the places fixture parses");
+    assert_eq!(parsed, texts, "the places fixture differs from the places");
 }
 
 /// The snapshot encodes to the text of its fixture, byte for byte, closing newline apart.
@@ -304,7 +385,10 @@ fn the_folder_and_the_table_name_the_same_files() {
         }
     }
     files.sort();
-    let mut rows: Vec<String> = vec!["topology-path-labels.json".to_owned()];
+    let mut rows: Vec<String> = vec![
+        "topology-path-labels.json".to_owned(),
+        "topology-path-places.json".to_owned(),
+    ];
     for row in ROWS {
         rows.push(row.file.to_owned());
     }
