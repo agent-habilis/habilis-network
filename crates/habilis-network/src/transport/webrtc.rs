@@ -780,7 +780,11 @@ mod tests {
     /// `add_peer_addr` has somewhere to register and a bare-id dial has
     /// something to resolve through.
     async fn endpoint_with_lookup() -> (Endpoint, WebRtcHandle) {
-        let key = SecretKey::generate();
+        endpoint_with_lookup_of(SecretKey::generate()).await
+    }
+
+    /// [`endpoint_with_lookup`] with the key given.
+    async fn endpoint_with_lookup_of(key: SecretKey) -> (Endpoint, WebRtcHandle) {
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
         let builder = Endpoint::builder(presets::Minimal)
@@ -1464,7 +1468,8 @@ mod tests {
         new_session_carries: bool,
     }
 
-    /// The server holds a session of the client, and a second offer of the client arrives.
+    /// The server holds a session of the client, and a second offer arrives from the same peer,
+    /// restarted.
     /// `own_round` opens an offer round of the server to the client first. `offer_after_round`
     /// ends that round after the second offer and makes a third one. The wake of the hub that
     /// rings when a live session ends tells whether the first session ended.
@@ -1472,21 +1477,35 @@ mod tests {
         let (server, server_hub) = endpoint_with_lookup().await;
         let admission = SignalAdmission::new(MAX_CONNECTIONS);
         let router = serve(&server, &server_hub, &admission);
-        let (client, client_hub) = endpoint_with_lookup().await;
-        let book = lookup::address_book(&client);
+        let key = SecretKey::generate();
+        let (client, client_hub) = endpoint_with_lookup_of(key.clone()).await;
+        // The same peer after a restart. It holds no session, so its signal connection cannot
+        // ride the one that the server still holds and is about to detach.
+        let (restarted, restarted_hub) = endpoint_with_lookup_of(key).await;
+        let client_book = lookup::address_book(&client);
+        let book = lookup::address_book(&restarted);
+        let first = dial_signal::dial_signal_with(
+            &client,
+            &client_book,
+            server.addr(),
+            &client_hub,
+            quick(),
+            IceProfile { host_only: true },
+        )
+        .await;
+        assert!(first.is_ok(), "the first round must attach a session");
         let dial = || async {
             dial_signal::dial_signal_with(
-                &client,
+                &restarted,
                 &book,
                 server.addr(),
-                &client_hub,
+                &restarted_hub,
                 quick(),
                 IceProfile { host_only: true },
             )
             .await
             .is_ok()
         };
-        assert!(dial().await, "the first round must attach a session");
         assert!(
             until(|| server_hub.has_session(&client.id())).await,
             "the first round must leave a session on the server"
@@ -1496,7 +1515,7 @@ mod tests {
             let server_address = EndpointAddr::new(server.id());
             time::timeout(
                 Duration::from_secs(10),
-                client.connect(server_address, NUDGE_ALPN),
+                restarted.connect(server_address, NUDGE_ALPN),
             )
             .await
             .expect("a bare-id dial must not hang")
@@ -1537,6 +1556,7 @@ mod tests {
         router.shutdown().await.expect("shutdown");
         server.close().await;
         client.close().await;
+        restarted.close().await;
         SecondOffer {
             kept_while_crossing,
             old_session_ended,
