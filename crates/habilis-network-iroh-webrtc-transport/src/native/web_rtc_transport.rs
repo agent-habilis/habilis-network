@@ -128,7 +128,7 @@ impl WebRtcTransport {
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
-        self.registry.clear()
+        self.registry.clear_after(SessionHandle::cut)
     }
 
     /// Where the session with `remote` sends now, or `None` until the first datagram after the
@@ -231,6 +231,8 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    #[cfg(feature = "test-hooks")]
+    use iroh::EndpointId;
     use iroh::SecretKey;
     use tokio::time;
 
@@ -296,6 +298,69 @@ mod tests {
                 "the far side is here"
             );
             assert!(!selected.is_relayed(), "no TURN server is in play");
+        });
+    }
+
+    /// Whether the far side of an attached pair still holds its session a while after `end` ran
+    /// on the near side. A close takes far less than the wait, and ICE consent far more.
+    #[cfg(feature = "test-hooks")]
+    async fn far_session_stays(end: impl FnOnce(&WebRtcTransport, &EndpointId)) -> bool {
+        let ice = IceConfig::loopback_only();
+        let near_id = SecretKey::generate().public();
+        let far_id = SecretKey::generate().public();
+        let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+            .await
+            .expect("offer");
+        let (answer, answer_envelope) = pending_answer::answer_with(far_id, &offer_envelope, &ice)
+            .await
+            .expect("answer");
+        let deadline = Duration::from_secs(30);
+        let (near, far) = tokio::join!(
+            offer.complete(&answer_envelope, deadline),
+            answer.complete(deadline),
+        );
+        let near_transport = WebRtcTransport::new(near_id);
+        let far_transport = WebRtcTransport::new(far_id);
+        near_transport
+            .attach(far_id, near.expect("the offerer connects"))
+            .expect("attach the offerer");
+        far_transport
+            .attach(near_id, far.expect("the answerer connects"))
+            .expect("attach the answerer");
+
+        end(&near_transport, &far_id);
+
+        time::sleep(Duration::from_secs(3)).await;
+        far_transport.has_session(&near_id)
+    }
+
+    /// A process that died sends no close: the far side keeps its session until ICE consent
+    /// times out.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn an_aborted_session_sends_no_close() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let stays = Box::pin(far_session_stays(|near, _| {
+                assert_eq!(near.abort_sessions(), 1, "one session to abort");
+            }))
+            .await;
+
+            assert!(stays, "a close reached the far side");
+        });
+    }
+
+    /// The control of the test above: a detach closes, so the far session is gone in the same
+    /// wait.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_detached_session_sends_a_close() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let stays = Box::pin(far_session_stays(|near, far_id| {
+                assert!(near.detach(far_id), "one session to detach");
+            }))
+            .await;
+
+            assert!(!stays, "no close reached the far side");
         });
     }
 }

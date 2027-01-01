@@ -1,5 +1,7 @@
 //! The send side of one session, and the guard that stops its driver.
 
+#[cfg(feature = "test-hooks")]
+use std::mem;
 use std::sync::Arc;
 
 use crate::native::remote_watch::RemoteWatch;
@@ -65,5 +67,19 @@ impl SessionHandle {
             remote,
             _task: AbortOnDrop(task),
         }
+    }
+
+    /// Stops the driver with no close to the far side, as the end of the process does.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn cut(&self) {
+        // The driver closes the session when its queue closes. One sender that never drops keeps
+        // the queue open, so a driver that runs at this moment sends no close either.
+        let Self {
+            out_tx,
+            _task: guard,
+            ..
+        } = self;
+        mem::forget(out_tx.clone());
+        guard.0.abort();
     }
 }
