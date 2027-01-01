@@ -1,5 +1,5 @@
 ---
-default: patch
+default: major
 ---
 
 # Two opens to one producer no longer cut each other
