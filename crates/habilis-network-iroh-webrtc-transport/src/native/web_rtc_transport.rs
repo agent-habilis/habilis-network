@@ -127,7 +127,7 @@ impl WebRtcTransport {
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
         for remote in self.registry.live_ids() {
-            let _cut: Option<()> = self.registry.with_live(&remote, SessionHandle::cut);
+            self.registry.with_live(&remote, SessionHandle::cut);
         }
         self.registry.clear()
     }

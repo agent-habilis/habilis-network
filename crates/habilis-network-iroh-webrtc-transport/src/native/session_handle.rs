@@ -68,7 +68,12 @@ impl SessionHandle {
     pub(crate) fn cut(&self) {
         // The driver closes the session when its queue closes. One sender that never drops keeps
         // the queue open, so a driver that runs at this moment sends no close either.
-        mem::forget(self.out_tx.clone());
-        self._task.0.abort();
+        let Self {
+            out_tx,
+            _task: guard,
+            ..
+        } = self;
+        mem::forget(out_tx.clone());
+        guard.0.abort();
     }
 }
