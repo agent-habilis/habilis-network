@@ -95,7 +95,7 @@ mod tests {
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
-    use crate::transport::admission::SignalAdmission;
+    use crate::transport::admission::{AdmissionGuard, SignalAdmission};
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, WebRtcHandle};
@@ -1458,6 +1458,18 @@ mod tests {
         }
     }
 
+    /// An offer round of the server to `peer`. The task that answered an offer of the peer holds
+    /// the slot for a moment after the session is there, so this waits for it.
+    async fn offer_round(admission: &SignalAdmission, peer: EndpointId) -> AdmissionGuard {
+        let mut round = None;
+        until(|| {
+            round = admission.try_admit_offer(peer, &NoSessions).ok();
+            round.is_some()
+        })
+        .await;
+        round.expect("an offer round of the server to the client")
+    }
+
     /// What the server shows after the second offer of the client.
     struct SecondOffer {
         /// The first session survived the second offer: no end rang, and the hub of the server holds it.
@@ -1525,11 +1537,11 @@ mod tests {
         let mut ended = std::pin::pin!(session_ended.notified());
         ended.as_mut().enable();
         let client_id = client.id();
-        let round = own_round.then(|| {
-            admission
-                .try_admit_offer(client_id, &NoSessions)
-                .expect("an offer round of the server to the client")
-        });
+        let round = if own_round {
+            Some(offer_round(&admission, client_id).await)
+        } else {
+            None
+        };
         let mut dial_ok = dial().await;
         // A detached session rings the wake: give that a few seconds to show.
         let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
@@ -1629,9 +1641,7 @@ mod tests {
                 until(|| server_hub.has_session(&client.id())).await,
                 "the first round must leave a session on the server"
             );
-            let round = admission
-                .try_admit_offer(client.id(), &NoSessions)
-                .expect("an offer round of the server to the client");
+            let round = offer_round(&admission, client.id()).await;
 
             let answered = dial().await;
             let still_offering = admission.is_offering_to(client.id());
