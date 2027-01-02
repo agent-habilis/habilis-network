@@ -108,7 +108,10 @@ async fn spawn(topic: &str, nick: &str, sink: Arc<Joined>) -> Node<Probe> {
 
 #[test]
 fn two_loopback_nodes_mesh_with_the_relay_lookup_only() {
-    let guard = habilis_network_test_tracing::init();
+    // The lines of iroh name each dial, so a refused one shows who dialed whom, where, and with which protocol.
+    let guard = habilis_network_test_tracing::init_capturing(
+        "iroh=info,iroh::endpoint=debug,iroh::_events::conn=debug",
+    );
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let nonce: u64 = rand::random();
         let topic = format!("relay-lookup-only-{nonce}");

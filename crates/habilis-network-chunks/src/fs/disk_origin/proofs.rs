@@ -62,6 +62,8 @@ fn a_chunk_is_located_at_the_first_current_owner() {
 /// Forgetting a file takes that file from the owners of a chunk and no other: a chunk that another
 /// current file holds is still located, and one that only the forgotten file held is not.
 #[kani::proof]
+// On Kani 0.69.0 minisat is faster here than the default solver.
+#[kani::solver(minisat)]
 #[kani::unwind(8)]
 fn forgetting_a_file_leaves_the_chunk_to_the_files_that_still_hold_it() {
     let mut owners = any_owners();

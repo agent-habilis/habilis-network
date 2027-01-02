@@ -36,7 +36,7 @@
 //! attached all 24 — eight over a ceiling whose own comment claimed to be
 //! enforced. The header rendered `24/16`.
 //!
-//! **In-flight rounds do not count against the ceiling.** `Self::try_admit` keeps one round
+//! **In-flight rounds do not count against the ceiling.** The table keeps one round
 //! per peer, and the ceiling counts attached units only: it acts when a session attaches, and
 //! evicts then (see [`super::ceiling`]). So a pass of the retry tick may admit a round for every
 //! peer, and the count can pass the ceiling by the rounds that attach together. That is by
@@ -59,12 +59,13 @@
 mod admission_guard;
 mod beacon_begun;
 mod busy_guard;
+mod claim;
 mod connection_hook;
 mod inner;
 mod ledger_view;
 mod offer_pace;
 mod refusal;
-use offer_pace::OfferPace;
+use offer_pace::{OfferPace, PaceStep};
 mod refusal_backoff;
 mod round;
 mod round_epoch;
@@ -77,6 +78,7 @@ mod victims;
 pub(crate) use admission_guard::AdmissionGuard;
 pub(crate) use beacon_begun::BeaconBegun;
 pub(crate) use busy_guard::BusyGuard;
+pub(crate) use claim::Claim;
 pub(crate) use connection_hook::ConnectionHook;
 pub(crate) use inner::Inner;
 pub(crate) use ledger_view::LedgerView;
@@ -123,7 +125,7 @@ mod tests {
     use crate::lookup::test_relay;
     use crate::testing::FakeHub;
     use crate::transport::admission::RoundEpoch;
-    use crate::transport::ceiling::DialPlan;
+    use crate::transport::ceiling::{DialPlan, DialReason};
     #[cfg(feature = "iroh-test-utils")]
     use crate::transport::payload_path;
     #[cfg(feature = "iroh-test-utils")]
@@ -138,10 +140,12 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::any;
     use std::future;
+    use std::pin::pin;
     #[cfg(feature = "iroh-test-utils")]
     use std::sync::Arc;
     #[cfg(feature = "iroh-test-utils")]
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
     #[cfg(feature = "iroh-test-utils")]
     use tokio::sync::mpsc;
     #[cfg(feature = "iroh-test-utils")]
@@ -210,6 +214,209 @@ mod tests {
         assert!(
             admission.note_not_a_neighbor(stranger),
             "after a success the first one is a first one again"
+        );
+    }
+
+    /// The vector of this node tells a peer that we are its neighbor. It makes no room at a peer that is full, so
+    /// the wait after a refusal at the cap stays, also when the peer turned us away as not a neighbor before it.
+    #[test]
+    fn a_vector_that_this_node_sent_keeps_the_wait_of_a_refusal_at_the_cap() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(4);
+        let full = peer(34);
+        assert!(
+            admission.note_not_a_neighbor(full),
+            "one turn-away: offer again soon"
+        );
+        admission.note_refused(full);
+
+        admission.forget_not_a_neighbor();
+        assert!(
+            admission.lock().refused.on_cooldown(&full, Instant::now()),
+            "the peer is full, whatever vector we sent"
+        );
+    }
+
+    /// The wait of turn-aways in a row doubles up to the longest one. After the longest wait the next turn-away is a
+    /// first one again, and the one after it waits the longest wait again. That last pair pins what the code does today:
+    /// no rule asks for it, so a change of it can change this test.
+    #[test]
+    fn the_wait_after_turn_aways_grows_to_the_longest_one() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let stranger = peer(35);
+        let mut backoff = RefusalBackoff::default();
+        let mut now = Instant::now();
+        let moment = Duration::from_millis(1);
+        for (is_first, seconds) in [
+            (true, 0),
+            (false, 30),
+            (false, 60),
+            (false, 120),
+            (false, 240),
+            (false, 300),
+            (true, 0),
+            (false, 300),
+        ] {
+            assert_eq!(
+                backoff.note_stranger(stranger, now),
+                is_first,
+                "a turn-away that earns a wait of {seconds} s"
+            );
+            let wait = Duration::from_secs(seconds);
+            assert_eq!(
+                backoff.on_cooldown(&stranger, now + wait.saturating_sub(moment)),
+                !is_first,
+                "just before the end of a wait of {seconds} s"
+            );
+            now += wait;
+            assert!(
+                !backoff.on_cooldown(&stranger, now),
+                "at the end of a wait of {seconds} s"
+            );
+        }
+    }
+
+    /// Each step is a turn-away at a second, and the wait in seconds that it earns: 0 for a first one.
+    fn check_turn_aways(steps: &[(u64, u64)]) {
+        let stranger = peer(37);
+        let mut backoff = RefusalBackoff::default();
+        let start = Instant::now();
+        for &(second, wait) in steps {
+            let now = start + Duration::from_secs(second);
+            assert_eq!(
+                backoff.note_stranger(stranger, now),
+                wait == 0,
+                "whether the turn-away at {second} s is a first one"
+            );
+            let length = Duration::from_secs(wait);
+            assert_eq!(
+                backoff.on_cooldown(
+                    &stranger,
+                    now + length.saturating_sub(Duration::from_millis(1))
+                ),
+                wait > 0,
+                "just before the end of a wait of {wait} s from {second} s on"
+            );
+            assert!(
+                !backoff.on_cooldown(&stranger, now + length),
+                "at the end of a wait of {wait} s from {second} s on"
+            );
+        }
+    }
+
+    /// A turn-away is one in a row with a recent one, also when the wait of an earlier row is long over.
+    #[test]
+    fn a_turn_away_after_a_recent_one_waits_when_an_earlier_wait_is_long_over() {
+        let _guard = ::habilis_network_test_tracing::init();
+        check_turn_aways(&[(0, 0), (1, 30), (330, 0), (331, 60)]);
+    }
+
+    /// The same at the top of the ladder, where the earlier wait is the longest one.
+    #[test]
+    fn a_turn_away_after_a_recent_one_waits_when_the_longest_wait_is_long_over() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let climb = [(0, 0), (0, 30), (30, 60), (90, 120), (210, 240), (450, 300)];
+        check_turn_aways(&[&climb[..], &[(1049, 0), (1050, 300)]].concat());
+    }
+
+    /// A record that is forgotten takes its wait with it, so the next row starts with the first wait.
+    #[test]
+    fn a_row_of_turn_aways_long_after_the_last_one_starts_with_the_first_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        check_turn_aways(&[(0, 0), (1, 30), (400, 0), (401, 30)]);
+    }
+
+    /// **The record of a refusal goes a longest wait after its wait ended.** The wait outlives the
+    /// link of the peer, so only this trim bounds the records.
+    #[test]
+    fn a_refusal_drops_the_records_whose_wait_ended_a_longest_wait_ago() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let newcomer = peer(99);
+        let limit = tuning::CAP_REFUSAL_COOLDOWN + tuning::CAP_REFUSAL_COOLDOWN_MAX;
+        let rows = [
+            (
+                "just before the limit",
+                limit.saturating_sub(Duration::from_millis(1)),
+                21,
+            ),
+            ("at the limit", limit, 1),
+            ("long after the limit", limit * 2, 1),
+        ];
+        for (name, elapsed, kept) in rows {
+            let mut backoff = RefusalBackoff::default();
+            for byte in 1..=20 {
+                backoff.note(peer(byte), start);
+            }
+
+            backoff.note(newcomer, start + elapsed);
+
+            assert_eq!(backoff.by_peer.len(), kept, "{name}");
+            assert!(
+                backoff.by_peer.contains_key(&newcomer),
+                "{name}: the new refusal"
+            );
+        }
+    }
+
+    /// **The record of a turn-away goes after the longest wait.**
+    #[test]
+    fn a_turn_away_drops_the_records_older_than_the_longest_wait() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let newcomer = peer(99);
+        let limit = tuning::CAP_REFUSAL_COOLDOWN_MAX;
+        let rows = [
+            (
+                "just before the limit",
+                limit.saturating_sub(Duration::from_millis(1)),
+                21,
+            ),
+            ("at the limit", limit, 1),
+            ("long after the limit", limit * 2, 1),
+        ];
+        for (name, elapsed, kept) in rows {
+            let mut backoff = RefusalBackoff::default();
+            for byte in 1..=20 {
+                assert!(
+                    backoff.note_stranger(peer(byte), start),
+                    "{name}: a first turn-away"
+                );
+            }
+
+            assert!(
+                backoff.note_stranger(newcomer, start + elapsed),
+                "{name}: a first turn-away of the newcomer"
+            );
+
+            assert_eq!(backoff.strangers.len(), kept, "{name}");
+            assert!(
+                backoff.strangers.contains_key(&newcomer),
+                "{name}: the new turn-away"
+            );
+        }
+    }
+
+    /// A refusal at the cap and a turn-away are two reasons, so neither makes the wait of the other longer.
+    #[test]
+    fn a_refusal_and_a_turn_away_do_not_double_the_wait_of_each_other() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let both = peer(36);
+        let mut backoff = RefusalBackoff::default();
+        backoff.note(both, start);
+        backoff.note_stranger(both, start);
+        backoff.note_stranger(both, start);
+        assert!(
+            backoff.on_cooldown(
+                &both,
+                start + tuning::CAP_REFUSAL_COOLDOWN.saturating_sub(Duration::from_millis(1))
+            ),
+            "each of the two waits runs for the first wait"
+        );
+        assert!(
+            !backoff.on_cooldown(&both, start + tuning::CAP_REFUSAL_COOLDOWN),
+            "one refusal and two turn-aways earn the first wait only"
         );
     }
 
@@ -548,7 +755,7 @@ mod tests {
         admission.take_back_round(peer(1), first.epoch(), &hub);
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
 
         assert!(!kept, "the round was taken back");
         assert!(!hub.has_session(&peer(1)), "its session stays attached");
@@ -579,13 +786,14 @@ mod tests {
         let later = admission.try_admit(peer(1), &hub).expect("a later round");
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
         assert!(!kept, "a stale round registered");
         assert!(
             hub.has_session(&peer(1)),
             "the later round lost its session"
         );
-        let later_kept = admission.note_success_of_round(peer(1), later.epoch());
+        let later_kept =
+            admission.note_success_of_round(peer(1), later.epoch(), DialReason::Demand);
         assert!(later_kept, "the later round is refused");
     }
 
@@ -602,7 +810,7 @@ mod tests {
         let later_epoch = later.epoch();
         hub.attach(peer(1));
 
-        let kept = admission.note_success_of_round(peer(1), first.epoch());
+        let kept = admission.note_success_of_round(peer(1), first.epoch(), DialReason::Demand);
 
         assert!(!kept, "a stale round registered");
         assert_eq!(admission.ledger().units, 1, "no ledger counts it");
@@ -611,7 +819,7 @@ mod tests {
         let idle = admission.idle_sessions(later_on, Duration::from_secs(1));
         assert_eq!(idle, vec![peer(1)], "the idle sweep cannot end it");
         assert!(
-            admission.note_success_of_round(peer(1), later_epoch),
+            admission.note_success_of_round(peer(1), later_epoch, DialReason::Demand),
             "the later round is refused"
         );
         assert_eq!(admission.ledger().units, 1, "counted twice");
@@ -729,6 +937,146 @@ mod tests {
         );
     }
 
+    /// **The slot of an offer that is given up goes to the answer, and to no other offer.** A caller that waits for the
+    /// end of its offer wakes after the answer holds the slot.
+    #[test]
+    fn an_offer_that_gives_way_is_replaced_by_the_answer_in_one_step() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        let offer = admission.try_admit_open(peer(1), &hub).expect("offer");
+        let mut given_up = pin!(offer.given_up());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            given_up.as_mut().poll(&mut context).is_pending(),
+            "the offer holds the slot"
+        );
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        let _answer = answer.expect("the answer takes the slot of the offer");
+        assert!(
+            given_up.as_mut().poll(&mut context).is_ready(),
+            "the caller of the offer does not learn that it gave way"
+        );
+        assert_eq!(
+            admission.try_admit_open(peer(1), &hub).err(),
+            Some(Refusal::InFlight),
+            "a second offer runs beside the answer"
+        );
+    }
+
+    /// **An `open_session` that crosses leaves the row of waits as it was**: it made no step, so it takes none back. A
+    /// peer that crosses with such calls again and again does not keep the offers of the mesh at the start of the row.
+    #[test]
+    fn an_open_that_gives_way_leaves_the_wait_of_the_mesh() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        drop(admission.try_admit_offer(peer(1), &hub).expect("an offer"));
+        let _open = admission.try_admit_open(peer(1), &hub).expect("an open");
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        drop(answer.expect("the answer takes the slot of the open"));
+        assert_eq!(
+            admission.try_admit_offer(peer(1), &hub).err(),
+            Some(Refusal::Cooling),
+            "the wait of the offer before the open is gone"
+        );
+    }
+
+    /// The offer of the higher id is refused while the offer of this node runs, and that offer goes on. An offer that
+    /// has made its session is not given up either.
+    #[test]
+    fn an_offer_that_wins_or_has_its_session_is_kept() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(8);
+        let hub = FakeHub::default();
+        let _offer = admission.try_admit_open(peer(1), &hub).expect("offer");
+        assert_eq!(
+            admission.try_admit_answer(peer(1), &hub, false).err(),
+            Some(Refusal::InFlight),
+            "the offer of this node wins"
+        );
+        assert!(
+            admission.is_offering_to(peer(1)),
+            "the offer that won goes on"
+        );
+
+        hub.attach(peer(1));
+        assert_eq!(
+            admission.try_admit_answer(peer(1), &hub, true).err(),
+            Some(Refusal::InFlight),
+            "the offer has its session"
+        );
+        assert!(
+            admission.is_offering_to(peer(1)),
+            "the offer only has to register"
+        );
+    }
+
+    /// An offer that wins over the offer of this node and is refused for another reason leaves that offer as it is: it is
+    /// the only round of the pair.
+    #[test]
+    fn an_offer_of_this_node_goes_on_when_the_winning_offer_is_refused() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let pins = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        pins.note_success(peer(1));
+        assert_eq!(
+            pins.plan_dial(peer(2), true, DialReason::Demand),
+            DialPlan::Multihop,
+            "pinned"
+        );
+        let evicts = SignalAdmission::new(1);
+        for byte in [2, 1] {
+            drop(evicts.try_admit(peer(byte), &hub).expect("admit"));
+            hub.attach(peer(byte));
+            evicts.note_success(peer(byte));
+        }
+        assert!(!hub.has_session(&peer(2)), "the first session was evicted");
+        assert!(
+            answer_an_offer(&evicts, &hub, peer(3), Instant::now()).is_ok(),
+            "the last place goes to another peer"
+        );
+
+        for (admission, reason) in [(pins, Refusal::Pinned), (evicts, Refusal::Evicted)] {
+            let _offer = admission.try_admit_open(peer(2), &hub).expect("our offer");
+
+            let answer = admission.try_admit_answer(peer(2), &hub, true);
+
+            assert_eq!(answer.err(), Some(reason), "the offer of the peer");
+            assert!(
+                admission.is_offering_to(peer(2)),
+                "{reason:?}: the pair has no round"
+            );
+        }
+    }
+
+    /// The answer that takes the slot of an offer needs no more room than the offer did.
+    #[test]
+    fn an_answer_takes_the_slot_of_an_offer_in_a_full_table() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new_route_table(1);
+        let hub = FakeHub::default();
+        let _offer = admission.try_admit_open(peer(1), &hub).expect("our offer");
+        assert_eq!(
+            admission.try_admit(peer(2), &hub).err(),
+            Some(Refusal::AtCapacity),
+            "the table is full"
+        );
+        assert_eq!(admission.in_flight(), 1, "our offer is the one round");
+
+        let answer = admission.try_admit_answer(peer(1), &hub, true);
+
+        assert!(
+            answer.is_ok(),
+            "the offer of the peer is refused: {answer:?}"
+        );
+        assert_eq!(admission.in_flight(), 1, "one round for the pair");
+    }
+
     /// A round that answers an offer is never given up for another offer of the same peer.
     #[test]
     fn a_round_that_answers_is_not_preempted() {
@@ -754,12 +1102,22 @@ mod tests {
         );
     }
 
-    /// A peer that holds no unicast connection has no way to read the `EVICTED` code when its
-    /// session is detached. The evictor remembers the peer for the same minute instead, and refuses
-    /// its offer, so that two peers at the ceiling do not offer sessions back and forth.
-    #[test]
-    fn a_peer_whose_session_was_evicted_is_refused_for_a_minute_and_answered_after() {
-        let _guard = ::habilis_network_test_tracing::init();
+    /// Answers an offer of `peer` at `now` as the product does: the session takes a free unit, and at the ceiling an extra.
+    fn answer_an_offer(
+        admission: &SignalAdmission,
+        hub: &FakeHub,
+        peer: EndpointId,
+        now: Instant,
+    ) -> Result<(), Refusal> {
+        let round = admission.try_admit_at(peer, hub, now)?;
+        hub.attach(peer);
+        let is_kept = admission.note_success_of_round(peer, round.epoch(), DialReason::Unprompted);
+        assert!(is_kept, "the round of the answer holds the slot");
+        Ok(())
+    }
+
+    /// A node with 1 unit, so with 2 places in all, that gave the unit of `peer(1)` to `peer(2)`.
+    fn a_node_that_evicted_the_first_peer() -> (SignalAdmission, FakeHub) {
         let admission = SignalAdmission::new(1);
         let hub = FakeHub::default();
         for byte in [1, 2] {
@@ -768,13 +1126,39 @@ mod tests {
             admission.note_success(peer(byte));
         }
         assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+        (admission, hub)
+    }
+
+    /// **A peer that was evicted comes back at once while a place is free.** Its offer can carry the first message of a
+    /// user, and a refusal of a minute lost it.
+    #[test]
+    fn a_peer_that_was_evicted_is_answered_at_once_while_a_place_is_free() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+
+        let answer = answer_an_offer(&admission, &hub, peer(1), Instant::now());
+
+        assert_eq!(answer, Ok(()), "1 of the 2 places is free");
+        assert!(
+            hub.has_session(&peer(2)),
+            "the peer that took the unit keeps its session"
+        );
+    }
+
+    /// At `2C` the evictor remembers the peer for a minute and refuses its offer, because the answer would end the
+    /// session of another peer. A place that gets free ends the refusal at once.
+    #[test]
+    fn a_peer_that_was_evicted_waits_at_twice_the_ceiling_until_a_place_is_free() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
         let now = Instant::now();
+        answer_an_offer(&admission, &hub, peer(3), now).expect("the last place");
 
         assert_eq!(
             admission
                 .try_admit_at(peer(1), &hub, now + Duration::from_secs(30))
-                .expect_err("a session evicted by the hub is refused for a minute"),
-            Refusal::Evicted,
+                .err(),
+            Some(Refusal::Evicted),
             "its offer within the minute"
         );
         assert!(
@@ -789,6 +1173,121 @@ mod tests {
                 .is_ok(),
             "its offer after the minute"
         );
+
+        hub.detach(&peer(3));
+        assert!(
+            admission
+                .try_admit_at(peer(1), &hub, now + Duration::from_secs(30))
+                .is_ok(),
+            "its offer within the minute, with a place free"
+        );
+    }
+
+    /// Peers that were evicted offer at the same time for the last free place. A round holds no connection before its
+    /// session opens, so the place counts as taken from the admission of the round, and 1 of them gets it.
+    #[test]
+    fn answers_at_the_same_time_give_the_last_place_to_1_evicted_peer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+        let now = Instant::now();
+        for byte in [3, 4, 5] {
+            admission.note_eviction_of(peer(byte), now);
+        }
+
+        let first = admission.try_admit_at(peer(1), &hub, now);
+        assert!(first.is_ok(), "the place is free");
+        for byte in [3, 4, 5] {
+            assert_eq!(
+                admission.try_admit_at(peer(byte), &hub, now).err(),
+                Some(Refusal::Evicted),
+                "the answer to the first peer has the place"
+            );
+        }
+
+        drop(first);
+        assert!(
+            admission.try_admit_at(peer(3), &hub, now).is_ok(),
+            "a round that ends with no session gives the place back"
+        );
+    }
+
+    /// An own offer that no offer of the peer ends, as the one to the rendezvous, is no answer. So it takes no place from a
+    /// peer that was evicted.
+    #[test]
+    fn a_paced_offer_of_this_node_takes_no_place_from_an_evicted_peer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (admission, hub) = a_node_that_evicted_the_first_peer();
+        let _offer = admission.try_admit_paced(peer(9), &hub).expect("an offer");
+
+        assert!(
+            admission
+                .try_admit_at(peer(1), &hub, Instant::now())
+                .is_ok(),
+            "the last place is free while the offer runs"
+        );
+    }
+
+    /// **2 members that want the last place do not take it from each other in turns.** Each offers once a second for
+    /// 10 minutes to a node whose other place is held by a gossip neighbor, and nothing but the refusal of the node
+    /// holds an offer back. So the place changes about once a minute. The clock is simulated: the test notes each
+    /// eviction again, at the second in which it happens.
+    #[test]
+    fn members_that_want_the_last_place_of_a_full_node_wait_their_backoff() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        let start = Instant::now();
+        answer_an_offer(&admission, &hub, peer(3), start).expect("the first place");
+        admission.set_neighbors(&HashSet::from([peer(3)]));
+        let minutes = 10;
+        let mut evictions = 0;
+        let mut refused = 0;
+        for second in 0..minutes * 60 {
+            let now = start + Duration::from_secs(second);
+            for (member, other) in [(peer(1), peer(2)), (peer(2), peer(1))] {
+                let other_had_it = hub.has_session(&other);
+                match answer_an_offer(&admission, &hub, member, now) {
+                    Ok(()) => {}
+                    Err(Refusal::HaveSession) => continue,
+                    Err(refusal) => {
+                        assert_eq!(refusal, Refusal::Evicted, "second {second}");
+                        refused += 1;
+                        continue;
+                    }
+                }
+                assert!(!hub.has_session(&other), "3 sessions at second {second}");
+                if other_had_it {
+                    admission.note_eviction_of(other, now);
+                    evictions += 1;
+                }
+            }
+        }
+        assert!(
+            (minutes - 1..=minutes).contains(&evictions),
+            "{evictions} evictions in {minutes} minutes"
+        );
+        assert!(refused > 0, "the node refused no offer");
+        assert!(hub.has_session(&peer(3)), "the neighbor keeps its session");
+    }
+
+    /// An offer of this node that no offer of the peer may give up, to the rendezvous or over the underlay, is an offer of
+    /// this node like each other one: an eviction of the peer does not refuse it.
+    #[test]
+    fn an_eviction_of_a_peer_refuses_no_paced_offer_of_this_node() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let hub = FakeHub::default();
+        for byte in [1, 2] {
+            drop(admission.try_admit(peer(byte), &hub).expect("admit"));
+            hub.attach(peer(byte));
+            admission.note_success(peer(byte));
+        }
+        assert!(!hub.has_session(&peer(1)), "the first session was evicted");
+        admission.end_waits(peer(1));
+
+        let offer = admission.try_admit_paced(peer(1), &hub);
+
+        assert_eq!(offer.err(), None, "an offer of this node");
     }
 
     /// An admission table whose row of offers to `peer(1)` is at its longest wait, from 31 s to
@@ -852,7 +1351,9 @@ mod tests {
     #[test]
     fn a_session_of_a_round_that_worked_ends_the_row_of_waits() {
         let _guard = ::habilis_network_test_tracing::init();
-        assert_a_session_that_worked_ends_the_row(SignalAdmission::note_success_of_round);
+        assert_a_session_that_worked_ends_the_row(|admission, peer, round| {
+            admission.note_success_of_round(peer, round, DialReason::Demand)
+        });
     }
 
     #[test]
@@ -977,12 +1478,12 @@ mod tests {
         admission.set_local(local);
         let (far, near) = (peer(2), peer(3));
         assert_eq!(
-            admission.plan_dial(far, true),
+            admission.plan_dial(far, true, DialReason::Demand),
             DialPlan::Multihop,
             "the far peer is pinned"
         );
         assert_eq!(
-            admission.plan_dial(near, true),
+            admission.plan_dial(near, true, DialReason::Demand),
             DialPlan::Multihop,
             "the near peer is pinned"
         );
@@ -1048,7 +1549,7 @@ mod tests {
                 admission.note_success(peer(1));
                 let units = admission.direct_units();
                 assert_eq!(
-                    admission.plan_dial(pinned, true),
+                    admission.plan_dial(pinned, true, DialReason::Demand),
                     DialPlan::Multihop,
                     "the peer is pinned"
                 );
@@ -1099,7 +1600,7 @@ mod tests {
         admission.note_success(peer(1));
         let pinned = peer(2);
         assert_eq!(
-            admission.plan_dial(pinned, true),
+            admission.plan_dial(pinned, true, DialReason::Demand),
             DialPlan::Multihop,
             "the peer is pinned"
         );
@@ -1153,6 +1654,137 @@ mod tests {
             vec![peer(2)],
             "the extra goes after the extra idle, and the busy unit stays"
         );
+    }
+
+    /// **A send in flight keeps its peer in the ledger, whatever an older send of that peer does.** The connection of
+    /// the older send closed, and the peer came back before that send ended.
+    #[test]
+    fn a_peer_with_a_send_in_flight_is_not_evicted() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let admission = SignalAdmission::new(1);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
+        let old = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
+        let send = admission.busy(peer(1));
+        drop(old);
+
+        let beside = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(2), start);
+        assert!(
+            beside.evict.is_empty(),
+            "a peer with a send in flight is not evicted: {beside:?}"
+        );
+
+        admission.lock().ceiling.unregister_quic(peer(2));
+        drop(send);
+        let after = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(3), start);
+        assert_eq!(after.evict, vec![peer(1)], "a peer with no send can go");
+    }
+
+    /// A send that starts when the ledger has no entry of the peer has no mark, so its end takes back none.
+    #[test]
+    fn a_send_with_no_mark_ends_no_mark() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        let early = admission.busy(peer(1));
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), Instant::now());
+        let send = admission.busy(peer(1));
+        drop(early);
+        assert!(
+            admission.is_busy(peer(1)),
+            "the send that has a mark is still in flight"
+        );
+        drop(send);
+        assert!(!admission.is_busy(peer(1)), "no send is in flight");
+    }
+
+    #[test]
+    fn the_end_of_an_old_send_is_no_use_of_the_next_connection() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let opened = start + Duration::from_secs(5);
+        let admission = SignalAdmission::new(1);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
+        let old = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), opened);
+        drop(old);
+        assert_eq!(
+            admission.last_use(peer(1)),
+            Some(opened),
+            "the next connection was not used since it opened"
+        );
+    }
+
+    /// The session of the peer keeps its place in the ledger while its connection closes and opens again, so the end of
+    /// the send finds the mark.
+    #[test]
+    fn a_send_that_outlives_its_connection_beside_a_session_ends_its_mark() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let start = Instant::now();
+        let admission = SignalAdmission::new(1);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
+        admission.lock().ceiling.register_session(peer(1), start);
+        let send = admission.busy(peer(1));
+        admission.lock().ceiling.unregister_quic(peer(1));
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), start);
+        assert!(admission.is_busy(peer(1)), "the send is in flight");
+        drop(send);
+        let admitted = admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(2), start);
+        assert_eq!(
+            admitted.evict,
+            vec![peer(1)],
+            "a peer whose send ended can go"
+        );
+    }
+
+    #[test]
+    fn a_guard_ends_its_mark_one_time() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let admission = SignalAdmission::new(1);
+        admission
+            .lock()
+            .ceiling
+            .register_quic_on_demand(peer(1), Instant::now());
+        let (first, second) = (admission.busy(peer(1)), admission.busy(peer(1)));
+        drop(first);
+        assert!(
+            admission.is_busy(peer(1)),
+            "the second send is still in flight"
+        );
+        drop(second);
+        assert!(!admission.is_busy(peer(1)), "both sends ended");
     }
 
     /// One source of truth for idle: the ledger's last use. A session goes a window after the last
@@ -1748,7 +2380,7 @@ mod tests {
             }
         }
 
-        /// The node dials a new server on the unicast protocol.
+        /// The node dials a new server on the unicast protocol, as a send does: with a planned dial.
         async fn dial(&mut self) -> (EndpointId, Connection) {
             self.dial_with(None).await
         }
@@ -1780,6 +2412,7 @@ mod tests {
                 .accept(UNICAST_ALPN, Report(id, reports))
                 .spawn();
             let relayed = iroh::EndpointAddr::new(id).with_relay_url(self.relay_url.clone());
+            self.admission.plan_dial(id, false, DialReason::Demand);
             let connection = self
                 .node
                 .connect(relayed, UNICAST_ALPN)
@@ -1991,6 +2624,35 @@ mod tests {
         );
     }
 
+    /// The ledger has an entry for each open connection. So a send that starts with no entry is on a connection that is
+    /// closed, and it cannot need a mark.
+    #[cfg(feature = "iroh-test-utils")]
+    #[test]
+    fn a_connection_of_a_peer_with_no_entry_is_closed() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let mut fixture = Fixture::new(1).await;
+                let (first, connection) = fixture.dial().await;
+                assert!(
+                    fixture.admission.last_use(first).is_some(),
+                    "an open connection has an entry"
+                );
+                let _second = fixture.dial().await;
+                assert!(
+                    fixture.admission.last_use(first).is_none(),
+                    "the eviction takes the entry"
+                );
+                assert!(
+                    connection.open_bi().await.is_err(),
+                    "no send goes out on the connection of a peer with no entry"
+                );
+                fixture.shutdown().await;
+            },
+        );
+    }
+
     /// A connection with a send in flight is never evicted: the next least recently used
     /// one goes instead.
     #[cfg(feature = "iroh-test-utils")]
@@ -2059,10 +2721,11 @@ mod tests {
 
                 drop(busy);
                 let _third = fixture.dial().await;
-                assert!(
-                    fixture.next_closed(Duration::from_secs(10)).await.is_some(),
-                    "once the send has ended an admission evicts again"
-                );
+                let (evicted, _) = fixture
+                    .next_closed(Duration::from_secs(10))
+                    .await
+                    .expect("once the send has ended an admission evicts again");
+                assert_eq!(evicted, first, "the extra is not the victim");
                 fixture.shutdown().await;
             },
         );

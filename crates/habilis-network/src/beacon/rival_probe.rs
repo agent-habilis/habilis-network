@@ -19,12 +19,13 @@ use crate::util::clock::Instant;
 use crate::util::tuning::{DHT_HOLDER_PROBE, HEAL_PROBE, RENDEZVOUS_CLOSE, heal_interval};
 
 use super::{
-    Cause, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr, rung_is_busy,
+    Cause, ClaimEpoch, RendezvousParams, WhoAnswer, ask_who, beacon_lookups, rendezvous_addr,
+    rung_is_busy,
 };
 
 use n0_future::{task, time};
-use std::future;
 use std::pin::pin;
+use std::{future, mem};
 /// A public probe-before-claim running **off** the event loop.
 ///
 /// The probe answers one question — does a beacon already serve this
@@ -44,8 +45,9 @@ use std::pin::pin;
 /// Why a probe runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbePurpose {
-    /// A node that holds no beacon asks whether a holder serves the id, before it claims.
-    BeforeClaim,
+    /// A node that holds no beacon asks whether a holder serves the id, before it claims. The
+    /// answer counts only in the epoch in which the probe started.
+    BeforeClaim(ClaimEpoch),
     /// The holder asks who serves its own rung, and reads whether a rival serves it.
     OfHolder,
     /// The holder asks who serves a later rung of the relay ladder ([`super::LaterRungs`]), and
@@ -57,7 +59,7 @@ impl ProbePurpose {
     /// Whether the probe asks at an address that it names, from a holder.
     fn is_ask_of_holder(self) -> bool {
         match self {
-            Self::BeforeClaim => false,
+            Self::BeforeClaim(_) => false,
             Self::OfHolder | Self::OfLaterRung => true,
         }
     }
@@ -211,6 +213,17 @@ fn prune_finished_closes(closes: &mut Vec<oneshot::Receiver<()>>) {
         .retain_mut(|closed| matches!(closed.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
 }
 
+/// How the dial of a probe is stopped.
+#[derive(Debug)]
+pub(crate) enum DialStop {
+    /// The probe has no dial.
+    NoDial,
+    /// A message on the channel stops the dial.
+    Ready(oneshot::Sender<()>),
+    /// The dial was told to stop, and the task goes on to its own close.
+    Sent,
+}
+
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct RivalProbe {
@@ -228,25 +241,23 @@ pub(crate) struct RivalProbe {
     /// read: that task closes the endpoint itself, and the drop of the probe only cancels it.
     pub(crate) endpoints: Vec<Endpoint>,
     /// Tells the task to stop dialing and go straight to its own close.
-    /// `None` when there is no dial to stop.
-    pub(crate) cancel: Option<oneshot::Sender<()>>,
+    pub(crate) stop: DialStop,
     /// Who asked, and so who reads the answer.
     pub(crate) purpose: ProbePurpose,
-    /// Nobody reads the answer ([`Self::void`]).
-    pub(crate) void: bool,
     /// Ends when the task has closed its prober, which can be after the answer. `None` when the
     /// close, if there is one, comes before the answer.
     pub(crate) closed: Option<oneshot::Receiver<()>>,
 }
 
 impl RivalProbe {
-    /// The answer is worth nothing any more: the dial is cancelled and [`probe_outcome`] gives no
-    /// verdict. The probe keeps its slot until its task ends, so that a departure still waits for
-    /// the close of its endpoint.
-    pub(crate) fn void(&mut self) {
-        self.void = true;
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
+    /// Stop the dial. The task answers, and then it closes its endpoint.
+    pub(crate) fn stop_dial(&mut self) {
+        match mem::replace(&mut self.stop, DialStop::Sent) {
+            DialStop::NoDial => self.stop = DialStop::NoDial,
+            DialStop::Ready(stop) => {
+                let _ = stop.send(());
+            }
+            DialStop::Sent => {}
         }
     }
 
@@ -265,23 +276,20 @@ impl RivalProbe {
             // endpoint in its task, which closes it before it ends.
             return;
         }
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
+        self.stop_dial();
         await_close(RENDEZVOUS_CLOSE, "rival-probe endpoint", &mut self.task).await;
+        self.task.abort();
     }
 }
 
 /// A drop that no one asked to close (the daemon task was aborted, as a crash does) cancels the
 /// dial and leaves the task to run its own close. An abort would drop the last handle of the
-/// prober open. A probe with no dial to cancel has no endpoint, so its task is aborted.
+/// prober open. A probe with no dial has no endpoint, so its task is aborted.
 impl Drop for RivalProbe {
     fn drop(&mut self) {
-        match self.cancel.take() {
-            Some(_cancel) => {}
-            // A void probe was cancelled already, and its task may be closing.
-            None if self.void => {}
-            None => self.task.abort(),
+        match self.stop {
+            DialStop::NoDial => self.task.abort(),
+            DialStop::Ready(_) | DialStop::Sent => {}
         }
     }
 }
@@ -309,14 +317,9 @@ pub(crate) async fn probe_outcome(
     // `&mut Receiver` so a losing `select!` arm drops this future without
     // dropping the receiver — the verdict survives to the next poll.
     let answer = answer_of((&mut active.rx).await);
-    let void = active.void;
     prune_finished_closes(closes);
     closes.extend(active.closed.take());
     *probe = None;
-    if void {
-        // The free slot is all that comes of it.
-        return future::pending().await;
-    }
     (purpose, answer)
 }
 
@@ -394,9 +397,10 @@ fn answer_of(result: Result<WhoAnswer, oneshot::error::RecvError>) -> WhoAnswer 
 pub(crate) async fn spawn_rival_probe(
     params: &RendezvousParams,
     node: EndpointId,
+    epoch: ClaimEpoch,
 ) -> Option<RivalProbe> {
     if !params.bind_ports.is_empty() {
-        return spawn_ladder_probe(params, node).await;
+        return spawn_ladder_probe(params, node, epoch).await;
     }
     let target = match rendezvous_addr(params) {
         Some(address) => address,
@@ -414,9 +418,8 @@ pub(crate) async fn spawn_rival_probe(
                 rx,
                 task: task::spawn(async {}),
                 endpoints: Vec::new(),
-                cancel: None,
-                purpose: ProbePurpose::BeforeClaim,
-                void: false,
+                stop: DialStop::NoDial,
+                purpose: ProbePurpose::BeforeClaim(epoch),
                 closed: None,
             });
         }
@@ -425,7 +428,7 @@ pub(crate) async fn spawn_rival_probe(
         params,
         node,
         Dial::At(target),
-        ProbePurpose::BeforeClaim,
+        ProbePurpose::BeforeClaim(epoch),
         None,
         None,
     )
@@ -780,9 +783,8 @@ async fn spawn_ask(
         rx,
         task,
         endpoints,
-        cancel: Some(cancel),
+        stop: DialStop::Ready(cancel),
         purpose,
-        void: false,
         closed: Some(closed),
     })
 }
@@ -805,7 +807,11 @@ pub(super) async fn close_and_tell(close: impl Future<Output = ()>, closing: one
 /// dial ends on it, and the verdict says "free" while the beacon of this mesh is live on another
 /// rung. A rung that nobody holds has no listener to ask, so a ladder with no busy rung is free at
 /// once.
-async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Option<RivalProbe> {
+async fn spawn_ladder_probe(
+    params: &RendezvousParams,
+    node: EndpointId,
+    epoch: ClaimEpoch,
+) -> Option<RivalProbe> {
     use tracing::Instrument as _;
     let rungs: Vec<u16> = params
         .bind_ports
@@ -820,9 +826,8 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
             rx,
             task: task::spawn(async {}),
             endpoints: Vec::new(),
-            cancel: None,
-            purpose: ProbePurpose::BeforeClaim,
-            void: false,
+            stop: DialStop::NoDial,
+            purpose: ProbePurpose::BeforeClaim(epoch),
             closed: None,
         });
     }
@@ -890,9 +895,8 @@ async fn spawn_ladder_probe(params: &RendezvousParams, node: EndpointId) -> Opti
         rx,
         task,
         endpoints,
-        cancel: Some(cancel),
-        purpose: ProbePurpose::BeforeClaim,
-        void: false,
+        stop: DialStop::Ready(cancel),
+        purpose: ProbePurpose::BeforeClaim(epoch),
         closed: None,
     })
 }

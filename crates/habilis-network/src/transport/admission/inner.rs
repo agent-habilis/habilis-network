@@ -12,7 +12,7 @@ use crate::util::bounded_fifo_set::BoundedFifoSet;
 use crate::util::clock::Instant;
 use crate::util::jitter::Spread;
 
-use super::{BeaconBegun, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
+use super::{BeaconBegun, Preempted, RefusalBackoff, RoundEpoch, Sessions, Slot, Victims};
 use tokio::sync::mpsc;
 
 use crate::transport;
@@ -55,7 +55,7 @@ pub(crate) struct Inner {
     /// the event loop, set with the sinks above.
     pub(crate) relay_refused_sink: Option<mpsc::UnboundedSender<probe::RelayRefused>>,
     /// The peers that we evicted. A peer whose session we detach has no connection to read the code
-    /// on, so we refuse its offer for the same minute instead.
+    /// on, so we refuse its offer in the same minute, while it would take the place of another peer.
     pub(crate) we_evicted: ceiling::EvictionBackoff,
     /// The peers that a test denied (see `SignalAdmission::deny`). Empty in a product build:
     /// only `deny` fills it.
@@ -154,6 +154,22 @@ impl Inner {
         false
     }
 
+    /// Give the offer of this node to `peer` up and cancel its task. Whether an offer held the slot.
+    pub(crate) fn give_up_offer(&mut self, peer: EndpointId) -> bool {
+        let preempted = self
+            .slots
+            .get_mut(&peer)
+            .map_or(Preempted::Kept, Slot::preempt_offer);
+        let Preempted::GivenUp(task) = preempted else {
+            return false;
+        };
+        if let Some(abort) = task {
+            abort.abort();
+        }
+        self.give_up_admitted(peer);
+        true
+    }
+
     /// Remember the last round that was admitted to the slot of `peer` as given up.
     pub(crate) fn give_up_admitted(&mut self, peer: EndpointId) {
         if let Some(slot) = self.slots.get(&peer) {
@@ -166,6 +182,23 @@ impl Inner {
             .values()
             .filter(|slot| slot.state.is_held())
             .count()
+    }
+
+    /// Whether the offer of `peer` gets no answer, because this node evicted it lately and has no place free for it. A
+    /// round takes no place before its session opens, so the rounds in flight count too: answers that run at the same
+    /// time never pass the limit together.
+    pub(crate) fn refuses_evicted(&self, peer: EndpointId, now: Instant) -> bool {
+        let opening: usize = self
+            .slots
+            .iter()
+            .filter(|(other, slot)| {
+                slot.state.is_answering() && !self.ceiling.is_connected(**other)
+            })
+            .count();
+        let was_evicted_lately = self.we_evicted.holds(&peer, now);
+        !self
+            .ceiling
+            .answers_offer_of(peer, was_evicted_lately, opening)
     }
 
     /// The peers whose session was last used `window` ago or more, each handed back once. The

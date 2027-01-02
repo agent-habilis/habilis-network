@@ -451,10 +451,7 @@ impl WireOutTally {
 
     /// Read the sent frames of the interval and start the next one.
     pub(super) fn take(&self) -> WireOut {
-        self.0
-            .lock()
-            .map(|mut out| mem::take(&mut *out))
-            .unwrap_or_default()
+        self.0.lock().map_or_default(|mut out| mem::take(&mut *out))
     }
 
     /// The bytes sent so far under `tag`, read without ending the interval.

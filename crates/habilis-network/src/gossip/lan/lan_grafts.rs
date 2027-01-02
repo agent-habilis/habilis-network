@@ -1,12 +1,16 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::mem;
 use std::time::Duration;
 
-use iroh::{EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 
+use super::lan_contact::{LanContact, Sight};
 use crate::util::clock::Instant;
 
 /// How many members one node asks to be its neighbor in one minute. A LAN with many members
-/// announces them all at once, and the overlay needs a few links, not one to each.
+/// announces them all at once, and the overlay needs a few links, not one to each at the same moment.
+/// A member that finds no place in the minute is asked in a later one: the order of arrival must not
+/// decide who is asked, because the first ones can be stale.
 pub(super) const MAX_LAN_GRAFTS_PER_MINUTE: usize = 8;
 
 pub(super) const GRAFT_WINDOW: Duration = Duration::from_mins(1);
@@ -17,70 +21,16 @@ pub(super) const GRAFT_WINDOW: Duration = Duration::from_mins(1);
 /// the window: four members that flap take all eight requests, and the window cap still holds.
 pub(super) const MAX_ASKS_PER_MEMBER: usize = 2;
 
-/// How long a member that is still not a neighbor waits before it is asked a second time. A
-/// request can be refused (a full view refuses a low-priority one) or lost, and the record of the
-/// member does not change again, so without a second request the member stays outside.
-pub(super) const RETRY_FIRST: Duration = Duration::from_mins(1);
-
-/// How long such a member waits between the later requests.
-pub(super) const RETRY_STEADY: Duration = Duration::from_mins(5);
-
-/// A member that was asked: the record it had, when it was asked last, and how often again.
+/// A member that the LAN showed.
 #[derive(Debug, Clone)]
-pub(super) struct Asked {
+pub(super) struct Record {
     address: EndpointAddr,
-    pub(super) at: Instant,
-    again: u32,
-}
-
-/// What this node knows of a member it asked for the record it announces now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Known {
-    /// The time since it was asked last.
-    pub(super) since: Duration,
-    /// How many times it was asked again after the first request.
-    pub(super) again: u32,
-}
-
-impl Known {
-    /// How long to wait after the last request before the next one: `RETRY_FIRST` after the first
-    /// request, `RETRY_STEADY` after each later one.
-    fn wait(self) -> Duration {
-        if self.again == 0 {
-            RETRY_FIRST
-        } else {
-            RETRY_STEADY
-        }
-    }
-}
-
-/// What a sighting of a member asks of this node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AskStep {
-    /// The member is a neighbor now: a link lost later starts the wait from the first one.
-    Reset,
-    /// Nothing to ask: the member is linked, or its wait is not over.
-    Wait,
-    /// Ask the member to be a neighbor. `again` is the count that the record then holds.
-    Ask {
-        /// How many times it was asked again after the first request.
-        again: u32,
-    },
-}
-
-/// The step for a sighting. `known` is the record of the member for the announced address, if it was
-/// asked for that address. A linked member is never asked, and the wait of a member that is not linked
-/// never shrinks.
-pub(super) fn ask_step(known: Option<Known>, linked: bool) -> AskStep {
-    match known {
-        Some(_) if linked => AskStep::Reset,
-        Some(known) if known.since < known.wait() => AskStep::Wait,
-        Some(known) => AskStep::Ask {
-            again: known.again.saturating_add(1),
-        },
-        None if linked => AskStep::Wait,
-        None => AskStep::Ask { again: 0 },
-    }
+    /// The addresses of the member that a request wrote into the book, and that the book did not hold before.
+    /// An address that another source names after that request stays in this set, so it goes with the record too.
+    written: BTreeSet<TransportAddr>,
+    /// When the LAN showed it first.
+    seen: Instant,
+    contact: LanContact,
 }
 
 /// Whether the window has room for one more request to `member`. `recent` holds the requests that were
@@ -103,13 +53,14 @@ pub(super) fn window_has_room<Member: Eq>(
     all < MAX_LAN_GRAFTS_PER_MINUTE && own < MAX_ASKS_PER_MEMBER
 }
 
-/// What this node already asked of the members it heard on the LAN.
+/// The members that this node heard on the LAN, and what it asked of them.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct LanGrafts {
-    /// The record each member had when we asked it. The same record is asked again only after
-    /// its wait, and only while the member is not a neighbor; a changed one is asked at once: the
-    /// first request can fail on an address that was not complete yet.
-    pub(super) asked: HashMap<EndpointId, Asked>,
+    /// The members that the LAN shows now, each with the address that it announced. There is no bound of its
+    /// own: the lookup holds the same members, and a record goes when the LAN reports the member gone. The same
+    /// address is asked again only after its wait, and only while the member is not a neighbor; a changed one is
+    /// asked at once: the first request can fail on an address that was not complete yet.
+    pub(super) records: HashMap<EndpointId, Record>,
     recent: VecDeque<(Instant, EndpointId)>,
 }
 
@@ -117,28 +68,6 @@ impl LanGrafts {
     /// Whether to ask the member at `addr` to be a neighbor now. `linked` is whether it already is
     /// one. A `true` counts against the cap.
     pub(crate) fn plan(&mut self, address: &EndpointAddr, linked: bool, now: Instant) -> bool {
-        let known = self
-            .asked
-            .get_mut(&address.id)
-            .filter(|asked| asked.address == *address);
-        let step = ask_step(
-            known.as_deref().map(|asked| Known {
-                since: now.saturating_duration_since(asked.at),
-                again: asked.again,
-            }),
-            linked,
-        );
-        let again = match step {
-            AskStep::Reset => {
-                if let Some(asked) = known {
-                    asked.at = now;
-                    asked.again = 0;
-                }
-                return false;
-            }
-            AskStep::Wait => return false,
-            AskStep::Ask { again } => again,
-        };
         while self
             .recent
             .front()
@@ -146,37 +75,99 @@ impl LanGrafts {
         {
             self.recent.pop_front();
         }
-        if !window_has_room(
-            self.recent
-                .iter()
-                .map(|(at, member)| (now.saturating_duration_since(*at), *member)),
-            &address.id,
-        ) {
-            return false;
+        let ages = self
+            .recent
+            .iter()
+            .map(|(at, member)| (now.saturating_duration_since(*at), *member));
+        let sight = if linked {
+            Sight::Neighbor
+        } else if window_has_room(ages, &address.id) {
+            Sight::Room
+        } else {
+            Sight::NoRoom
+        };
+        let contact = self
+            .records
+            .get(&address.id)
+            .filter(|record| record.address == *address)
+            .map(|record| record.contact);
+        let step = LanContact::step(contact, sight, now, |at| now.saturating_duration_since(at));
+        self.keep(address, step.next, now);
+        if step.asks {
+            self.recent.push_back((now, address.id));
         }
-        self.recent.push_back((now, address.id));
-        self.asked.insert(
-            address.id,
-            Asked {
-                address: address.clone(),
-                at: now,
-                again,
-            },
-        );
-        true
+        step.asks
     }
 
-    /// The records of the members that were asked, for the tick that asks again.
-    pub(crate) fn asked_records(&self) -> Vec<EndpointAddr> {
-        self.asked
-            .values()
-            .map(|asked| asked.address.clone())
+    fn keep(&mut self, address: &EndpointAddr, contact: LanContact, now: Instant) {
+        let record = self.records.entry(address.id).or_insert_with(|| Record {
+            address: address.clone(),
+            written: BTreeSet::new(),
+            seen: now,
+            contact,
+        });
+        record.address.clone_from(address);
+        record.contact = contact;
+    }
+
+    /// The members that the LAN showed, for the tick that asks the ones with no link. The members that
+    /// were never asked come first, and then the ones whose last contact is the oldest, so that no
+    /// member takes the places of a minute from the others again and again. Members with the same contact and the
+    /// same first sighting have no order among them. The sort is small: the heal tick
+    /// runs it, and there is 1 record for each member that the LAN shows.
+    pub(crate) fn records(&self) -> Vec<EndpointAddr> {
+        let mut records: Vec<&Record> = self.records.values().collect();
+        records.sort_unstable_by_key(|record| (record.contact.at(), record.seen));
+        records
+            .into_iter()
+            .map(|record| record.address.clone())
             .collect()
     }
 
-    /// The LAN says the member is gone: a later announcement is news again.
-    pub(crate) fn forget(&mut self, id: &EndpointId) {
-        self.asked.remove(id);
+    /// Tests only: the first request that was made to `id` is `age` older.
+    #[cfg(test)]
+    pub(super) fn age_contact(&mut self, id: &EndpointId, age: Duration) {
+        let record = self.records.get_mut(id).expect("a record of the member");
+        let asked = record.contact.at().expect("the member was asked");
+        assert_eq!(
+            record.contact,
+            LanContact::asked_first(asked),
+            "only the first request can be made older"
+        );
+        let earlier = asked.checked_sub(age).expect("an instant that is earlier");
+        record.contact = LanContact::asked_first(earlier);
+    }
+
+    /// A request wrote `addresses` of the member `id` into the book, which did not hold them before.
+    pub(super) fn note_written(
+        &mut self,
+        id: &EndpointId,
+        addresses: impl IntoIterator<Item = TransportAddr>,
+    ) {
+        if let Some(record) = self.records.get_mut(id) {
+            record.written.extend(addresses);
+        }
+    }
+
+    /// The member said goodbye, or the LAN says it is gone: a later announcement is news again. It
+    /// gives the addresses that the requests to the member wrote.
+    pub(crate) fn forget(&mut self, id: &EndpointId) -> BTreeSet<TransportAddr> {
+        self.records
+            .remove(id)
+            .map_or_default(|record| record.written)
+    }
+
+    /// Takes the written addresses that `address`, the new announcement of the member, does not name out of its record:
+    /// each announcement names all of them.
+    pub(super) fn take_withdrawn(&mut self, address: &EndpointAddr) -> BTreeSet<TransportAddr> {
+        let Some(record) = self.records.get_mut(&address.id) else {
+            return BTreeSet::new();
+        };
+        let (kept, withdrawn) = mem::take(&mut record.written)
+            .into_iter()
+            .partition(|written| address.addrs.contains(written));
+        record.written = kept;
+        withdrawn
     }
 }
 

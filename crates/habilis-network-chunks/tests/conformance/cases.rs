@@ -5,7 +5,7 @@ use habilis_network_chunks::{
     InMemoryStore, Root, chunk_hash,
 };
 
-use std::{env, fs, path, process};
+use std::{env, fs, path, pin, process};
 /// Bytes that differ per position and per seed, so a chunk lifted from one file
 /// cannot accidentally equal a chunk from another — which would make the dedup
 /// assertions pass for the wrong reason.
@@ -57,7 +57,7 @@ trait Harness {
 fn block_on<F: Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
 
-    let mut future = Box::pin(future);
+    let mut future = pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     // Polled once, deliberately: every future here resolves without yielding. A
     // backend that introduces real async I/O will park, and should bring its own

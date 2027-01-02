@@ -344,7 +344,7 @@ fn check(name: &str, case: Case) {
             let stacks = stacks_of(child.id());
             let _ = child.kill();
             let _ = child.wait();
-            let written = child.stdout.take().map(written_to).unwrap_or_default();
+            let written = child.stdout.take().map_or_default(written_to);
             let reached = written.contains("REACHED");
             let files = files_under(&dir);
             panic!(

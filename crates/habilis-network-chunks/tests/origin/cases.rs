@@ -5,11 +5,11 @@ use habilis_network_chunks::{
     CHUNK_BYTES, CHUNK_BYTES_USIZE, ChunkSource, DiskOrigin, FileId, chunk_hash, fs as chunks_fs,
 };
 
-use std::{env, fs, path, process, time};
+use std::{env, fs, path, pin, process, time};
 fn block_on<F: Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
 
-    let mut future = Box::pin(future);
+    let mut future = pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
     match future.as_mut().poll(&mut context) {
         Poll::Ready(value) => value,

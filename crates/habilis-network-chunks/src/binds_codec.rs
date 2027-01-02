@@ -24,10 +24,8 @@ pub(crate) fn parse_bind_line(line: &str) -> Option<(FileId, Root)> {
     }
     let size: u64 = size.parse().ok()?;
     let mtime: i64 = mtime.parse().ok()?;
-    Some((
-        FileId::new(unescape_key(key), size, mtime),
-        Root::try_from(root).ok()?,
-    ))
+    let root: Root = root.parse().ok()?;
+    Some((FileId::new(unescape_key(key), size, mtime), root))
 }
 
 /// What one character of a key is written as.

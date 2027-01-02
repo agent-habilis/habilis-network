@@ -11,6 +11,18 @@ fn any_fraction() -> JitterFraction {
     JitterFraction::new(fraction)
 }
 
+/// The contract of `new`: each fraction outside the range, and one that is not a number, always panics, and no other
+/// one does. What it makes is in the range.
+#[kani::proof_for_contract(JitterFraction::new)]
+fn a_fraction_panics_exactly_outside_its_range() {
+    let fraction: f64 = kani::any();
+
+    let made = JitterFraction::new(fraction);
+
+    kani::cover!(made.get() == 0.0, "the least fraction");
+    kani::cover!(made.get() == 1.0, "the greatest fraction");
+}
+
 /// Whatever the draw (a number that is not one and the infinite ones included), a spread is a number in
 /// `-1.0..=1.0`, and the factor of every fraction is a number from zero to two: `Duration::mul_f64` and the
 /// conversion of seconds panic on a factor that is not a number or is negative.

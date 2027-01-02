@@ -134,6 +134,7 @@ impl<Store: ChunkStore> Drop for Marking<'_, Store> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin;
     use std::task::{Context, Poll, Waker};
 
     use crate::{
@@ -204,7 +205,7 @@ mod tests {
 
     /// Run one body that never parks: every future of the in-memory store is ready.
     fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = pin::pin!(future);
         let mut context = Context::from_waker(Waker::noop());
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => value,

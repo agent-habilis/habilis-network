@@ -1155,7 +1155,7 @@ impl MembershipApp {
                 match routed {
                     Ok(Resend::Unicast(eid, bytes)) => {
                         let pool = state.unicast_pool.clone();
-                        let registration = pool.register_dial(eid);
+                        let registration = pool.register_planned_dial(eid, || None);
                         task::spawn(async move {
                             let sent = pool
                                 .send_registered(registration, eid, bytes.into_bytes())
@@ -1502,7 +1502,7 @@ impl MembershipApp {
                         .webrtc
                         .as_ref()
                         .is_some_and(|hub| hub.has_session(&id));
-                    let pooled = state.unicast_pool.used_connection(id).is_some();
+                    let pooled = state.unicast_pool.carrying_connection(id).is_some();
                     state.redials.quic.observe(now, id, quic);
                     state.redials.session.observe(now, id, session);
                     state.redials.pool.observe(now, id, pooled);

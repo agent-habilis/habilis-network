@@ -1,6 +1,7 @@
 //! A mesh that only gossips: no member sends a directed message, so no pair has a path watcher.
 //! Each gossip neighbor still has a path in the topology snapshot of each member as soon as it is a
-//! neighbor, and the path is the one that `peer_path` gives at the same instant.
+//! neighbor, and the path is the one that `peer_path` gives at the same instant. The members are
+//! on this computer, so each direct path reads `local`.
 
 #![cfg(feature = "host")]
 
@@ -15,6 +16,7 @@ use habilis_network::iroh::EndpointId;
 use habilis_network::protocol::messages::Authored;
 use habilis_network::protocol::{Mesh, MeshConfig, MeshName, Nickname, Seed};
 use habilis_network::runtime::{CoHostPolicy, Node, SetupKind, SetupParams, setup_mesh};
+use habilis_network::topology::PathPlace;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::time;
@@ -120,10 +122,13 @@ fn neighbors_with_a_path(name: &str, reading: &Reading) -> usize {
             "{name}: the snapshot and peer_path differ for {}",
             peer.endpoint
         );
-        let open = serde_json::to_value(&peer.paths).expect("paths serialize");
-        assert!(
-            open.as_array().is_some_and(|open| open.contains(&shown)),
-            "{name}: the path {shown} is not one of the open paths {open}"
+        let open = peer.paths.iter().find(|open| Some(open.path) == peer.path);
+        let place = open.and_then(|open| open.place);
+        assert_eq!(
+            place,
+            Some(PathPlace::Local),
+            "{name}: the neighbor {} is on this computer, and {shown} is one of its open paths",
+            peer.endpoint
         );
     }
     neighbors

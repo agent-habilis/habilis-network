@@ -34,7 +34,10 @@ fn a_stale_release_never_drops_a_newer_round() {
     assert!(
         matches!(
             slot.state,
-            RoundState::Offering(Round::Admitted) | RoundState::Answering(Round::Admitted)
+            RoundState::Held {
+                round: Round::Admitted,
+                ..
+            }
         ),
         "the newer round still holds the slot after the stale guard let go"
     );
@@ -68,7 +71,10 @@ fn a_stale_track_is_cancelled_and_never_replaces_a_newer_round() {
     assert!(
         matches!(
             slot.state,
-            RoundState::Offering(Round::Admitted) | RoundState::Answering(Round::Admitted)
+            RoundState::Held {
+                round: Round::Admitted,
+                ..
+            }
         ),
         "the newer round is as it was"
     );
@@ -80,7 +86,10 @@ fn a_stale_track_is_cancelled_and_never_replaces_a_newer_round() {
     assert!(
         matches!(
             slot.state,
-            RoundState::Offering(Round::Running(2)) | RoundState::Answering(Round::Running(2))
+            RoundState::Held {
+                round: Round::Running(2),
+                ..
+            }
         ),
         "the recorded task is the one of the holding round"
     );
@@ -121,8 +130,8 @@ fn giving_up_a_round_hands_back_its_task_and_moves_the_epoch() {
     kani::cover!(!running, "an admitted round given up");
 }
 
-/// An offer of the peer gives up an offer of this node, and never an answer: an answer that holds the
-/// slot stays, and the slot is untouched; an offer is given up, with its task handed back, a new epoch, and a slot
+/// An offer of the peer gives up an offer of this node that gives way, and never an answer or a firm offer: such a
+/// round stays, and the slot is untouched; an offer is given up, with its task handed back, a new epoch, and a slot
 /// with no round. The slot has one round in one role, so no state of it is an offer with no round.
 #[kani::proof]
 fn a_peers_offer_gives_up_an_offer_and_never_an_answer() {
@@ -156,20 +165,28 @@ fn a_peers_offer_gives_up_an_offer_and_never_an_answer() {
             "no guard of the offer holds the slot"
         );
     } else {
-        assert_eq!(given_up, Preempted::Kept, "an answer is never given up");
+        assert_eq!(
+            given_up,
+            Preempted::Kept,
+            "an answer and a firm offer are never given up"
+        );
         assert!(
             slot.state.is_held() && !slot.state.is_offering(),
-            "the answer still holds the slot"
+            "the round still holds the slot"
         );
         assert!(
             slot.epoch.holds(epoch),
-            "the guard of the answer still holds the slot"
+            "the guard of the round still holds the slot"
         );
     }
     kani::cover!(outgoing && running, "a running offer given up is reachable");
     kani::cover!(
-        !outgoing && running,
+        side == Side::Answering && running,
         "a running answer that stays is reachable"
+    );
+    kani::cover!(
+        side == Side::OfferingFirmly && running,
+        "a running firm offer that stays is reachable"
     );
 }
 

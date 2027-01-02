@@ -443,9 +443,11 @@ impl IdbStore {
         let keys = js_sys::Array::from(&value);
         let mut found = Vec::with_capacity(keys.length() as usize);
         for index in 0..keys.length() {
-            if let Some(text) = keys.get(index).as_string()
-                && let Ok(hash) = ChunkHash::try_from(text.as_str())
-            {
+            let Some(text) = keys.get(index).as_string() else {
+                continue;
+            };
+            let hash: Result<ChunkHash, ChunkError> = text.parse();
+            if let Ok(hash) = hash {
                 found.push(hash);
             }
         }

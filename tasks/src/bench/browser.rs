@@ -121,7 +121,7 @@ fn rounds(
             literal(remote),
             args.bytes,
             args.direction.protocol().label(),
-            message.map(|size| format!(", {size}")).unwrap_or_default(),
+            message.map_or_default(|size| format!(", {size}")),
         ))?;
         let value: serde_json::Value = serde_json::from_str(&reply)
             .map_err(|error| format!("unreadable sample {reply:?}: {error}"))?;

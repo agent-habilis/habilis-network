@@ -1,6 +1,6 @@
 use iroh::endpoint::transports;
 
-use crate::{AttachError, web_rtc_preferred};
+use crate::{AttachError, HeldSessions, SelectedRemote, web_rtc_preferred};
 #[cfg(all(feature = "web", not(feature = "native")))]
 use crate::{BrowserHubTransport, BrowserSessionGuard, DataChannelCounters, SessionCounts};
 #[cfg(feature = "native")]
@@ -83,7 +83,8 @@ impl WebRtcHandle {
 
     /// Attach a negotiated session for `remote`.
     ///
-    /// # Errors
+    /// Gives the value that names this session and no other, for [`detach_held`](Self::detach_held).
+    ///
     /// # Errors
     /// [`AttachError::AlreadyAttached`] when the registry already holds a live session
     /// for `remote`, or [`AttachError::Retired`] when it ends before it is recorded.
@@ -91,7 +92,7 @@ impl WebRtcHandle {
         &self,
         remote: iroh_base::EndpointId,
         session: NegotiatedSession,
-    ) -> Result<(), AttachError> {
+    ) -> Result<HeldSessions, AttachError> {
         self.inner.attach(remote, session)
     }
 
@@ -126,12 +127,33 @@ impl WebRtcHandle {
         self.inner.detach(remote)
     }
 
+    /// The live sessions of this moment, for a later [`detach_held`](Self::detach_held).
+    #[must_use]
+    pub fn held_sessions(&self) -> HeldSessions {
+        self.inner.held_sessions()
+    }
+
+    /// Tears down the session for `remote` if it is the one that `held` names. A session that came up later stays.
+    /// Returns whether it was torn down.
+    #[must_use]
+    pub fn detach_held(&self, remote: &iroh_base::EndpointId, held: &HeldSessions) -> bool {
+        self.inner.detach_held(remote, held)
+    }
+
     /// Tests only: abort every session without a close. See
     /// `WebRtcTransport::abort_sessions`.
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
         self.inner.abort_sessions()
+    }
+
+    /// Where the session with `remote` sends now, or `None` until the first datagram after the
+    /// attach. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, remote: &iroh_base::EndpointId) -> Option<SelectedRemote> {
+        self.inner.selected_remote(remote)
     }
 }
 
@@ -264,6 +286,26 @@ impl WebRtcHandle {
     #[must_use]
     pub fn session_counters(&self, remote: &iroh_base::EndpointId) -> Option<SessionCounts> {
         self.inner.session_counters(remote)
+    }
+
+    /// The live sessions of this moment, for a later [`detach_held`](Self::detach_held).
+    #[must_use]
+    pub fn held_sessions(&self) -> HeldSessions {
+        self.inner.held_sessions()
+    }
+
+    /// Tears down the session for `remote` if it is the one that `held` names. A session that came up later stays.
+    /// Returns whether it was torn down.
+    #[must_use]
+    pub fn detach_held(&self, remote: &iroh_base::EndpointId, held: &HeldSessions) -> bool {
+        self.inner.detach_held(remote, held)
+    }
+
+    /// The browser does not say where a session sends, so this is `None`. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, _remote: &iroh_base::EndpointId) -> Option<SelectedRemote> {
+        None
     }
 
     /// Tear down the session for `remote`, if any.

@@ -235,6 +235,9 @@ impl ChunkMapBuilder {
     /// another after it means the caller mis-chunked, which would silently
     /// produce a map that verifies against nothing — worth failing loudly at
     /// the seam rather than at some peer's download three hops away.
+    #[cfg_attr(kani, kani::requires(self.size <= u64::MAX - CHUNK_BYTES))]
+    #[cfg_attr(kani, kani::panics_if(!chunk.is_empty() && (self.short_chunk_seen || chunk.len() > CHUNK_BYTES_USIZE)))]
+    #[cfg_attr(kani, kani::modifies(self))]
     pub fn push(&mut self, chunk: &[u8]) {
         // A read that returned nothing holds no chunk: a leaf for it would give a row with more
         // leaves than `chunk_count` of its size, and the batch map of the same bytes has none.
