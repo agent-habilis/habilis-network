@@ -27,6 +27,10 @@ use habilis_network_doc::{ChunkPointer, SliceError};
 
 use crate::logging::messages;
 use crate::protocol::{peer_addr_error, seal_error};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node;
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node::SentKind;
 use crate::transport;
 use crate::transport::{probe, proven_endpoints, webrtc};
 use crate::util::{clock, tuning};
@@ -743,6 +747,16 @@ pub fn unicast_farewell(state: &EventLoopState, bytes: &WireFrame) {
         return;
     }
     for endpoint_id in farewell_targets(state) {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        if let Some(wire) = &state.test_wire {
+            let _unheard = test_node::hand_over(
+                wire,
+                SentKind::Courtesy,
+                endpoint_id,
+                bytes.clone().into_bytes(),
+            );
+            continue;
+        }
         let pool = state.unicast_pool.clone();
         let bytes = bytes.clone();
         let route = probe::route_to(state, endpoint_id);

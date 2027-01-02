@@ -30,6 +30,7 @@ mod gate;
 mod kani;
 mod matrix;
 mod mutants;
+mod property;
 mod scope;
 mod selection;
 mod util;
@@ -86,6 +87,21 @@ enum Task {
     Test {
         #[command(flatten)]
         scope: Scope,
+    },
+    /// Run the property tests, the tests with `prop_` in their name.
+    ///
+    /// Builds the library tests of the packages that hold a property, and their test files that
+    /// hold one. A package that `-p` names and that holds none fails the run. Arguments after `--`
+    /// go to the test program. `PROPERTY_SEED` sets another base
+    /// seed. `PROPERTY_REPLAY` runs the case that a failure named, which never passes. It replays
+    /// that case in EVERY property of the run, so name the one property:
+    /// `PROPERTY_REPLAY=7 cargo task property -p habilis-network-doc -- --exact <full path>`.
+    Property {
+        #[command(flatten)]
+        scope: Scope,
+        /// Extra arguments for the test programs.
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Check and lint the crates that reach `wasm32-unknown-unknown`.
     Wasm {
@@ -182,6 +198,7 @@ fn main() -> ExitCode {
         Task::Lint { .. }
         | Task::Check { .. }
         | Task::Doc { .. }
+        | Task::Property { .. }
         | Task::Wasm { .. }
         | Task::Kani { .. }
         | Task::Mutants { .. }
@@ -216,6 +233,12 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
         Task::Doc { scope } => scoped(sh, &scope, dev::doc),
         Task::Test { scope } => scoped(sh, &scope, dev::test),
         Task::Wasm { scope } => scoped(sh, &scope, wasm::run),
+        Task::Property { scope, args } => {
+            let Some(scope) = scope.resolve(sh)? else {
+                return Ok(());
+            };
+            property::run(sh, &scope, &args)
+        }
         Task::Kani { scope, shard, args } => {
             let Some(scope) = scope.resolve(sh)? else {
                 return Ok(());

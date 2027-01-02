@@ -14,6 +14,8 @@ After each edit, run the smallest check that can fail. Run the full gate 1 time,
 4. Tests of the crates that your edit selects: `cargo task test --changed --base HEAD`. It runs the test programs of those crates only, and the doc tests of the whole workspace. After a 1-line edit in `habilis-network` it takes several minutes. Run it when the change is complete, not after each edit.
 5. The full gate, before the push: `cargo task ci`.
 
+For the property tests only, the ones with `prop_` in their name: `cargo task property`.
+
 A core edit is slow today. `habilis-network` is large, the crates that depend on it build again, and each of its test files is 1 program. So use step 1 or 2 while you write, and step 3 and 4 when the change is complete.
 
 A fast step is not the gate. Steps 1 and 2 build 1 feature set and lint nothing. Step 3 runs no test and no wasm32 build. No step before step 5 builds the docs or checks the format. `cargo task ci` runs no Kani proof and no mutant.

@@ -9,6 +9,10 @@ use super::route::Route;
 use crate::daemon::state::EventLoopState;
 use crate::protocol::AuthorKey;
 use crate::protocol::messages::{FrameEffect, Verified, WireFrame, sole_addressee};
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node;
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::test_node::SentKind;
 use crate::transport::outbox::Resend;
 use crate::transport::pool::{COOLDOWN_REFUSED, UnicastPool, WarmSend};
 use crate::transport::probe::{self, PathKind};
@@ -66,6 +70,15 @@ pub async fn deliver(
             Ok(Delivered::Done)
         }
         Resend::Unicast(eid, bytes) => {
+            #[cfg(any(test, feature = "test-fixtures"))]
+            if let Some(wire) = &state.test_wire {
+                return Ok(Delivered::Pending(test_node::hand_over(
+                    wire,
+                    SentKind::App,
+                    eid,
+                    bytes.into_bytes(),
+                )));
+            }
             announce_directed_send(state, eid);
             send_unicast(eid, bytes, &state.unicast_pool, || {
                 probe::route_to(state, eid)
@@ -161,6 +174,15 @@ pub async fn deliver_to(
     state: &EventLoopState,
 ) -> Result<Delivered, SendError> {
     let (eid, bytes) = resolve_to(to, message, state)?;
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(wire) = &state.test_wire {
+        return Ok(Delivered::Pending(test_node::hand_over(
+            wire,
+            SentKind::App,
+            eid,
+            bytes.into_bytes(),
+        )));
+    }
     announce_directed_send(state, eid);
     send_unicast(eid, bytes, &state.unicast_pool, || {
         probe::route_to(state, eid)
@@ -430,6 +452,12 @@ async fn send_courtesy(
     state: &EventLoopState,
     dial_back: bool,
 ) -> bool {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(wire) = &state.test_wire {
+        // a courtesy frame has no handle: nobody hears its verdict
+        let _unheard = test_node::hand_over(wire, SentKind::Courtesy, eid, bytes.into_bytes());
+        return true;
+    }
     // Never dial inline: that would let anyone who can be pinged back choose
     // how long this daemon stops answering, once per identity. A linked
     // neighbor still gets a dial, off the loop — its address is proven by the
