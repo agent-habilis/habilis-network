@@ -95,6 +95,12 @@ jobs:
           bun test scripts/style-check/style-check.test.ts
           bun scripts/style-check/style-check.ts
 
+      # Ids, tickets and sealed bytes are URL-safe Base64.
+      - name: One text form of bytes
+        run: |
+          bun test scripts/base64-only/base64-only.test.ts
+          bun scripts/base64-only/base64-only.ts
+
       # Every script is TypeScript run with Bun (AGENTS.md, "Scripts").
       - name: Script language
         run: |

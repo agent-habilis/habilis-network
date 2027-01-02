@@ -202,7 +202,7 @@ The ephemeral key gives forward secrecy.
 Sender authenticity comes from the Ed25519 signature of the frame, which covers the ciphertext.
 The body of the frame is a JSON envelope: the version `x25519-chacha20poly1305/2`, and the ephemeral key, the nonce and the ciphertext as URL-safe Base64 with no padding.
 A sealed `state` or `meta` body writes its bytes in the same form.
-They are not Base58 because Base58 takes time with the square of the length.
+Base64 takes time in line with the length of a body.
 A relay forwards the frame and can verify the signature, but it cannot open the body.
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.

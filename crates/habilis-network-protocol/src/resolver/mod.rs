@@ -56,7 +56,7 @@ mod tests {
     }
 
     #[test]
-    fn mistyped_mesh_id_reports_an_invalid_gossip_hash() {
+    fn a_mistyped_mesh_id_says_to_make_a_new_one() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut mistyped = known_mesh_id();
         let replacement = if mistyped.ends_with('1') { "2" } else { "1" };
@@ -64,10 +64,9 @@ mod tests {
         let parsed: Result<JoinTarget, _> = mistyped.parse();
         let error = parsed
             .expect_err("the input in this test is not a valid parsed id, so parsing refuses it");
-        assert_eq!(
-            error.to_string(),
-            "invalid gossip hash",
-            "a mistyped mesh id reports an invalid gossip hash"
+        assert!(
+            error.to_string().contains("Make a new one"),
+            "a mistyped mesh id says to make a new one: {error}"
         );
     }
 

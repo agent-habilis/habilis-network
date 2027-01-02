@@ -76,7 +76,11 @@ mod tests {
     #[test]
     fn each_length_of_rest_comes_back() {
         for bytes in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0xff; 32]] {
-            assert_eq!(decode(encode(bytes)).expect("it decodes"), bytes);
+            assert_eq!(
+                decode(encode(bytes)).expect("it decodes"),
+                bytes,
+                "{bytes:?} comes back"
+            );
         }
     }
 

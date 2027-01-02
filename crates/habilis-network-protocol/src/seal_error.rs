@@ -13,7 +13,7 @@
 //!
 //! The envelope is a small JSON object, so it is a valid [`MessageBody`] (UTF-8, no
 //! control characters). Its byte fields are [`base64url`] text: the ciphertext can be
-//! many megabytes, and Base58 takes time with the square of the length.
+//! many megabytes, and Base64 takes time in line with the length.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -672,8 +672,7 @@ mod tests {
         }
     }
 
-    /// The version tells an envelope of the older form, whose fields were Base58, apart before any
-    /// field of it is read.
+    /// The version of an envelope is read before any of its fields.
     #[test]
     fn an_envelope_of_version_1_is_refused_by_its_version() {
         let _guard = ::habilis_network_test_tracing::init();
