@@ -975,21 +975,21 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "sha2",
