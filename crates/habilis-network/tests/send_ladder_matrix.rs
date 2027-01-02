@@ -30,6 +30,7 @@
 use habilis_network::net;
 use habilis_network::net::Bind;
 use tokio::time;
+mod underlay_paths;
 mod until_known;
 
 use std::time::{Duration, Instant};
@@ -570,6 +571,7 @@ async fn apply(cut: Cut, alice: &Member, bob: &Member, carol: &Member) {
                 let from = from.expect("multihop is on");
                 habilis_network_iroh_webrtc_transport::block_udp_to(from, ports);
             }
+            underlay_paths::reselect(&[&alice.membership, &bob.membership]).await;
         }
         Cut::WebRtcUnderlays => block_underlay_rung(Rung::WebRtc, underlays),
         Cut::WebRtcAlice

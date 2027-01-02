@@ -41,6 +41,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+mod underlay_paths;
 mod until_known;
 
 use std::time::{Duration, Instant};
@@ -326,6 +327,9 @@ async fn cut_far_from(far: &Member, far_nick: &str, others: &[(&str, &Member)]) 
     }
     far.block_udp_to(far_app_ports).await;
     habilis_network_iroh_webrtc_transport::block_udp_to(far.underlay_id(), far_underlay_ports);
+    let mut cut: Vec<&Membership> = others.iter().map(|(_, other)| &other.membership).collect();
+    cut.push(&far.membership);
+    underlay_paths::reselect(&cut).await;
 }
 
 /// The relay too, both ways, on the application endpoints and on the underlays: the pair has no

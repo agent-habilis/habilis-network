@@ -23,6 +23,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+mod underlay_paths;
 mod until_known;
 
 use std::time::{Duration, Instant};
@@ -218,6 +219,7 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.underlay_ports(),
         );
     }
+    underlay_paths::reselect(&[&first.membership, &second.membership]).await;
 }
 
 #[test]

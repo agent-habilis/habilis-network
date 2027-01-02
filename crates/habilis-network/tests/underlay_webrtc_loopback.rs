@@ -9,6 +9,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+mod underlay_paths;
 mod until_known;
 
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
-    Routing, Rung, Ticks,
+    Routing, Rung,
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -145,14 +146,6 @@ impl Member {
             .request(|reply| Request::Routing(Routing::ForwardedCells { reply }))
             .await
             .expect("the loop answers")
-    }
-
-    /// Make the underlay select its paths again, after a change of its blocks.
-    async fn reselect_underlay(&self) {
-        self.membership
-            .request(|reply| Request::Ticks(Ticks::ReselectUnderlay { reply }))
-            .await
-            .expect("the loop answers");
     }
 
     fn underlay_id(&self) -> iroh::EndpointId {
@@ -358,9 +351,7 @@ async fn cut_underlay_udp_from_alice(
     }
     habilis_network_iroh_webrtc_transport::block_udp_to(alice.underlay_id(), from_alice);
     habilis_network_iroh_webrtc_transport::block_udp_to(bob.underlay_id(), alice.underlay_ports());
-    for member in [alice, bob, carol] {
-        member.reselect_underlay().await;
-    }
+    underlay_paths::reselect(&[&alice.membership, &bob.membership, &carol.membership]).await;
 }
 
 /// `WebRTC` between alice and bob, both ways, on the application endpoints and on

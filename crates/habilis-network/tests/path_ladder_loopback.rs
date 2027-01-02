@@ -11,6 +11,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+mod underlay_paths;
 mod until_known;
 
 use std::time::{Duration, Instant};
@@ -370,6 +371,7 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.membership.node.underlay_ports().iter().copied(),
         );
     }
+    underlay_paths::reselect(&[&first.membership, &second.membership]).await;
 }
 
 /// Take the `WebRTC` rung away from both ends, on the application endpoint and on
