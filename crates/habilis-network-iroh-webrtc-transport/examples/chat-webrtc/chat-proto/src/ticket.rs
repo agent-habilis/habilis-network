@@ -49,7 +49,7 @@ impl Ticket {
     /// holds an id or relay URL that does not parse.
     pub fn decode(encoded: &str) -> Result<Self, ProtoError> {
         let payload = base64check::decode(encoded.trim(), "ticket")
-            .map_err(|_| ProtoError::Ticket("does not read: it is damaged, or an older release made it. Make a new one"))?;
+            .map_err(|_| ProtoError::Ticket("does not read: it is damaged, or another version made it. Make a new one"))?;
 
         let (&version, rest) = payload
             .split_first()

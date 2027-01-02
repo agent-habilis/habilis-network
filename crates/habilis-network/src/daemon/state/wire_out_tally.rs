@@ -468,7 +468,7 @@ impl WireOutTally {
 #[cfg(test)]
 pub(crate) fn app_frame_with_tag(tag: &str) -> Vec<u8> {
     format!(
-        r#"{{"v":"18.0","id":"i","type":"app","tag":"{tag}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
+        r#"{{"v":"19.0","id":"i","type":"app","tag":"{tag}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
     )
     .into_bytes()
 }
@@ -480,7 +480,7 @@ mod proofs;
 mod tests {
     use super::{CLASS_COUNT, FrameClass, FrameShape, TagBytes, WireOut, by_class};
 
-    const APP: &[u8] = br#"{"v":"18.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"eeea2aca","ext":{}}"#;
+    const APP: &[u8] = br#"{"v":"19.0","id":"00000000-0000-0000-0000-000000000001","type":"app","tag":"app_msg","mesh":"H5G8","author":"alice-bot","ts":1700000000,"body":"hello, golden","pubkey":"ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"eeea2aca","ext":{}}"#;
 
     /// A frame can carry an `ext` of any size, and the `pubkey` that ends the body then lies more than
     /// 2048 bytes from the end. The body still counts: it is not the envelope.
@@ -508,7 +508,7 @@ mod tests {
     fn an_ext_that_imitates_the_envelope_changes_neither_the_body_nor_the_class() {
         let pad = "x".repeat(3000);
         let big = format!(
-            r#"{{"v":"18.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{{"pad":"{pad}","pubkey":"z"}}}}"#
+            r#"{{"v":"19.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{{"pad":"{pad}","pubkey":"z"}}}}"#
         );
         let big_shape = FrameShape::of(big.as_bytes());
         assert_eq!(
@@ -516,7 +516,7 @@ mod tests {
             "a pubkey key inside a large ext moved the end of the body"
         );
 
-        let imitating = br#"{"v":"18.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{"x":1,"shard":{"idx":0}}}"#;
+        let imitating = br#"{"v":"19.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"hello","pubkey":"ab","sig":"cd","ext":{"x":1,"shard":{"idx":0}}}"#;
         let imitating_shape = FrameShape::of(imitating);
         assert_eq!(
             imitating_shape.class,
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_quoted_body_does_not_end_the_body_early() {
-        let frame = br#"{"v":"18.0","id":"i","type":"state","mesh":"m","author":"a","ts":1,"body":"say \",\"pubkey\":\" now","pubkey":"ab","sig":"cd","ext":{}}"#;
+        let frame = br#"{"v":"19.0","id":"i","type":"state","mesh":"m","author":"a","ts":1,"body":"say \",\"pubkey\":\" now","pubkey":"ab","sig":"cd","ext":{}}"#;
         let shape = FrameShape::of(frame);
         assert_eq!(
             shape.class,
@@ -599,7 +599,7 @@ mod tests {
             ("nonsense", FrameClass::Other),
         ] {
             let frame = format!(
-                r#"{{"v":"18.0","id":"i","type":"{wire_type}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
+                r#"{{"v":"19.0","id":"i","type":"{wire_type}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
             );
             assert_eq!(FrameShape::of(frame.as_bytes()).class, class, "{wire_type}");
         }
@@ -609,7 +609,7 @@ mod tests {
     fn the_slice_kinds_are_repair_frames() {
         for wire_type in ["sliceroot", "slicepull", "slicepagerequest", "slicepage"] {
             let frame = format!(
-                r#"{{"v":"18.0","id":"i","type":"{wire_type}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
+                r#"{{"v":"19.0","id":"i","type":"{wire_type}","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","ext":{{}}}}"#
             );
             assert_eq!(
                 FrameShape::of(frame.as_bytes()).class.name(),
@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_frame_with_a_shard_header_is_a_shard() {
-        let frame = br#"{"v":"18.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","shard":{"group":"g","idx":0,"total":2},"ext":{}}"#;
+        let frame = br#"{"v":"19.0","id":"i","type":"app","tag":"t","mesh":"m","author":"a","ts":1,"body":"b","pubkey":"ab","sig":"cd","shard":{"group":"g","idx":0,"total":2},"ext":{}}"#;
         assert_eq!(
             FrameShape::of(frame).class,
             FrameClass::Shard,

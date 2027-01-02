@@ -5,7 +5,7 @@ habilis-network-protocol	habilis-mesh/seal/v1	pinned by seal-envelope-v2-directe
 habilis-network-protocol	habilis-mesh/sym/v1	pinned by seal-symmetric-v1-blob.hex
 habilis-network-protocol	habilis-mesh/v2	pinned by crypto-derive-secret-v2-topic.hex
 habilis-network-protocol	habilis-mesh/topic-seed/v1	pinned by crypto-topic-seed-v1-plain.hex
-habilis-network-protocol	habilis-mesh/msg	pinned by message-canonical-v18-signed-app.hex
+habilis-network-protocol	habilis-mesh/msg	pinned by message-canonical-v19-signed-app.hex
 habilis-network-protocol	habilis-mesh/directory/domain/v1	pinned by directory-mesh-v1-id.txt
 habilis-network-protocol	habilis-mesh/identity-proof/v2	pinned by identity-proof-v2-signed-bytes.hex
 habilis-network-protocol	habilis-mesh/member-key/v1	pinned by identity-member-key-v1-public.hex

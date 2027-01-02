@@ -119,7 +119,7 @@ impl fmt::Display for MeshIdError {
                 write!(formatter, "mesh id has invalid Base64 char(s): {value:?}")
             }
             MeshIdError::InvalidHash => formatter.write_str(
-                "invalid mesh id or invite: it is damaged, or an older release made it. Make a new one",
+                "invalid mesh id or invite: it is damaged, or another version made it. Make a new one",
             ),
         }
     }

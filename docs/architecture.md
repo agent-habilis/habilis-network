@@ -669,7 +669,7 @@ The parser rejects a key with no signature and a signature with no key.
 The signature covers the canonical form of the message with the key and signature fields empty.
 Unknown keys must be ignored, which leaves room for extension.
 
-The parser gates on an **exact** version match, `18.0`.
+The parser gates on an **exact** version match, `19.0`.
 A frame of another version is refused by its version, also when the frame fails to parse on a field that the version changed.
 A `13.0` peer and a `14.0` peer drop every frame of each other.
 Version `13.0` made the recipient of a directed frame an author key: `to` holds 64 lowercase hex digits, and a nickname there is a parse error.
@@ -678,6 +678,8 @@ Version `17.0` made the shared state one signed slice for each author.
 A `16.0` peer sends an automerge change in a `state` or `meta` frame, so a `17.0` build refuses its frames by version.
 Version `18.0` added the digest kinds `SliceRoot`, `SlicePull`, `SlicePageRequest` and `SlicePage`, and removed the resend trailer.
 A `17.0` peer carries no digest kind, so an `18.0` build refuses its frames by version.
+Version `19.0` changed the text of a mesh id, which each frame signs, to URL-safe Base64.
+Without the version, a member of another version would drop each frame as one of another mesh.
 The crypto byte-domains are mixed into every signature and derivation transcript.
 A silent domain change makes verification fail invisibly, and the exact gate turns that into a loud rejection.
 

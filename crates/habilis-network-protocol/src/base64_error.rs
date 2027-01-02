@@ -53,12 +53,12 @@ impl fmt::Display for Base64Error {
         match self {
             Self::Alphabet(what) => write!(
                 formatter,
-                "invalid Base64 in {what}: it is damaged, or an older release made it. Make a new one"
+                "invalid Base64 in {what}: it is damaged, or another version made it. Make a new one"
             ),
             Self::Short(what) => write!(formatter, "{what} too short"),
             Self::Checksum(what) => write!(
                 formatter,
-                "invalid {what} checksum: it is damaged, or an older release made it. Make a new one"
+                "invalid {what} checksum: it is damaged, or another version made it. Make a new one"
             ),
         }
     }
@@ -264,7 +264,7 @@ mod tests {
     fn a_text_that_does_not_read_says_to_make_a_new_one() {
         let _guard = ::habilis_network_test_tracing::init();
         // A checksum that does not match, and a length that no bytes have.
-        for text in ["2UXAThUkdBAbiJNXvCt4YeMGQ9myFg7gJJZSr3pG3MAG", "AAAAA"] {
+        for text in ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAA"] {
             let error = decode(text, "mesh identifier")
                 .expect_err("neither text is read")
                 .to_string();
