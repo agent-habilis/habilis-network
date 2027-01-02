@@ -25,6 +25,21 @@ pub(crate) fn tick_now(state: &state::EventLoopState) {
     }
 }
 
+/// Tests only: nudge each neighbor of the underlay, so that iroh selects the paths to it again.
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub(crate) fn nudge_neighbors(state: &state::EventLoopState) {
+    let (Some(underlay), Some(multihop)) = (state.underlay_webrtc.as_ref(), state.multihop())
+    else {
+        return;
+    };
+    for (_, address) in neighbors_of(state, multihop) {
+        let endpoint = underlay.endpoint.clone();
+        task::spawn(async move {
+            webrtc::nudge_acceptor::nudge_addr(&endpoint, address).await;
+        });
+    }
+}
+
 /// The members that the underlay can name, less the denied ones. The underlay address of a
 /// member is in its signed link-vector, and a member we hold no vector from yet is skipped: it
 /// gets one on a later tick.

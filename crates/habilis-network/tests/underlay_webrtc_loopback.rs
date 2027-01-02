@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use habilis_network::iroh::RelayUrl;
 use habilis_network::membership::{
     self, Blocking, Inbound, Inspect, InspectHost, InspectTest, Membership, Messaging, Request,
-    Routing, Rung,
+    Routing, Rung, Ticks,
 };
 use habilis_network::net::Bind;
 use habilis_network::protocol::{Lookup, Transport};
@@ -145,6 +145,14 @@ impl Member {
             .request(|reply| Request::Routing(Routing::ForwardedCells { reply }))
             .await
             .expect("the loop answers")
+    }
+
+    /// Make the underlay select its paths again, after a change of its blocks.
+    async fn reselect_underlay(&self) {
+        self.membership
+            .request(|reply| Request::Ticks(Ticks::ReselectUnderlay { reply }))
+            .await
+            .expect("the loop answers");
     }
 
     fn underlay_id(&self) -> iroh::EndpointId {
@@ -332,8 +340,14 @@ async fn cut_application_udp_from_alice(alice: &Member, bob: &Member, carol: &Me
 }
 
 /// UDP: alice to bob, and with `with_carol` alice to carol too, on the underlay of
-/// each member. Carol and bob keep it to each other.
-fn cut_underlay_udp_from_alice(alice: &Member, bob: &Member, carol: &Member, with_carol: bool) {
+/// each member. Carol and bob keep it to each other. The sessions of the underlay can be open
+/// already, so each underlay selects its paths again.
+async fn cut_underlay_udp_from_alice(
+    alice: &Member,
+    bob: &Member,
+    carol: &Member,
+    with_carol: bool,
+) {
     let mut from_alice = bob.underlay_ports();
     if with_carol {
         from_alice.extend(carol.underlay_ports());
@@ -344,6 +358,9 @@ fn cut_underlay_udp_from_alice(alice: &Member, bob: &Member, carol: &Member, wit
     }
     habilis_network_iroh_webrtc_transport::block_udp_to(alice.underlay_id(), from_alice);
     habilis_network_iroh_webrtc_transport::block_udp_to(bob.underlay_id(), alice.underlay_ports());
+    for member in [alice, bob, carol] {
+        member.reselect_underlay().await;
+    }
 }
 
 /// `WebRTC` between alice and bob, both ways, on the application endpoints and on
@@ -411,7 +428,7 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
         // (on demand, from a send that a payload path carries; a pair with no such
         // path would never be offered one).
         cut_webrtc_between_alice_and_bob(&alice, &bob).await;
-        cut_underlay_udp_from_alice(&alice, &bob, &carol, false);
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, false).await;
         cut_application_udp_from_alice(&alice, &bob, &carol).await;
         alice
             .wait_for_rung("carol", "webrtc", "alice to carol")
@@ -430,7 +447,7 @@ fn a_cell_is_forwarded_over_a_webrtc_underlay_edge_through_a_third_member() {
 
         // Then the underlay of alice and carol loses UDP too: the edge between them is
         // the WebRTC session, and the only way from alice to bob is carol.
-        cut_underlay_udp_from_alice(&alice, &bob, &carol, true);
+        cut_underlay_udp_from_alice(&alice, &bob, &carol, true).await;
         alice
             .wait_for_rung(
                 "bob",
