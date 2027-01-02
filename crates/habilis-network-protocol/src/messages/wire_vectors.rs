@@ -90,8 +90,8 @@ fn corr() -> CorrId {
 /// The rows, in the order of the folder.
 const ROWS: &[Row] = &[
     Row {
-        file: "message-v18-app-broadcast.json",
-        text: include_str!("../../wire-vectors/message-v18-app-broadcast.json"),
+        file: "message-v19-app-broadcast.json",
+        text: include_str!("../../wire-vectors/message-v19-app-broadcast.json"),
         value: || {
             // The body is shaped like a real consumer's, but it belongs to no data model: the envelope is the
             // subject, and the contract of an application is its own suite's.
@@ -104,8 +104,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-app-directed-uncorrelated.json",
-        text: include_str!("../../wire-vectors/message-v18-app-directed-uncorrelated.json"),
+        file: "message-v19-app-directed-uncorrelated.json",
+        text: include_str!("../../wire-vectors/message-v19-app-directed-uncorrelated.json"),
         value: || {
             let body = concat!(
                 "{\"ref\":\"00000000-0000-0000-0000-000000000001\",",
@@ -118,8 +118,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-app-directed-corr-req.json",
-        text: include_str!("../../wire-vectors/message-v18-app-directed-corr-req.json"),
+        file: "message-v19-app-directed-corr-req.json",
+        text: include_str!("../../wire-vectors/message-v19-app-directed-corr-req.json"),
         value: || {
             Message::fixture(
                 MessageKind::app_to("app_req", key_of_seed(4), Some(corr())),
@@ -128,8 +128,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-app-directed-corr-resp.json",
-        text: include_str!("../../wire-vectors/message-v18-app-directed-corr-resp.json"),
+        file: "message-v19-app-directed-corr-resp.json",
+        text: include_str!("../../wire-vectors/message-v19-app-directed-corr-resp.json"),
         value: || {
             Message::fixture(
                 MessageKind::app_to("app_resp", key_of_seed(4), Some(corr())),
@@ -138,8 +138,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-presence-joined.json",
-        text: include_str!("../../wire-vectors/message-v18-presence-joined.json"),
+        file: "message-v19-presence-joined.json",
+        text: include_str!("../../wire-vectors/message-v19-presence-joined.json"),
         value: || {
             Message::fixture(
                 MessageKind::Presence {
@@ -150,14 +150,14 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-state.json",
-        text: include_str!("../../wire-vectors/message-v18-state.json"),
+        file: "message-v19-state.json",
+        text: include_str!("../../wire-vectors/message-v19-state.json"),
         // A shared-state change rides `State`; its body is the signed slice of its author.
         value: || Message::fixture(MessageKind::State, r#"{"version":2,"value":{"turn":"b"}}"#),
     },
     Row {
-        file: "message-v18-slice-root.json",
-        text: include_str!("../../wire-vectors/message-v18-slice-root.json"),
+        file: "message-v19-slice-root.json",
+        text: include_str!("../../wire-vectors/message-v19-slice-root.json"),
         value: || {
             let state = DigestRoot::new(zero_hash(), 1).expect("one page");
             let meta = DigestRoot::new(ContentHash::of(b"meta"), 2).expect("two pages");
@@ -170,8 +170,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-slice-pull.json",
-        text: include_str!("../../wire-vectors/message-v18-slice-pull.json"),
+        file: "message-v19-slice-pull.json",
+        text: include_str!("../../wire-vectors/message-v19-slice-pull.json"),
         value: || {
             let kind = MessageKind::SlicePull {
                 to: key_of_seed(4),
@@ -182,8 +182,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-slice-page-request.json",
-        text: include_str!("../../wire-vectors/message-v18-slice-page-request.json"),
+        file: "message-v19-slice-page-request.json",
+        text: include_str!("../../wire-vectors/message-v19-slice-page-request.json"),
         value: || {
             let kind = MessageKind::SlicePageRequest {
                 to: key_of_seed(4),
@@ -194,8 +194,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-slice-page.json",
-        text: include_str!("../../wire-vectors/message-v18-slice-page.json"),
+        file: "message-v19-slice-page.json",
+        text: include_str!("../../wire-vectors/message-v19-slice-page.json"),
         value: || {
             let entries = vec![DigestEntry::new(key_of_seed(1), 1, zero_hash())];
             let page = DigestPage::build(&entries, 1, 0, 1).expect("a page of one row");
@@ -208,29 +208,29 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-presence-left.json",
-        text: include_str!("../../wire-vectors/message-v18-presence-left.json"),
+        file: "message-v19-presence-left.json",
+        text: include_str!("../../wire-vectors/message-v19-presence-left.json"),
         value: || presence(PresenceSubtype::Left),
     },
     Row {
-        file: "message-v18-presence-alive.json",
-        text: include_str!("../../wire-vectors/message-v18-presence-alive.json"),
+        file: "message-v19-presence-alive.json",
+        text: include_str!("../../wire-vectors/message-v19-presence-alive.json"),
         value: || presence(PresenceSubtype::Alive),
     },
     Row {
-        file: "message-v18-peer-info.json",
-        text: include_str!("../../wire-vectors/message-v18-peer-info.json"),
+        file: "message-v19-peer-info.json",
+        text: include_str!("../../wire-vectors/message-v19-peer-info.json"),
         // The envelope is the subject: the body of a peer info is the business of the engine.
         value: || Message::fixture(MessageKind::PeerInfo, "{}"),
     },
     Row {
-        file: "message-v18-ping.json",
-        text: include_str!("../../wire-vectors/message-v18-ping.json"),
+        file: "message-v19-ping.json",
+        text: include_str!("../../wire-vectors/message-v19-ping.json"),
         value: || Message::fixture(MessageKind::Ping, ""),
     },
     Row {
-        file: "message-v18-pong.json",
-        text: include_str!("../../wire-vectors/message-v18-pong.json"),
+        file: "message-v19-pong.json",
+        text: include_str!("../../wire-vectors/message-v19-pong.json"),
         value: || {
             let probe = MessageId::from("00000000-0000-0000-0000-0000000000bb");
             Message::fixture(
@@ -243,16 +243,16 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-proof-request.json",
-        text: include_str!("../../wire-vectors/message-v18-proof-request.json"),
+        file: "message-v19-proof-request.json",
+        text: include_str!("../../wire-vectors/message-v19-proof-request.json"),
         value: || {
             let kind = MessageKind::ProofRequest { to: key_of_seed(4) };
             Message::fixture(kind, "")
         },
     },
     Row {
-        file: "message-v18-meta.json",
-        text: include_str!("../../wire-vectors/message-v18-meta.json"),
+        file: "message-v19-meta.json",
+        text: include_str!("../../wire-vectors/message-v19-meta.json"),
         // A meta event has the shape of a state event: a version and a value of its author.
         value: || {
             Message::fixture(
@@ -262,29 +262,29 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-link-state.json",
-        text: include_str!("../../wire-vectors/message-v18-link-state.json"),
+        file: "message-v19-link-state.json",
+        text: include_str!("../../wire-vectors/message-v19-link-state.json"),
         // The body of a link state is a link vector, a string to this layer.
         value: || Message::fixture(MessageKind::LinkState, r#"{"seq":1}"#),
     },
     Row {
-        file: "message-v18-unsigned-app.json",
-        text: include_str!("../../wire-vectors/message-v18-unsigned-app.json"),
+        file: "message-v19-unsigned-app.json",
+        text: include_str!("../../wire-vectors/message-v19-unsigned-app.json"),
         value: golden_app,
     },
     Row {
-        file: "message-v18-signed-app.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-app.json"),
+        file: "message-v19-signed-app.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-app.json"),
         value: || signed(golden_app()),
     },
     Row {
-        file: "message-v18-signed-presence.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-presence.json"),
+        file: "message-v19-signed-presence.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-presence.json"),
         value: || signed(presence(PresenceSubtype::Joined)),
     },
     Row {
-        file: "message-v18-signed-pong.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-pong.json"),
+        file: "message-v19-signed-pong.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-pong.json"),
         value: || {
             let probe = MessageId::from("00000000-0000-0000-0000-0000000000bb");
             let kind = MessageKind::Pong {
@@ -295,8 +295,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-signed-slice-pull.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-slice-pull.json"),
+        file: "message-v19-signed-slice-pull.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-slice-pull.json"),
         value: || {
             let kind = MessageKind::SlicePull {
                 to: key_of_seed(4),
@@ -307,8 +307,8 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-signed-state.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-state.json"),
+        file: "message-v19-signed-state.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-state.json"),
         value: || {
             signed(Message::fixture(
                 MessageKind::State,
@@ -317,18 +317,18 @@ const ROWS: &[Row] = &[
         },
     },
     Row {
-        file: "message-v18-shard.json",
-        text: include_str!("../../wire-vectors/message-v18-shard.json"),
+        file: "message-v19-shard.json",
+        text: include_str!("../../wire-vectors/message-v19-shard.json"),
         value: shard_frame,
     },
     Row {
-        file: "message-v18-signed-shard.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-shard.json"),
+        file: "message-v19-signed-shard.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-shard.json"),
         value: || signed(shard_frame()),
     },
     Row {
-        file: "message-v18-signed-ext.json",
-        text: include_str!("../../wire-vectors/message-v18-signed-ext.json"),
+        file: "message-v19-signed-ext.json",
+        text: include_str!("../../wire-vectors/message-v19-signed-ext.json"),
         value: || signed(ext_frame()),
     },
 ];
@@ -428,44 +428,44 @@ struct Canonical {
 
 const CANONICAL: &[Canonical] = &[
     Canonical {
-        file: "message-canonical-v18-unsigned-app.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-unsigned-app.hex"),
-        of: "message-v18-unsigned-app.json",
+        file: "message-canonical-v19-unsigned-app.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-unsigned-app.hex"),
+        of: "message-v19-unsigned-app.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-app.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-app.hex"),
-        of: "message-v18-signed-app.json",
+        file: "message-canonical-v19-signed-app.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-app.hex"),
+        of: "message-v19-signed-app.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-presence.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-presence.hex"),
-        of: "message-v18-signed-presence.json",
+        file: "message-canonical-v19-signed-presence.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-presence.hex"),
+        of: "message-v19-signed-presence.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-pong.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-pong.hex"),
-        of: "message-v18-signed-pong.json",
+        file: "message-canonical-v19-signed-pong.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-pong.hex"),
+        of: "message-v19-signed-pong.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-slice-pull.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-slice-pull.hex"),
-        of: "message-v18-signed-slice-pull.json",
+        file: "message-canonical-v19-signed-slice-pull.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-slice-pull.hex"),
+        of: "message-v19-signed-slice-pull.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-state.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-state.hex"),
-        of: "message-v18-signed-state.json",
+        file: "message-canonical-v19-signed-state.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-state.hex"),
+        of: "message-v19-signed-state.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-shard.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-shard.hex"),
-        of: "message-v18-signed-shard.json",
+        file: "message-canonical-v19-signed-shard.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-shard.hex"),
+        of: "message-v19-signed-shard.json",
     },
     Canonical {
-        file: "message-canonical-v18-signed-ext.hex",
-        text: include_str!("../../wire-vectors/message-canonical-v18-signed-ext.hex"),
-        of: "message-v18-signed-ext.json",
+        file: "message-canonical-v19-signed-ext.hex",
+        text: include_str!("../../wire-vectors/message-canonical-v19-signed-ext.hex"),
+        of: "message-v19-signed-ext.json",
     },
 ];
 
@@ -478,24 +478,24 @@ struct Hash {
 
 const HASHES: &[Hash] = &[
     Hash {
-        file: "message-content-hash-v18-unsigned-app.txt",
-        text: include_str!("../../wire-vectors/message-content-hash-v18-unsigned-app.txt"),
-        of: "message-v18-unsigned-app.json",
+        file: "message-content-hash-v19-unsigned-app.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v19-unsigned-app.txt"),
+        of: "message-v19-unsigned-app.json",
     },
     Hash {
-        file: "message-content-hash-v18-signed-app.txt",
-        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-app.txt"),
-        of: "message-v18-signed-app.json",
+        file: "message-content-hash-v19-signed-app.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v19-signed-app.txt"),
+        of: "message-v19-signed-app.json",
     },
     Hash {
-        file: "message-content-hash-v18-signed-shard.txt",
-        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-shard.txt"),
-        of: "message-v18-signed-shard.json",
+        file: "message-content-hash-v19-signed-shard.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v19-signed-shard.txt"),
+        of: "message-v19-signed-shard.json",
     },
     Hash {
-        file: "message-content-hash-v18-signed-ext.txt",
-        text: include_str!("../../wire-vectors/message-content-hash-v18-signed-ext.txt"),
-        of: "message-v18-signed-ext.json",
+        file: "message-content-hash-v19-signed-ext.txt",
+        text: include_str!("../../wire-vectors/message-content-hash-v19-signed-ext.txt"),
+        of: "message-v19-signed-ext.json",
     },
 ];
 
@@ -556,36 +556,36 @@ fn the_content_hash_of_each_message_is_pinned() {
 /// fixture.
 fn vector_of(kind: &MessageKind) -> &'static str {
     match kind {
-        MessageKind::App { .. } => "message-v18-app-broadcast.json",
+        MessageKind::App { .. } => "message-v19-app-broadcast.json",
         MessageKind::Presence { subtype } => presence_vector_of(*subtype),
-        MessageKind::PeerInfo => "message-v18-peer-info.json",
-        MessageKind::Ping => "message-v18-ping.json",
-        MessageKind::Pong { .. } => "message-v18-pong.json",
-        MessageKind::ProofRequest { .. } => "message-v18-proof-request.json",
-        MessageKind::SliceRoot { .. } => "message-v18-slice-root.json",
-        MessageKind::SlicePull { .. } => "message-v18-slice-pull.json",
-        MessageKind::SlicePageRequest { .. } => "message-v18-slice-page-request.json",
-        MessageKind::SlicePage { .. } => "message-v18-slice-page.json",
-        MessageKind::State => "message-v18-state.json",
-        MessageKind::Meta => "message-v18-meta.json",
-        MessageKind::LinkState => "message-v18-link-state.json",
+        MessageKind::PeerInfo => "message-v19-peer-info.json",
+        MessageKind::Ping => "message-v19-ping.json",
+        MessageKind::Pong { .. } => "message-v19-pong.json",
+        MessageKind::ProofRequest { .. } => "message-v19-proof-request.json",
+        MessageKind::SliceRoot { .. } => "message-v19-slice-root.json",
+        MessageKind::SlicePull { .. } => "message-v19-slice-pull.json",
+        MessageKind::SlicePageRequest { .. } => "message-v19-slice-page-request.json",
+        MessageKind::SlicePage { .. } => "message-v19-slice-page.json",
+        MessageKind::State => "message-v19-state.json",
+        MessageKind::Meta => "message-v19-meta.json",
+        MessageKind::LinkState => "message-v19-link-state.json",
     }
 }
 
 /// The fixture that stands for a presence subtype.
 fn presence_vector_of(subtype: PresenceSubtype) -> &'static str {
     match subtype {
-        PresenceSubtype::Joined => "message-v18-presence-joined.json",
-        PresenceSubtype::Left => "message-v18-presence-left.json",
-        PresenceSubtype::Alive => "message-v18-presence-alive.json",
+        PresenceSubtype::Joined => "message-v19-presence-joined.json",
+        PresenceSubtype::Left => "message-v19-presence-left.json",
+        PresenceSubtype::Alive => "message-v19-presence-alive.json",
     }
 }
 
 /// The fixture that stands for a channel: a slice kind that names it.
 fn channel_vector_of(channel: Channel) -> &'static str {
     match channel {
-        Channel::State => "message-v18-slice-pull.json",
-        Channel::Meta => "message-v18-slice-page-request.json",
+        Channel::State => "message-v19-slice-pull.json",
+        Channel::Meta => "message-v19-slice-page-request.json",
     }
 }
 
@@ -627,7 +627,7 @@ fn each_kind_subtype_and_channel_has_its_fixture() {
 }
 
 /// The file of a message whose `ts` is one above the bound.
-const TIMESTAMP_ABOVE_BOUND_FILE: &str = "message-v18-timestamp-above-bound.json";
+const TIMESTAMP_ABOVE_BOUND_FILE: &str = "message-v19-timestamp-above-bound.json";
 
 /// A message whose `ts` is one above the bound that a JSON integer holds exactly in `JavaScript` is refused by the reader, and the writer
 /// refuses to make one; the bound itself, and its negative, are written and read.
@@ -635,7 +635,7 @@ const TIMESTAMP_ABOVE_BOUND_FILE: &str = "message-v18-timestamp-above-bound.json
 fn a_timestamp_above_the_bound_is_refused_both_ways() {
     let _guard = ::habilis_network_test_tracing::init();
     let above = without_newline(include_str!(
-        "../../wire-vectors/message-v18-timestamp-above-bound.json"
+        "../../wire-vectors/message-v19-timestamp-above-bound.json"
     ));
     assert!(
         Message::parse(above.as_bytes()).is_err(),
@@ -670,7 +670,7 @@ fn a_timestamp_above_the_bound_is_refused_both_ways() {
 fn a_page_index_above_the_bound_is_refused() {
     let _guard = ::habilis_network_test_tracing::init();
     let request = without_newline(include_str!(
-        "../../wire-vectors/message-v18-slice-page-request.json"
+        "../../wire-vectors/message-v19-slice-page-request.json"
     ));
     let at_bound = request.replace(r#""index":3"#, r#""index":9007199254740991"#);
     let above = request.replace(r#""index":3"#, r#""index":9007199254740992"#);

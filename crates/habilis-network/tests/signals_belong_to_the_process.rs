@@ -120,7 +120,8 @@ async fn setup(base: &Path, nickname: &Nickname) -> EventLoopConfig {
 
 /// A file in the place of the chunk folder, so that the store of the run does not open.
 fn break_the_store(base: &Path, config: &EventLoopConfig, nickname: &Nickname) {
-    let mesh_dir = util::mesh_runtime_dir(base, config.mesh_id().as_str());
+    let mesh_dir =
+        util::mesh_runtime_dir(base, &util::FileStem::of_mesh(config.mesh_id().as_str()));
     private_dir(&mesh_dir);
     fs::write(mesh_dir.join(format!("{nickname}.chunks")), b"not a folder")
         .expect("a file in the place of the chunk folder");

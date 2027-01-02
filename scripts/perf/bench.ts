@@ -21,7 +21,7 @@
 // n<i>.err (the tracing log of daemon i, which holds the census lines) and `done`. summarize.ts reads it.
 
 import { spawn } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir, loadavg, cpus, hostname, platform } from "node:os";
 import path from "node:path";
 import { availableBytes } from "./avail.ts";
@@ -187,9 +187,15 @@ async function cleanup(): Promise<void> {
   await Promise.all(Array.from({ length: NODES }, (_, k) => cli(["leave", gossip, "--nickname", nick(k + 1)]).catch(() => null)));
 }
 
-// The mesh prefix of the runtime folder is the head of the gossip id.
+// The folder of the mesh is a hash of the gossip id, so the run finds it by the newest log of node 1:
+// the runtime folder also holds the meshes of earlier runs.
 function collectLogs(): number[] {
-  const dir = `${RUNTIME}/${gossip.slice(0, 16)}`;
+  const first = `${nick(1)}.tracing.log`;
+  const folders = readdirSync(RUNTIME)
+    .map((name) => `${RUNTIME}/${name}`)
+    .filter((folder) => existsSync(`${folder}/${first}`));
+  folders.sort((left, right) => statSync(`${right}/${first}`).mtimeMs - statSync(`${left}/${first}`).mtimeMs);
+  const dir = folders[0] ?? RUNTIME;
   const missing: number[] = [];
   for (let i = 1; i <= NODES; i++) {
     const log = `${dir}/${nick(i)}.tracing.log`;

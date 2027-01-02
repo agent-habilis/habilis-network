@@ -97,6 +97,12 @@ jobs:
           bun test scripts/style-check
           bun scripts/style-check/style-check.ts
 
+      # Ids, tickets and sealed bytes are URL-safe Base64.
+      - name: One text form of bytes
+        run: |
+          bun test scripts/base64-only/base64-only.test.ts
+          bun scripts/base64-only/base64-only.ts
+
       # Every script is TypeScript run with Bun (AGENTS.md, "Scripts").
       - name: Script language
         run: |
@@ -202,13 +208,32 @@ jobs:
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  # The Kani proofs (AGENTS.md, "Kani"). On a pull request only the proof crates that the diff
-  # reaches run, so the job needs the history for the merge base with `origin/main`. Kani is
-  # installed from a pinned release and cached with its CBMC bundle, so a run does not download
-  # them again. `cargo task ci` does not run this: the local gate works without CBMC.
+  # The Kani proofs (AGENTS.md, "Kani"), in one shard for the engine and one for the other proof crates. Branch
+  # protection requires this name, so it gates the shards: a skipped or cancelled shard is no success.
   kani:
     name: Kani
+    if: always()
+    needs: [kani-shard]
     runs-on: ubuntu-latest
+    steps:
+      - name: All Kani shards passed
+        env:
+          SHARDS: ${{ needs.kani-shard.result }}
+        run: |
+          echo "Kani (engine), Kani (rest): $SHARDS"
+          [ "$SHARDS" = success ]
+
+  # On a pull request only the proof crates that the diff reaches run, so the job needs the
+  # history for the merge base with `origin/main`. Kani is installed from a pinned release and
+  # cached with its CBMC bundle, so a run does not download them again. `cargo task ci` does not
+  # run this: the local gate works without CBMC.
+  kani-shard:
+    name: Kani (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [engine, rest]
     # A harness that does not end holds the runner for the default six hours.
     timeout-minutes: 45
 
@@ -224,7 +249,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: kani-0.69.0
+          # A key per shard: each one builds other crates, with other features.
+          shared-key: kani-0.69.0-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # The Kani binaries are in the next cache, keyed by version, so this one holds only the build.
           cache-bin: false
@@ -247,11 +273,11 @@ jobs:
 
       - name: Proofs of the changed crates
         if: github.event_name == 'pull_request'
-        run: cargo task kani --changed
+        run: cargo task kani --changed --shard ${{ matrix.shard }}
 
       - name: Proofs
         if: github.event_name != 'pull_request'
-        run: cargo task kani
+        run: cargo task kani --shard ${{ matrix.shard }}
 
   # The mutants of the lines that a pull request changes: a test suite that stays green under one does not pin that line.
   # Report only: it never fails the pull request, and `cargo task mutants` says what it found in the job summary. It runs

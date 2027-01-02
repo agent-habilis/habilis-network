@@ -44,8 +44,15 @@ fn round_trip_loopback() {
         .expect("the fixture seed, name and loopback config form a valid mesh");
     let encoded = mesh.to_string();
     assert!(
-        encoded.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-        "id must be bare ASCII Base58: {encoded}"
+        encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        "id must be bare URL-safe Base64: {encoded}"
+    );
+    // A command line reads a text that starts with `-` as a flag.
+    assert!(
+        encoded.starts_with('A'),
+        "the version is the first byte: {encoded}"
     );
     let decoded: LockedMesh = encoded
         .parse()
@@ -562,7 +569,7 @@ fn topic_round_trips_through_from_str() {
 #[test]
 fn a_prefixed_id_is_rejected() {
     let _guard = ::habilis_network_test_tracing::init();
-    // An id is bare Base58Check, so a prefix is corruption, and the checksum
+    // An id is bare Base64Check, so a prefix is corruption, and the checksum
     // says so.
     let encoded = Mesh::try_new(dummy_seed(), dummy_name(), MeshConfig::loopback())
         .expect("the fixture seed, name and loopback config form a valid mesh")
@@ -696,7 +703,7 @@ mod prop {
     use habilis_network_property::{Paths, Property, bytes, mutated, overwritten};
 
     use super::{LockedMesh, Mesh, MeshConfig, MeshName};
-    use crate::base58check;
+    use crate::base64check;
     use crate::crypto::Seed;
     use crate::generate::{mesh_config, mesh_name, seed};
 
@@ -743,21 +750,21 @@ mod prop {
                 assert_one_spelling(&locked.to_string()),
                 "a written id parses"
             );
-            let valid = base58check::decode(&locked.to_string(), "mesh identifier")
+            let valid = base64check::decode(&locked.to_string(), "mesh identifier")
                 .expect("an id that this code wrote");
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &valid)?;
-            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            paths.record(assert_one_spelling(&base64check::encode(&edited)));
             let other = overwritten(input, &valid)?;
-            paths.record(assert_one_spelling(&base58check::encode(&other)));
+            paths.record(assert_one_spelling(&base64check::encode(&other)));
             // An edit rarely hits the byte of the version, so it gets its own input.
             let mut retagged = valid.clone();
             if let Some(version) = retagged.first_mut() {
                 *version = input.arbitrary()?;
             }
-            paths.record(assert_one_spelling(&base58check::encode(&retagged)));
+            paths.record(assert_one_spelling(&base64check::encode(&retagged)));
             let raw = bytes(input, 0..=120)?;
-            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&base64check::encode(&raw)));
             paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
 
             Ok(())
@@ -831,7 +838,7 @@ mod prop {
     }
 
     #[test]
-    fn prop_bare_base58() {
+    fn prop_bare_base64() {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(256).check(|input| {
             let id = open_id(seed(input)?, mesh_name(input)?);
@@ -1105,13 +1112,13 @@ struct PathRelayId {
 const PATH_RELAY_IDS: [PathRelayId; 2] = [
     PathRelayId {
         relay: "https://host.example/path",
-        id: "apDGwhn8Hj6SrnLoWCKpssSZZK19Php8oiyHhoER6j8NdYRiLeiDhsi2r2K6TGiT2RYQ7xzzvqMbTzvUqPx4TnW9AosrWmbKe7Hd",
+        id: "AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBHRlc3QeAAwBGQBodHRwczovL2hvc3QuZXhhbXBsZS9wYXRoDyLxDUQ",
         topic: "8778017b3bc72a9262e2f71b4535e57e0caf004aaa6f57caf7e3acfd23449e2b",
         door: "0721c185d4d531efd6ede440cb7d49b95cf485e4a0b319b2c8690c6674966104",
     },
     PathRelayId {
         relay: "https://host.example/path/",
-        id: "3aFPBNSzBApo38j8QFrz6KXdphcTe3D93TEFSj54DNGwYUHi5TjSy29zLbhsc7gHX3nGuSKD6hcXC35XZDjaJg5Hqqfx4sv8c3cMzB",
+        id: "AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBHRlc3QfAAwBGgBodHRwczovL2hvc3QuZXhhbXBsZS9wYXRoLw--blp8",
         topic: "b27397620b045244ffab8b5cbb3af042ea2f4d156b6c36be6b735e850d28bdbe",
         door: "d5b844cc142441446e3725da60865ff193d2e8813d41f5e37f803013ca67e865",
     },

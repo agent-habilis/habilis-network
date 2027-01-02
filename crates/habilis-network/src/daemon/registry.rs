@@ -32,8 +32,8 @@ const LOCKS_FOLDER: &str = "locks";
 /// The most that is read of a lock file: a record is under 1 kB, and a wrong file is not read into memory.
 const RECORD_LIMIT: u64 = 64 * 1024;
 
-/// The lock file of the daemon of `nickname` on `mesh`: `<runtime base>/locks/<mesh folder>-<nickname>.lock`.
-/// The mesh folder is the first 16 characters of the mesh id.
+/// The lock file of the daemon of `nickname` on `mesh`: `<runtime base>/locks/<mesh stem>-<nickname stem>.lock`.
+/// A stem is the [`FileStem`](util::FileStem) of the mesh id or of the nickname.
 ///
 /// # Examples
 ///
@@ -51,9 +51,10 @@ const RECORD_LIMIT: u64 = 64 * 1024;
 /// ```
 #[must_use]
 pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> PathBuf {
-    let folder = util::mesh_prefix(mesh.as_str());
+    let folder = util::FileStem::of_mesh(mesh.as_str());
+    let member = util::FileStem::of_nickname(nickname.as_str());
     base.join(LOCKS_FOLDER)
-        .join(format!("{folder}-{nickname}.lock"))
+        .join(format!("{folder}-{member}.lock"))
 }
 
 /// The lock files of the runtime base: the regular files of `<runtime base>/locks`, in no fixed order. A link or a
@@ -227,6 +228,8 @@ mod tests {
     use std::time::Duration;
     use std::{env, fs, io, process, thread};
 
+    use crate::util::FileStem;
+
     use super::{DaemonRecord, read_record, registry, wait_daemon_lock};
     use crate::protocol::{Mesh, MeshConfig, MeshId, MeshName, Nickname, Seed};
     use crate::util::js_number::JsUint;
@@ -252,6 +255,26 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// The stem of a mesh folder holds no `-`, so the first one of a lock name ends it.
+    #[test]
+    fn a_lock_name_splits_in_1_way() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mesh = a_record().mesh;
+        for text in ["calm-otter", "Alice", "a--b", "x-", "\u{e9}t\u{e9}"] {
+            let nickname = Nickname::try_new(text).expect("a nickname");
+            let path = super::daemon_lock_path(Path::new("/tmp/base"), &mesh, &nickname);
+            let name: &str = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .expect("a name");
+
+            let (folder, member) = name.split_once('-').expect("2 parts");
+
+            assert_eq!(folder, FileStem::of_mesh(mesh.as_str()).as_str(), "{name}");
+            assert_eq!(member, FileStem::of_nickname(text).as_str(), "{name}");
         }
     }
 

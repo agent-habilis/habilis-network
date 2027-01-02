@@ -40,10 +40,11 @@ name = "habilis_network_util"
 path = "src/lib.rs"
 
 # The bottom of the stack: no iroh, no engine modules, and serde only for the `js_number` types. Everything
-# here is either std, the two syscalls in `mesh_prefix`/`resident_memory`, or
+# here is either std, the two syscalls in `resident_memory`, or
 # tokio's `AsyncBufRead` for `bounded_read`.
 [dependencies]
 libc = { workspace = true, optional = true }
+sha2.workspace = true
 serde.workspace = true
 tracing.workspace = true
 web-time.workspace = true
