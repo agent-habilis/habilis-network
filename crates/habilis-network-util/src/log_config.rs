@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[cfg(feature = "host")]
-#[cfg(feature = "host")]
 use crate::file_stem::{FileStem, OfMesh, OfNickname};
+#[cfg(feature = "host")]
 use crate::tuning::LOG_FILE_MAX_BYTES;
 
 use std::env;
