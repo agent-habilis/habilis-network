@@ -193,13 +193,40 @@ mod tests {
         );
     }
 
-    /// A peer with a UDP path that no probe has proven direct is asked for too on a lookup-only
-    /// relay, but its direct path comes from the probe, so no session is wanted for it.
+    /// A peer that advertises a UDP address and that a probe found on the relay only has no direct path to
+    /// wait for, and no open connection has to show it. The first send wants the session.
+    #[test]
+    fn a_send_to_a_peer_that_a_probe_found_on_the_relay_only_wants_a_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (mut state, bob) = state_knowing_bob();
+        state.names.insert(test_key("bob"), nick("bob"));
+        state.bind_peer_endpoint(
+            test_key("bob"),
+            nick("bob"),
+            iroh::EndpointAddr::new(bob).with_ip_addr("127.0.0.1:4000".parse().expect("addr")),
+        );
+        state.local_udp_transport = UdpTransport::Present;
+        state.direct.insert(bob, DirectState::RelayOnly);
+        assert_eq!(state.pair_path_kind(bob), None, "no connection is open");
+
+        ask_lane(&mut state, bob);
+
+        assert!(
+            state.lane_session_wanted(bob, clock::Instant::now()),
+            "the first send asks for the session"
+        );
+    }
+
+    /// A peer whose connection reads UDP and that no probe has proven yet is asked for too on a
+    /// lookup-only relay, but its direct path is there, so no session is wanted for it.
     #[test]
     fn a_send_to_a_peer_with_an_udp_path_does_not_want_a_session() {
+        use crate::transport::probe::PathKind;
+
         let _guard = ::habilis_network_test_tracing::init();
         let (mut state, bob) = state_knowing_bob();
         state.direct.insert(bob, DirectState::RelayOnly);
+        state.path_kinds.insert(bob, PathKind::Udp);
         state.names.insert(test_key("bob"), nick("bob"));
         state.bind_peer_endpoint(
             test_key("bob"),

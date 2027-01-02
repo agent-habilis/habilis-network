@@ -299,8 +299,8 @@ pub(crate) fn can_unicast(eid: EndpointId, state: &EventLoopState) -> bool {
 }
 
 /// A directed send to `eid` whose direct path is not proven yet, on a mesh where the relay is lookup
-/// only, asks for its lane session: the peer is marked wanted if it needs a lane or reads as the
-/// relay. It returns whether the send is such a send, and the peer is then a candidate for the
+/// only, asks for its lane session: the peer is marked wanted if it needs a lane, reads as the
+/// relay, or has no open connection and a probe found it on the relay only. It returns whether the send is such a send, and the peer is then a candidate for the
 /// offer. A pair that a probe stored as relay-only is asked for too: the stored state refuses
 /// nothing.
 pub(crate) fn ask_lane(state: &mut EventLoopState, eid: EndpointId) -> bool {
@@ -316,8 +316,12 @@ fn want_lane_if_needed(state: &mut EventLoopState, eid: EndpointId) {
         webrtc::session_policy::pair_needs_lane(&address, state.local_udp_transport)
     });
     // A pair that lost its direct path reads as the relay: if its offer failed, nobody would
-    // offer again, so the parked frame asks.
-    let reads_as_relay = state.pair_path_kind(eid) == Some(PathKind::Relay);
+    // offer again, so the parked frame asks. With no open connection to read, the verdict of the
+    // last probe says it.
+    let reads_as_relay = state.pair_path_kind(eid).map_or_else(
+        || super::route::relay_only(eid, state),
+        |kind| kind == PathKind::Relay,
+    );
     if needs_lane || reads_as_relay {
         state.want_lane_session(eid, clock::Instant::now());
     }
