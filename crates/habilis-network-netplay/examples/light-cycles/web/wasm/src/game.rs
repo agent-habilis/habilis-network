@@ -139,16 +139,12 @@ impl Game {
 
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let roster: Vec<(String, String)> = self
-            .descriptor
-            .as_ref()
-            .map(|desc| {
-                let entry = |pubkey: &String| (pubkey.clone(), self.nick_for(pubkey).to_owned());
-                desc.roster.iter().map(entry).collect()
-            })
-            .unwrap_or_default();
+        let roster: Vec<(String, String)> = self.descriptor.as_ref().map_or_default(|desc| {
+            let entry = |pubkey: &String| (pubkey.clone(), self.nick_for(pubkey).to_owned());
+            desc.roster.iter().map(entry).collect()
+        });
         let pubkey = self.transport.local_pubkey();
-        let my_pubkey: String = pubkey.map(|key| key.to_string()).unwrap_or_default();
+        let my_pubkey: String = pubkey.map_or_default(|key| key.to_string());
         let current = self.lobby.as_ref();
         let present = current.map_or(1, |lobby| lobby.present().count());
         let syncing = self

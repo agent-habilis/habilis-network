@@ -4,12 +4,12 @@ use crate::node::open_plan::{LanePlan, LaneState, OpenFacts, OpenPlan};
 
 /// For every four facts: a refused relay means a direct path in every plan that connects; the open ends up front exactly
 /// when only a data channel could carry the bytes and the pair has none and the relay is refused; a failure to dial the
-/// data channel ends the open exactly when the relay is refused.
+/// data channel ends the open exactly when the relay is refused; and a session that is open is never dialed again.
 #[kani::proof]
 fn a_refused_relay_requires_a_direct_path_and_a_lane_failure_is_fatal_only_then() {
-    let lane_states = [LaneState::Unavailable, LaneState::Ready];
+    let lane_states = [LaneState::Unavailable, LaneState::Ready, LaneState::Open];
     let which: usize = kani::any();
-    kani::assume(which < 2);
+    kani::assume(which < 3);
     let facts = OpenFacts {
         needs_lane: kani::any(),
         lane: lane_states[which],
@@ -39,7 +39,7 @@ fn a_refused_relay_requires_a_direct_path_and_a_lane_failure_is_fatal_only_then(
         );
         assert!(
             (lane != LanePlan::Skip) == (facts.needs_lane && facts.lane == LaneState::Ready),
-            "a lane is dialed exactly when it is wanted and possible"
+            "a lane is dialed exactly when it is wanted, possible and not open"
         );
     }
     kani::cover!(
@@ -64,7 +64,7 @@ fn a_refused_relay_requires_a_direct_path_and_a_lane_failure_is_fatal_only_then(
         plan == OpenPlan::Connect {
             lane: LanePlan::Skip,
             require_direct: true
-        },
-        "a pair that needs no lane and takes no relay"
+        } && facts.lane == LaneState::Open,
+        "a session that is open is kept"
     );
 }

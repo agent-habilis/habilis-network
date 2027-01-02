@@ -22,8 +22,8 @@ use crate::topology::Topology;
 
 use super::delivered::Delivered;
 use super::{
-    Charged, DEFAULT_REFUSED_CLOSE_AFTER, LOG_TARGET, MAX_WRITERS, RelayRule, WRITER_QUEUE,
-    WriterPool, path_list, paths_of, writer_task,
+    Charged, DEFAULT_REFUSED_CLOSE_AFTER, LOG_TARGET, RelayRule, WRITER_QUEUE, WriterPool,
+    path_list, paths_of, writer_task,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -255,12 +255,10 @@ impl Forwarder {
     #[cfg(feature = "test-hooks")]
     pub(crate) fn writer_paths(&self, hop: UnderlayId) -> Option<Vec<(TransportAddr, bool)>> {
         let connection = {
-            let connections = self
-                .pool
-                .connections
-                .lock()
-                .expect("connections mutex poisoned");
-            connections.get(&hop).cloned()
+            let writers = self.pool.writers.lock().expect("writers mutex poisoned");
+            writers
+                .get(&hop)
+                .and_then(|writer| writer.connection.clone())
         }?;
         Some(paths_of(&connection))
     }
@@ -412,11 +410,11 @@ impl Forwarder {
 
     fn writer_for(&self, key: UnderlayId) -> Option<mpsc::Sender<Charged>> {
         let writers = self.pool.writers.lock().expect("writers mutex poisoned");
-        writers.get(&key).cloned()
+        writers.get(&key).map(|writer| writer.queue.clone())
     }
 
     /// Insert and spawn a fresh writer task for `dst`, replacing any dead entry.
-    /// `None` once [`MAX_WRITERS`] are live.
+    /// `None` once [`MAX_WRITERS`](super::MAX_WRITERS) are live.
     ///
     /// Refusing rather than evicting is deliberate: a flood of cells for invented destinations must not walk the
     /// real neighbours out of the map. Each spawned writer gives up after `DIAL_ATTEMPTS` and removes its own
@@ -424,16 +422,10 @@ impl Forwarder {
     fn spawn_writer(&self, dst: EndpointAddr, app_id: AppId) -> Option<mpsc::Sender<Charged>> {
         let key = UnderlayId::new(dst.id);
         let (tx, rx) = mpsc::channel(WRITER_QUEUE);
-        {
-            let mut writers = self.pool.writers.lock().expect("writers mutex poisoned");
-            if writers.len() >= MAX_WRITERS && !writers.contains_key(&key) {
-                drop(writers);
-                self.note_drop("next-hop writer ceiling reached");
-                return None;
-            }
-            writers.insert(key, tx.clone());
+        if !self.pool.start(key, app_id, tx.clone()) {
+            self.note_drop("next-hop writer ceiling reached");
+            return None;
         }
-        self.pool.track(key, app_id);
         let writer = writer_task(
             self.underlay.clone(),
             dst,

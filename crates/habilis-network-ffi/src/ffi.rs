@@ -285,7 +285,7 @@ pub unsafe extern "C" fn habilis_network_mesh_open(
         let (Ok(lookup), Ok(transport)) = (comma_list(lookup), comma_list(transport)) else {
             return ptr::null_mut();
         };
-        let relay_urls: Vec<String> = relay_urls.map(url_list).unwrap_or_default();
+        let relay_urls: Vec<String> = relay_urls.map_or_default(url_list);
         let mesh_name = mesh.map(str::to_owned);
         let topic_name = topic.map(str::to_owned);
         let nick_name = nick.map(str::to_owned);
@@ -672,7 +672,7 @@ pub unsafe extern "C" fn habilis_network_streams_bind(
         let (Ok(lookup), Ok(transport)) = (comma_list(lookup), comma_list(transport)) else {
             return ptr::null_mut();
         };
-        let relay_urls: Vec<String> = relay_urls.map(url_list).unwrap_or_default();
+        let relay_urls: Vec<String> = relay_urls.map_or_default(url_list);
         let parsed = habilis_network_stream::StreamOpts::default()
             .lookup(lookup)
             .transport(transport)

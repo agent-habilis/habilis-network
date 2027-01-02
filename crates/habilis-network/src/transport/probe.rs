@@ -38,7 +38,7 @@ pub(crate) use grafts::{
 pub(crate) use kinds::{any_not_udp, best_kind, open_paths, pair_kind, selected_kind};
 #[cfg(test)]
 pub(crate) use lanes::is_lane_offer;
-pub(crate) use lanes::{lane_pick, plan_lane_offers, top_up_lane_offers};
+pub(crate) use lanes::{plan_lane_offers, top_up_lane_offers};
 pub(crate) use nudge_addrs::NudgeAddrs;
 pub(crate) use path_action::path_action;
 pub(crate) use path_change::PathChange;

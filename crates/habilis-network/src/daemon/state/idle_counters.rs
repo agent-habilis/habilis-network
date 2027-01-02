@@ -101,6 +101,7 @@ pub(crate) struct ExternalArms {
     pub direct_rx: u64,
     pub rung_change: u64,
     pub rung_report: u64,
+    /// The answers of probes before a claim, also those of an old epoch, which change nothing.
     pub probe_verdict: u64,
     pub holder_ask: u64,
     pub ipc: u64,

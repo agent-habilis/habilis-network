@@ -19,8 +19,6 @@ mod plan;
 pub(crate) use plan::plan;
 mod tick;
 pub(crate) use tick::{held_members, tick, tick_now};
-mod underlay_signal_gate;
-pub(crate) use underlay_signal_gate::UnderlaySignalGate;
 mod underlay_web_rtc;
 pub(crate) use underlay_web_rtc::UnderlayWebRtc;
 
@@ -28,6 +26,7 @@ pub(crate) use underlay_web_rtc::UnderlayWebRtc;
 mod tests {
     use crate::transport::UdpTransport;
     use iroh::{EndpointId, SecretKey};
+    use std::iter;
     use std::net::SocketAddr;
 
     use iroh::endpoint::presets;
@@ -35,15 +34,16 @@ mod tests {
     use iroh::{Endpoint, EndpointAddr, RelayMode};
 
     use super::plan::{self, Plan};
-    use super::{Allowed, UnderlaySignalGate, UnderlayWebRtc, tick};
+    use super::{Allowed, UnderlayWebRtc, tick};
     use crate::transport::probe::PathKind;
     use crate::transport::{
-        IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor,
+        IceProfile, MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission, WebRtcSignalAcceptor, admission,
     };
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
 
     use crate::lookup::EndpointError;
-    use crate::transport::webrtc;
+    use crate::transport::webrtc::signal_deadlines::SignalDeadlines;
+    use crate::transport::webrtc::{self, Answers};
     use crate::{lookup, testing};
     use iroh::endpoint;
     use std::time::{Duration, Duration as std_Duration};
@@ -484,8 +484,7 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_a_signal_from_an_endpoint_that_is_not_a_neighbor() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let (logs, _log_guard) = testing::LogCapture::start(tracing::Level::DEBUG);
+        testing::LogCapture::run(tracing::Level::DEBUG, |logs| async move {
             let server = loopback_endpoint().await;
             let allowed = Allowed::default();
             let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
@@ -496,11 +495,9 @@ mod tests {
                 SignalAdmission::new(4),
                 IceProfile { host_only: true },
             );
+            let gate = acceptor.answers(Answers::Neighbors(allowed.clone()));
             let router: Router = Router::builder(server.clone())
-                .accept(
-                    MESH_WEBRTC_SIGNAL_ALPN,
-                    UnderlaySignalGate::new(acceptor, allowed.clone()),
-                )
+                .accept(MESH_WEBRTC_SIGNAL_ALPN, gate)
                 .spawn();
             let client = loopback_endpoint().await;
 
@@ -514,7 +511,7 @@ mod tests {
             assert_eq!(closed_with(&reason), Some(9), "{reason:?}");
             let logged = logs.text();
             assert!(
-                logged.contains("underlay signal refused")
+                logged.contains("signal refused: not a neighbor")
                     && logged.contains(&client.id().to_string()),
                 "the refusal names the peer and the reason: {logged}"
             );
@@ -551,11 +548,9 @@ mod tests {
                 SignalAdmission::new(4),
                 IceProfile { host_only: true },
             );
+            let gate = acceptor.answers(Answers::Neighbors(allowed.clone()));
             let router: Router = Router::builder(server.clone())
-                .accept(
-                    MESH_WEBRTC_SIGNAL_ALPN,
-                    UnderlaySignalGate::new(acceptor, allowed.clone()),
-                )
+                .accept(MESH_WEBRTC_SIGNAL_ALPN, gate)
                 .spawn();
             let client = loopback_endpoint().await;
             let handle = lookup::build_webrtc_handle(client.id());
@@ -566,7 +561,6 @@ mod tests {
                 &book,
                 server.addr(),
                 &handle,
-                webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
                 IceProfile { host_only: true },
             )
             .await
@@ -589,7 +583,6 @@ mod tests {
                     &book,
                     server.addr(),
                     &handle,
-                    webrtc::signal_deadlines::SignalDeadlines::DEFAULT,
                     IceProfile { host_only: true },
                 ),
             )
@@ -602,6 +595,117 @@ mod tests {
             }
             router.shutdown().await.expect("the router stops");
             client.close().await;
+        });
+    }
+
+    /// A hub that holds no session, so that a test can open an offer round to a peer that has one: the state of a pair
+    /// whose offers cross.
+    #[derive(Clone)]
+    struct NoSessions;
+
+    impl admission::Sessions for NoSessions {
+        fn has_session(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+        fn live_peers(&self) -> Vec<EndpointId> {
+            Vec::new()
+        }
+        fn detach(&self, _peer: &EndpointId) -> bool {
+            false
+        }
+    }
+
+    /// Whether `is_done` holds within 10 s.
+    async fn until(is_done: impl Fn() -> bool) -> bool {
+        let wait = async {
+            while !is_done() {
+                tokio_time::sleep(std_Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio_time::timeout(std_Duration::from_secs(10), wait).await;
+        ended.is_ok()
+    }
+
+    /// What an offer to the underlay does to the session that this node holds with its peer. The offer of a neighbor
+    /// that lost its half ends the old session, so its first new offer gives a session. An offer that crosses ours
+    /// proves nothing, and the session stays. The offer of an endpoint that is no neighbor ends nothing.
+    #[test]
+    fn only_a_fresh_offer_of_a_neighbor_ends_the_session_of_the_underlay() {
+        let guard = ::habilis_network_test_tracing::init();
+        ::habilis_network_test_tracing::run_multi_thread(guard, 2, async {
+            let server = loopback_endpoint().await;
+            let sessions = lookup::build_webrtc_handle(server.id());
+            let table = SignalAdmission::new(4);
+            let allowed = Allowed::default();
+            let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
+                sessions.clone(),
+                server.clone(),
+                lookup::address_book(&server),
+                server.id(),
+                table.clone(),
+                IceProfile { host_only: true },
+            );
+            let gate = acceptor.answers(Answers::Neighbors(allowed.clone()));
+            let router: Router = Router::builder(server.clone())
+                .accept(MESH_WEBRTC_SIGNAL_ALPN, gate)
+                .spawn();
+            let client = loopback_endpoint().await;
+            let peer = client.id();
+            let handle = lookup::build_webrtc_handle(peer);
+            let book = lookup::address_book(&client);
+            let offer = || {
+                webrtc::dial_signal::dial_signal_with(
+                    &client,
+                    &book,
+                    server.addr(),
+                    &handle,
+                    SignalDeadlines::DEFAULT,
+                    IceProfile { host_only: true },
+                )
+            };
+            let neighbor = || [peer].into_iter().collect();
+            allowed.replace(neighbor());
+            offer().await.expect("the first offer gives a session");
+            let is_attached = until(|| sessions.has_session(&peer) && table.in_flight() == 0).await;
+            assert!(is_attached, "the server attaches its half");
+            let first = sessions.held_sessions();
+
+            let ours = table
+                .try_admit_offer(peer, &NoSessions)
+                .expect("an offer of this node to the neighbor");
+            let crossed = offer().await;
+            let after_crossed = sessions.held_sessions();
+            drop(ours);
+
+            allowed.replace(iter::empty().collect());
+            let turned_away = offer().await;
+            let after_refusal = sessions.held_sessions();
+
+            allowed.replace(neighbor());
+            let again = offer().await;
+            let is_new = || sessions.has_session(&peer) && sessions.held_sessions() != first;
+            let is_replaced = until(is_new).await;
+            router.shutdown().await.expect("the router stops");
+            client.close().await;
+
+            assert!(crossed.is_err(), "an offer that crosses ours is refused");
+            assert_eq!(
+                after_crossed, first,
+                "an offer that crosses ours must leave the session"
+            );
+            assert!(
+                matches!(turned_away, Err(EndpointError::NotANeighbor { .. })),
+                "the gate refuses an endpoint that is no neighbor: {turned_away:?}"
+            );
+            assert_eq!(
+                after_refusal, first,
+                "an offer of a peer that gets no answer must leave its session"
+            );
+            assert!(
+                again.is_ok(),
+                "the first new offer of a neighbor gets an answer: {again:?}"
+            );
+            assert!(is_replaced, "the server holds the session of the new offer");
         });
     }
 }

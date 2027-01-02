@@ -287,6 +287,48 @@ pub(crate) fn errors_through_runtime_drop(body: impl Future<Output = ()>) -> Str
     logs.text()
 }
 
+/// TODO(pure): upstream `Message` is non-exhaustive with no constructor, so a test decodes one.
+pub(crate) fn gossip_message(
+    content: bytes::Bytes,
+    scope: DeliveryScope,
+    delivered_from: EndpointId,
+) -> Message {
+    let value = serde_json::to_value((content, scope, delivered_from)).expect("encode");
+    serde_json::from_value(value).expect("decode")
+}
+
+/// The choice of a mesh that names `relays`.
+pub(crate) fn custom_relays(relays: &[RelayUrl]) -> RelayChoice {
+    let named = relays.iter().cloned().map(Into::into);
+    RelayChoice::Custom(named.collect())
+}
+
+/// Sessions a test can hold without a negotiation. Clones share the set.
+#[derive(Debug, Clone, Default)]
+// the fake hub is shared by its handles
+pub(crate) struct FakeHub(Arc<Mutex<HashSet<EndpointId>>>);
+
+impl FakeHub {
+    pub(crate) fn attach(&self, peer: EndpointId) {
+        self.0.lock().expect("fake hub").insert(peer);
+    }
+}
+
+impl Sessions for FakeHub {
+    fn has_session(&self, peer: &EndpointId) -> bool {
+        self.0.lock().expect("fake hub").contains(peer)
+    }
+
+    fn live_peers(&self) -> Vec<EndpointId> {
+        let live = self.0.lock().expect("fake hub");
+        live.iter().copied().collect()
+    }
+
+    fn detach(&self, peer: &EndpointId) -> bool {
+        self.0.lock().expect("fake hub").remove(peer)
+    }
+}
+
 /// A capture must see an event even when a thread with no subscriber of its own hit the same
 /// callsite first. Run it alone in its process (`--exact`): then the capture is the only
 /// dispatcher there is, the case that `tracing` answers from the calling thread's default alone.
@@ -330,16 +372,6 @@ mod log_capture_tests {
     }
 }
 
-/// TODO(pure): upstream `Message` is non-exhaustive with no constructor, so a test decodes one.
-pub(crate) fn gossip_message(
-    content: bytes::Bytes,
-    scope: DeliveryScope,
-    delivered_from: EndpointId,
-) -> Message {
-    let value = serde_json::to_value((content, scope, delivered_from)).expect("encode");
-    serde_json::from_value(value).expect("decode")
-}
-
 /// Two valid nicknames must not share a key, or two fixture peers merge in the peer set and the
 /// name map. A nickname holds up to 32 characters, so the key is a digest of the whole text.
 #[cfg(test)]
@@ -380,37 +412,5 @@ mod free_port_tests {
         assert!(lease(port).is_none(), "another test can take port {port}");
         assert!(TEST_PORTS.contains(&port), "port {port}");
         assert_ne!(free_udp_port(), port, "2 calls gave one port");
-    }
-}
-
-/// The choice of a mesh that names `relays`.
-pub(crate) fn custom_relays(relays: &[RelayUrl]) -> RelayChoice {
-    let named = relays.iter().cloned().map(Into::into);
-    RelayChoice::Custom(named.collect())
-}
-
-/// Sessions a test can hold without a negotiation. Clones share the set.
-#[derive(Debug, Clone, Default)]
-// the fake hub is shared by its handles
-pub(crate) struct FakeHub(Arc<Mutex<HashSet<EndpointId>>>);
-
-impl FakeHub {
-    pub(crate) fn attach(&self, peer: EndpointId) {
-        self.0.lock().expect("fake hub").insert(peer);
-    }
-}
-
-impl Sessions for FakeHub {
-    fn has_session(&self, peer: &EndpointId) -> bool {
-        self.0.lock().expect("fake hub").contains(peer)
-    }
-
-    fn live_peers(&self) -> Vec<EndpointId> {
-        let live = self.0.lock().expect("fake hub");
-        live.iter().copied().collect()
-    }
-
-    fn detach(&self, peer: &EndpointId) -> bool {
-        self.0.lock().expect("fake hub").remove(peer)
     }
 }

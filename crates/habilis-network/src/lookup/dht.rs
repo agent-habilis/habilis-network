@@ -5,6 +5,7 @@
 //! independently-sufficient reliability layers (see the lookup glossary
 //! in AGENTS.md).
 
+use std::pin;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -48,7 +49,7 @@ pub(crate) async fn read_record(
     id: EndpointId,
     wait: Duration,
 ) -> Option<Vec<TransportAddr>> {
-    let mut items = Box::pin(services.resolve(id));
+    let mut items = pin::pin!(services.resolve(id));
     let read = async {
         while let Some(next) = items.next().await {
             if let Ok(Ok(item)) = next

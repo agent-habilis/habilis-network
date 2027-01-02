@@ -22,6 +22,13 @@ impl AdmissionGuard {
     pub(crate) fn epoch(&self) -> RoundEpoch {
         self.epoch
     }
+
+    /// Wait until the slot of this round is given up, for an offer of the peer.
+    pub(crate) async fn given_up(&self) {
+        self.admission
+            .slot_changed(|| !self.admission.is_live_round(self.peer, self.epoch))
+            .await;
+    }
 }
 
 impl Drop for AdmissionGuard {

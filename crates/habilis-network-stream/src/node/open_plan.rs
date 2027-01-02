@@ -5,8 +5,10 @@
 pub(super) enum LaneState {
     /// One end does not allow a data channel.
     Unavailable,
-    /// Both ends allow one.
+    /// Both ends allow one, and no session is open yet.
     Ready,
+    /// A data channel session to the producer is open already.
+    Open,
 }
 
 /// What the node knows when it opens a stream.
@@ -23,9 +25,9 @@ pub(super) struct OpenFacts {
 /// What the node does with the data channel before it connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LanePlan {
-    /// No data channel is dialed: the pair needs none, or cannot make one.
+    /// No data channel is dialed: the pair needs none, cannot make one, or has one.
     Skip,
-    /// A data channel is dialed first, unless the node holds one, and a failure to dial is ignored: the relay is allowed and carries the stream.
+    /// A data channel is dialed first, and a failure to dial is ignored: the relay is allowed and carries the stream.
     Try,
     /// A data channel is dialed first, and a failure to dial ends the open: the relay is refused, so nothing else
     /// could carry the stream.

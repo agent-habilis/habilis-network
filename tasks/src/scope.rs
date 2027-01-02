@@ -209,8 +209,7 @@ fn selection_members(data: &Metadata) -> Vec<Member> {
                 .parent()
                 .and_then(|parent| parent.strip_prefix(&data.workspace_root).ok())
                 // Git names paths with `/`; a Windows manifest path uses `\`.
-                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+                .map_or_default(|rel| rel.to_string_lossy().replace('\\', "/"));
             Member {
                 name: package.name.clone(),
                 dir,

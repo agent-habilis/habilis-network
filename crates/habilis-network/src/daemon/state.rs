@@ -8,6 +8,7 @@ mod heard_book;
 mod idle_counters;
 mod join_ask;
 mod key_of_error;
+mod lane_asker;
 mod latch;
 mod link_loss_plan;
 mod mesh_chunks;
@@ -68,6 +69,7 @@ pub(crate) use heard_book::HeardBook;
 pub(crate) use idle_counters::note_ppid_wake;
 pub(crate) use idle_counters::{IdleCounters, note_sampler_wake};
 pub(crate) use join_ask::JoinAsk;
+pub(crate) use lane_asker::LaneAsker;
 pub(crate) use latch::Latch;
 pub(crate) use link_loss_plan::LinkLossPlan;
 pub(crate) use mesh_chunks::MeshChunks;
@@ -123,8 +125,8 @@ const MAX_PARKED_LINK_STATES: usize = 256;
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectCounts, DirectState, Duration, EndpointId, EventLoopState, KeyOfError, PingRound,
-        Reach, RivalFlag,
+        DirectCounts, DirectState, Duration, EndpointId, EventLoopState, KeyOfError, LaneAsker,
+        PingRound, Reach, RivalFlag,
     };
     use crate::daemon::cohost_arm;
     use crate::daemon::state::{Overlay, PeerInfoFlood, RendezvousFlag, Standing};
@@ -2115,7 +2117,11 @@ mod tests {
         );
         assert!(
             proven.lane_session_wanted(bob, now),
-            "the offer is not held back"
+            "the session is wanted"
+        );
+        assert!(
+            proven.lane_asker(bob, now) != Some(LaneAsker::Send),
+            "a lost link counted as a send, so its session could evict a peer"
         );
         assert_eq!(
             proven.on_link_loss(endpoint_id(2), now, Spread::new(0.0)),
@@ -2135,6 +2141,43 @@ mod tests {
                 node(direct, kind).on_link_loss(bob, now, Spread::new(0.0)),
                 None,
                 "{why}"
+            );
+        }
+    }
+
+    /// A weaker asker never replaces a stronger one while the want lasts, and each asker replaces an equal or a
+    /// weaker one. After the want lapsed, any asker is the first one.
+    #[test]
+    fn a_weaker_asker_never_replaces_the_want_of_a_stronger_one() {
+        use LaneAsker::{LostLink, Pass, Send};
+        let _guard = ::habilis_network_test_tracing::init();
+        let (bob, now) = (endpoint_id(1), Instant::now());
+        let lapsed = now + tuning::LANE_WANTED;
+        for (first, second, kept) in [
+            (Pass, Pass, Pass),
+            (Pass, LostLink, LostLink),
+            (Pass, Send, Send),
+            (LostLink, Pass, LostLink),
+            (LostLink, LostLink, LostLink),
+            (LostLink, Send, Send),
+            (Send, Pass, Send),
+            (Send, LostLink, Send),
+            (Send, Send, Send),
+        ] {
+            let mut state = fresh_state();
+            state.want_lane_session_for(bob, first, now);
+            state.want_lane_session_for(bob, second, now);
+            assert_eq!(
+                state.lane_asker(bob, now),
+                Some(kept),
+                "{first:?} then {second:?}"
+            );
+            assert_eq!(state.lane_asker(bob, lapsed), None, "the want lapsed");
+            state.want_lane_session_for(bob, second, lapsed);
+            assert_eq!(
+                state.lane_asker(bob, lapsed),
+                Some(second),
+                "{second:?} after {first:?} lapsed"
             );
         }
     }
@@ -4846,6 +4889,48 @@ mod tests {
         assert!(
             state.on_link_loss(peer, now, Spread::new(0.0)).is_none(),
             "NeighborDown after confirmed departure must not start a relay race"
+        );
+    }
+
+    /// The want ends with the peer: the same endpoint can join again within the want, and it is a new peer then.
+    #[test]
+    fn a_peer_that_left_has_no_want() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (left, stays, now) = (endpoint_id(7), endpoint_id(8), Instant::now());
+        let mut state = fresh_state();
+        state.want_lane_session(left, now);
+        state.want_lane_session(stays, now);
+
+        state.drop_departed_endpoint_state(left);
+        assert!(
+            !state.lane_session_wanted(left, now),
+            "the want outlives the peer that left"
+        );
+        assert!(
+            state.lane_session_wanted(stays, now),
+            "the want of another peer stays"
+        );
+    }
+
+    /// A confirmed goodbye ends the want at once, while the link still drains: a peer that joins again within that time is
+    /// a new peer, and it has no want of a session.
+    #[test]
+    fn a_confirmed_departure_ends_the_want_of_a_session() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (left, stays, now) = (endpoint_id(7), endpoint_id(8), Instant::now());
+        let mut state = fresh_state();
+        state.linked_endpoints.insert(left);
+        state.want_lane_session(left, now);
+        state.want_lane_session(stays, now);
+
+        state.clear_departed_reconnect_state(left);
+        assert!(
+            !state.lane_session_wanted(left, now),
+            "the want outlives the goodbye of the peer"
+        );
+        assert!(
+            state.lane_session_wanted(stays, now),
+            "the want of another peer is not ended"
         );
     }
 

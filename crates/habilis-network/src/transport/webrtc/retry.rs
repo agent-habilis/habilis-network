@@ -1,5 +1,6 @@
 //! The retry tick: re-attempts the sessions a peer still lacks.
 
+use super::session_policy::PassWant;
 use super::{lane_needs, negotiate_session, session_policy};
 use crate::daemon::handler_ctx::HandlerCtx;
 
@@ -8,7 +9,7 @@ use iroh::{EndpointAddr, EndpointId};
 use crate::transport::LOG_TARGET;
 
 use crate::daemon::state;
-use crate::daemon::state::DirectState;
+use crate::daemon::state::{DirectState, LaneAsker};
 use crate::transport::probe;
 use crate::util::{clock, tuning};
 
@@ -73,8 +74,7 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
     let (lane, rest): (Vec<_>, Vec<_>) = peers
         .into_iter()
         .partition(|address| own_needs_lane || lane_needs::needs_webrtc_lane(address));
-    let pick = probe::lane_pick();
-    let lane = probe::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick);
+    let lane = probe::plan_lane_offers(state, context, lane, PassWant::Unmarked);
     let mut offers: Vec<EndpointAddr> = rest;
     offers.extend(lane);
     for address in offers {
@@ -94,20 +94,38 @@ pub(crate) fn retry_sessions(state: &mut state::EventLoopState, context: &Handle
 /// whose direct-path probe failed (`RelayOnly`). A directed frame to it is parked,
 /// never dialed, so no send ever opens a connection, and its gossip graft waits
 /// for a proven direct path. A pair behind NAT, with addresses but no punched
-/// path, would wait for ever. A session is its way out.
+/// path, would wait for ever. A session is its way out, while a unit is free. At the ceiling this
+/// node stays held back, and a peer with no link to a member offers by itself (see
+/// [`session_policy::waits_for_the_offer`]).
+///
+/// A pair that lost its gossip link and reads as the relay is not held back at the ceiling, for as long as
+/// its want lasts: the node had the pair before, and the session is an extra.
 pub(crate) fn held_back(state: &state::EventLoopState, address: &EndpointAddr) -> bool {
+    held_back_with(state, address, PassWant::Unmarked)
+}
+
+/// [`held_back`] as it reads after the pass did what `want` says.
+pub(crate) fn held_back_with(
+    state: &state::EventLoopState,
+    address: &EndpointAddr,
+    want: PassWant,
+) -> bool {
+    let now = clock::Instant::now();
+    let linked = state.linked_endpoints.contains(&address.id);
+    let asker = state.lane_asker(address.id, now);
+    if linked || asker == Some(LaneAsker::Send) {
+        return false;
+    }
+    let admission = &state.webrtc_admission;
     let probe_failed = !state.relay_transport.relay_allowed()
         && state.direct.get(&address.id) == Some(&DirectState::RelayOnly);
-    let linked = state.linked_endpoints.contains(&address.id);
-    let wanted = state.lane_session_wanted(address.id, clock::Instant::now());
+    let sent_lately = state.unicast_pool.used_connection(address.id).is_some();
+    let unprompted = (probe_failed || want == PassWant::Marked || asker.is_some())
+        && admission.session_fits_without_eviction(address.id);
     // A peer that evicted us lately is left alone by every proactive dial, and the offer of a
     // session is one. A held frame is a send, and a send dials at once.
-    let evicted_us = !linked && !wanted && state.webrtc_admission.evicted_recently(address.id);
-    evicted_us
-        || (!linked
-            && !wanted
-            && !probe_failed
-            && state.unicast_pool.used_connection(address.id).is_none())
+    admission.evicted_recently(address.id)
+        || !(sent_lately || asker == Some(LaneAsker::LostLink) || unprompted)
 }
 
 /// Detach the sessions that nothing has held for

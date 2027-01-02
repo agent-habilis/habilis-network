@@ -236,8 +236,9 @@ pub(super) fn expire(state: &mut EventLoopState, now: Instant) {
 /// (one that knocked after it lost its links, whose directed messages can ride its session with
 /// us), or a later rung waits to join it.
 fn is_more_than_a_joiner(state: &EventLoopState, peer: EndpointId) -> bool {
-    let named = state.member_address_of(peer).is_some() || state.endpoint_is_bound(peer);
-    state.holder_is_in_mesh(peer) || named || state.later_rungs.join_wanted.contains(&peer)
+    state.holder_is_in_mesh(peer)
+        || state.is_named(peer)
+        || state.later_rungs.join_wanted.contains(&peer)
 }
 
 /// Whether the book holds an address of `peer` that a session with it published.
@@ -268,7 +269,7 @@ fn lane_has_room(state: &EventLoopState, joiner: EndpointId) -> bool {
 }
 
 /// A door named `holder` to us, a joiner. Returns whether our claim is now held back for it.
-fn note_door_answer(
+pub(super) fn note_door_answer(
     state: &mut EventLoopState,
     node: EndpointId,
     holds_beacon: bool,
@@ -280,6 +281,7 @@ fn note_door_answer(
     }
     let held = state.door_links.hold_claim_for(holder, Instant::now());
     if held {
+        state.end_claim_for_a_holder();
         tracing::info!(
             target: "habilis_network::beacon",
             node = %node.fmt_short(),
@@ -351,7 +353,7 @@ pub(super) async fn answer_knock(
         && !state.relay_transport.relay_allowed()
     {
         // A dial of it runs: the knock adds none, and leaves its deadline as it is.
-        if state.probe_in_flight(joiner) || state.webrtc_admission.holds_round(joiner) {
+        if state.proof_is_awaited(joiner) {
             return;
         }
         // With neither, the mark waits for nothing: the joiner is as a new one.
@@ -434,34 +436,40 @@ pub(super) async fn answer_knock(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
     use std::sync::{Arc, Weak};
     use std::time::Duration;
 
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
     use iroh_gossip::{Gossip, TopicId};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::time;
 
     use super::{
         DoorLinks, Made, answer_knock, expire, holder_room, note_door_answer, take_door_answer,
     };
+    use crate::daemon::config::CoHostPolicy;
     use crate::daemon::handler_ctx::HandlerCtx;
-    use crate::daemon::state::{DirectState, EventLoopState};
+    use crate::daemon::state::{DirectState, EventLoopState, RendezvousFlag};
+    use crate::daemon::{cohost_arm, event_loop};
     use crate::gossip::event::SilentSink;
+    use crate::gossip::heal;
     use crate::protocol::identity::Identity;
     use crate::protocol::meshes::{LookupOpts, RelayChoice};
     use crate::protocol::{MeshId, Nickname};
     use crate::testing::{self, endpoint_id};
     use crate::transport::webrtc::offer::Origin;
     use crate::transport::webrtc::signal_peer::{SignalPeer, node as endpoint_with_webrtc};
-    use crate::transport::webrtc::web_rtc_signal_acceptor;
+    use crate::transport::webrtc::{retry, web_rtc_signal_acceptor};
     use crate::transport::{
-        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport, probe,
+        ANSWER_HOLDS, BeaconBegun, MeshSender, PayloadPath, SignalAdmission, UdpTransport,
+        UnicastPool, probe,
     };
-    use crate::util::clock::Instant;
+    use crate::util::clock::{Instant, SystemTime};
     use crate::util::tuning::{
-        DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL, DOOR_LINK_DEADLINE,
-        LANE_OFFERS_IN_FLIGHT,
+        ALIVE_INTERVAL, DOOR_CLAIM_HOLD, DOOR_COOLDOWN_SLOTS, DOOR_JOIN_INTERVAL,
+        DOOR_LINK_DEADLINE, LANE_OFFERS_IN_FLIGHT,
     };
     use crate::{beacon, lifecycle, lookup};
     use habilis_network_iroh_webrtc_transport::WebRtcHandle;
@@ -919,6 +927,128 @@ mod tests {
         assert!(
             state.reclaim_until.is_some(),
             "the claim waits for a heal tick"
+        );
+    }
+
+    #[test]
+    fn a_hold_makes_the_readings_before_it_count_for_nothing() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let us = endpoint_id(9);
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+
+        assert!(
+            note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(
+            !state
+                .rendezvous_flags
+                .contains(&RendezvousFlag::ProbeReadFree),
+            "a free reading of before the hold counts after it"
+        );
+
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+        assert!(
+            !note_door_answer(&mut state, us, false, endpoint_id(2)),
+            "the same holder holds nothing again"
+        );
+        assert!(
+            state
+                .rendezvous_flags
+                .contains(&RendezvousFlag::ProbeReadFree),
+            "an answer that starts no hold took a reading away"
+        );
+    }
+
+    #[test]
+    fn a_hold_ends_the_turn_to_claim_that_waits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        state
+            .takeover
+            .wait_for_turn(Instant::now(), SystemTime::now(), Duration::from_secs(2));
+
+        assert!(
+            note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+
+        assert_eq!(
+            state.takeover.due_at(),
+            None,
+            "a turn of before the hold can still claim"
+        );
+    }
+
+    /// A holder ends a claim that is under way when our turn waits or a probe before a claim is out.
+    #[test]
+    fn a_hold_ends_a_claim_only_if_one_is_under_way() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            for (has_turn, is_probe_out) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut state = testing::fresh_state();
+                if has_turn {
+                    let wait = Duration::from_secs(2);
+                    let (now, wall) = (Instant::now(), SystemTime::now());
+                    state.takeover.wait_for_turn(now, wall, wait);
+                }
+                let probe = is_probe_out.then(|| beacon::RivalProbe {
+                    rx: oneshot::channel().1,
+                    task: tokio::spawn(async {}),
+                    endpoints: Vec::new(),
+                    stop: beacon::DialStop::NoDial,
+                    purpose: beacon::ProbePurpose::BeforeClaim(state.takeover.epoch()),
+                    closed: None,
+                });
+                assert!(
+                    !event_loop::ends_claim_under_way(&mut state, probe.as_ref()),
+                    "no holder came"
+                );
+
+                assert!(
+                    note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+                    "the answer holds the claim"
+                );
+
+                assert_eq!(
+                    event_loop::ends_claim_under_way(&mut state, probe.as_ref()),
+                    has_turn || is_probe_out,
+                    "turn {has_turn}, probe {is_probe_out}"
+                );
+            }
+        });
+    }
+
+    /// The answer of a probe that is out at the start of a hold does not count, and neither does
+    /// the one of a probe that is out when the arbitration is reopened: a link to the rendezvous
+    /// came or went, the relay rung changed, or the process slept. A member that is alone still
+    /// claims, because the next probe counts.
+    #[test]
+    fn the_answer_of_a_probe_of_before_a_hold_or_a_reopen_does_not_count() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let out = state.takeover.epoch();
+        assert!(state.takeover.counts(out), "nothing happened yet");
+        assert!(
+            note_door_answer(&mut state, endpoint_id(9), false, endpoint_id(2)),
+            "the answer holds the claim"
+        );
+        assert!(!state.takeover.counts(out), "it started before the hold");
+
+        let mut alone = testing::fresh_state();
+        let before = alone.takeover.epoch();
+        alone.forget_rendezvous_verdict();
+        assert!(!alone.takeover.counts(before), "it started before");
+        assert!(
+            cohost_arm::may_probe_to_claim(&alone),
+            "a member that is alone probes again"
+        );
+        let next = cohost_arm::epoch_to_probe_in(CoHostPolicy::Deferred, &alone);
+        assert!(
+            next.is_some_and(|epoch| alone.takeover.counts(epoch)),
+            "the next probe starts in an epoch that counts"
         );
     }
 
@@ -1853,6 +1983,359 @@ mod tests {
                 .await;
 
             assert!(!state.direct.contains_key(&joiner), "the mark stays");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// Ids are free: a record that no sweep finds again grows with each peer that failed and left.
+    #[test]
+    fn a_forgotten_endpoint_leaves_no_record_of_a_failed_round() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let peer = endpoint_id(3);
+        state.webrtc_admission.note_round_failed(peer);
+
+        state.forget_endpoint_state(peer);
+
+        assert!(
+            !state.webrtc_admission.has_failed_round(&peer),
+            "the record of a peer that is gone stays"
+        );
+    }
+
+    /// Control: a peer that comes back in the same process has the same id, so the wait after its
+    /// refusal holds.
+    #[test]
+    fn control_a_forgotten_endpoint_keeps_its_wait_after_a_refusal() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let mut state = testing::fresh_state();
+        let peer = endpoint_id(3);
+        state.webrtc_admission.note_refused(peer);
+
+        state.forget_endpoint_state(peer);
+
+        assert!(
+            state.webrtc_admission.on_refusal_cooldown(&peer),
+            "the wait after a refusal ended with the departure"
+        );
+    }
+
+    /// A node on a relay that is lookup only, and a member that only the lane reaches. The round
+    /// of the member ended with no verdict, and nobody wants its session any more.
+    fn lane_wait_with_no_round(holder: &Holder, marked: bool) -> (EventLoopState, EndpointAddr) {
+        let mut state = testing::fresh_state();
+        let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+        state.webrtc = Some(webrtc.clone());
+        state.relay_transport = PayloadPath::DirectOnly;
+        state.local_udp_transport = UdpTransport::Present;
+        state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+        let address =
+            EndpointAddr::new(SecretKey::generate().public()).with_relay_url(holder.relay.clone());
+        state
+            .peer_endpoints
+            .insert(testing::nick("member"), address.clone());
+        let started = probe::ensure_direct(&mut state, &holder.context(8), address.id, &address);
+        let probe::Ensured::Dialing(Some(round)) = started else {
+            panic!("the lane member got no round: {started:?}");
+        };
+        state
+            .webrtc_admission
+            .take_back_round(address.id, round, &webrtc);
+        state.webrtc_admission.forget_pace(address.id);
+        assert_eq!(state.webrtc_admission.in_flight(), 0, "a round still runs");
+        let past_the_want = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .expect("the clock runs for more than 61 s");
+        state.want_lane_session(address.id, past_the_want);
+        assert_eq!(
+            state.direct.get(&address.id),
+            Some(&DirectState::Pending),
+            "the first pass marks the member"
+        );
+        if !marked {
+            state.direct.remove(&address.id);
+        }
+        (state, address)
+    }
+
+    /// The rounds that the 2 retry passes of a tick start.
+    async fn rounds_of_a_tick(marked: bool) -> usize {
+        let holder = Holder::new().await;
+        let (mut state, _address) = lane_wait_with_no_round(&holder, marked);
+        let context = holder.context(8);
+        retry::retry_sessions(&mut state, &context);
+        probe::retry_direct(&mut state, &context, false).await;
+        let rounds = state.webrtc_admission.in_flight();
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        rounds
+    }
+
+    #[test]
+    fn control_an_unmarked_lane_member_is_offered_again() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_tick(false)).await,
+                1,
+                "the tick offers nothing"
+            );
+        });
+    }
+
+    #[test]
+    fn a_lane_member_whose_round_failed_is_offered_again_after_the_want_ends() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_tick(true)).await,
+                1,
+                "the member waits for ever"
+            );
+        });
+    }
+
+    /// How many of `ticks` retry ticks start a round with the member. Each round fails at once.
+    async fn rounds_of_ticks(
+        state: &mut EventLoopState,
+        context: &HandlerCtx<'_>,
+        member: EndpointId,
+        ticks: usize,
+    ) -> usize {
+        let mut rounds = 0;
+        for _ in 0..ticks {
+            retry::retry_sessions(state, context);
+            probe::retry_direct(state, context, false).await;
+            rounds += state.webrtc_admission.in_flight();
+            state.webrtc_admission.give_up_rounds_of(member);
+        }
+        rounds
+    }
+
+    /// **The pace of the offers bounds the retry of a lane member whose rounds fail.** No tick inside the wait offers,
+    /// the first tick after it does, and that offer starts the next wait.
+    #[test]
+    fn a_lane_member_whose_rounds_fail_gets_one_offer_for_each_wait() {
+        run(async {
+            let holder = Holder::new().await;
+            let (mut state, address) = lane_wait_with_no_round(&holder, true);
+            let context = holder.context(8);
+            let member = address.id;
+            let now = Instant::now();
+            state.webrtc_admission.wait_longest_since(member, now);
+            assert_eq!(
+                rounds_of_ticks(&mut state, &context, member, 10).await,
+                0,
+                "a tick inside the wait offers"
+            );
+
+            state.webrtc_admission.forget_pace(member);
+            let past = now.checked_sub(ALIVE_INTERVAL);
+            state
+                .webrtc_admission
+                .wait_longest_since(member, past.expect("the clock runs for long enough"));
+            assert_eq!(
+                rounds_of_ticks(&mut state, &context, member, 10).await,
+                1,
+                "the wait is over: 1 offer, and the next wait holds the other ticks"
+            );
+            state.webrtc_admission.close();
+            holder.endpoint.close().await;
+        });
+    }
+
+    async fn rounds_of_a_rebridge(marked: bool) -> usize {
+        let holder = Holder::new().await;
+        let (mut state, _address) = lane_wait_with_no_round(&holder, marked);
+        heal::rebridge_known(&mut state, &holder.context(8)).await;
+        let rounds = state.webrtc_admission.in_flight();
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        rounds
+    }
+
+    #[test]
+    fn control_a_rebridge_offers_to_an_unmarked_lane_member() {
+        run(async {
+            assert_eq!(Box::pin(rounds_of_a_rebridge(false)).await, 1, "no offer");
+        });
+    }
+
+    #[test]
+    fn a_rebridge_offers_to_a_lane_member_whose_round_failed() {
+        run(async {
+            assert_eq!(
+                Box::pin(rounds_of_a_rebridge(true)).await,
+                1,
+                "the mark holds it back"
+            );
+        });
+    }
+
+    async fn probed_at_an_ip_address(marked: bool) -> bool {
+        let holder = Holder::new().await;
+        let (mut state, address) = lane_wait_with_no_round(&holder, marked);
+        let with_ip = address.with_ip_addr("127.0.0.1:9".parse().expect("a literal address"));
+        let _ = probe::ensure_direct(&mut state, &holder.context(8), with_ip.id, &with_ip);
+        let probed = state
+            .direct_probes
+            .get(&with_ip.id)
+            .is_some_and(|mark| mark.strong_count() > 0);
+        state.webrtc_admission.close();
+        holder.endpoint.close().await;
+        probed
+    }
+
+    #[test]
+    fn control_an_unmarked_member_is_probed_at_its_ip_address() {
+        run(async {
+            assert!(probed_at_an_ip_address(false).await, "no probe");
+        });
+    }
+
+    #[test]
+    fn a_member_that_waited_for_the_lane_is_probed_at_its_new_ip_address() {
+        run(async {
+            assert!(probed_at_an_ip_address(true).await, "it waits for no probe");
+        });
+    }
+
+    /// **A node at its ceiling probes nobody, and a `Pending` mark that waits for nothing does not hold the peer back
+    /// after that**: the next call with a free unit starts the probe.
+    #[test]
+    fn a_peer_with_a_stale_pending_is_probed_when_a_full_node_has_room_again() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Present;
+            state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+            let admission = SignalAdmission::new(1);
+            state.unicast_pool.set_admission(admission.clone());
+            admission.set_neighbors(&HashSet::from([endpoint_id(8)]));
+            let nobody: SocketAddr = "127.0.0.1:9".parse().expect("a literal address");
+            let address = EndpointAddr::new(endpoint_id(9)).with_ip_addr(nobody);
+            state.direct.insert(address.id, DirectState::Pending);
+            let context = holder.context(8);
+
+            let at_the_ceiling = probe::ensure_direct(&mut state, &context, address.id, &address);
+
+            assert_eq!(at_the_ceiling, probe::Ensured::Nothing, "at the ceiling");
+            assert!(!state.probe_in_flight(address.id), "a full node probes");
+            admission.set_neighbors(&HashSet::new());
+
+            let with_room = probe::ensure_direct(&mut state, &context, address.id, &address);
+
+            assert_eq!(with_room, probe::Ensured::Dialing(None), "with a free unit");
+            assert!(state.probe_in_flight(address.id), "the mark holds it back");
+            holder.endpoint.close().await;
+        });
+    }
+
+    /// **A peer has one probe at a time**, for any number of calls. The probe ends with a verdict, and one with no direct
+    /// path makes the peer `RelayOnly`.
+    #[test]
+    fn a_peer_that_is_probed_gets_no_second_probe() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            state.relay_transport = PayloadPath::DirectOnly;
+            state.local_udp_transport = UdpTransport::Present;
+            state.unicast_pool = UnicastPool::new(holder.endpoint.clone(), false);
+            let nobody: SocketAddr = "127.0.0.1:9".parse().expect("a literal address");
+            let address = EndpointAddr::new(endpoint_id(9)).with_ip_addr(nobody);
+            let context = holder.context(8);
+            let _ = probe::ensure_direct(&mut state, &context, address.id, &address);
+            let first = state.direct_probes.get(&address.id).cloned();
+            let first = first.expect("the first call starts a probe");
+
+            for _ in 0..10 {
+                let _ = probe::ensure_direct(&mut state, &context, address.id, &address);
+            }
+
+            let last = state.direct_probes.get(&address.id).expect("a probe");
+            assert!(last.ptr_eq(&first), "a call started a second probe");
+
+            let unproven = probe::DirectOutcome {
+                peer: address.id,
+                direct: false,
+                answered: false,
+                running: first.upgrade(),
+                round: None,
+            };
+            probe::on_outcome(unproven, &mut state, &context).await;
+            assert_eq!(
+                state.direct.get(&address.id),
+                Some(&DirectState::RelayOnly),
+                "the verdict leaves the member in wait"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn the_round_of_a_member_that_left_grafts_nobody() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let webrtc = lookup::build_webrtc_handle(holder.endpoint.id());
+            state.webrtc = Some(webrtc.clone());
+            let peer = SecretKey::generate().public();
+            let guard = state
+                .webrtc_admission
+                .try_admit(peer, &webrtc)
+                .expect("a round");
+            state.direct.insert(peer, DirectState::Pending);
+
+            lifecycle::end_departed_endpoint(&mut state, &holder.context(8), peer).await;
+            assert_eq!(state.direct.get(&peer), None, "the goodbye clears the mark");
+            assert_eq!(
+                state.webrtc_admission.in_flight(),
+                0,
+                "the round still holds the slot"
+            );
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: None,
+                round: Some(guard.epoch()),
+            };
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                None,
+                "a member that left is proven and grafted again"
+            );
+            holder.endpoint.close().await;
+        });
+    }
+
+    #[test]
+    fn the_probe_of_a_member_that_left_grafts_nobody() {
+        run(async {
+            let holder = Holder::new().await;
+            let mut state = testing::fresh_state();
+            let peer = SecretKey::generate().public();
+            // Arc: the outcome and the state each hold the mark of the probe.
+            let mark = Arc::new(());
+            state.direct.insert(peer, DirectState::Pending);
+            state.direct_probes.insert(peer, Arc::downgrade(&mark));
+
+            lifecycle::end_departed_endpoint(&mut state, &holder.context(8), peer).await;
+            let queued = probe::DirectOutcome {
+                peer,
+                direct: true,
+                answered: false,
+                running: Some(mark),
+                round: None,
+            };
+            probe::on_outcome(queued, &mut state, &holder.context(8)).await;
+
+            assert_eq!(
+                state.direct.get(&peer),
+                None,
+                "a member that left is proven and grafted again"
+            );
             holder.endpoint.close().await;
         });
     }

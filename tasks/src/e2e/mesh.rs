@@ -209,8 +209,7 @@ pub(super) fn logs_contain(needle: &str) -> bool {
 pub(super) fn drain_logs() -> String {
     log_buffer()
         .lock()
-        .map(|mut buffer| mem::take(&mut *buffer))
-        .unwrap_or_default()
+        .map_or_default(|mut buffer| mem::take(&mut *buffer))
 }
 
 // ── the native peer ─────────────────────────────────────────────────────
@@ -286,7 +285,7 @@ async fn check_payload_lanes(
         "harness",
         &format!("send(null, '{round}browser-broadcast')"),
     )
-    .map_err(&fail)?;
+    .map_err(fail)?;
     let broadcast_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         (messages_text().contains(&format!("{round}native-broadcast"))
             && native.saw_msg(&format!("{round}browser-broadcast"), false))
@@ -312,7 +311,7 @@ async fn check_payload_lanes(
         "harness",
         &format!("send('native', '{round}browser-directed')"),
     )
-    .map_err(&fail)?;
+    .map_err(fail)?;
     let directed_both = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         (messages_text().contains(&format!("{round}native-directed"))
             && native.saw_msg(&format!("{round}browser-directed"), true))
@@ -334,7 +333,7 @@ async fn check_payload_lanes(
         "harness",
         &format!("stateMerge('{{\"{round}fromBrowser\":2}}')"),
     )
-    .map_err(&fail)?;
+    .map_err(fail)?;
     let converged = wait_for(PAYLOAD_TIMEOUT, Duration::from_millis(500), || {
         let browser_state = page.evaluate("(document.getElementById('state')||{}).textContent||''");
         (browser_state.contains(&format!("{round}fromNative"))
@@ -653,7 +652,7 @@ async fn run_cell(
         .map_err(|failure| fail(format!("after a reload: {failure}")))?;
 
     // ── leave: the browser departs, the native side hears it ────────
-    call_page(page, "harness", "close()").map_err(&fail)?;
+    call_page(page, "harness", "close()").map_err(fail)?;
     let left = wait_for(PAYLOAD_TIMEOUT, Duration::from_secs(1), || {
         native.saw_left_key(&new_key).then_some(())
     });

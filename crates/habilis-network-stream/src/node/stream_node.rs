@@ -7,14 +7,14 @@ use habilis_network::iroh::address_lookup::memory::MemoryLookup;
 use habilis_network::iroh::protocol::Router;
 use habilis_network::net::direct::{
     IceProfile, MAX_CONNECTIONS, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor,
-    PROBE_DEADLINE, PayloadPath, SessionDialer, SignalAdmission, UdpTransport, WebRtcHandle,
-    WebRtcSignalAcceptor, build_peer_webrtc, pair_needs_lane, wait_direct,
+    PROBE_DEADLINE, PayloadPath, SignalAdmission, UdpTransport, WebRtcHandle, WebRtcSignalAcceptor,
+    build_peer_webrtc, open_session, pair_needs_lane, wait_direct,
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
-use habilis_network::util::tuning::{MINT_ONLINE_WAIT, ROUTER_SHUTDOWN};
+use habilis_network::util::tuning::MINT_ONLINE_WAIT;
 use zeroize::Zeroizing;
 
 use super::StreamOpts;
@@ -50,15 +50,16 @@ use n0_future::time;
 #[derive(Debug, Clone)]
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
-    pub(super) router: Router,
-    pub(super) dialer: SessionDialer,
-    /// The sessions of the node: the ones it dialed and the ones it answered.
-    pub(super) webrtc: WebRtcHandle,
+    router: Router,
+    webrtc: WebRtcHandle,
+    /// The rounds of this node, offered and answered: the signal acceptor holds the same table.
+    admission: SignalAdmission,
     // the node shares the registry with its producers and its acceptor
     registry: Arc<Registry>,
     lookups: LookupOpts,
     pub(super) transport: TransportPolicy,
     pub(super) transports: TransportOpts,
+    ice: IceProfile,
     /// The address book of the endpoint: the producers this node has opened, and
     /// the peers of its `WebRTC` sessions.
     producers: MemoryLookup,
@@ -124,14 +125,15 @@ impl StreamNode {
                 relay_transport: PayloadPath::from(transport.allows(Transport::Relay)),
             },
         );
+        let admission = SignalAdmission::new(MAX_CONNECTIONS);
         if transports.webrtc {
             let endpoint_id = endpoint.id();
-            let acceptor = WebRtcSignalAcceptor::new(
+            let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
                 webrtc.clone(),
                 endpoint.clone(),
                 producers.clone(),
                 endpoint_id,
-                SignalAdmission::new(MAX_CONNECTIONS),
+                admission.clone(),
                 ice,
             );
             router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, acceptor);
@@ -139,16 +141,16 @@ impl StreamNode {
             router = router.accept(NUDGE_ALPN, NudgeAcceptor::new());
         }
         let router = router.spawn();
-        let dialer = SessionDialer::new(endpoint.clone(), producers.clone(), webrtc.clone(), ice);
         Ok(Self {
             endpoint,
             router,
-            dialer,
             webrtc,
+            admission,
             registry,
             lookups,
             transport,
             transports,
+            ice,
             producers,
         })
     }
@@ -194,10 +196,12 @@ impl StreamNode {
         // the bytes only if both lists allow it: the producer enforces its own, so
         // this side enforces the consumer's.
         let lane_allowed = self.transports.webrtc && hash.transport.allows(Transport::WebRtc);
-        let lane_state = if lane_allowed {
-            LaneState::Ready
-        } else {
+        let lane_state = if !lane_allowed {
             LaneState::Unavailable
+        } else if needs_lane && self.webrtc.has_session(&hash.address.id) {
+            LaneState::Open
+        } else {
+            LaneState::Ready
         };
         let relay_ok: bool =
             self.transport.allows(Transport::Relay) && hash.transport.allows(Transport::Relay);
@@ -221,7 +225,15 @@ impl StreamNode {
         // path in the address book and can start on the data channel, rather
         // than on the relay a later attach would have to move it off.
         if lane != LanePlan::Skip
-            && let Err(error) = self.dialer.ensure_session(hash.address.clone()).await
+            && let Err(error) = open_session(
+                &self.endpoint,
+                &self.producers,
+                hash.address.clone(),
+                &self.webrtc,
+                &self.admission,
+                self.ice,
+            )
+            .await
             && lane == LanePlan::Require
         {
             if matches!(error, EndpointError::CapRefused { .. }) {
@@ -253,31 +265,11 @@ impl StreamNode {
         Ok(Reader::new(connection, recv))
     }
 
-    /// Shut the node down. Every stream still open is abandoned, on this clone of the node and
-    /// on every other. Once it returns, the node offers and answers no session, and holds none.
-    /// The task that drove a session can run for up to 1 s more, to tell the far end that the
-    /// session closed. A handler of the router that does not end in `ROUTER_SHUTDOWN` is cut,
-    /// with a warning. A call that is dropped in the middle leaves the node half closed: close
-    /// another clone of it to end the rest.
+    /// Shut the node down. Every stream still open is abandoned.
     pub async fn close(self) {
         self.registry.clear();
-        self.dialer.close().await;
-        // Ends the answers before it closes the endpoint. Bounded, as the leave of a mesh node
-        // is: the wait for an answer that is stuck in a blocking call has no end of its own.
-        if time::timeout(ROUTER_SHUTDOWN, self.router.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                target: "habilis_network::lifecycle",
-                "router shutdown did not end in time; closing its endpoint"
-            );
-        }
+        let _ = self.router.shutdown().await;
         self.endpoint.close().await;
-        // Last, so that the connections above close over the sessions that carry them.
-        for peer in self.webrtc.live_peer_ids() {
-            let _ = self.webrtc.detach(&peer);
-        }
     }
 }
 
