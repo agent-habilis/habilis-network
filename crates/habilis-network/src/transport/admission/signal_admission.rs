@@ -3,6 +3,7 @@ use crate::topology::{OpenPath, OwnNet};
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
+use std::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -57,6 +58,9 @@ pub struct SignalAdmission {
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
+    /// Wakes every waiter of [`Self::answers_ended`] when a guard is dropped.
+    // the guards and the waiters share it through the clones of the table
+    released: Arc<tokio_Notify>,
     /// Woken when the wait after a failed round ends (see [`Self::wake_when_due`]).
     pub(crate) due: Arc<tokio_Notify>,
 }
@@ -124,6 +128,8 @@ impl SignalAdmission {
             watch_dialed_gossip: Arc::new(AtomicBool::new(false)),
             // the slot-freed signal is shared with the pool that waits on it
             freed: Arc::new(tokio_Notify::new()),
+            // the guards and the waiters share it through the clones of the table
+            released: Arc::new(tokio_Notify::new()),
             // the retry signal is shared with the event loop that waits on it
             due: Arc::new(tokio_Notify::new()),
         }
@@ -501,12 +507,13 @@ impl SignalAdmission {
     /// abort handle does not exist until after.
     ///
     /// `epoch` names the round, from [`AdmissionGuard::epoch`]. A round that was given up before
-    /// its task was recorded has its task aborted here.
+    /// its task was recorded, or whose table is closed, has its task aborted here.
     pub(crate) fn track(&self, peer: EndpointId, epoch: RoundEpoch, abort: AbortHandle) {
         let mut inner = self.lock();
+        let closed = inner.closed;
         let unrecorded = match inner.slots.get_mut(&peer) {
-            Some(slot) => slot.track(epoch, abort),
-            None => Some(abort),
+            Some(slot) if !closed => slot.track(epoch, abort),
+            Some(_) | None => Some(abort),
         };
         if let Some(cancelled) = unrecorded {
             cancelled.abort();
@@ -644,6 +651,21 @@ impl SignalAdmission {
         }
     }
 
+    /// Wait until no round that answers an offer holds a slot. The slot of a round is released
+    /// when its task is gone, which [`Self::close`] only asks for.
+    pub(crate) async fn answers_ended(&self) {
+        let released = Arc::clone(&self.released);
+        loop {
+            let mut wake = pin::pin!(released.notified());
+            // Registered before the look, so that a release between the two wakes it.
+            wake.as_mut().enable();
+            if !self.lock().answers_run() {
+                return;
+            }
+            wake.await;
+        }
+    }
+
     /// Whether a round with `peer` holds a slot right now, in either role.
     pub(crate) fn negotiating(&self, peer: EndpointId) -> bool {
         self.lock()
@@ -677,6 +699,9 @@ impl SignalAdmission {
         if ended {
             self.freed.notify_one();
         }
+        // Also for a round that no longer held the slot: `answers_ended` counts it as gone only
+        // from the next look on.
+        self.released.notify_waiters();
     }
 
     pub(crate) fn in_flight(&self) -> usize {

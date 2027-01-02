@@ -501,6 +501,58 @@ mod tests {
         );
     }
 
+    /// `abort` only asks a task to stop, so the end of a round is the release of its slot.
+    #[test]
+    fn the_answers_end_when_the_last_answering_round_lets_go() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let admission = SignalAdmission::new(4);
+            let hub = hub();
+            let answering = admission.try_admit(peer(1), &hub).expect("an answer");
+            let _offering = admission
+                .try_admit_offer(peer(2), &hub)
+                .expect("an offer of this node");
+            admission.close();
+            assert!(
+                time::timeout(Duration::from_millis(100), admission.answers_ended())
+                    .await
+                    .is_err(),
+                "an answer still holds its slot"
+            );
+
+            drop(answering);
+
+            assert!(
+                time::timeout(Duration::from_secs(1), admission.answers_ended())
+                    .await
+                    .is_ok(),
+                "the offer of this node is not waited for"
+            );
+        });
+    }
+
+    /// The acceptor records the task of a round after it spawned it, and `close` can run between.
+    #[test]
+    fn a_task_that_a_closed_table_gets_is_aborted() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let admission = SignalAdmission::new(4);
+            let guard = admission.try_admit(peer(1), &hub()).expect("an answer");
+            let epoch = guard.epoch();
+            admission.close();
+            let task = n0future_task::spawn(async move {
+                let _guard = guard;
+                let forever: future::Pending<()> = future::pending();
+                forever.await;
+            });
+
+            admission.track(peer(1), epoch, task.abort_handle());
+
+            assert!(
+                time::timeout(Duration::from_secs(1), task).await.is_ok(),
+                "the round runs on"
+            );
+        });
+    }
+
     /// The permanent-pin bug, under test: a task that is aborted rather than
     /// returning must still give its slot back.
     #[test]
