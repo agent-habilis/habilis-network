@@ -158,16 +158,21 @@ fn hash_groups(domain: &[u8], input: &str) -> [[u8; 5]; 2] {
 
 /// The 8 base32 characters of 40 bits.
 fn base32(group: [u8; 5]) -> String {
+    base32_bytes(group).into_iter().map(char::from).collect()
+}
+
+/// The characters of [`base32`] as ASCII bytes.
+fn base32_bytes(group: [u8; 5]) -> [u8; 8] {
     let mut bits: u64 = 0;
     for byte in group {
         bits = (bits << 8) | u64::from(byte);
     }
-    let character = |place: u32| {
-        let index = usize::from((bits >> (place * 5)).to_le_bytes()[0] & 31);
-        char::from(BASE32[index])
-    };
-    let places = (0..8u32).rev();
-    places.map(character).collect()
+    let mut characters = [0u8; 8];
+    for character in characters.iter_mut().rev() {
+        *character = BASE32[usize::from(bits.to_le_bytes()[0] & 31)];
+        bits >>= 5;
+    }
+    characters
 }
 
 #[cfg(kani)]

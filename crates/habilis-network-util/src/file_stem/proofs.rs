@@ -1,6 +1,6 @@
 //! Kani proof of the alphabet of a hash in a file stem.
 
-use crate::file_stem::{BASE32, base32};
+use crate::file_stem::{BASE32, base32_bytes};
 
 /// Every 40 bits give 8 characters of the alphabet.
 #[kani::proof]
@@ -13,16 +13,15 @@ fn a_group_gives_8_characters_of_the_alphabet() {
         kani::any(),
         kani::any(),
     ];
-    let text = base32(group);
-    assert!(text.len() == 8, "40 bits are 8 characters of 5 bits");
+    let characters = base32_bytes(group);
     let mut place = 0;
-    while place < 8 {
-        let byte = text.as_bytes()[place];
+    while place < characters.len() {
+        let byte = characters[place];
         assert!(
             byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte),
             "a character of the alphabet, which has no uppercase letter"
         );
         place += 1;
     }
-    kani::cover!(text.as_bytes()[0] == BASE32[31], "the last character");
+    kani::cover!(characters[0] == BASE32[31], "the last character");
 }
