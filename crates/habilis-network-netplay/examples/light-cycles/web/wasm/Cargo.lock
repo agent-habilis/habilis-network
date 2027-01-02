@@ -1312,6 +1312,7 @@ name = "habilis-network-util"
 version = "0.15.0"
 dependencies = [
  "serde",
+ "sha2",
  "tokio",
  "tracing",
  "vergen-gitcl",

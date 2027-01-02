@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1304,9 +1304,10 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
+ "sha2",
  "tracing",
  "vergen-gitcl",
  "web-time",
