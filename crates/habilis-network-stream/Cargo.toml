@@ -29,6 +29,7 @@ rand.workspace = true
 # The portable timer. Off wasm32 it is a re-export of `tokio::time`; in a browser
 # `tokio::time` panics for want of a driver.
 n0-future.workspace = true
+tracing.workspace = true
 zeroize = "1"
 
 # Target-scoped, not plain: an unscoped `tokio` dev-dependency turns on `net`

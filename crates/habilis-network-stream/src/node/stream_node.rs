@@ -14,7 +14,7 @@ use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
-use habilis_network::util::tuning::MINT_ONLINE_WAIT;
+use habilis_network::util::tuning::{MINT_ONLINE_WAIT, ROUTER_SHUTDOWN};
 use zeroize::Zeroizing;
 
 use super::StreamOpts;
@@ -50,7 +50,7 @@ use n0_future::time;
 #[derive(Debug, Clone)]
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
-    router: Router,
+    pub(super) router: Router,
     pub(super) dialer: SessionDialer,
     /// The sessions of the node: the ones it dialed and the ones it answered.
     pub(super) webrtc: WebRtcHandle,
@@ -255,11 +255,24 @@ impl StreamNode {
 
     /// Shut the node down. Every stream still open is abandoned, on this clone of the node and
     /// on every other. Once it returns, the node offers and answers no session, and holds none.
+    /// The task that drove a session can run for up to 1 s more, to tell the far end that the
+    /// session closed. A handler of the router that does not end in `ROUTER_SHUTDOWN` is cut,
+    /// with a warning. A call that is dropped in the middle leaves the node half closed: close
+    /// another clone of it to end the rest.
     pub async fn close(self) {
         self.registry.clear();
         self.dialer.close().await;
-        // Ends the answers before it closes the endpoint.
-        let _ = self.router.shutdown().await;
+        // Ends the answers before it closes the endpoint. Bounded, as the leave of a mesh node
+        // is: the wait for an answer that is stuck in a blocking call has no end of its own.
+        if time::timeout(ROUTER_SHUTDOWN, self.router.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                target: "habilis_network::lifecycle",
+                "router shutdown did not end in time; closing its endpoint"
+            );
+        }
         self.endpoint.close().await;
         // Last, so that the connections above close over the sessions that carry them.
         for peer in self.webrtc.live_peer_ids() {
