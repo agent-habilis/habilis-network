@@ -14,6 +14,7 @@ use habilis_network_stream::{
 use habilis_network::iroh;
 use habilis_network::iroh::endpoint::presets;
 use habilis_network::net::direct;
+use n0_future::future;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::{io, time};
 /// Generous: a relay dial, a JSEP round and a hole punch all fit inside it.
@@ -747,18 +748,18 @@ fn an_open_after_a_dropped_open_reads_its_stream() {
     habilis_network_test_tracing::run_multi_thread(guard, 4, async {
         let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
         let url = url.to_string();
-        for cut_ms in [5, 20] {
-            let (producer, consumer) = lane_pair(&url, false).await;
-            let first = slow_stream(&producer).await;
-            let second = slow_stream(&producer).await;
-            let _ = time::timeout(Duration::from_millis(cut_ms), consumer.open(&first)).await;
-            assert_eq!(
-                open_after(&consumer, &second, Duration::ZERO).await,
-                PIECES * PIECE,
-                "the second stream arrives whole: first open dropped after {cut_ms} ms"
-            );
-            consumer.close().await;
-            producer.close().await;
-        }
+        let (producer, consumer) = lane_pair(&url, false).await;
+        let first = slow_stream(&producer).await;
+        let second = slow_stream(&producer).await;
+        // 1 poll starts the offer of the lane, and no offer is answered within it.
+        let dropped = future::poll_once(consumer.open(&first)).await;
+        assert!(dropped.is_none(), "the first open is dropped in the middle");
+        assert_eq!(
+            open_after(&consumer, &second, Duration::ZERO).await,
+            PIECES * PIECE,
+            "the second stream arrives whole"
+        );
+        consumer.close().await;
+        producer.close().await;
     });
 }
