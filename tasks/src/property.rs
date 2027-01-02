@@ -10,7 +10,7 @@ use serde_json::Value;
 use xshell::{Shell, cmd};
 
 use crate::TaskOutcome;
-use crate::scope::Scope;
+use crate::scope::{Packages, Scope};
 use crate::util::output;
 
 /// The filter that the test programs get.
@@ -76,6 +76,17 @@ const ROWS: [Row; 9] = [
 ];
 
 pub(crate) fn run(sh: &Shell, scope: &Scope, args: &[String]) -> TaskOutcome {
+    // the user asked for the property tests of each named package, and `--changed` asks for none
+    if let Packages::Named { crates, .. } = scope.selection() {
+        let bare: Vec<&str> = crates
+            .iter()
+            .map(String::as_str)
+            .filter(|name| ROWS.iter().all(|row| row.scope != *name))
+            .collect();
+        if !bare.is_empty() {
+            return Err(format!("no property in {}", bare.join(", ")).into());
+        }
+    }
     let calls: Vec<Vec<String>> = calls(scope.packages());
     if calls.is_empty() {
         output::caution(
@@ -243,7 +254,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use xshell::Shell;
+
     use super::{self as property, ROWS, TestProgram};
+    use crate::scope::Scope;
     use crate::util;
 
     /// Each Rust file below `folder`, without the build folders.
@@ -385,6 +399,33 @@ mod tests {
         assert!(
             property::calls(&["habilis-network-util".to_owned()]).is_empty(),
             "a call with no package would test the whole workspace"
+        );
+    }
+
+    #[test]
+    fn a_named_package_with_no_property_fails() {
+        let sh = Shell::new().expect("a shell opens");
+        let cases: [&[&str]; 2] = [
+            &["habilis-network-util"],
+            &["habilis-network-doc", "habilis-network-util"],
+        ];
+        for names in cases {
+            let error = property::run(&sh, &Scope::of_named(names), &[])
+                .expect_err("0 properties of a named package is no green run");
+            assert!(
+                error.to_string().ends_with("habilis-network-util"),
+                "the error names the package with no property: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_selection_with_no_property_stays_green() {
+        let sh = Shell::new().expect("a shell opens");
+        let scope = Scope::of_changed_selecting(&["habilis-network-util"]);
+        assert!(
+            property::run(&sh, &scope, &[]).is_ok(),
+            "a diff that reaches no property skips the run"
         );
     }
 

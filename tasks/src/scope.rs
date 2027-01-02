@@ -92,6 +92,18 @@ impl Scope {
         }
     }
 
+    /// The scope of `-p` with these crates.
+    #[cfg(test)]
+    pub(crate) fn of_named(names: &[&str]) -> Self {
+        Self::default().of_selected(names.iter().map(|&name| name.to_owned()).collect())
+    }
+
+    /// The scope of `--changed` that selected these crates.
+    #[cfg(test)]
+    pub(crate) fn of_changed_selecting(names: &[&str]) -> Self {
+        Self::of_changed().of_selected(names.iter().map(|&name| name.to_owned()).collect())
+    }
+
     /// The scope of `--changed` with no `--base`.
     #[cfg(test)]
     pub(crate) fn of_changed() -> Self {

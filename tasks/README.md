@@ -26,7 +26,9 @@ gates the branch.
 
 ## The property tests
 
-`cargo task property` runs the tests with `prop_` in their name.
+`cargo task property` runs the tests with `prop_` in their name. It fails if a
+package that `-p` names holds none. A `--changed` selection that holds none
+passes and runs nothing.
 
 ## A new checkout
 

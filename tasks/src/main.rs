@@ -91,7 +91,8 @@ enum Task {
     /// Run the property tests, the tests with `prop_` in their name.
     ///
     /// Builds the library tests of the packages that hold a property, and their test files that
-    /// hold one. Arguments after `--` go to the test program. `PROPERTY_SEED` sets another base
+    /// hold one. A package that `-p` names and that holds none fails the run. Arguments after `--`
+    /// go to the test program. `PROPERTY_SEED` sets another base
     /// seed. `PROPERTY_REPLAY` runs the case that a failure named, which never passes. It replays
     /// that case in EVERY property of the run, so name the one property:
     /// `PROPERTY_REPLAY=7 cargo task property -p habilis-network-doc -- --exact <full path>`.
