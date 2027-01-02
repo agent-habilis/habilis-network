@@ -356,9 +356,10 @@ fn a_message_that_a_full_node_takes_is_never_lost() {
         }
         let mut senders_done = Vec::new();
         let mut taken: Vec<String> = Vec::new();
-        let mut most_units = 0;
+        let total_limit = JsUint::saturating_usize(2 * CEILING);
+        let mut most_connected = JsUint::saturating_usize(0);
         while !senders.is_empty() {
-            most_units = most_units.max(alice.direct_units().await.0);
+            most_connected = most_connected.max(alice.snapshot().await.connected_peers);
             alice.read_inbox();
             let ended = time::timeout(Duration::from_millis(250), senders.join_next()).await;
             if let Ok(Some(ended)) = ended {
@@ -368,8 +369,8 @@ fn a_message_that_a_full_node_takes_is_never_lost() {
             }
         }
         assert!(
-            most_units >= CEILING,
-            "alice held {most_units} direct connections at most, so it was never full"
+            most_connected >= total_limit,
+            "alice held {most_connected} connections at most, below its total limit of {total_limit}"
         );
         assert!(!taken.is_empty(), "alice took none of the messages");
 

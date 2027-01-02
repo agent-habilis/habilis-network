@@ -7,6 +7,7 @@
 
 #![cfg(all(feature = "host", feature = "iroh-test-utils"))]
 
+mod underlay_paths;
 mod until_known;
 
 use std::collections::BTreeSet;
@@ -552,6 +553,7 @@ async fn cut_udp_between(first: &Member, second: &Member) {
             to.underlay_ports(),
         );
     }
+    underlay_paths::reselect(&[&first.membership, &second.membership]).await;
 }
 
 /// A joiner that reaches only the observer gets the whole state and meta of another member, and its

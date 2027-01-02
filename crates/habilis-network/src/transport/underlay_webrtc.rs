@@ -18,6 +18,8 @@ pub(crate) use allowed::Allowed;
 mod plan;
 pub(crate) use plan::plan;
 mod tick;
+#[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
+pub(crate) use tick::nudge_neighbors;
 pub(crate) use tick::{held_members, tick, tick_now};
 mod underlay_web_rtc;
 pub(crate) use underlay_web_rtc::UnderlayWebRtc;

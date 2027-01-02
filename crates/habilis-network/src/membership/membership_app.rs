@@ -654,6 +654,13 @@ pub enum Ticks {
         /// Gets `()` when the request is done.
         reply: oneshot::Sender<()>,
     },
+    /// Tests only: make the multihop underlay select its paths again, after a test changed the
+    /// blocks of the underlay. iroh selects again only on a path event, and a block is no event:
+    /// without this the underlay can stay on the path that the test took away.
+    ReselectUnderlay {
+        /// Gets `()` when the request is done.
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// Test-only reads of the underlay's sessions and counters.
@@ -1442,6 +1449,11 @@ impl MembershipApp {
         match request {
             Ticks::UnderlayTick { reply } => {
                 underlay_webrtc::tick_now(state);
+                let _ = reply.send(());
+                false
+            }
+            Ticks::ReselectUnderlay { reply } => {
+                underlay_webrtc::nudge_neighbors(state);
                 let _ = reply.send(());
                 false
             }
