@@ -653,6 +653,8 @@ impl SignalAdmission {
 
     /// Wait until no round holds a slot, offered or answered. The slot of a round is released
     /// when its task is gone, which [`Self::close`] only asks for.
+    /// A claim that no tracked task holds is not aborted, and holds this wait until its holder
+    /// drops it.
     pub(crate) async fn rounds_ended(&self) {
         let released = Arc::clone(&self.released);
         loop {

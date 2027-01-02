@@ -4238,7 +4238,7 @@ mod tests {
                 let lower_router = serve(&lower, &lower_hub, &lower_admission);
 
                 // The lower id has its own offer to the higher id in flight.
-                let _offer = lower_admission
+                let offer = lower_admission
                     .try_admit_offer(higher.id(), &lower_hub)
                     .expect("the lower id offers");
 
@@ -4259,6 +4259,8 @@ mod tests {
                     "the lower id holds no session after refusing a crossed offer"
                 );
 
+                // No task holds this claim, so the shutdown cannot abort it.
+                drop(offer);
                 lower_router.shutdown().await.expect("shutdown");
                 higher.close().await;
                 lower.close().await;
