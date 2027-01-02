@@ -4245,6 +4245,139 @@ mod chain_tests {
     }
 }
 
+// A leave while a `WebRTC` round runs, with a real node on a local relay. The shutdown of the signal acceptor waits for
+// the rounds of the node, and a leave holds the underlay back for that wait.
+#[cfg(all(test, feature = "host", feature = "iroh-test-utils"))]
+mod leave_in_a_round_tests {
+    use std::time::{Duration, Instant};
+
+    use iroh::endpoint::{Connection, presets};
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+    use n0_future::time;
+    use tokio::sync::mpsc;
+
+    use crate::beacon::BEACON_WHO_ALPN;
+    use crate::daemon::config::EventLoopConfig;
+    use crate::daemon::node::Node;
+    use crate::daemon::setup::{SetupParams, setup_mesh};
+    use crate::lookup::test_relay;
+    use crate::protocol::meshes::{Lookup, Transport};
+    use crate::transport::{MESH_WEBRTC_SIGNAL_ALPN, SignalAdmission};
+    use crate::util::tuning::ROUTER_SHUTDOWN;
+    use crate::{embed, membership};
+
+    /// Takes each connection and says nothing on it.
+    #[derive(Debug, Clone, Copy)]
+    struct Silent;
+
+    impl ProtocolHandler for Silent {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            connection.closed().await;
+            Ok(())
+        }
+    }
+
+    /// A member with no UDP, so that it offers a session to the rendezvous as it starts.
+    async fn lane_member(relay: &RelayUrl, mesh: Option<String>) -> EventLoopConfig {
+        let options = membership::JoinOptions::default()
+            .mesh(mesh)
+            .lookup(vec![Lookup::Relay])
+            .transport(vec![Transport::WebRtc])
+            .relay_urls(vec![relay.to_string()]);
+        let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
+        let params = SetupParams::new(author, embed::SilentSink).max_connections(8);
+        setup_mesh(kind, params).await.expect("a mesh sets up")
+    }
+
+    async fn endpoint_on(relay: &RelayUrl, key: SecretKey) -> Endpoint {
+        let builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::custom([relay.clone()]));
+        let endpoint: Endpoint = builder.bind().await.expect("bind an endpoint");
+        endpoint.online().await;
+        endpoint
+    }
+
+    fn spawned(config: EventLoopConfig) -> Node<membership::MembershipApp> {
+        let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+        Node::spawn(config, membership::MembershipApp::new(inbound_tx), None)
+    }
+
+    /// Leave while the round with `peer` runs. The whole leave is shorter than the hold of the underlay.
+    async fn leave_in_the_round(
+        node: Node<membership::MembershipApp>,
+        admission: &SignalAdmission,
+        peer: EndpointId,
+    ) {
+        let began = async {
+            while !admission.holds_round(peer) {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        time::timeout(Duration::from_secs(20), began)
+            .await
+            .expect("no round began");
+
+        let started = Instant::now();
+        node.leave().await.expect("the node leaves");
+        let took = started.elapsed();
+
+        assert!(
+            took < ROUTER_SHUTDOWN / 2,
+            "the round held the leave for {took:?}"
+        );
+        assert_eq!(admission.in_flight(), 0, "a round outlives the leave");
+    }
+
+    #[test]
+    fn a_leave_in_the_middle_of_an_offer_round_ends_before_the_hold() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            // Only the mesh of this member is used: it gives the id to join.
+            let creator = lane_member(&relay, None).await;
+            let mesh = creator.mesh_id().to_string();
+            spawned(creator).leave().await.expect("the creator leaves");
+            let config = lane_member(&relay, Some(mesh)).await;
+            let params = &config.rendezvous.rendezvous_params;
+            let rendezvous = params.id;
+            let holder = endpoint_on(&relay, params.secret.clone()).await;
+            let router = Router::builder(holder)
+                .accept(BEACON_WHO_ALPN, Silent)
+                .accept(MESH_WEBRTC_SIGNAL_ALPN, Silent)
+                .spawn();
+            let admission = config.transports.webrtc_admission.clone();
+
+            leave_in_the_round(spawned(config), &admission, rendezvous).await;
+
+            router.shutdown().await.expect("the router stops");
+        });
+    }
+
+    #[test]
+    fn a_leave_in_the_middle_of_an_answer_round_ends_before_the_hold() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (relay, _server) = test_relay::spawn_plain().await.expect("a local relay");
+            let config = lane_member(&relay, None).await;
+            let admission = config.transports.webrtc_admission.clone();
+            let address =
+                EndpointAddr::new(config.endpoints.endpoint.id()).with_relay_url(relay.clone());
+            let node = spawned(config);
+            let offerer = endpoint_on(&relay, SecretKey::generate()).await;
+            // It offers nothing, so the answer waits for the stream of the offer.
+            let connection = offerer
+                .connect(address, MESH_WEBRTC_SIGNAL_ALPN)
+                .await
+                .expect("dial the signal ALPN");
+
+            leave_in_the_round(node, &admission, offerer.id()).await;
+
+            drop(connection);
+            offerer.close().await;
+        });
+    }
+}
+
 // The `rung_rx` arm of the loop, with a real node on a local relay. The tests of `apply_rung_change`
 // call it with one decision, so they cannot tell a loop that applies each decision from one that
 // reads the last decision of the channel only.
