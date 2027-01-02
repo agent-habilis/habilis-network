@@ -3,13 +3,12 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-use std::{error, fmt};
+use std::{error, fmt, mem};
 
 use habilis_network_iroh_webrtc_transport::WebRtcHandle;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::task;
-use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use super::dial_signal;
@@ -27,7 +26,7 @@ const MAX_ATTEMPTS: usize = 64;
 /// session, and it makes 1 attempt per peer at a time: a caller that comes while one runs takes
 /// its result, success or failure. The mesh has the same rule in its admission table.
 ///
-/// The clones of a dialer share that rule.
+/// The clones of a dialer share that rule, and [`close`](Self::close) closes all of them.
 ///
 /// # Examples
 ///
@@ -51,15 +50,66 @@ pub struct SessionDialer {
     handle: WebRtcHandle,
     ice: IceProfile,
     deadlines: SignalDeadlines,
-    // The clones of a dialer and the attempts that run share the table.
-    attempts: Arc<Attempts>,
+    attempts: Attempts,
 }
 
 /// What an attempt came to. The error is shared, because every caller of the attempt gets it.
 type Outcome = Result<(), Arc<EndpointError>>;
 
-/// The attempts that run, by peer. An entry goes when its attempt ends.
-type Attempts = Mutex<HashMap<EndpointId, watch::Receiver<Option<Outcome>>>>;
+/// The table of a dialer. Its clones and the attempts that run share it, and a change to it
+/// wakes the ones that wait for a close or for the last attempt.
+type Attempts = watch::Sender<Table>;
+
+#[derive(Debug, Default)]
+struct Table {
+    gate: Gate,
+    /// The attempts that run, by peer, [`MAX_ATTEMPTS`] at most. An entry goes when its attempt
+    /// ends.
+    running: HashMap<EndpointId, watch::Receiver<Option<Outcome>>>,
+}
+
+/// Whether the dialer takes new attempts. A closed one stays closed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    #[default]
+    Open,
+    Closed,
+}
+
+/// What a call found in the table.
+enum Claim {
+    /// The result of an attempt that runs.
+    Join(watch::Receiver<Option<Outcome>>),
+    /// A new entry, whose attempt the caller starts.
+    Start(
+        watch::Sender<Option<Outcome>>,
+        watch::Receiver<Option<Outcome>>,
+    ),
+}
+
+impl Table {
+    fn claim(&mut self, remote: EndpointId) -> Result<Claim, EndpointError> {
+        if self.gate == Gate::Closed {
+            return Err(closed());
+        }
+        let full = self.running.len() >= MAX_ATTEMPTS;
+        match self.running.entry(remote) {
+            Entry::Occupied(entry) => Ok(Claim::Join(entry.get().clone())),
+            Entry::Vacant(_) if full => Err(EndpointError::internal(anyhow::anyhow!(
+                "{MAX_ATTEMPTS} attempts run: no session to {remote} is offered"
+            ))),
+            Entry::Vacant(entry) => {
+                let (end, attempt) = watch::channel(None);
+                entry.insert(attempt.clone());
+                Ok(Claim::Start(end, attempt))
+            }
+        }
+    }
+}
+
+fn closed() -> EndpointError {
+    EndpointError::internal(anyhow::anyhow!("the session dialer is closed"))
+}
 
 impl SessionDialer {
     /// A dialer that offers from `endpoint`, attaches to `handle`, and puts the address of a
@@ -77,7 +127,7 @@ impl SessionDialer {
             handle,
             ice,
             deadlines: SignalDeadlines::DEFAULT,
-            attempts: Arc::default(),
+            attempts: watch::Sender::default(),
         }
     }
 
@@ -86,11 +136,11 @@ impl SessionDialer {
     /// A call that comes while an attempt to the peer runs takes the result of that attempt, so
     /// no call waits for more than 1 attempt. A call that comes after a failed attempt ended
     /// makes a new one. A dropped call waits no more. An attempt that has started runs to its
-    /// end, because the peer is in the middle of it.
+    /// end, because the peer is in the middle of it, unless the dialer is closed.
     ///
     /// # Errors
     /// The signalling dial fails, the peer refuses, the negotiation does not complete before the
-    /// deadline, or too many attempts run.
+    /// deadline, too many attempts run, or the dialer is closed.
     pub async fn ensure_session(&self, peer: EndpointAddr) -> Result<(), EndpointError> {
         let remote = peer.id;
         if self.handle.has_session(&remote) {
@@ -108,31 +158,51 @@ impl SessionDialer {
         }
     }
 
+    /// Refuse new attempts, stop the ones that run, and return once they have ended.
+    ///
+    /// No attempt of the dialer or of a clone attaches a session after this returns, and a
+    /// call that waits for one gets an error. The sessions that are attached stay: they belong
+    /// to the [`WebRtcHandle`].
+    pub async fn close(&self) {
+        self.attempts
+            .send_if_modified(|table| mem::replace(&mut table.gate, Gate::Closed) == Gate::Open);
+        let mut table = self.attempts.subscribe();
+        // The wait fails only with no sender, and `self` holds one.
+        let _ = table.wait_for(|table| table.running.is_empty()).await;
+    }
+
     /// The attempt to `peer` that runs, or a new one.
     fn attempt(
         &self,
         peer: EndpointAddr,
     ) -> Result<watch::Receiver<Option<Outcome>>, EndpointError> {
         let remote = peer.id;
-        let mut attempts = self.attempts.lock();
-        let full = attempts.len() >= MAX_ATTEMPTS;
-        let entry = match attempts.entry(remote) {
-            Entry::Occupied(entry) => return Ok(entry.get().clone()),
-            Entry::Vacant(_) if full => {
-                return Err(EndpointError::internal(anyhow::anyhow!(
-                    "{MAX_ATTEMPTS} attempts run: no session to {remote} is offered"
-                )));
-            }
-            Entry::Vacant(entry) => entry,
+        let mut claim = None;
+        // No waiter cares about a new entry, so this wakes none.
+        self.attempts.send_if_modified(|table| {
+            claim = Some(table.claim(remote));
+            false
+        });
+        let (end, attempt) = match claim.expect("the table runs the closure once")? {
+            Claim::Join(attempt) => return Ok(attempt),
+            Claim::Start(end, attempt) => (end, attempt),
         };
-        let (end, attempt) = watch::channel(None);
-        entry.insert(attempt.clone());
         let dialer = self.clone();
+        let mut table = self.attempts.subscribe();
         // A task of its own, so that a caller that goes away does not cut an offer that the peer
         // is answering: the peer would refuse the next one until it gave the first one up.
         task::spawn(async move {
             let running = Running { dialer, remote };
-            let outcome = running.dialer.offer(peer).await;
+            let stopped = async {
+                let _ = table.wait_for(|table| table.gate == Gate::Closed).await;
+            };
+            let outcome = tokio::select! {
+                // First, so that a closed dialer polls no offer again.
+                biased;
+                // Held by the error of each caller.
+                () = stopped => Err(Arc::new(closed())),
+                outcome = running.dialer.offer(peer) => outcome,
+            };
             // Out of the table first, so that a call that comes from here on makes its own.
             drop(running);
             end.send_replace(Some(outcome));
@@ -166,7 +236,9 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.dialer.attempts.lock().remove(&self.remote);
+        self.dialer
+            .attempts
+            .send_modify(|table| drop(table.running.remove(&self.remote)));
     }
 }
 
