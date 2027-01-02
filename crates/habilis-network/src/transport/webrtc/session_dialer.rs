@@ -162,7 +162,8 @@ impl SessionDialer {
     ///
     /// No attempt of the dialer or of a clone attaches a session after this returns, and a
     /// call that waits for one gets an error. The sessions that are attached stay: they belong
-    /// to the [`WebRtcHandle`].
+    /// to the [`WebRtcHandle`]. A call that is dropped in the middle leaves the dialer closed
+    /// and the attempts stopping, and another call waits for them.
     pub async fn close(&self) {
         self.attempts
             .send_if_modified(|table| mem::replace(&mut table.gate, Gate::Closed) == Gate::Open);
@@ -191,8 +192,8 @@ impl SessionDialer {
         let mut table = self.attempts.subscribe();
         // A task of its own, so that a caller that goes away does not cut an offer that the peer
         // is answering: the peer would refuse the next one until it gave the first one up.
+        let running = Running { dialer, remote };
         task::spawn(async move {
-            let running = Running { dialer, remote };
             let stopped = async {
                 let _ = table.wait_for(|table| table.gate == Gate::Closed).await;
             };
