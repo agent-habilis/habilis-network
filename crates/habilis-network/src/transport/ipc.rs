@@ -115,7 +115,10 @@ mod tests {
 
     impl MeshFolder {
         fn of(mesh: &MeshId) -> Self {
-            Self(util::mesh_runtime_dir(&test_base(), mesh.as_str()))
+            Self(util::mesh_runtime_dir(
+                &test_base(),
+                &util::FileStem::of_mesh(mesh.as_str()),
+            ))
         }
     }
 
@@ -140,7 +143,7 @@ mod tests {
             "the socket path ends with the nickname socket name"
         );
         assert!(
-            path.contains(&util::mesh_prefix(mesh.as_str())),
+            path.contains(util::FileStem::of_mesh(mesh.as_str()).as_str()),
             "the socket path carries the mesh prefix"
         );
     }
@@ -151,22 +154,15 @@ mod tests {
         use arbitrary::{Result, Unstructured};
         use habilis_network_property::{Property, collection, text};
 
-        use crate::protocol::MeshId;
         use crate::transport::ipc::json_reply;
-        use crate::util;
 
         /// The characters that JSON escapes.
         const ESCAPED: &str = "\"\\/\n\r\t";
-        const BASE64: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
         fn printable(input: &mut Unstructured<'_>) -> Result<String> {
             let bytes: Vec<u8> =
                 collection(input, 0..=199, |input| input.int_in_range(0x20_u8..=0x7d))?;
             Ok(bytes.into_iter().map(char::from).collect())
-        }
-
-        fn mesh(input: &mut Unstructured<'_>) -> Result<MeshId> {
-            Ok(MeshId::from(text(input, 4..=24, BASE64)?.as_str()))
         }
 
         fn parsed(json: &str) -> serde_json::Value {
@@ -221,29 +217,6 @@ mod tests {
             let _guard = ::habilis_network_test_tracing::init();
             Property::new(128).check(|input| {
                 assert_error_reply(&text(input, 1..=50, ESCAPED)?);
-                Ok(())
-            });
-        }
-
-        // ── Socket prefix ─────────────────────────────────────
-
-        #[test]
-        fn prop_mesh_prefix_max_16_chars() {
-            let _guard = ::habilis_network_test_tracing::init();
-            Property::new(64).check(|input| {
-                let prefix = util::mesh_prefix(mesh(input)?.as_str());
-                assert!(prefix.chars().count() <= 16, "{prefix}");
-                Ok(())
-            });
-        }
-
-        #[test]
-        fn prop_mesh_prefix_is_prefix_of_input() {
-            let _guard = ::habilis_network_test_tracing::init();
-            Property::new(64).check(|input| {
-                let mesh = mesh(input)?;
-                let prefix = util::mesh_prefix(mesh.as_str());
-                assert!(mesh.as_str().starts_with(&prefix), "{prefix}");
                 Ok(())
             });
         }

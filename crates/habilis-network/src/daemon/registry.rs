@@ -32,8 +32,8 @@ const LOCKS_FOLDER: &str = "locks";
 /// The most that is read of a lock file: a record is under 1 kB, and a wrong file is not read into memory.
 const RECORD_LIMIT: u64 = 64 * 1024;
 
-/// The lock file of the daemon of `nickname` on `mesh`: `<runtime base>/locks/<mesh folder>-<nickname>.lock`.
-/// The mesh folder is the first 16 characters of the mesh id.
+/// The lock file of the daemon of `nickname` on `mesh`: `<runtime base>/locks/<mesh stem>-<nickname stem>.lock`.
+/// A stem is the [`FileStem`](util::FileStem) of the mesh id or of the nickname.
 ///
 /// # Examples
 ///
@@ -51,9 +51,10 @@ const RECORD_LIMIT: u64 = 64 * 1024;
 /// ```
 #[must_use]
 pub fn daemon_lock_path(base: &Path, mesh: &MeshId, nickname: &Nickname) -> PathBuf {
-    let folder = util::mesh_prefix(mesh.as_str());
+    let folder = util::FileStem::of_mesh(mesh.as_str());
+    let member = util::FileStem::of_nickname(nickname.as_str());
     base.join(LOCKS_FOLDER)
-        .join(format!("{folder}-{nickname}.lock"))
+        .join(format!("{folder}-{member}.lock"))
 }
 
 /// The lock files of the runtime base: the regular files of `<runtime base>/locks`, in no fixed order. A link or a

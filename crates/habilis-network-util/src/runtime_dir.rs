@@ -12,6 +12,9 @@ use std::io::ErrorKind;
 use std::path;
 
 #[cfg(feature = "host")]
+use crate::file_stem::{FileStem, OfMesh};
+
+#[cfg(feature = "host")]
 use rustix::process::geteuid;
 
 #[cfg(all(unix, feature = "host"))]
@@ -20,28 +23,6 @@ use crate::base_verdict::{
 };
 #[cfg(all(unix, feature = "host"))]
 use crate::runtime_base_check::RuntimeBaseCheck;
-/// The per-mesh folder name — the first 16 characters of the mesh
-/// identifier. The stem of every per-mesh file (socket / log / state), so it
-/// lives here rather than in any one module. See [`mesh_runtime_dir`].
-///
-/// An id is URL-safe Base64, so the stem is ASCII letters, digits, `-` and `_`,
-/// and needs no escaping before it lands in a path. It starts with `A`, so it
-/// reads as no flag.
-///
-/// # Examples
-///
-/// The same mesh id always gives the same prefix.
-///
-/// ```
-/// use habilis_network_util::mesh_prefix;
-///
-/// assert_eq!(mesh_prefix("abc"), mesh_prefix("abc"));
-/// ```
-#[must_use]
-pub fn mesh_prefix(mesh_id: &str) -> String {
-    mesh_id.chars().take(16).collect()
-}
-
 /// Environment variable name that overrides [`runtime_base`] for `product`.
 ///
 /// Maps `product` to uppercase ASCII snake case with a `_RUNTIME_DIR` suffix
@@ -367,10 +348,11 @@ fn check_runtime_base_owned_by(base: &path::Path, uid: u32) -> io::Result<Runtim
 /// A path inside the runtime base is under it.
 ///
 /// ```
-/// use habilis_network_util::{is_under_runtime_base, mesh_runtime_dir, runtime_base};
+/// use habilis_network_util::{FileStem, is_under_runtime_base, mesh_runtime_dir, runtime_base};
 ///
 /// let base = runtime_base("chat");
-/// assert!(is_under_runtime_base(&base, &mesh_runtime_dir(&base, "abc")));
+/// let folder = mesh_runtime_dir(&base, &FileStem::of_mesh("abc"));
+/// assert!(is_under_runtime_base(&base, &folder));
 /// ```
 #[must_use]
 #[cfg(feature = "host")]
@@ -482,9 +464,9 @@ pub fn ensure_parent_private(base: Option<&path::Path>, path: &path::Path) -> io
     Ok(())
 }
 
-/// A mesh's runtime folder — `<base>/<mesh-prefix>/`. All of one mesh's
-/// per-member files (`<nick>.tracing.log`, `<nick>.ipc.sock`,
-/// `<nick>.state.json`) live here, so the socket, log, and state-file path
+/// A mesh's runtime folder — `<base>/<mesh stem>/`. All of one mesh's
+/// per-member files (`<nickname stem>.tracing.log`, `.ipc.sock`,
+/// `.state.json`) live here, so the socket, log, and state-file path
 /// builders all derive from it. Pure — a path only; use
 /// [`ensure_mesh_runtime_dir`] when about to *create* files under it.
 ///
@@ -493,15 +475,15 @@ pub fn ensure_parent_private(base: Option<&path::Path>, path: &path::Path) -> io
 /// A mesh directory lies inside the runtime base.
 ///
 /// ```
-/// use habilis_network_util::{mesh_runtime_dir, runtime_base};
+/// use habilis_network_util::{FileStem, mesh_runtime_dir, runtime_base};
 ///
 /// let base = runtime_base("chat");
-/// assert!(mesh_runtime_dir(&base, "abc").starts_with(&base));
+/// assert!(mesh_runtime_dir(&base, &FileStem::of_mesh("abc")).starts_with(&base));
 /// ```
 #[must_use]
 #[cfg(feature = "host")]
-pub fn mesh_runtime_dir(base: &path::Path, mesh_id: &str) -> path::PathBuf {
-    base.join(mesh_prefix(mesh_id))
+pub fn mesh_runtime_dir(base: &path::Path, mesh: &FileStem<OfMesh>) -> path::PathBuf {
+    base.join(mesh.as_str())
 }
 
 /// The bytes of `sun_path` on this target, the closing NUL included: 104 on macOS, 108 on Linux.
@@ -525,18 +507,21 @@ pub const SOCKET_PATH_CAPACITY: usize =
 ///
 /// ```no_run
 /// use std::path::Path;
-/// use habilis_network_util::ensure_mesh_runtime_dir;
+/// use habilis_network_util::{FileStem, ensure_mesh_runtime_dir};
 ///
 /// # fn demo(base: &Path) -> std::io::Result<()> {
-/// ensure_mesh_runtime_dir(base, "abc")?;
+/// ensure_mesh_runtime_dir(base, &FileStem::of_mesh("abc"))?;
 /// # Ok(())
 /// # }
 /// ```
 #[cfg(feature = "host")]
-pub fn ensure_mesh_runtime_dir(base: &path::Path, mesh_id: &str) -> io::Result<path::PathBuf> {
+pub fn ensure_mesh_runtime_dir(
+    base: &path::Path,
+    mesh: &FileStem<OfMesh>,
+) -> io::Result<path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     ensure_runtime_base(base)?;
-    let dir = mesh_runtime_dir(base, mesh_id);
+    let dir = mesh_runtime_dir(base, mesh);
     // 0700, and closes the reaper race (see `ensure_parent_private`).
     fs::DirBuilder::new()
         .mode(0o700)

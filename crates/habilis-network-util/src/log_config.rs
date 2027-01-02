@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "host")]
 #[cfg(feature = "host")]
+use crate::file_stem::{FileStem, OfMesh, OfNickname};
 use crate::tuning::LOG_FILE_MAX_BYTES;
 
 use std::env;
@@ -119,8 +120,8 @@ fn resolve_log_dir(override_dir: Option<PathBuf>, base: Option<PathBuf>) -> Path
     override_dir.or(base).unwrap_or_else(env::temp_dir)
 }
 
-/// Per-member log file — `<mesh_prefix>/<nick>.tracing.log`, inside the
-/// mesh's runtime folder beside its `<nick>.ipc.sock` / `<nick>.state.json`.
+/// Per-member log file — `<mesh stem>/<nickname stem>.tracing.log`, inside the
+/// mesh's runtime folder beside its `<nickname stem>.ipc.sock` / `<nickname stem>.state.json`.
 /// The sink's `open()` creates the parent dir, so the nesting needs no
 /// pre-creation here.
 ///
@@ -129,16 +130,17 @@ fn resolve_log_dir(override_dir: Option<PathBuf>, base: Option<PathBuf>) -> Path
 /// A log file is named for its nickname.
 ///
 /// ```
+/// use habilis_network_util::FileStem;
 /// use habilis_network_util::log_config::log_file_path;
 ///
-/// let path = log_file_path("mesh", "alice");
+/// let path = log_file_path(&FileStem::of_mesh("mesh"), &FileStem::of_nickname("alice"));
 /// assert!(path.to_string_lossy().contains("alice"));
 /// ```
 #[cfg(feature = "host")]
 #[must_use]
-pub fn log_file_path(mesh_id: &str, nickname: &str) -> PathBuf {
+pub fn log_file_path(mesh: &FileStem<OfMesh>, nickname: &FileStem<OfNickname>) -> PathBuf {
     log_dir()
-        .join(crate::mesh_prefix(mesh_id))
+        .join(mesh.as_str())
         .join(format!("{nickname}.tracing.log"))
 }
 

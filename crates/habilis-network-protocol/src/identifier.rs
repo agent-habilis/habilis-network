@@ -10,12 +10,9 @@
 //!   and `#mesh`.
 //!
 //! The two types differ on the **path separators** `/` `\`. A `Nickname`
-//! forbids them ([`is_forbidden`]) because it is embedded raw in the
-//! per-member filenames (`transport::ipc` builds `<prefix>/<nick>.ipc.sock`,
-//! and the log/state files mirror it), and clients recompute those paths — a
-//! `/` would break the socket. A `MeshName` is never in a path (paths key on
-//! the Base64 mesh-id prefix), so it allows `/ \` ([`is_forbidden_mesh_name`])
-//! and may be a URL.
+//! forbids them ([`is_forbidden`]), and a `MeshName` allows them
+//! ([`is_forbidden_mesh_name`]), so it may be a URL. No path holds either one: a
+//! file name holds a `FileStem` of the nickname or of the mesh id.
 //!
 //! This is not a full confusables/invisibles defense. Other
 //! default-ignorable scalars such as U+200B ZWSP stay allowed, because
@@ -58,10 +55,7 @@ pub(super) fn is_forbidden_mesh_name(ch: char) -> bool {
 }
 
 /// Forbidden in a [`Nickname`](crate::Nickname): the mesh-name rule
-/// plus the path separators `/ \`. A nickname is embedded raw in the per-member
-/// filenames (`<prefix>/<nick>.ipc.sock`, `<nick>.tracing.log`,
-/// `<nick>.state.json`), and clients recompute those paths to reach the daemon,
-/// so a path separator would break the socket bind/connect.
+/// plus the path separators `/ \`, so that a nickname is never read as a path.
 pub(super) fn is_forbidden(ch: char) -> bool {
     is_forbidden_mesh_name(ch) || matches!(ch, '/' | '\\')
 }
