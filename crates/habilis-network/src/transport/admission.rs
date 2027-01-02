@@ -708,6 +708,29 @@ mod tests {
         );
     }
 
+    /// The acceptor records the task of a round after it spawned it, and `close` can run between.
+    #[test]
+    fn a_task_that_a_closed_table_gets_is_aborted() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let admission = SignalAdmission::new(4);
+            let guard = admission.try_admit(peer(1), &hub()).expect("an answer");
+            let epoch = guard.epoch();
+            admission.close();
+            let task = n0future_task::spawn(async move {
+                let _guard = guard;
+                let forever: future::Pending<()> = future::pending();
+                forever.await;
+            });
+
+            admission.track(peer(1), epoch, task.abort_handle());
+
+            assert!(
+                time::timeout(Duration::from_secs(1), task).await.is_ok(),
+                "the task is aborted"
+            );
+        });
+    }
+
     /// The permanent-pin bug, under test: a task that is aborted rather than
     /// returning must still give its slot back.
     #[test]

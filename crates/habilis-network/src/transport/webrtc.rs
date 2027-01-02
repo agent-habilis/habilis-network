@@ -96,8 +96,9 @@ mod tests {
     use super::signal_deadlines::SignalDeadlines;
     use super::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, close_code, dial_signal, lane_needs, negotiate_session,
-        nudge_acceptor, open_session, rendezvous, retry, session_policy, web_rtc_signal_acceptor,
+        WebRtcSignalAcceptor, build_answer, build_offer, close_code, dial_signal, lane_needs,
+        negotiate_session, nudge_acceptor, open_session, rendezvous, retry, session_policy,
+        web_rtc_signal_acceptor,
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
@@ -128,6 +129,7 @@ mod tests {
     #[cfg(feature = "iroh-test-utils")]
     use std::mem;
     use std::net::{Ipv4Addr, Ipv4Addr as std_Ipv4Addr, SocketAddr, UdpSocket};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Instant as std_Instant;
@@ -2036,6 +2038,161 @@ mod tests {
                 client.close().await;
             },
         );
+    }
+
+    /// The answerer waits for the ICE of a client that took the answer and does nothing with it.
+    #[test]
+    fn a_shutdown_in_the_middle_of_an_answer_ends_it_and_no_session_comes() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let router = serve(&server, &server_hub, &admission);
+                let (client, client_hub) = endpoint().await;
+                let ice = IceProfile { host_only: true };
+                let offer = build_offer(client.id(), &client_hub, ice)
+                    .await
+                    .expect("an offer");
+                let connection: Connection = client
+                    .connect(server.addr(), MESH_WEBRTC_SIGNAL_ALPN)
+                    .await
+                    .expect("dial the acceptor");
+                let envelope = serde_json::to_vec(offer.envelope()).expect("encode the offer");
+                let raw = web_rtc_signal_acceptor::exchange_envelopes(
+                    &connection,
+                    &envelope,
+                    server.id(),
+                    SignalDeadlines::DEFAULT,
+                )
+                .await
+                .expect("the acceptor answers");
+                assert_eq!(admission.in_flight(), 1, "the answer is in the middle");
+
+                router.shutdown().await.expect("shutdown");
+
+                assert_eq!(admission.in_flight(), 0, "the answer still runs");
+                let answer = serde_json::from_slice(&raw).expect("decode the answer");
+                let late = offer.answer(answer).complete(server.id(), &client_hub);
+                let _ = time::timeout(Duration::from_secs(2), Box::pin(late)).await;
+                assert!(
+                    !server_hub.has_session(&client.id()),
+                    "a session attached after the shutdown"
+                );
+                client.close().await;
+            },
+        );
+    }
+
+    /// A signal acceptor that sends its answer, and goes on with the ICE only when the test lets it.
+    #[derive(Debug, Clone)]
+    struct AnswersInSteps {
+        hub: WebRtcHandle,
+        local: EndpointId,
+        // the test and the handler share each gate
+        answered: Arc<Semaphore>,
+        // the test and the handler share each gate
+        goes_on: Arc<Semaphore>,
+    }
+
+    impl ProtocolHandler for AnswersInSteps {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let remote = connection.remote_id();
+            let (mut send, mut recv) = connection.accept_bi().await?;
+            let raw: Vec<u8> = recv
+                .read_to_end(MAX_ENVELOPE_BYTES)
+                .await
+                .expect("an offer");
+            let offer = serde_json::from_slice(&raw).expect("decode the offer");
+            let ice = IceProfile { host_only: true };
+            let answer = build_answer(self.local, &offer, ice)
+                .await
+                .expect("an answer");
+            let envelope = serde_json::to_vec(answer.envelope()).expect("encode the answer");
+            send.write_all(&envelope).await.expect("send the answer");
+            send.finish().expect("finish the answer");
+            self.answered.add_permits(1);
+            let _go = self.goes_on.acquire().await.expect("the gate is open");
+            let _ = Box::pin(answer.complete(remote, &self.hub)).await;
+            Ok(())
+        }
+    }
+
+    /// The ICE of an open has its own socket, so the close of the endpoint does not end it.
+    #[test]
+    fn a_shutdown_in_the_middle_of_an_open_ends_it_and_no_session_comes() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (server, server_hub) = endpoint().await;
+                let answerer = AnswersInSteps {
+                    hub: server_hub,
+                    local: server.id(),
+                    // the test and the handler share each gate
+                    answered: Arc::new(Semaphore::new(0)),
+                    // the test and the handler share each gate
+                    goes_on: Arc::new(Semaphore::new(0)),
+                };
+                let server_router: Router = Router::builder(server.clone())
+                    .accept(MESH_WEBRTC_SIGNAL_ALPN, answerer.clone())
+                    .spawn();
+                let (client, client_hub) = endpoint().await;
+                let admission = SignalAdmission::new(MAX_CONNECTIONS);
+                let client_router = serve(&client, &client_hub, &admission);
+                let (endpoint, hub, peer) = (client.clone(), client_hub.clone(), server.addr());
+                let open = tokio::spawn(async move {
+                    let book = lookup::address_book(&endpoint);
+                    let ice = IceProfile { host_only: true };
+                    open_session(&endpoint, &book, peer, &hub, &admission, ice).await
+                });
+                let _answered = answerer.answered.acquire().await.expect("an answer");
+                // The open reads the answer, and its ICE starts.
+                time::sleep(Duration::from_millis(200)).await;
+
+                client_router.shutdown().await.expect("shutdown");
+                answerer.goes_on.add_permits(1);
+
+                let opened = time::timeout(Duration::from_secs(3), open).await;
+                assert_eq!(client_hub.session_count(), 0, "a session came: {opened:?}");
+                let outcome = opened.expect("the open ends").expect("the open runs");
+                assert!(outcome.is_err(), "the open has no session");
+                server_router.shutdown().await.expect("shutdown");
+            },
+        );
+    }
+
+    /// An open runs in the future of its caller, so the shutdown has no task to abort: it gives the round up, and waits
+    /// until the open lets go.
+    #[test]
+    fn a_shutdown_gives_up_an_open_and_waits_until_it_lets_go() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (endpoint, hub) = endpoint().await;
+            let admission = SignalAdmission::new(MAX_CONNECTIONS);
+            let acceptor = acceptor_of(&endpoint, &hub, &admission);
+            let open = admission
+                .try_admit_open(testing::endpoint_id(1), &hub)
+                .expect("an open");
+            let short = Duration::from_millis(100);
+            {
+                let mut given_up = pin!(open.given_up());
+                let waiting = time::timeout(short, given_up.as_mut()).await;
+                assert!(waiting.is_err(), "nothing ended the open yet");
+
+                let shutdown = time::timeout(short, acceptor.shutdown()).await;
+
+                assert!(shutdown.is_err(), "the open still holds its round");
+                time::timeout(short, given_up)
+                    .await
+                    .expect("the shutdown gives the open up");
+            }
+            drop(open);
+            time::timeout(short, acceptor.shutdown())
+                .await
+                .expect("no round is left");
+            endpoint.close().await;
+        });
     }
 
     /// The dialer's half: a peer that accepts the connection and reads the
@@ -5533,7 +5690,7 @@ mod tests {
                 let lower_router = serve(&lower, &lower_hub, &lower_admission);
 
                 // The lower id has its own offer to the higher id in flight.
-                let _offer = lower_admission
+                let offer = lower_admission
                     .try_admit_offer(higher.id(), &lower_hub)
                     .expect("the lower id offers");
 
@@ -5554,6 +5711,8 @@ mod tests {
                     "the lower id holds no session after refusing a crossed offer"
                 );
 
+                // No task holds this round, so the shutdown cannot abort it.
+                drop(offer);
                 lower_router.shutdown().await.expect("shutdown");
                 higher.close().await;
                 lower.close().await;

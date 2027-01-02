@@ -606,12 +606,13 @@ impl SignalAdmission {
     /// abort handle does not exist until after.
     ///
     /// `epoch` names the round, from [`AdmissionGuard::epoch`]. A round that was given up before
-    /// its task was recorded has its task aborted here.
+    /// its task was recorded, or whose table closed before that, has its task aborted here.
     pub(crate) fn track(&self, peer: EndpointId, epoch: RoundEpoch, abort: AbortHandle) {
         let mut inner = self.lock();
+        let closed = inner.closed;
         let unrecorded = match inner.slots.get_mut(&peer) {
-            Some(slot) => slot.track(epoch, abort),
-            None => Some(abort),
+            Some(slot) if !closed => slot.track(epoch, abort),
+            Some(_) | None => Some(abort),
         };
         if let Some(cancelled) = unrecorded {
             cancelled.abort();
@@ -758,6 +759,14 @@ impl SignalAdmission {
                 abort.abort();
             }
         }
+        drop(inner);
+        // A round that runs in the future of its caller has no task to abort: it gives up by itself.
+        self.slot_changes.notify_waiters();
+    }
+
+    /// Whether [`Self::close`] ran: the table admits no round any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Whether `peer` is currently on the `WebRTC` refusal cooldown.

@@ -23,10 +23,13 @@ impl AdmissionGuard {
         self.epoch
     }
 
-    /// Wait until the slot of this round is given up, for an offer of the peer.
+    /// Wait until this round is given up: an offer of the peer took its slot, or the table closed. A table that closes
+    /// leaves the slot to this guard, so its drop says that the round is gone.
     pub(crate) async fn given_up(&self) {
         self.admission
-            .slot_changed(|| !self.admission.is_live_round(self.peer, self.epoch))
+            .slot_changed(|| {
+                self.admission.is_closed() || !self.admission.is_live_round(self.peer, self.epoch)
+            })
             .await;
     }
 }

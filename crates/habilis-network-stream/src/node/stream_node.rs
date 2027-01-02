@@ -1,6 +1,8 @@
 //! The stream node: one endpoint that serves and opens streams.
 
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use habilis_network::iroh::Endpoint;
 use habilis_network::iroh::address_lookup::memory::MemoryLookup;
@@ -14,7 +16,7 @@ use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
-use habilis_network::util::tuning::MINT_ONLINE_WAIT;
+use habilis_network::util::tuning::{MINT_ONLINE_WAIT, RENDEZVOUS_CLOSE, ROUTER_SHUTDOWN};
 use zeroize::Zeroizing;
 
 use super::StreamOpts;
@@ -50,8 +52,9 @@ use n0_future::time;
 #[derive(Debug, Clone)]
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
-    router: Router,
-    webrtc: WebRtcHandle,
+    pub(super) router: Router,
+    /// The sessions of this node, offered and answered.
+    pub(super) webrtc: WebRtcHandle,
     /// The rounds of this node, offered and answered: the signal acceptor holds the same table.
     admission: SignalAdmission,
     // the node shares the registry with its producers and its acceptor
@@ -265,11 +268,51 @@ impl StreamNode {
         Ok(Reader::new(connection, recv))
     }
 
-    /// Shut the node down. Every stream still open is abandoned.
+    /// Shut the node down, for every clone of it. Every stream still open is abandoned, and an [`open`](Self::open)
+    /// that runs in another clone fails.
+    ///
+    /// Once it returns, the node holds no `WebRTC` session and gets none. The task that drove a session can run for up
+    /// to 1 s more, to tell the far end that the session closed. The shutdown of the router has the limit
+    /// `ROUTER_SHUTDOWN`: past it the endpoint is closed anyway, with a warning. An `open` that is held and not polled
+    /// makes the close wait for that limit. Poll the close to its end: one that is dropped in the middle leaves the node
+    /// half closed.
     pub async fn close(self) {
+        self.close_within(ROUTER_SHUTDOWN).await;
+    }
+
+    /// [`Self::close`] with the limit of the shutdown of the router.
+    ///
+    /// Its twin for a mesh node is `close_router_within` in `habilis-network/src/daemon/shutdown/owned_endpoints.rs`.
+    /// Past the limit the shutdown is polled on, not dropped: the task of the router aborts when it drops, and iroh
+    /// does not resume a close of the endpoint that the task began.
+    pub(super) async fn close_within(self, limit: Duration) {
         self.registry.clear();
-        let _ = self.router.shutdown().await;
-        self.endpoint.close().await;
+        // Ends the rounds of the node, offered and answered, before it closes the endpoint.
+        let mut shutdown = pin!(self.router.shutdown());
+        let is_late = time::timeout(limit, shutdown.as_mut()).await.is_err();
+        if is_late {
+            tracing::warn!(
+                target: "habilis_network::lifecycle",
+                "router shutdown did not end in time; closing its endpoint"
+            );
+        }
+        // It returns at once when the router began the close: the shutdown then ends it.
+        let closing = async {
+            self.endpoint.close().await;
+            if is_late && !self.endpoint.is_closed() {
+                let _ = shutdown.await;
+            }
+        };
+        if time::timeout(RENDEZVOUS_CLOSE, closing).await.is_err() {
+            tracing::warn!(
+                target: "habilis_network::lifecycle",
+                "the endpoint of the router did not close in time; abandoning it"
+            );
+        }
+        // Last, so that the connections above close over the sessions that carry them.
+        for peer in self.webrtc.live_peer_ids() {
+            let _ = self.webrtc.detach(&peer);
+        }
     }
 }
 
