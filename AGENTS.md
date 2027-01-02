@@ -278,6 +278,8 @@ Correctness is imperative. Choose the correct design, whatever the size of the r
 Do not keep a workaround, a heuristic, or a smaller change when it hides a wrong model.
 If the correct fix is large, split it into small steps. Each step compiles and passes the tests.
 
+`matrix.yml` and `nightly.yml` run on a schedule, on `main` only, so no pull request shows their result. Before you merge, look at the last scheduled run of each: `gh run list --branch main --event schedule`. It is green, or each fault in it has an owner who works on it. To check a branch, start the workflow on it: `gh workflow run nightly.yml --ref <branch>`.
+
 ## Simplicity
 
 Make the code as simple as possible. Remove cyclomatic complexity: each branch, flag, and special case must earn its place.
