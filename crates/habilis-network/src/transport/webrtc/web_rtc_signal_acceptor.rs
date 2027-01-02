@@ -418,7 +418,8 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         future::ready(Ok(()))
     }
 
-    /// Cancel every round in flight.
+    /// Cancel every round in flight, offered or answered, and wait until each one is gone, so that none attaches a
+    /// session later. The wait has no limit of its own: the caller limits the shutdown of its router.
     ///
     /// The trait's own hook, which `Router::shutdown` awaits *before* it closes
     /// the endpoint — so this is how the spawned answer tasks, which are not in
@@ -426,10 +427,11 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
     /// draining is right: the endpoint is about to go, so an in-flight
     /// negotiation has nothing left to attach to.
     ///
-    /// Synchronous body inside an `async fn`, so the future stays `Send` as the
-    /// trait requires and no `MutexGuard` crosses an await.
+    /// No `MutexGuard` crosses the await, so the future stays `Send` as the trait requires.
     async fn shutdown(&self) {
         self.admission.close();
+        let admission = &self.admission;
+        admission.slot_changed(|| admission.in_flight() == 0).await;
     }
 }
 
