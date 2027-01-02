@@ -266,6 +266,7 @@ struct Harvest {
     published: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
     Ok,
     Skipped,
@@ -415,15 +416,34 @@ pub(crate) fn run(args: &Args) -> TaskOutcome {
 
     summarise(&rows, args.list);
 
-    // A skipped cell is reported, never quietly folded into a pass: a matrix
-    // that ran three of eight cells and printed "all green" is worse than no
-    // matrix.
-    let bad = rows
-        .iter()
-        .filter(|row| matches!(row.verdict, Verdict::Failed | Verdict::Timeout))
-        .count();
+    if args.list {
+        return Ok(());
+    }
+    let verdicts: Vec<Verdict> = rows.iter().map(|row| row.verdict).collect();
+    sweep_outcome(&verdicts, args.only.is_some()).map_err(Into::into)
+}
+
+/// What the whole sweep says. A skipped cell is fine in a sweep of every browser, which a machine rarely has, but a
+/// browser that the caller `named` must run, and a sweep with no passed cell proves nothing.
+fn sweep_outcome(verdicts: &[Verdict], named: bool) -> Result<(), String> {
+    let count = |wanted: &[Verdict]| {
+        verdicts
+            .iter()
+            .filter(|verdict| wanted.contains(verdict))
+            .count()
+    };
+    let bad = count(&[Verdict::Failed, Verdict::Timeout]);
     if bad > 0 {
-        return Err(format!("{bad} cell(s) did not pass").into());
+        return Err(format!("{bad} cell(s) did not pass"));
+    }
+    let skipped = count(&[Verdict::Skipped]);
+    if named && skipped > 0 {
+        return Err(format!(
+            "{skipped} cell(s) of the named browser did not run"
+        ));
+    }
+    if count(&[Verdict::Ok]) == 0 {
+        return Err("no cell ran".to_owned());
     }
     Ok(())
 }
@@ -529,4 +549,39 @@ fn summarise(rows: &[Row], listing: bool) {
 /// `data-failed` as a number, or `None` when the page never published one.
 fn normalise_failed(raw: &str) -> Option<u32> {
     raw.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Verdict, sweep_outcome};
+
+    #[test]
+    fn a_sweep_where_chrome_never_started_is_no_pass() {
+        let skipped = [Verdict::Skipped, Verdict::Skipped];
+        assert!(sweep_outcome(&skipped, false).is_err());
+        assert!(sweep_outcome(&skipped, true).is_err());
+        assert!(
+            sweep_outcome(&[], true).is_err(),
+            "a filter that matches no browser"
+        );
+    }
+
+    #[test]
+    fn a_named_browser_runs_each_of_its_cells() {
+        let some = [Verdict::Ok, Verdict::Skipped];
+        assert!(sweep_outcome(&some, true).is_err());
+        assert_eq!(
+            sweep_outcome(&some, false),
+            Ok(()),
+            "a sweep of every browser skips the ones that are not installed"
+        );
+    }
+
+    #[test]
+    fn a_failed_or_endless_cell_fails_the_sweep() {
+        for bad in [Verdict::Failed, Verdict::Timeout] {
+            assert!(sweep_outcome(&[Verdict::Ok, bad], false).is_err());
+        }
+        assert_eq!(sweep_outcome(&[Verdict::Ok], true), Ok(()));
+    }
 }
