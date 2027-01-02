@@ -70,8 +70,8 @@ const PAGE_OVERHEAD_UNPROBED: usize = 406;
 /// use habilis_network_doc::page_frame_overhead;
 /// use habilis_network_protocol::{MeshId, Nickname};
 ///
-/// let mesh = MeshId::try_new("3JdXQ9vrT6yaHUx8D5NwPc1qEb2f7tr4V2R4NcAzv6MmL3N2nSxpRCYZBz8dL7wyqjW")
-///     .unwrap_or_else(|_| MeshId::from("test"));
+/// let mesh = MeshId::try_new("AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBHRlc3QCAAcPIKFyiw")
+///     .expect("a mesh id");
 /// let overhead = page_frame_overhead(&mesh, &Nickname::from("peer"));
 /// assert!(overhead < 1_000);
 /// ```

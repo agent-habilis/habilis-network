@@ -42,6 +42,28 @@ const PROOF_FEATURES: &[(&str, &str)] = &[
     ("habilis-network-iroh-webrtc-transport", "native"),
 ];
 
+/// The proof crate that takes about as long as all the others together.
+const ENGINE: &str = "habilis-network";
+
+/// A part of [`PROOF_CRATES`] that runs in a CI job of its own. A shard holds whole crates, so it builds no crate of
+/// another shard for its proofs, and the count of its harnesses stays the one of its sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Shard {
+    /// The proofs of `habilis-network`.
+    Engine,
+    /// The proofs of every other crate.
+    Rest,
+}
+
+impl Shard {
+    fn holds(self, name: &str) -> bool {
+        match self {
+            Self::Engine => name == ENGINE,
+            Self::Rest => name != ENGINE,
+        }
+    }
+}
+
 /// The unstable features of Kani that a call uses: a crate with a contract does not build without the first,
 /// `stub_verified` needs the second, and `--cbmc-args` needs the third.
 const UNSTABLE: &[&str] = &[
@@ -61,9 +83,14 @@ const OBJECT_BITS: &[&str] = &["--cbmc-args", "--object-bits", "12"];
 /// How to get `cargo kani`, printed when the subcommand is missing.
 const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
 
-/// Run the proofs of the crates in `scope`, with `extra` passed to `cargo kani` as it is.
-pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
-    let crates = selected(scope.packages());
+/// Run the proofs of the crates in `scope` that `shard` holds, with `extra` passed to `cargo kani` as it is.
+pub(crate) fn run(
+    sh: &Shell,
+    scope: &Scope,
+    shard: Option<Shard>,
+    extra: &[String],
+) -> TaskOutcome {
+    let crates = selected(scope.packages(), shard);
     if crates.is_empty() {
         output::caution("Skipping", "no crate with Kani proofs in scope");
         return Ok(());
@@ -341,12 +368,13 @@ fn kani_calls(crates: &[&str]) -> Vec<Vec<String>> {
     calls
 }
 
-/// The proof crates that `packages` keeps: all of them when it names none.
-fn selected(packages: &[String]) -> Vec<&'static str> {
+/// The proof crates that `packages` and `shard` keep: no package and no shard each keep all of them.
+fn selected(packages: &[String], shard: Option<Shard>) -> Vec<&'static str> {
     PROOF_CRATES
         .iter()
         .copied()
         .filter(|name| packages.is_empty() || packages.iter().any(|package| package == name))
+        .filter(|name| shard.is_none_or(|shard| shard.holds(name)))
         .collect()
 }
 
@@ -356,10 +384,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::{env, fs, process};
 
+    use clap::ValueEnum;
+
     use super::{
-        NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, count_finding, expected_harnesses,
-        is_proof_attribute, kani_arguments, kani_calls, matched_nothing, names_a_harness,
-        package_flags, parallel, selected, vacuous_in_calls, verified_total,
+        ENGINE, NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, Shard, count_finding,
+        expected_harnesses, is_proof_attribute, kani_arguments, kani_calls, matched_nothing,
+        names_a_harness, package_flags, parallel, selected, vacuous_in_calls, verified_total,
     };
     use crate::util::repo_root;
 
@@ -456,7 +486,36 @@ mod tests {
 
     #[test]
     fn no_package_selects_every_proof_crate() {
-        assert_eq!(selected(&[]), PROOF_CRATES);
+        assert_eq!(selected(&[], None), PROOF_CRATES);
+    }
+
+    /// A crate in no shard would run on no CI job, and the `NOT ALL RUN` count of each shard would still be right.
+    #[test]
+    fn the_shards_hold_each_proof_crate_one_time() {
+        let mut held: Vec<&str> = Shard::value_variants()
+            .iter()
+            .flat_map(|shard| selected(&[], Some(*shard)))
+            .collect();
+        held.sort_unstable();
+        let mut all = PROOF_CRATES.to_vec();
+        all.sort_unstable();
+        assert_eq!(held, all);
+    }
+
+    #[test]
+    fn a_shard_narrows_the_packages_of_the_scope() {
+        let packages = [ENGINE.to_owned(), "habilis-network-util".to_owned()];
+        assert_eq!(selected(&packages, Some(Shard::Engine)), [ENGINE]);
+        assert_eq!(
+            selected(&packages, Some(Shard::Rest)),
+            ["habilis-network-util"]
+        );
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(
+            selected(&packages[..1], Some(Shard::Rest)),
+            none,
+            "a diff that reaches the engine alone leaves the other shard empty"
+        );
     }
 
     #[test]
@@ -496,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_package_without_proofs_selects_nothing() {
-        let kept: Vec<&str> = selected(&["habilis-network-wasm".to_owned()]);
+        let kept: Vec<&str> = selected(&["habilis-network-wasm".to_owned()], None);
         let none: Vec<&str> = Vec::new();
         assert_eq!(kept, none);
     }
@@ -507,7 +566,7 @@ mod tests {
             "habilis-network-wasm".to_owned(),
             PROOF_CRATES[0].to_owned(),
         ];
-        assert_eq!(selected(&packages), [PROOF_CRATES[0]]);
+        assert_eq!(selected(&packages, None), [PROOF_CRATES[0]]);
     }
 
     /// Two calls, each clean with its own `Complete` line: read as one text, the last line would count

@@ -25,12 +25,11 @@ use std::{fs, path, sync};
 use tokio::{io, time};
 /// Returns the IPC endpoint identifier for a specific agent on a mesh —
 /// a filesystem socket path (the project targets Unix only). Lives in the
-/// mesh's runtime folder beside its `<nick>.tracing.log` / `<nick>.state.json`.
+/// mesh's runtime folder beside its `<nickname stem>.tracing.log` / `<nickname stem>.state.json`.
 pub(crate) fn socket_path(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> String {
-    format!(
-        "{}/{nickname}.ipc.sock",
-        util::mesh_runtime_dir(base, mesh.as_str()).display()
-    )
+    let folder = util::mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()));
+    let member = util::FileStem::of_nickname(nickname.as_str());
+    format!("{}/{member}.ipc.sock", folder.display())
 }
 
 pub(super) fn to_name(path: &str) -> Result<Name<'_>> {
@@ -72,7 +71,7 @@ pub(crate) fn bind(base: &path::Path, mesh: &MeshId, nickname: &Nickname) -> Res
     // permissions are what keep another local user from reaching it. The choke
     // point validates the base (fails closed on a squat/symlink) and creates
     // the mesh folder in one step.
-    util::ensure_mesh_runtime_dir(base, mesh.as_str())
+    util::ensure_mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))
         .map_err(|error| anyhow::anyhow!("failed to prepare runtime dir: {error}"))?;
     // Best-effort cleanup of a stale socket file.
     let _ = fs::remove_file(&path);
@@ -246,6 +245,24 @@ mod tests {
     impl Drop for Root {
         fn drop(&mut self) {
             drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// The longest stems leave room: a user id of 10 digits, the longest stem of a nickname and
+    /// the socket suffix, which is the longest suffix of a socket, fit in `sun_path`.
+    #[test]
+    fn the_longest_socket_path_fits() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let widest = Nickname::try_new(&"\u{1F600}".repeat(32)).expect("a nickname");
+        let longest = Nickname::try_new(&"a".repeat(32)).expect("a nickname");
+        let base = path::Path::new("/tmp/agent-gossip-4294967295");
+        for nickname in [widest, longest] {
+            let path = socket_path(base, &a_mesh_id(), &nickname);
+            assert!(
+                path.len() < sun_path_capacity(),
+                "{} bytes: {path}",
+                path.len()
+            );
         }
     }
 

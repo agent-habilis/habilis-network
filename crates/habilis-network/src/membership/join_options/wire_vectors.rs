@@ -46,7 +46,7 @@ const ROWS: &[Row] = &[
         file: "join-options-mesh.json",
         text: include_str!("../../../wire-vectors/join-options-mesh.json"),
         names: [
-            Some("H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9"),
+            Some("AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A"),
             None,
             Some("alice"),
             None,
@@ -61,7 +61,7 @@ const ROWS: &[Row] = &[
         file: "join-options-observer.json",
         text: include_str!("../../../wire-vectors/join-options-observer.json"),
         names: [
-            Some("H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9"),
+            Some("AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A"),
             None,
             None,
             None,

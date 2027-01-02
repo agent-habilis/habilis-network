@@ -889,6 +889,8 @@ mod tests {
 
     use std::time::Duration;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use iroh::endpoint::presets;
     use iroh::{Endpoint, RelayMode, SecretKey};
 
@@ -955,40 +957,12 @@ mod tests {
         out
     }
 
-    /// Bitcoin-alphabet base58 of a key with no leading zero byte.
-    fn base58(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-        let mut digits: Vec<u8> = Vec::new();
-        for byte in bytes {
-            let mut carry = u32::from(*byte);
-            for digit in &mut digits {
-                carry += u32::from(*digit) << 8;
-                *digit = u8::try_from(carry % 58).expect("below 58");
-                carry /= 58;
-            }
-            while carry > 0 {
-                digits.push(u8::try_from(carry % 58).expect("below 58"));
-                carry /= 58;
-            }
-        }
-        digits
-            .iter()
-            .rev()
-            .map(|digit| char::from(ALPHABET[usize::from(*digit)]))
-            .collect()
-    }
-
     /// The encoders below stand in for iroh's key encodings in the Debug test; a
     /// wrong one would make that test pass for nothing.
     #[test]
     fn the_test_encoders_match_known_vectors() {
         let _guard = ::habilis_network_test_tracing::init();
         assert_eq!(base32(b"foobar"), "MZXW6YTBOI", "RFC 4648 vector");
-        assert_eq!(
-            base58(b"hello world"),
-            "StV1DL6CwTryKyV",
-            "the usual base58 vector"
-        );
     }
 
     #[test]
@@ -1015,12 +989,12 @@ mod tests {
             let shown = format!("{handle:?}");
 
             let lower_hex = hex(&bytes);
-            let forms = [
+            let forms: [(&str, String); 6] = [
                 ("hex", lower_hex.clone()),
                 ("hex upper", lower_hex.to_uppercase()),
                 ("base32", base32(&bytes)),
                 ("base32 lower", base32(&bytes).to_lowercase()),
-                ("base58", base58(&bytes)),
+                ("base64", URL_SAFE_NO_PAD.encode(bytes)),
                 ("byte list", format!("{bytes:?}")),
             ];
             for (name, form) in forms {

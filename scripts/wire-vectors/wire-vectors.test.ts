@@ -34,20 +34,20 @@ describe("G1: an edited fixture is named", () => {
 
 describe("G4: the table and the folder agree", () => {
   const table = [
-    'include_str!("../wire-vectors/message-v18-left.json"),',
+    'include_str!("../wire-vectors/message-v19-left.json"),',
     'include_bytes!("../wire-vectors/cell-forward2.hex"),',
   ].join("\n");
 
   test("a fixture that no row names is an orphan", () => {
-    expect(tableProblems(["message-v18-left.json", "cell-forward2.hex", "stray.json"], table)).toEqual({ orphans: ["stray.json"], dead: [] });
+    expect(tableProblems(["message-v19-left.json", "cell-forward2.hex", "stray.json"], table)).toEqual({ orphans: ["stray.json"], dead: [] });
   });
 
   test("a row that names a missing file is dead", () => {
-    expect(tableProblems(["message-v18-left.json"], table)).toEqual({ orphans: [], dead: ["cell-forward2.hex"] });
+    expect(tableProblems(["message-v19-left.json"], table)).toEqual({ orphans: [], dead: ["cell-forward2.hex"] });
   });
 
   test("a folder and a table that agree have no problem", () => {
-    expect(tableProblems(["cell-forward2.hex", "message-v18-left.json"], table)).toEqual({ orphans: [], dead: [] });
+    expect(tableProblems(["cell-forward2.hex", "message-v19-left.json"], table)).toEqual({ orphans: [], dead: [] });
   });
 });
 
@@ -70,8 +70,8 @@ describe("G2: no integer above 2^53 - 1 in a fixture", () => {
 
   test("a fixture that says it is refused may hold one", () => {
     expect(isRefusalFixture("link-vector-seq-above-bound.json")).toBe(true);
-    expect(isRefusalFixture("message-v18-timestamp-above-bound.json")).toBe(true);
+    expect(isRefusalFixture("message-v19-timestamp-above-bound.json")).toBe(true);
     expect(isRefusalFixture("digest-version-refused.json")).toBe(true);
-    expect(isRefusalFixture("message-v18-ping.json")).toBe(false);
+    expect(isRefusalFixture("message-v19-ping.json")).toBe(false);
   });
 });
