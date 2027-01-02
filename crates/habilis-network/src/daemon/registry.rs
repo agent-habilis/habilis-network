@@ -258,7 +258,6 @@ mod tests {
         }
     }
 
-    /// The record of a daemon, on the id of a real mesh.
     /// The stem of a mesh folder holds no `-`, so the first one of a lock name ends it.
     #[test]
     fn a_lock_name_splits_in_1_way() {
@@ -279,6 +278,7 @@ mod tests {
         }
     }
 
+    /// The record of a daemon, on the id of a real mesh.
     fn a_record() -> DaemonRecord {
         let name = MeshName::try_new("chat").expect("a name");
         let config = MeshConfig::resolve(&[], None, &[]).expect("a loopback config");

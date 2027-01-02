@@ -3771,6 +3771,53 @@ mod first_contact_tests {
         });
     }
 
+    /// The version is checked before the body: a `PeerInfo` of another version with a seal key that does
+    /// not read is refused by its version, and no seal key is kept or waits.
+    #[test]
+    fn a_peer_info_of_another_version_is_refused_before_its_seal_key_is_read() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "dropping a frame of an unsupported protocol version",
+            );
+            let node = Node::spawn().await;
+            let lines = ErrorLines::default();
+            let context = HandlerCtx {
+                sink: &lines,
+                ..node.context()
+            };
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(63)));
+            json["seal"] = serde_json::Value::String(base64url::encode([7u8; 5]));
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let frame =
+                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&Identity::generate());
+            let bytes = frame.serialize().expect("serialize").into_bytes();
+            let old = String::from_utf8(bytes.to_vec())
+                .expect("a frame is text")
+                .replacen(r#""v":"19.0""#, r#""v":"18.0""#, 1);
+            assert!(
+                old.contains(r#""v":"18.0""#),
+                "the test frame names version 18.0"
+            );
+
+            ingest(Bytes::from(old), &mut state, &mut app, &context).await;
+
+            let seen = lines
+                .0
+                .lock()
+                .expect("the lines lock is not poisoned")
+                .clone();
+            assert!(
+                seen.iter().any(|line| line.contains("18.0")),
+                "the refusal names the version: {seen:?}"
+            );
+            assert_eq!(state.pending_seal_key_count(), 0, "a seal key waits");
+            node.endpoint.close().await;
+        });
+    }
+
     /// A newer run of our own member is admitted, and the newest run wins at the other nodes: this node is
     /// superseded and says so, once for each run number.
     #[test]

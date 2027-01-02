@@ -873,15 +873,18 @@ fn a_message_of_another_version_is_refused_and_the_error_names_both_versions() {
     );
 }
 
-/// The body of a sealed channel message is read only after the version: a body that is no envelope does not
-/// change the refusal.
+/// A version can change the text of a mesh id, and then the frame fails on the id before its version is
+/// compared. The version is still the cause to name.
 #[test]
-fn a_frame_of_another_version_is_refused_before_its_sealed_body_is_read() {
+fn a_frame_of_another_version_with_a_mesh_id_that_does_not_read_is_refused_by_its_version() {
     let _guard = ::habilis_network_test_tracing::init();
     let other = SIGNED_WIRE
         .replacen(r#""v":"19.0""#, r#""v":"18.0""#, 1)
-        .replacen("hello, golden", "no envelope", 1);
-    assert_ne!(other, SIGNED_WIRE, "the frame changed");
+        .replacen(r#""mesh":""#, r#""mesh":"+"#, 1);
+    assert!(
+        other.contains(r#""mesh":"+"#),
+        "the mesh id of the frame changed"
+    );
 
     let refused = Message::parse(other.as_bytes()).expect_err("a frame of 18.0 parses");
 
