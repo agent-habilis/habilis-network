@@ -1,9 +1,12 @@
 //! The stream node's tests: a loopback producer and consumer.
 
+use std::time::Duration;
+
 use habilis_network::runtime;
 
 use habilis_network::net::TransportOpts;
 use habilis_network::protocol::{Lookup, MeshConfig, Transport};
+use n0_future::time;
 
 use super::{StreamNode, StreamOpts};
 // A stream is one direct lane: a list that names `multihop` is refused
@@ -103,6 +106,49 @@ fn a_reader_takes_the_producers_transport_list() {
             );
             producer_node.close().await;
             reader_node.close().await;
+        },
+    );
+}
+
+#[test]
+fn close_ends_the_sessions_of_both_nodes() {
+    ::habilis_network_test_tracing::run_multi_thread(
+        ::habilis_network_test_tracing::init(),
+        4,
+        async {
+            let producer_node = StreamNode::bind(&StreamOpts::default())
+                .await
+                .expect("bind");
+            let consumer_node = StreamNode::bind(&StreamOpts::default())
+                .await
+                .expect("bind");
+            consumer_node
+                .dialer
+                .ensure_session(producer_node.endpoint.addr())
+                .await
+                .expect("a session");
+            let answered = producer_node.webrtc.clone();
+            let dialed = consumer_node.webrtc.clone();
+            for _ in 0..500 {
+                if answered.session_count() > 0 {
+                    break;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                (dialed.session_count(), answered.session_count()),
+                (1, 1),
+                "each node holds its half"
+            );
+
+            consumer_node.close().await;
+            producer_node.close().await;
+
+            assert_eq!(
+                (dialed.session_count(), answered.session_count()),
+                (0, 0),
+                "a session outlives its node"
+            );
         },
     );
 }

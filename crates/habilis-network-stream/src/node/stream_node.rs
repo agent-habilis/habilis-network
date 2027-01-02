@@ -7,7 +7,7 @@ use habilis_network::iroh::address_lookup::memory::MemoryLookup;
 use habilis_network::iroh::protocol::Router;
 use habilis_network::net::direct::{
     IceProfile, MAX_CONNECTIONS, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor,
-    PROBE_DEADLINE, PayloadPath, SessionDialer, SignalAdmission, UdpTransport,
+    PROBE_DEADLINE, PayloadPath, SessionDialer, SignalAdmission, UdpTransport, WebRtcHandle,
     WebRtcSignalAcceptor, build_peer_webrtc, pair_needs_lane, wait_direct,
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
@@ -51,7 +51,9 @@ use n0_future::time;
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
     router: Router,
-    dialer: SessionDialer,
+    pub(super) dialer: SessionDialer,
+    /// The sessions of the node: the ones it dialed and the ones it answered.
+    pub(super) webrtc: WebRtcHandle,
     // the node shares the registry with its producers and its acceptor
     registry: Arc<Registry>,
     lookups: LookupOpts,
@@ -137,11 +139,12 @@ impl StreamNode {
             router = router.accept(NUDGE_ALPN, NudgeAcceptor::new());
         }
         let router = router.spawn();
-        let dialer = SessionDialer::new(endpoint.clone(), producers.clone(), webrtc, ice);
+        let dialer = SessionDialer::new(endpoint.clone(), producers.clone(), webrtc.clone(), ice);
         Ok(Self {
             endpoint,
             router,
             dialer,
+            webrtc,
             registry,
             lookups,
             transport,
@@ -250,11 +253,18 @@ impl StreamNode {
         Ok(Reader::new(connection, recv))
     }
 
-    /// Shut the node down. Every stream still open is abandoned.
+    /// Shut the node down. Every stream still open is abandoned, on this clone of the node and
+    /// on every other. Once it returns, the node offers and answers no session, and holds none.
     pub async fn close(self) {
         self.registry.clear();
+        self.dialer.close().await;
+        // Ends the answers before it closes the endpoint.
         let _ = self.router.shutdown().await;
         self.endpoint.close().await;
+        // Last, so that the connections above close over the sessions that carry them.
+        for peer in self.webrtc.live_peer_ids() {
+            let _ = self.webrtc.detach(&peer);
+        }
     }
 }
 
