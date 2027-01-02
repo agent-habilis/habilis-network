@@ -132,3 +132,4 @@ newest last: the date, the file, the reason.
 2027-01-01 crates/habilis-network-protocol/wire-vectors/message-v18-unsigned-app.json: replaced by message-v19-unsigned-app.json: the wire version is 19.0. The signed text of a mesh id changed, so a member of another version says "unsupported protocol version" and does not drop the frames as those of another mesh.
 2027-01-01 crates/habilis-network/wire-vectors/ipc-reply-ok-msg.json: the same: the wire version is 19.0.
 2027-01-02 the sealed channel body: its text form is URL-safe Base64 now, and wire version 19.0 is what versions it. A member of another version refuses the frame before it reads the body.
+2027-01-02 crates/habilis-network-doc/wire-vectors/doc-channel-digest-v1-root.json: the digest root covers signed frames, which hold the wire version: 19.0 changes the root. The digest form is the same.
