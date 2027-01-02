@@ -30,10 +30,10 @@ use crate::gossip::app::NodeApp;
 pub trait NodeDriver: NodeApp {
     /// The typed in-process request an in-process session pushes (the shared
     /// alternative to the CLI's IPC-over-socket path). Opaque to the engine.
-    type Session: Send;
+    type Session: Send + 'static;
     /// One request from the application's localhost JSON-RPC binding's HTTP task
     /// binding. Opaque to the engine.
-    type Http: Send;
+    type Http: Send + 'static;
     /// One parsed IPC command off the unix-socket binding. The engine's generic
     /// `transport::ipc` socket server deserializes it (hence `DeserializeOwned`)
     /// and forwards it here; its variants are the app's own typed command set,

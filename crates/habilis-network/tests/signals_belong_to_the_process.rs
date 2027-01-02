@@ -26,6 +26,7 @@ use habilis_network::runtime::{
 };
 use habilis_network::util;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 /// The test binary runs a case again, in a process of its own: this variable names its test, and
 /// [`DIR`] its folder.
@@ -36,6 +37,11 @@ const DIR: &str = "HABILIS_TEST_SIGNALS_DIR";
 
 /// SIGTERM, as the status of a process that it ended reports it.
 const SIGTERM: i32 = 15;
+
+/// The longest that the child waits for the end of a run that must fail: more than the cap of the
+/// locks folder (30 s) and the bounds of the close (8 s and 4 s with the default tuning, which the
+/// child has) together, and less than the limit of the parent.
+const FAILED_RUN_ENDS_WITHIN: Duration = Duration::from_secs(45);
 
 /// A node that answers each request from its loop, so an answer proves that the loop runs.
 struct Idle;
@@ -160,8 +166,11 @@ async fn failed_node(failure: Failure, base: &Path, nickname: &Nickname) {
     // sent first would end the claim wait with a quit, before the failure.
     let (running, answered) = oneshot::channel();
     let sent = node.send(running).await;
+    let answer = timeout(FAILED_RUN_ENDS_WITHIN, answered)
+        .await
+        .expect("the failed run did not return: the child waits for it, before its signal");
     assert!(
-        sent.is_err() || answered.await.is_err(),
+        sent.is_err() || answer.is_err(),
         "the loop of a start that must fail answered"
     );
     let ended = node.leave().await;
@@ -265,6 +274,24 @@ fn stacks_of(pid: u32) -> String {
     short
 }
 
+/// Each path under `dir`, so that a child that did not end shows how far its run came.
+fn files_under(dir: &Path) -> String {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return format!("{}: {error}\n", dir.display()),
+    };
+    let mut list = String::new();
+    let paths = entries.flatten().map(|entry| entry.path());
+    for path in paths {
+        list.push_str(&path.display().to_string());
+        list.push('\n');
+        if path.is_dir() {
+            list.push_str(&files_under(&path));
+        }
+    }
+    list
+}
+
 /// What a dead child wrote to `pipe`. A process that the child started can hold the pipe open, so
 /// the wait for more has a limit.
 fn written_to(mut pipe: ChildStdout) -> String {
@@ -319,9 +346,10 @@ fn check(name: &str, case: Case) {
             let _ = child.wait();
             let written = child.stdout.take().map_or_default(written_to);
             let reached = written.contains("REACHED");
+            let files = files_under(&dir);
             panic!(
                 "the child of {name} did not end within 60 s (reached its end state: {reached})\n\
-                 --- its stacks\n{stacks}\n--- its stdout\n{written}"
+                 --- its folder\n{files}--- its stacks\n{stacks}\n--- its stdout\n{written}"
             );
         }
         thread::sleep(Duration::from_millis(50));

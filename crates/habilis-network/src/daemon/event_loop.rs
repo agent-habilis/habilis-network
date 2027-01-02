@@ -111,6 +111,7 @@ use crate::transport::ipc;
 #[cfg(feature = "multihop")]
 use crate::transport::underlay_webrtc;
 use crate::transport::{probe, webrtc};
+use crate::util::requests::Requests;
 use crate::util::version;
 use tokio::sync::Notify;
 /// Never returns normally — exits the process on ctrl-c / SIGTERM.
@@ -136,19 +137,23 @@ use tokio::sync::Notify;
 /// let _ = run(config, app, None, None).await;
 /// # }
 /// ```
-pub async fn run<Driver: NodeDriver>(
+pub fn run<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
     session_rx: Option<mpsc::Receiver<Driver::Session>>,
     http_rx: Option<mpsc::Receiver<Driver::Http>>,
-) -> Result<(), EventLoopError> {
-    // Held until the run returns, on every path: a start that fails or is refused, and the end of
-    // the loop. A CLI run that exits the process on its quit never drops it.
-    #[cfg(all(unix, feature = "host"))]
-    let _default_after = shutdown::DefaultAfterRun::arm(owns_signals(&config.runtime.driver));
-    run_checked(config, app, session_rx, http_rx)
-        .await
-        .map_err(EventLoopError::internal)
+) -> impl Future<Output = Result<(), EventLoopError>> {
+    // Wrapped at the call, so that a run that drops before its first poll closes the reply channels too.
+    let (session_rx, http_rx) = (Requests(session_rx), Requests(http_rx));
+    async move {
+        // Held until the run returns, on every path: a start that fails or is refused, and the end of
+        // the loop. A CLI run that exits the process on its quit never drops it.
+        #[cfg(all(unix, feature = "host"))]
+        let _default_after = shutdown::DefaultAfterRun::arm(owns_signals(&config.runtime.driver));
+        run_checked(config, app, session_rx, http_rx)
+            .await
+            .map_err(EventLoopError::internal)
+    }
 }
 
 /// The overheads of this session, each a probe of a real frame, and the page overhead of the longest nickname.
@@ -167,8 +172,8 @@ fn frame_overheads(mesh: &MeshId, author: &Nickname) -> FrameOverheads {
 async fn run_checked<Driver: NodeDriver>(
     config: EventLoopConfig,
     app: Driver,
-    session_rx: Option<mpsc::Receiver<Driver::Session>>,
-    http_rx: Option<mpsc::Receiver<Driver::Http>>,
+    session_rx: Requests<Driver::Session>,
+    http_rx: Requests<Driver::Http>,
 ) -> Result<()> {
     let EventLoopConfig {
         mut mesh,
@@ -264,7 +269,7 @@ async fn run_checked<Driver: NodeDriver>(
     // on `ready` could race the listener. The two readiness signals — the
     // stdout event and the state-file flag a readiness gate polls — now
     // have one source and cannot disagree.
-    if entry.ipc_disabled || ipc_rx.is_some() {
+    if entry.ipc_disabled || ipc_rx.0.is_some() {
         announce_ready(
             &mut state,
             runtime.sink.as_ref(),
@@ -316,7 +321,7 @@ async fn run_checked<Driver: NodeDriver>(
         exit_on_quit,
         http_rx,
         unicast_rx: Some(endpoints.unicast_rx),
-        chunk_rx: Some(endpoints.chunk_rx),
+        chunk_rx: endpoints.chunk_rx,
         fetch_rx,
         lan_contacts: endpoints.lan_contacts,
         direct_rx,
@@ -434,7 +439,7 @@ const fn owns_signals(driver: &DriverMode) -> bool {
 }
 
 /// The receiver of the IPC commands, and the files that the run owns.
-type ControlSocket<Ipc> = (Option<mpsc::Receiver<IpcMessage<Ipc>>>, OwnedFiles);
+type ControlSocket<Ipc> = (Requests<IpcMessage<Ipc>>, OwnedFiles);
 
 /// The receiver of the IPC commands, and the socket that the run keeps.
 #[cfg(feature = "host")]
@@ -460,7 +465,7 @@ fn control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     let (ipc_rx, kept) = spawn_ipc_rx(disabled, runtime_base, mesh_id, author, sink)?;
     let owned = owned_files(runtime_base, mesh_id, author, ipc_rx.is_some());
     state.keep_fresh.keep_socket(kept);
-    Ok((ipc_rx, owned))
+    Ok((Requests(ipc_rx), owned))
 }
 
 /// [`control_socket`] for the run, which ends at once when the socket cannot bind, before the node joins the gossip:
@@ -492,7 +497,7 @@ async fn open_run_control_socket<Ipc: de::DeserializeOwned + Send + 'static>(
     clippy::unused_async,
     reason = "the same signature as the version for a target with a socket, so the caller is one call"
 )]
-async fn open_run_control_socket<Ipc>(
+async fn open_run_control_socket<Ipc: Send + 'static>(
     _disabled: bool,
     _runtime: &RuntimeConfig,
     _identity: (&MeshId, &Nickname),
@@ -500,7 +505,7 @@ async fn open_run_control_socket<Ipc>(
     _state: &mut EventLoopState,
     _rendezvous: &mut RendezvousConfig,
 ) -> Result<ControlSocket<Ipc>> {
-    Ok((None, OwnedFiles::default()))
+    Ok((Requests(None), OwnedFiles::default()))
 }
 
 /// The loop's quit channel. Only the CLI driver registers the process-wide signal handlers. A
@@ -1281,7 +1286,7 @@ struct EventLoop<Driver: NodeDriver> {
     /// Application state behind the [`NodeDriver`] seam, disjoint from the mesh
     /// `state` and threaded as its own `&mut` through the app callbacks.
     app: Driver,
-    ipc_rx: Option<mpsc::Receiver<IpcMessage<Driver::Ipc>>>,
+    ipc_rx: Requests<IpcMessage<Driver::Ipc>>,
     intervals: MaintenanceIntervals,
     rendezvous: Option<beacon::Rendezvous>,
     /// The outstanding probe-before-claim, whose verdict the loop applies on
@@ -1308,19 +1313,19 @@ struct EventLoop<Driver: NodeDriver> {
     started: Instant,
     external_quit_rx: Option<mpsc::Receiver<()>>,
     /// The in-process typed session channel (in-process: library API or MCP); `None` on the CLI.
-    external_req_rx: Option<mpsc::Receiver<Driver::Session>>,
+    external_req_rx: Requests<Driver::Session>,
     external_msg_tx: Option<broadcast::Sender<Authored>>,
     quit_rx: mpsc::Receiver<()>,
     exit_on_quit: bool,
     /// The application's localhost HTTP binding request channel; `None` off.
-    http_rx: Option<mpsc::Receiver<Driver::Http>>,
+    http_rx: Requests<Driver::Http>,
     /// Inbound unicast frames from the `UNICAST_ALPN` acceptor, drained into
     /// `gossip::ingest` (same validation + dedup path as gossip). `Option` so
     /// the `select!` arm can disable itself if the channel ever closes.
     unicast_rx: Option<mpsc::Receiver<transport::UnicastFrame>>,
     /// Inbound chunk requests from the `CHUNKS_ALPN` acceptor, answered from the state. `Option` so the `select!`
     /// arm can disable itself if the channel ever closes.
-    chunk_rx: Option<mpsc::Receiver<transport::ChunkAsk>>,
+    chunk_rx: Requests<transport::ChunkAsk>,
     /// The fetches of the values that pointers name, when one ends. Never closes: `state` holds a sender for the
     /// loop's lifetime.
     fetch_rx: mpsc::UnboundedReceiver<chunk_fetch::FetchDone>,
@@ -1392,7 +1397,7 @@ struct Loop<'node, Driver: NodeDriver> {
     leave_label: String,
     state: EventLoopState,
     app: Driver,
-    ipc_rx: Option<mpsc::Receiver<IpcMessage<Driver::Ipc>>>,
+    ipc_rx: Requests<IpcMessage<Driver::Ipc>>,
     intervals: MaintenanceIntervals,
     rendezvous: Option<beacon::Rendezvous>,
     rival_probe: Option<beacon::RivalProbe>,
@@ -1410,14 +1415,14 @@ struct Loop<'node, Driver: NodeDriver> {
     /// Why this joiner has no link yet: off for a creator and for a loopback mesh.
     join_watch: JoinWatch,
     external_quit_rx: Option<mpsc::Receiver<()>>,
-    external_req_rx: Option<mpsc::Receiver<Driver::Session>>,
+    external_req_rx: Requests<Driver::Session>,
     quit_rx: mpsc::Receiver<()>,
     exit_on_quit: bool,
-    http_rx: Option<mpsc::Receiver<Driver::Http>>,
+    http_rx: Requests<Driver::Http>,
     unicast_rx: Option<mpsc::Receiver<transport::UnicastFrame>>,
     /// Inbound chunk requests from the `CHUNKS_ALPN` acceptor, answered from the state. `Option` so the `select!`
     /// arm can disable itself if the channel ever closes.
-    chunk_rx: Option<mpsc::Receiver<transport::ChunkAsk>>,
+    chunk_rx: Requests<transport::ChunkAsk>,
     fetch_rx: mpsc::UnboundedReceiver<chunk_fetch::FetchDone>,
     lan_contacts: Option<mpsc::Receiver<lookup::LanEvent>>,
     direct_rx: mpsc::UnboundedReceiver<probe::DirectOutcome>,
@@ -2533,12 +2538,12 @@ async fn run_loop<Driver: NodeDriver>(
             () = sleep_until_opt(lp.app.earliest_poll_deadline()) => { lp.poll_deadline(); },
             () = sleep_until_opt(lp.app.earliest_deadline()) => { lp.expire_deadlines(); },
             () = sleep_until_opt(lp.join_watch.due(lp.state.overlay != Overlay::NeverMeshed)) => { lp.join_check(); },
-            ipc_message = recv_opt(&mut lp.ipc_rx) => match ipc_message {
-                None => { lp.ipc_rx = None; },
+            ipc_message = recv_opt(&mut lp.ipc_rx.0) => match ipc_message {
+                None => { lp.ipc_rx.0 = None; },
                 Some(message) => { lp.ipc(message).await; },
             },
-            http_req = recv_opt(&mut lp.http_rx) => match http_req {
-                None => { lp.http_rx = None; },
+            http_req = recv_opt(&mut lp.http_rx.0) => match http_req {
+                None => { lp.http_rx.0 = None; },
                 Some(request) => { lp.http(request).await; },
             },
             event = lp.receiver.next(), if lp.state.standing.contains(&Standing::GossipOpen) => {
@@ -2590,9 +2595,9 @@ async fn run_loop<Driver: NodeDriver>(
                 None => { lp.unicast_rx = None; },
             },
             Some(done) = lp.fetch_rx.recv() => { lp.fetch_done(done).await; },
-            ask = recv_opt(&mut lp.chunk_rx) => match ask {
+            ask = recv_opt(&mut lp.chunk_rx.0) => match ask {
                 Some(ask) => { lp.chunk_ask(ask).await; },
-                None => { lp.chunk_rx = None; },
+                None => { lp.chunk_rx.0 = None; },
             },
             _ = lp.intervals.prune.tick() => {
                 lp.prune();
@@ -2621,8 +2626,8 @@ async fn run_loop<Driver: NodeDriver>(
                 lp.external_quit().await;
                 break;
             }
-            request = recv_opt(&mut lp.external_req_rx) => match request {
-                None => { lp.external_req_rx = None; },
+            request = recv_opt(&mut lp.external_req_rx.0) => match request {
+                None => { lp.external_req_rx.0 = None; },
                 Some(request) => { lp.session_request(request).await; },
             },
             _ = lp.quit_rx.recv() => {
@@ -4339,6 +4344,232 @@ mod rung_arm_tests {
                 rungs.contains(&first),
                 "the loop skipped the first of 2 decisions that were in the channel (or a `Moved` decision no longer merges into the book): {rungs:?}"
             );
+        });
+    }
+}
+
+/// A run that is refused its claim returns, also when a part of its close does not end.
+#[cfg(all(test, unix, feature = "host"))]
+mod refused_run_tests {
+    use std::future::{self, Future};
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use std::{env, fs, mem, process};
+
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use n0_future::time;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::pause;
+
+    use crate::daemon::node::Node;
+    use crate::daemon::setup::{SetupKind, SetupParams, setup_mesh};
+    use crate::daemon::shutdown::OwnedEndpoints;
+    use crate::daemon::{DriverMode, EventLoopConfig, registry};
+    use crate::embed::{AppClass, EventLoopState, HandlerCtx, InboundApp, NodeApp, NodeDriver};
+    use crate::protocol::messages::Authored;
+    use crate::protocol::{MeshConfig, MeshName, Nickname};
+    use crate::util::tuning::{RENDEZVOUS_CLOSE, router_shutdown};
+    use crate::{embed, membership};
+
+    const ALPN: &[u8] = b"habilis-test/refused/1";
+
+    /// Its shutdown never ends, and lets the thread go.
+    #[derive(Debug, Clone)]
+    struct NeverEnds;
+
+    impl ProtocolHandler for NeverEnds {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+
+        async fn shutdown(&self) {
+            let () = future::pending().await;
+        }
+    }
+
+    /// Its shutdown ends at once.
+    #[derive(Debug, Clone)]
+    struct Ends;
+
+    impl ProtocolHandler for Ends {
+        fn accept(
+            &self,
+            _connection: Connection,
+        ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+            future::ready(Ok(()))
+        }
+    }
+
+    /// The most that the close of a refused run can take by its own bounds, and a margin.
+    fn limit(margin: Duration) -> Duration {
+        router_shutdown() + RENDEZVOUS_CLOSE + margin
+    }
+
+    /// The config of a run that will be refused: its lock file is gone. Its router has `handler`.
+    async fn refused_config(
+        test: &str,
+        handler: impl ProtocolHandler,
+    ) -> (EventLoopConfig, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = env::temp_dir().join(format!("refused-{test}-{}", process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("a test folder");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("a private folder");
+        let nickname = Nickname::try_new("member").expect("a nickname");
+        let kind = SetupKind::Create {
+            name: MeshName::try_new("refused").expect("a name"),
+            config: MeshConfig::resolve(&[], None, &[]).expect("a loopback mesh"),
+            advertise: None,
+            password: None,
+            invite_only: false,
+        };
+        let params: SetupParams =
+            SetupParams::new(nickname.clone(), embed::SilentSink).runtime_base(base.clone());
+        let mut config = setup_mesh(kind, params).await.expect("the setup");
+        let router = Router::builder(config.endpoints.endpoint.clone())
+            .accept(ALPN, handler)
+            .spawn();
+        drop(mem::replace(&mut config.endpoints.router, router));
+        fs::remove_file(registry::daemon_lock_path(
+            &base,
+            &config.mesh.mesh,
+            &nickname,
+        ))
+        .expect("the lock file of the setup");
+        let (quit, quit_rx) = mpsc::channel(1);
+        // The sender lives as long as the run: a closed channel is a quit.
+        mem::forget(quit);
+        config.runtime.driver = DriverMode::InProcess {
+            msg_tx: None,
+            quit_rx,
+        };
+        (config, base)
+    }
+
+    fn app() -> membership::MembershipApp {
+        membership::MembershipApp::new(mpsc::channel(1).0)
+    }
+
+    #[test]
+    fn a_refused_run_returns_when_a_handler_shutdown_never_ends() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::lifecycle",
+                "router shutdown did not end",
+            );
+            let (config, base) = refused_config("never-ends", NeverEnds).await;
+            pause();
+            let ended = time::timeout(
+                limit(Duration::from_secs(1)),
+                Box::pin(super::run(config, app(), None, None)),
+            )
+            .await;
+            drop(fs::remove_dir_all(base));
+            let ended = ended.expect("the refused run did not return inside its own limits");
+            assert!(ended.is_err(), "the run was not refused");
+        });
+    }
+
+    /// Its requests carry their reply channel, and it never gets to one.
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl NodeApp for Idle {
+        fn classify(&self, _message: &Authored) -> AppClass {
+            AppClass::NONE
+        }
+
+        async fn on_app_frame(
+            &mut self,
+            _frame: InboundApp<'_>,
+            _state: &mut EventLoopState,
+            _ctx: &HandlerCtx<'_>,
+        ) -> bool {
+            true
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NodeDriver for Idle {
+        type Session = oneshot::Sender<()>;
+        type Http = ();
+        type Ipc = ();
+
+        async fn handle_session(
+            &mut self,
+            _request: Self::Session,
+            _state: &mut EventLoopState,
+            _context: &HandlerCtx<'_>,
+        ) -> bool {
+            true
+        }
+    }
+
+    /// A send gets its place in the channel and puts the request in later. A run that ends between
+    /// the 2 must still drop the request: else its reply channel stays open for as long as a sender
+    /// lives, and the caller waits for ever.
+    #[test]
+    fn a_request_that_is_sent_as_the_run_ends_closes_its_reply_channel() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (config, base) = refused_config("late-request", Ends).await;
+            pause();
+            let node = Node::spawn(config, Idle, None);
+            let sender = node.sender();
+            let place = sender.reserve().await.expect("the run has not started yet");
+            sender.closed().await;
+            let (reply, answered) = oneshot::channel();
+            // The run must not wait for the place that is held.
+            let left = time::timeout(Duration::from_secs(5), node.leave())
+                .await
+                .expect("the run ends while a place in its channel is held");
+            let refused = left.expect_err("the start of the run is refused");
+            assert!(
+                !refused.to_string().contains("the node was not closed"),
+                "the run ended by itself, not by the bound of the leave: {refused}"
+            );
+            place.send(reply);
+
+            let answer = time::timeout(Duration::from_secs(5), answered).await;
+
+            drop(fs::remove_dir_all(base));
+            let answer = answer.expect("the reply channel of the late request was never closed");
+            assert!(answer.is_err(), "no loop runs, so nothing answers");
+        });
+    }
+
+    /// `run` drops its receivers at once when nothing polls it: the node that is dropped or crashes
+    /// aborts its task, which can be before the first poll.
+    #[test]
+    fn a_run_that_drops_before_its_first_poll_closes_the_reply_of_a_late_request() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (mut config, base) = refused_config("unpolled-run", Ends).await;
+            // The run that drops unpolled closes nothing, and an endpoint that drops open is an error: so
+            // this test closes first what a refused start closes.
+            let owned = OwnedEndpoints::new(
+                config.endpoints.router.clone(),
+                config.endpoints.endpoint_owner,
+                &config.transports,
+            );
+            tokio::join!(
+                owned.close(),
+                super::release_setup_probes(&mut config.rendezvous)
+            );
+            pause();
+            let (sender, requests) = mpsc::channel(1);
+            let place = sender.reserve().await.expect("the channel is open");
+
+            drop(super::run(config, Idle, Some(requests), None));
+            let (reply, answered) = oneshot::channel();
+            place.send(reply);
+
+            let answer = time::timeout(Duration::from_secs(5), answered).await;
+            drop(fs::remove_dir_all(base));
+            let answer = answer.expect("the reply channel of the late request was never closed");
+            assert!(answer.is_err(), "no loop runs, so nothing answers");
         });
     }
 }

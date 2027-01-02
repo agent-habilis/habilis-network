@@ -32,6 +32,7 @@ use super::key_lock::KeyLock;
 use super::locks_folder::{LOCKS_FOLDER_CAP, LocksFolder};
 use super::setup_error::SetupError;
 use super::shutdown::OwnedEndpoints;
+use crate::util::requests::Requests;
 use iroh::{Endpoint, RelayUrl};
 use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
@@ -265,16 +266,13 @@ fn unicast_inbox(
 fn chunk_inbox(
     relay_transport: transport::PayloadPath,
     admission: transport::SignalAdmission,
-) -> (
-    mpsc::Receiver<transport::ChunkAsk>,
-    transport::ChunkAcceptor,
-) {
+) -> (Requests<transport::ChunkAsk>, transport::ChunkAcceptor) {
     let (tx, rx): (
         mpsc::Sender<transport::ChunkAsk>,
         mpsc::Receiver<transport::ChunkAsk>,
     ) = mpsc::channel(tuning::CHUNK_INBOX_CAP);
     (
-        rx,
+        Requests(Some(rx)),
         transport::ChunkAcceptor::new(tx, relay_transport, admission),
     )
 }
