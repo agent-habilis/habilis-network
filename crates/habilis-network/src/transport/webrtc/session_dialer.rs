@@ -97,7 +97,7 @@ impl SessionDialer {
             return Ok(());
         }
         let mut attempt = self.attempt(peer)?;
-        let outcome = attempt
+        let outcome: Option<Outcome> = attempt
             .wait_for(Option::is_some)
             .await
             .map_err(|error| EndpointError::Internal(error.into()))?

@@ -170,6 +170,7 @@ fn a_call_after_a_failed_attempt_ended_makes_its_own() {
 fn calls_behind_a_stalled_attempt_end_with_it() {
     run(async {
         let (server, _server_hub) = tests::endpoint_with_lookup().await;
+        // The test and the peer that stalls share the count.
         let offers = Arc::new(AtomicUsize::new(0));
         let stalling = Stalling {
             // The router and the test share the count.
