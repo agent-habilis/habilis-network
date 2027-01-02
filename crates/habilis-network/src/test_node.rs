@@ -314,7 +314,7 @@ mod tests {
     use crate::gossip::event::SilentSink;
     use crate::protocol::messages::{AppFrameParams, Authored, Message, MessageBody, MessageKind};
     use crate::protocol::{AppTag, Channel, MeshId, Nickname};
-    use crate::transport::{Delivered, SendVerdict, deliver};
+    use crate::transport::{Delivered, SendVerdict, deliver, deliver_to};
 
     #[derive(Default)]
     struct Recorder {
@@ -418,6 +418,43 @@ mod tests {
         for frame in other.hello() {
             node.receive(app, other.endpoint_id(), frame).await;
         }
+    }
+
+    #[test]
+    fn a_frame_for_one_key_goes_to_the_test() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let io = TestIo::bind().await;
+            let (mut alice, mut bob) = (member(&io, "alice"), member(&io, "bob"));
+            let mut app = Recorder::default();
+            greet(&mut alice, &bob, &mut app).await;
+            greet(&mut bob, &alice, &mut app).await;
+            while alice.take_sent().is_some() {}
+            let params = AppFrameParams::new(
+                AppTag::try_new("app_msg").expect("a valid app tag"),
+                None,
+                None,
+                MessageBody::from("again"),
+            );
+            let message =
+                Message::new_app(&alice.mesh, &alice.nickname, params).sign(&alice.identity);
+            let to = bob.key();
+
+            let outcome = alice
+                .run(async |state, _context| deliver_to(&to, &message, state).await)
+                .await
+                .expect("bob has an address");
+
+            assert!(
+                matches!(outcome, Delivered::Pending(_)),
+                "a directed frame has a handle"
+            );
+            let sent = alice.take_sent().expect("the frame came to the test");
+            assert_eq!(sent.to, bob.endpoint_id(), "the frame is for bob alone");
+            assert_eq!(sent.kind, SentKind::App, "the app sent it");
+            let frame = message.serialize().expect("a small frame").into_bytes();
+            assert_eq!(sent.bytes, frame, "the signed frame goes out unchanged");
+            io.close().await;
+        });
     }
 
     #[test]
