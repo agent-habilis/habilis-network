@@ -70,8 +70,8 @@ const PAGE_OVERHEAD_UNPROBED: usize = 406;
 /// use habilis_network_doc::page_frame_overhead;
 /// use habilis_network_protocol::{MeshId, Nickname};
 ///
-/// let mesh = MeshId::try_new("3JdXQ9vrT6yaHUx8D5NwPc1qEb2f7tr4V2R4NcAzv6MmL3N2nSxpRCYZBz8dL7wyqjW")
-///     .unwrap_or_else(|_| MeshId::from("test"));
+/// let mesh = MeshId::try_new("AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBHRlc3QCAAcPIKFyiw")
+///     .expect("a mesh id");
 /// let overhead = page_frame_overhead(&mesh, &Nickname::from("peer"));
 /// assert!(overhead < 1_000);
 /// ```
@@ -1102,9 +1102,7 @@ impl SliceStore {
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
-            self.slices.remove(&key);
-            self.buckets.remove(&key);
-            self.keep_gone(key, now);
+            self.forget(&key, now);
         }
         expire_gone(&mut self.gone, now, self.limits.gone_ttl);
         self.pending.expire(now);
@@ -3876,6 +3874,32 @@ mod tests {
             apply(&mut store, &frame(key(1), 1, json!({"a": 1}))),
             SliceIngest::Stale,
             "a returning older slice must be stale after the leave"
+        );
+    }
+
+    /// **A key that goes at the expiry leaves no pending frame**, as with `forget` and `release`.
+    #[test]
+    fn an_expired_tombstone_leaves_no_pending_frame_of_its_key() {
+        let mut store = store();
+        let start = Instant::now();
+        store.ingest(&frame(key(1), 1, json!({"a": 1})), false, start);
+        store.ingest(&frame(key(1), 2, Value::Null), false, start);
+        let late = start + Duration::from_mins(10);
+        store
+            .hold(&frame(key(1), 3, json!({"a": 3})), late)
+            .expect("a frame of a key with a slice is held");
+        assert_eq!(
+            store.pending.held_version(&key(1)),
+            Some(3),
+            "the frame waits before the expiry"
+        );
+
+        store.expire(late);
+
+        assert_eq!(store.authors(), 0, "the tombstone expired");
+        assert!(
+            store.take_pending(&key(1), late).is_none(),
+            "the key is gone, and a frame of it still waits"
         );
     }
 

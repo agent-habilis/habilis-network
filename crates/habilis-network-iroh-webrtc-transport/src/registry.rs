@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex};
 use iroh_base::EndpointId;
 use tokio::sync::Notify;
 
+use crate::HeldSessions;
+
 use std::marker::PhantomData;
 use std::{mem, sync};
 /// One peer's slot: reserved while `value` is `None`, live once it is `Some`.
@@ -111,6 +113,19 @@ impl<T> Registry<T> {
         usable.map(|(id, _)| *id).collect()
     }
 
+    /// Every live session, by its generation.
+    pub(crate) fn held(&self) -> HeldSessions {
+        let slots = self.lock();
+        let live = slots.map.iter().filter(|(_, slot)| slot.value.is_some());
+        HeldSessions::new(live.map(|(id, slot)| (*id, slot.generation)).collect())
+    }
+
+    /// Drop `remote`'s session if it is the one that `held` names. Returns whether it was.
+    pub(crate) fn remove_held(&self, remote: &EndpointId, held: &HeldSessions) -> bool {
+        held.generation_of(remote)
+            .is_some_and(|generation| self.remove_if_generation(remote, generation))
+    }
+
     /// Run `f` against `remote`'s payload, if it is live.
     ///
     /// A closure rather than a returned reference: the lock cannot outlive the
@@ -148,6 +163,21 @@ impl<T> Registry<T> {
 
     pub(crate) fn clear(&self) -> usize {
         let live = self.lock().clear();
+        if live > 0 {
+            self.ring_ended();
+        }
+        live
+    }
+
+    /// [`Self::clear`], with `last` run on each live payload under the same lock, so that no
+    /// session attaches between the two.
+    #[cfg(all(feature = "native", feature = "test-hooks"))]
+    pub(crate) fn clear_after(&self, last: impl Fn(&T)) -> usize {
+        let mut slots = self.lock();
+        let payloads = slots.map.values().filter_map(|slot| slot.value.as_ref());
+        payloads.for_each(last);
+        let live = slots.clear();
+        drop(slots);
         if live > 0 {
             self.ring_ended();
         }
@@ -353,6 +383,11 @@ impl<T> SessionGuard<T> {
         self.remote
     }
 
+    /// This session and no other, for a later [`Registry::remove_held`].
+    pub(crate) fn session(&self) -> HeldSessions {
+        HeldSessions::new(HashMap::from([(self.remote, self.generation)]))
+    }
+
     /// The generation this session was attached under.
     ///
     /// Test-only: production hooks capture the generation from the
@@ -455,6 +490,43 @@ mod tests {
             assert!(rang(&ended).await, "a clear of a live session");
             assert!(!rang(&ended).await, "nothing more left");
         });
+    }
+
+    /// The held sessions name a session and not its peer: a reservation is none, and the session that the peer opened
+    /// after them stays.
+    #[test]
+    fn only_a_session_that_was_held_then_is_removed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let registry = probe_registry();
+        let attach = || {
+            let slot = registry.reserve(peer(1)).expect("reserve");
+            slot.fulfil(probe().0).expect("slot is ours").commit();
+        };
+
+        let slot = registry.reserve(peer(1)).expect("reserve");
+        let before = registry.held();
+        let guard = slot.fulfil(probe().0).expect("slot is ours");
+        let own = guard.session();
+        guard.commit();
+        assert_eq!(own, registry.held(), "the guard names its own session");
+        assert!(
+            !registry.remove_held(&peer(1), &before),
+            "the session came up after"
+        );
+
+        let held = registry.held();
+        assert!(registry.remove(&peer(1)), "the session is replaced");
+        attach();
+        assert!(
+            !registry.remove_held(&peer(1), &held),
+            "another session of the same peer"
+        );
+        assert!(registry.is_live(&peer(1)), "the new session stays");
+
+        assert!(
+            registry.remove_held(&peer(1), &registry.held()),
+            "the held session is removed"
+        );
     }
 
     /// The ids of the live sessions are the ones that were filled: a reservation is not listed, and a detached session leaves the list.

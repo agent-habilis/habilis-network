@@ -11,7 +11,7 @@ export const USAGE = `usage: bun src/main.ts <how to reach the mesh> [options]
 
   one of:
     --topic <string>    join the public mesh derived from a shared string
-    --id <base58>       join a mesh by id (the id is a bearer credential)
+    --id <base64>       join a mesh by id (the id is a bearer credential)
     --create            create a fresh mesh; reach it via the flags below
 
   create-only:

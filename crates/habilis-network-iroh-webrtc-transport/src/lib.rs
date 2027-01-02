@@ -102,8 +102,12 @@ mod gather;
     )
 )]
 mod verdict;
+// DOM-free, so that its tests run on the host. Only the browser backend runs it.
+#[cfg(any(feature = "web", test))]
+mod disconnect_watch;
 // The browser hub's counter snapshot, with no DOM type in it so that its tests and proofs run on the
 // host.
+mod selected_remote;
 mod session_counts;
 #[cfg(any(feature = "native", feature = "web"))]
 mod web_rtc_preferred;
@@ -134,6 +138,7 @@ pub(crate) use consts::{IN_QUEUE, OUT_QUEUE};
 #[cfg(any(feature = "native", feature = "web"))]
 pub(crate) use drop_policy::{drops_are_sustained, should_log_drop};
 pub use ice_uri::accept_ice_uri;
+pub use selected_remote::SelectedRemote;
 pub use session_counts::SessionCounts;
 pub use signal_envelope::{MAX_ENVELOPE_BYTES, SIGNAL_VERSION, SignalEnvelope};
 pub use signal_error::SignalError;
@@ -166,6 +171,9 @@ pub mod bench;
 mod bench_error;
 #[cfg(all(feature = "bench", any(feature = "native", feature = "web")))]
 pub use bench_error::BenchError;
+
+mod held_sessions;
+pub use held_sessions::HeldSessions;
 
 #[cfg(any(feature = "native", feature = "web"))]
 mod attach_error;

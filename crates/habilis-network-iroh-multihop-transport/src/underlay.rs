@@ -88,7 +88,7 @@ const COST_READING_EVERY: Duration = Duration::from_secs(1);
 /// The open paths of a connection, each with whether it is the selected one.
 fn paths_of(connection: &Connection) -> Vec<(TransportAddr, bool)> {
     let mut out = Vec::new();
-    for path in connection.paths().iter() {
+    for path in &connection.paths() {
         out.push((path.remote_addr().clone(), path.is_selected()));
     }
     out
@@ -266,17 +266,22 @@ impl RelayGate {
     }
 }
 
-/// How one next hop's underlay is doing under the relay rule.
+/// The live writer of one next hop, and how the underlay of the hop is doing under the relay rule.
 ///
-/// The entry lives as long as the hop's writer: a retiring writer calls
-/// `forget`, which clears a stuck mark too. A hop that is still on the relay is
+/// The state goes with the writer that retires, a stuck mark too. A hop that is still on the relay is
 /// then advertised again until its next writer has waited for the
 /// deadline: one retry each time a writer dies, not a loop.
-#[derive(Debug, Clone, Copy)]
-struct HopHealth {
+#[derive(Debug, Clone)]
+struct Writer {
+    /// The queue of the writer.
+    queue: mpsc::Sender<Charged>,
     /// The hop's application id: what a link-vector names.
     app_id: AppId,
+    /// The relay rule's verdict on the hop.
     state: HopState,
+    /// The connection of the writer once it has dialed, for a test that reads its paths.
+    #[cfg(feature = "test-hooks")]
+    connection: Option<Connection>,
 }
 
 /// A cell that is charged to the shared byte budget of the writers. The bytes go back to the budget when the
@@ -301,14 +306,13 @@ impl Drop for Charged {
 /// back into the forwarder.
 #[derive(Debug, Default)]
 struct WriterPool {
-    /// One outbound writer channel per next-hop underlay endpoint id.
-    writers: Mutex<HashMap<UnderlayId, mpsc::Sender<Charged>>>,
+    /// The live writer of each next hop, by its underlay endpoint id. The queue and the state of a hop are 1
+    /// entry, so they start and end together.
+    writers: Mutex<HashMap<UnderlayId, Writer>>,
     /// Bytes queued across every writer.
     queued_bytes: AtomicUsize,
     /// Cells a writer dropped because its connection was not on a direct path.
     refused_on_relay: AtomicU64,
-    /// The relay rule's verdict per next hop, keyed like `writers`.
-    health: Mutex<HashMap<UnderlayId, HopHealth>>,
     /// Woken when the gate starts to refuse a hop, when a refused hop becomes stuck, and when it admits one
     /// that it refused: the moments at which the best first hop to a peer, or the links that this node
     /// advertises, can change.
@@ -316,9 +320,6 @@ struct WriterPool {
     /// Raised each time a hop changes its state (admit, wait, stuck), so a next hop that was computed from the
     /// states can tell that it is stale.
     gate_generation: AtomicU64,
-    /// The connection of each live writer, keyed like `writers`, for a test that reads its paths.
-    #[cfg(feature = "test-hooks")]
-    connections: Mutex<HashMap<UnderlayId, Connection>>,
     /// What the writers measured on the link to each hop, by its application id. An entry
     /// outlives its writer: a link that went quiet and closed keeps its cost, so traffic that
     /// left a slow link does not come back to it only because its measure is gone.
@@ -326,21 +327,63 @@ struct WriterPool {
 }
 
 impl WriterPool {
-    /// Drop `key`'s entry, but only if it is still `sender`'s. A writer that has
-    /// already been replaced must not delete its successor's channel — that race
+    /// Put a new writer for `underlay` in the pool, in the place of a dead one. Says whether there was room: a new
+    /// hop is refused once [`MAX_WRITERS`] are live.
+    fn start(&self, underlay: UnderlayId, app_id: AppId, queue: mpsc::Sender<Charged>) -> bool {
+        let mut writers = self.writers.lock().expect("writers mutex poisoned");
+        if writers.len() >= MAX_WRITERS && !writers.contains_key(&underlay) {
+            return false;
+        }
+        let replaced = writers.insert(
+            underlay,
+            Writer {
+                queue,
+                app_id,
+                state: HopState::Admit,
+                #[cfg(feature = "test-hooks")]
+                connection: None,
+            },
+        );
+        self.note_ended(replaced.as_ref());
+        true
+    }
+
+    /// Drop `key`'s entry, but only if it is still `queue`'s. A writer that has
+    /// already been replaced must not delete its successor — that race
     /// is how a sibling transport grew a permanent phantom session.
     ///
-    /// Says whether the entry was `sender`'s: a writer that was replaced must leave the health of its successor
-    /// alone too.
-    fn retire(&self, key: UnderlayId, sender: &mpsc::Sender<Charged>) -> bool {
+    /// Says whether the entry was `queue`'s.
+    fn retire(&self, key: UnderlayId, queue: &mpsc::Sender<Charged>) -> bool {
         let mut writers = self.writers.lock().expect("writers mutex poisoned");
         let mine = writers
             .get(&key)
-            .is_some_and(|live| live.same_channel(sender));
+            .is_some_and(|live| live.queue.same_channel(queue));
         if mine {
-            writers.remove(&key);
+            self.note_ended(writers.remove(&key).as_ref());
         }
         mine
+    }
+
+    /// Keep the connection of the writer that owns `queue`. A writer that was replaced while it dialed has no entry.
+    #[cfg(feature = "test-hooks")]
+    fn note_connection(
+        &self,
+        key: UnderlayId,
+        queue: &mpsc::Sender<Charged>,
+        connection: &Connection,
+    ) {
+        let mut writers = self.writers.lock().expect("writers mutex poisoned");
+        let live = writers.get_mut(&key);
+        if let Some(writer) = live.filter(|writer| writer.queue.same_channel(queue)) {
+            writer.connection = Some(connection.clone());
+        }
+    }
+
+    /// The state of a writer that ended goes with it: a hop that was off the gate leaves the refused set.
+    fn note_ended(&self, writer: Option<&Writer>) {
+        if writer.is_some_and(|ended| ended.state.is_off_the_gate()) {
+            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Charge `cell` to the byte budget. `None` when the budget is spent: the bytes are given back.
@@ -363,42 +406,42 @@ impl WriterPool {
         self.queued_bytes.fetch_sub(cost, Ordering::Relaxed);
     }
 
+    /// Tests only: the gate admits the hop of `underlay`. A live writer keeps its queue, and a hop with no writer gets
+    /// an entry whose queue nobody reads. The first cell to such a hop starts a real writer, and the hold is gone.
+    #[cfg(any(test, feature = "test-hooks"))]
     fn track(&self, underlay: UnderlayId, app_id: AppId) {
-        let replaced = self.health.lock().expect("health mutex poisoned").insert(
-            underlay,
-            HopHealth {
-                app_id,
-                state: HopState::Admit,
-            },
-        );
-        if replaced.is_some_and(|hop| hop.state.is_off_the_gate()) {
-            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+        let is_live = {
+            let mut writers = self.writers.lock().expect("writers mutex poisoned");
+            let live = writers.get_mut(&underlay);
+            self.note_ended(live.as_deref());
+            live.map(|writer| writer.state = HopState::Admit).is_some()
+        };
+        if is_live {
+            return;
         }
+        let (queue, _) = mpsc::channel(1);
+        assert!(self.start(underlay, app_id, queue), "the pool has room");
     }
 
+    /// Tests only: the writer of `underlay` ends.
+    #[cfg(test)]
     fn forget(&self, underlay: UnderlayId) {
-        let removed = self
-            .health
-            .lock()
-            .expect("health mutex poisoned")
-            .remove(&underlay);
-        if removed.is_some_and(|hop| hop.state.is_off_the_gate()) {
-            self.gate_generation.fetch_add(1, Ordering::Relaxed);
+        let queue = {
+            let writers = self.writers.lock().expect("writers mutex poisoned");
+            writers.get(&underlay).map(|writer| writer.queue.clone())
+        };
+        if let Some(queue) = queue {
+            self.retire(underlay, &queue);
         }
-        #[cfg(feature = "test-hooks")]
-        self.connections
-            .lock()
-            .expect("connections mutex poisoned")
-            .remove(&underlay);
     }
 
     /// The gate does not admit this hop just now. A hop that admitted goes into wait. A hop that has waited
     /// for the deadline is stuck, said once in the log. Gives the state of the hop after the call.
     fn note_waiting(&self, underlay: UnderlayId, stuck_after: Duration) -> HopState {
-        let mut health = self.health.lock().expect("health mutex poisoned");
-        let Some(hop) = health.get_mut(&underlay) else {
-            // No entry: nobody advertises this hop and no cell may wait for it for ever. A writer reaches this
-            // only when its entry was forgotten under it, which `retire` prevents.
+        let mut writers = self.writers.lock().expect("writers mutex poisoned");
+        let Some(hop) = writers.get_mut(&underlay) else {
+            // No entry: nobody advertises this hop and no cell may wait for it for ever. A writer removes its
+            // entry only after its loop has ended, so it does not reach this.
             return HopState::Stuck;
         };
         let now = Instant::now();
@@ -424,8 +467,8 @@ impl WriterPool {
 
     /// The gate admitted this hop: it is a link again.
     fn note_admitted(&self, underlay: UnderlayId) {
-        let mut health = self.health.lock().expect("health mutex poisoned");
-        let Some(hop) = health.get_mut(&underlay) else {
+        let mut writers = self.writers.lock().expect("writers mutex poisoned");
+        let Some(hop) = writers.get_mut(&underlay) else {
             return;
         };
         let before = hop.state;
@@ -447,8 +490,8 @@ impl WriterPool {
     /// The hops that wait for a direct path now: candidates, behind the hops that admit.
     #[cfg(test)]
     fn waiting_app_ids(&self) -> Vec<AppId> {
-        let health = self.health.lock().expect("health mutex poisoned");
-        let waiting = health
+        let writers = self.writers.lock().expect("writers mutex poisoned");
+        let waiting = writers
             .values()
             .filter(|hop| matches!(hop.state, HopState::Wait { .. }));
         waiting.map(|hop| hop.app_id).collect()
@@ -457,10 +500,10 @@ impl WriterPool {
     /// The hops that are stuck and the hops that wait, read under one lock: a hop that goes from wait to stuck
     /// between two reads would be in neither set and would read as admitting.
     fn gate_sets(&self) -> (Vec<AppId>, Vec<AppId>) {
-        let health = self.health.lock().expect("health mutex poisoned");
+        let writers = self.writers.lock().expect("writers mutex poisoned");
         let mut stuck = Vec::new();
         let mut waiting = Vec::new();
-        for hop in health.values() {
+        for hop in writers.values() {
             match hop.state {
                 HopState::Stuck => stuck.push(hop.app_id),
                 HopState::Wait { .. } => waiting.push(hop.app_id),
@@ -473,8 +516,8 @@ impl WriterPool {
     /// Take a reading of the selected direct path to the hop of `underlay`.
     fn note_reading(&self, underlay: UnderlayId, reading: PathReading) {
         let app_id = {
-            let health = self.health.lock().expect("health mutex poisoned");
-            let Some(hop) = health.get(&underlay) else {
+            let writers = self.writers.lock().expect("writers mutex poisoned");
+            let Some(hop) = writers.get(&underlay) else {
                 return;
             };
             hop.app_id
@@ -533,8 +576,8 @@ impl WriterPool {
 
     /// The hops that waited for the whole deadline: no candidates, and not advertised as links.
     fn stuck_app_ids(&self) -> Vec<AppId> {
-        let health = self.health.lock().expect("health mutex poisoned");
-        let stuck = health
+        let writers = self.writers.lock().expect("writers mutex poisoned");
+        let stuck = writers
             .values()
             .filter(|hop| matches!(hop.state, HopState::Stuck));
         stuck.map(|hop| hop.app_id).collect()
@@ -598,14 +641,11 @@ async fn writer_task(
     pool: Arc<WriterPool>,
     rule: RelayRule,
 ) {
-    let outcome = drain_to_hop(&underlay, &dst, &mut rx, &pool, rule).await;
+    let outcome = drain_to_hop(&underlay, &dst, &mut rx, &handle, &pool, rule).await;
     if let Err(error) = outcome {
         tracing::debug!(hop = %dst.id.fmt_short(), %error, "multihop underlay writer stopping");
     }
-    let key = UnderlayId::new(dst.id);
-    if pool.retire(key, &handle) {
-        pool.forget(key);
-    }
+    pool.retire(UnderlayId::new(dst.id), &handle);
     // Whatever never made it onto the wire is still charged: the charges of the queue go back with `rx`.
     rx.close();
 }
@@ -620,6 +660,14 @@ async fn drain_to_hop(
     underlay: &Endpoint,
     dst: &EndpointAddr,
     rx: &mut mpsc::Receiver<Charged>,
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(
+            unused_variables,
+            reason = "only the test hook asks who owns the entry"
+        )
+    )]
+    queue: &mpsc::Sender<Charged>,
     pool: &WriterPool,
     rule: RelayRule,
 ) -> anyhow::Result<()> {
@@ -627,10 +675,7 @@ async fn drain_to_hop(
         .await
         .context("underlay dial gave up")?;
     #[cfg(feature = "test-hooks")]
-    pool.connections
-        .lock()
-        .expect("connections mutex poisoned")
-        .insert(UnderlayId::new(dst.id), connection.clone());
+    pool.note_connection(UnderlayId::new(dst.id), queue, &connection);
     let mut send = connection
         .open_uni()
         .await
@@ -893,10 +938,13 @@ mod tests {
             .writers
             .lock()
             .expect("writers mutex poisoned");
-        writers.contains_key(&key)
+        writers
+            .get(&key)
+            .is_some_and(|writer| !writer.queue.is_closed())
     }
 
-    fn live_writers(forwarder: &Forwarder) -> usize {
+    /// The entries of the pool, the one of a writer that ended with no retire too.
+    fn writer_entries(forwarder: &Forwarder) -> usize {
         forwarder
             .pool
             .writers
@@ -1212,7 +1260,11 @@ mod tests {
                 received.try_recv().is_err(),
                 "a cell for another node is not delivered"
             );
-            assert_eq!(live_writers(&forwarder), 0, "no writer, no dial, no bytes");
+            assert_eq!(
+                writer_entries(&forwarder),
+                0,
+                "no writer, no dial, no bytes"
+            );
             let counters = forwarder.counters();
             assert_eq!(
                 (counters.no_next_hop, counters.forwarded),
@@ -1285,7 +1337,7 @@ mod tests {
                 UnderlayId::new(from),
             );
             assert!(received.try_recv().is_err(), "not delivered");
-            assert_eq!(live_writers(&forwarder), 0, "no writer is spawned");
+            assert_eq!(writer_entries(&forwarder), 0, "no writer is spawned");
             let counters = forwarder.counters();
             assert_eq!(
                 (counters.turned_back, counters.forwarded),
@@ -1312,7 +1364,7 @@ mod tests {
             forwarder.handle_cell(subject, source.underlay_id);
             assert!(received.try_recv().is_err(), "not ours to deliver");
             assert_eq!(
-                live_writers(&forwarder),
+                writer_entries(&forwarder),
                 1,
                 "a cell passing through us is queued for the next hop"
             );
@@ -1532,7 +1584,9 @@ mod tests {
             .writers
             .lock()
             .expect("writers mutex poisoned");
-        writers.get(&to.hop.underlay_id).cloned()
+        writers
+            .get(&to.hop.underlay_id)
+            .map(|writer| writer.queue.clone())
     }
 
     /// Far above the close time of a test node: a stall of a slow machine does not start the time of the guard again.
@@ -1847,8 +1901,45 @@ mod tests {
         );
     }
 
+    /// An entry whose queue nobody reads holds no cell back: the next cell for the hop starts a new writer in its
+    /// place, and the hop admits again.
+    #[test]
+    fn a_cell_for_a_hop_whose_queue_is_closed_starts_a_new_writer() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let (forwarder, _app, _received) = forwarder().await;
+            let (neighbor, address) = (stranger(5), underlay_of(5));
+            learn_vector(&forwarder, 5, &address, &[]);
+            let key = UnderlayId::new(address.id);
+            forwarder.hold_hop_for_test(key, neighbor.app_id);
+            assert!(!has_writer(&forwarder, key), "nobody reads the queue");
+
+            forwarder.enqueue(
+                neighbor.app_id,
+                cell(neighbor.app_id, stranger(1).app_id, 3),
+            );
+
+            let (queued, admits) = {
+                let writers = forwarder
+                    .pool
+                    .writers
+                    .lock()
+                    .expect("writers mutex poisoned");
+                let writer = writers.get(&key).expect("the entry of the new writer");
+                let queue = &writer.queue;
+                (
+                    queue.max_capacity() - queue.capacity(),
+                    matches!(writer.state, super::HopState::Admit),
+                )
+            };
+            assert!(has_writer(&forwarder, key), "a new writer reads the queue");
+            assert_eq!(queued, 1, "the cell is in the queue of the new writer");
+            assert!(admits, "the state of the old entry stayed");
+            forwarder.underlay.close().await;
+        });
+    }
+
     /// A writer that was replaced does not retire its successor: `retire` says that the entry is not its own, so
-    /// the health of the successor stays. A hop with no entry in the health map is stuck, and not a wait with no end.
+    /// the state of the successor stays. A hop with no entry is stuck, and not a wait with no end.
     #[test]
     fn a_replaced_writer_leaves_the_entry_of_its_successor_and_an_untracked_hop_is_stuck() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
@@ -1856,11 +1947,7 @@ mod tests {
             let pool = super::WriterPool::default();
             let (old, _old_rx) = mpsc::channel(1);
             let (new, _new_rx) = mpsc::channel(1);
-            pool.writers
-                .lock()
-                .expect("writers mutex poisoned")
-                .insert(hop, new.clone());
-            pool.track(hop, app);
+            assert!(pool.start(hop, app, new.clone()), "the pool has room");
 
             assert!(!pool.retire(hop, &old), "the entry is not the old writer's");
             assert!(
@@ -1872,7 +1959,6 @@ mod tests {
             );
             assert!(pool.retire(hop, &new), "the successor retires itself");
 
-            pool.forget(hop);
             assert!(
                 matches!(
                     pool.note_waiting(hop, Duration::from_mins(1)),
@@ -1880,6 +1966,36 @@ mod tests {
                 ),
                 "a hop with no entry never waits for ever"
             );
+        });
+    }
+
+    /// A writer that was replaced while it dialed does not put its connection in the entry of its successor.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_replaced_writer_leaves_no_connection_in_the_entry_of_its_successor() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let from = loopback_node(181, Duration::from_secs(30)).await;
+            let mut to = loopback_node(182, Duration::from_secs(30)).await;
+            assert!(cell_arrives(&from, &mut to).await, "the hop admits first");
+            let held = |pool: &super::WriterPool, key| {
+                let writers = pool.writers.lock().expect("writers mutex poisoned");
+                writers
+                    .get(&key)
+                    .and_then(|writer| writer.connection.clone())
+            };
+            let live = held(&from.forwarder.pool, to.hop.underlay_id);
+            let connection = live.expect("the live writer keeps its connection");
+            let (hop, app) = (stranger(63).underlay_id, stranger(64).app_id);
+            let pool = super::WriterPool::default();
+            let (old, _old_rx) = mpsc::channel(1);
+            let (new, _new_rx) = mpsc::channel(1);
+            assert!(pool.start(hop, app, new.clone()), "the pool has room");
+
+            pool.note_connection(hop, &old, &connection);
+            assert!(held(&pool, hop).is_none(), "the old writer wrote");
+
+            pool.note_connection(hop, &new, &connection);
+            assert!(held(&pool, hop).is_some(), "the owner did not write");
         });
     }
 
@@ -1906,7 +2022,9 @@ mod tests {
                 .writers
                 .lock()
                 .expect("writers mutex poisoned");
-            writers.get(&to.hop.underlay_id).map(mpsc::Sender::capacity)
+            writers
+                .get(&to.hop.underlay_id)
+                .map(|writer| writer.queue.capacity())
         };
         // Held: the writer took the cell from its queue, and its bytes are still charged. A cell that
         // went out, or was dropped at once, frees its bytes before the close and proves nothing.
@@ -2036,7 +2154,11 @@ mod tests {
                 u64::try_from(extra + 1).expect("small"),
                 "the cells past the bound are dropped and counted: the first cell takes one place"
             );
-            assert_eq!(live_writers(&from.forwarder), 1, "one writer, not replaced");
+            assert_eq!(
+                writer_entries(&from.forwarder),
+                1,
+                "one writer, not replaced"
+            );
             assert_eq!(
                 from.forwarder.pool.refused_on_relay.load(Ordering::Relaxed),
                 0,
@@ -2123,7 +2245,7 @@ mod tests {
                 has_writer(&forwarder, UnderlayId::new(signed.id)),
                 "the writer is keyed by the underlay id that the vector signed"
             );
-            assert_eq!(live_writers(&forwarder), 1, "no other writer");
+            assert_eq!(writer_entries(&forwarder), 1, "no other writer");
             forwarder.underlay.close().await;
         });
     }
@@ -2145,7 +2267,7 @@ mod tests {
                 cell(stranger_hop.app_id, stranger(1).app_id, 3),
             );
 
-            assert_eq!(live_writers(&forwarder), 0, "no writer is spawned");
+            assert_eq!(writer_entries(&forwarder), 0, "no writer is spawned");
             assert_eq!(
                 forwarder.pool.queued_bytes.load(Ordering::Relaxed),
                 0,
@@ -2242,12 +2364,41 @@ mod tests {
                 "a way exists"
             );
             assert_eq!(
-                live_writers(&forwarder),
+                writer_entries(&forwarder),
                 1,
                 "the cell is queued for the neighbor"
             );
             forwarder.underlay.close().await;
         });
+    }
+
+    /// A writer that was replaced leaves the state of its successor alone. A writer that ends takes its state with
+    /// it, in the same step as its queue, so the next writer of the hop starts clean.
+    #[test]
+    fn the_state_of_a_hop_starts_and_ends_with_its_writer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let (hop, app) = (stranger(13).underlay_id, stranger(14).app_id);
+        let pool = super::WriterPool::default();
+        let deadline = Duration::from_hours(1);
+        let (old, _old_queue) = mpsc::channel(1);
+        let (new, _new_queue) = mpsc::channel(1);
+        assert!(pool.start(hop, app, new.clone()), "the pool has room");
+        pool.note_waiting(hop, deadline);
+
+        assert!(!pool.retire(hop, &old), "the entry is of the new writer");
+        assert_eq!(pool.waiting_app_ids(), [app], "the state of the new writer");
+
+        assert!(pool.retire(hop, &new), "the new writer owns the entry");
+        assert_eq!(pool.waiting_app_ids(), [], "the state went with its writer");
+        assert!(pool.start(hop, app, old), "the pool has room");
+        assert_eq!(pool.waiting_app_ids(), [], "the next writer starts clean");
+        assert!(
+            matches!(
+                pool.note_waiting(hop, deadline),
+                super::HopState::Wait { .. }
+            ),
+            "the hop of the next writer has a state"
+        );
     }
 
     #[test]
@@ -2603,17 +2754,17 @@ mod tests {
             let from = loopback_node(21, stuck_after).await;
             let mut to = loopback_node(22, stuck_after).await;
             assert!(cell_arrives(&from, &mut to).await, "the hop is direct");
-            assert_eq!(live_writers(&from.forwarder), 1, "a writer carries it");
+            assert_eq!(writer_entries(&from.forwarder), 1, "a writer carries it");
 
             to.forwarder.underlay.close().await;
 
             // Longer than the deadline and the one-second tick, twice over.
             let deadline = std_Instant::now() + Duration::from_secs(5);
-            while live_writers(&from.forwarder) > 0 && std_Instant::now() < deadline {
+            while writer_entries(&from.forwarder) > 0 && std_Instant::now() < deadline {
                 tokio_time::sleep(Duration::from_millis(100)).await;
             }
             assert_eq!(
-                live_writers(&from.forwarder),
+                writer_entries(&from.forwarder),
                 0,
                 "the writer retires with its connection"
             );
@@ -2636,16 +2787,20 @@ mod tests {
             let next = stranger(7);
             learn_vector(&forwarder, 7, &underlay_of(7), &[]);
             forwarder.enqueue(next.app_id, cell(next.app_id, source.app_id, 3));
-            assert_eq!(live_writers(&forwarder), 1, "writer spawned");
+            assert_eq!(writer_entries(&forwarder), 1, "writer spawned");
 
             // DIAL_ATTEMPTS with linear backoff is ~1s; allow margin.
             for _ in 0..40 {
-                if live_writers(&forwarder) == 0 {
+                if writer_entries(&forwarder) == 0 {
                     break;
                 }
                 time::sleep(Duration::from_millis(100)).await;
             }
-            assert_eq!(live_writers(&forwarder), 0, "writer retired its own entry");
+            assert_eq!(
+                writer_entries(&forwarder),
+                0,
+                "writer retired its own entry"
+            );
             assert_eq!(
                 forwarder.pool.queued_bytes.load(Ordering::Relaxed),
                 0,
@@ -2676,7 +2831,7 @@ mod tests {
                 forwarder.enqueue(next.app_id, cell(next.app_id, source.app_id, 3));
             }
             assert!(
-                live_writers(&forwarder) <= MAX_WRITERS,
+                writer_entries(&forwarder) <= MAX_WRITERS,
                 "the writers stop at the ceiling"
             );
         });

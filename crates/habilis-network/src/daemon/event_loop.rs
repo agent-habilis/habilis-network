@@ -15,6 +15,8 @@ use crate::daemon::state::TestHold;
 use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::topology::OwnNetworks;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip as net;
 use n0_future::boxed::BoxStream;
@@ -70,8 +72,8 @@ use super::app::NodeDriver;
 use super::claim_gate::{ClaimGate, Probe, Reading};
 use super::cohost_arm::{
     CohostArm, LadderFacts, StartupWait, apply_bind_outcome, apply_holder_answer_with_bind,
-    apply_later_rung_answer, arm_holder_probe, claims_at_startup, maybe_cohost_with_bind,
-    maybe_reclaim, note_rival_holds, offer_to_the_new_holder, probes_before_claim,
+    apply_later_rung_answer, arm_holder_probe, claims_at_startup, epoch_to_probe_in,
+    maybe_cohost_with_bind, maybe_reclaim, note_rival_holds, offer_to_the_new_holder,
     reads_ladder_while_unmeshed, release_rendezvous, start_holder_probe_if_due,
     start_later_rung_probe_if_due, verdict_after_known_holders,
 };
@@ -692,7 +694,7 @@ fn open_chunks(
     #[cfg(feature = "host")]
     if let Some(base) = runtime_base {
         use crate::util;
-        util::ensure_mesh_runtime_dir(base, mesh.as_str())?;
+        util::ensure_mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))?;
         let folder = setup::default_chunks_path(base, mesh, author);
         return Ok(MeshChunks::open(Some(&folder))?);
     }
@@ -792,6 +794,13 @@ fn initial_state(
         },
         started,
     )
+}
+
+/// Keeps a watch on the own interfaces, which the place of a direct path is read from. A browser
+/// names no interface.
+#[cfg(not(target_arch = "wasm32"))]
+async fn watch_own_networks(state: &mut EventLoopState) {
+    state.own_networks = OwnNetworks::watch().await;
 }
 
 /// The peers that close a gossip dial of ours as relay-only report to the receiver that this
@@ -898,6 +907,7 @@ async fn start_rendezvous(
     // later.
     let mut rival_probe: Option<beacon::RivalProbe> = None;
     if claims_at_startup(cohost) {
+        let epoch = epoch_to_probe_in(cohost, state);
         let claimed = beacon::walk_ladder(
             rendezvous_params,
             endpoint,
@@ -906,7 +916,7 @@ async fn start_rendezvous(
                 current: &mut rendezvous,
                 closing: &mut state.beacon_closing,
             },
-            probes_before_claim(cohost),
+            epoch,
             &mut rival_probe,
             &mut state.rungs,
         )
@@ -1085,8 +1095,7 @@ async fn advertise_links(
     let held = state
         .underlay_webrtc
         .as_ref()
-        .map(|underlay| underlay_webrtc::held_members(state, underlay))
-        .unwrap_or_default();
+        .map_or_default(|underlay| underlay_webrtc::held_members(state, underlay));
     let stuck: HashSet<EndpointId> = handle.stuck_hops().map(AppId::get).collect();
     let members = advertised_members(&state.linked_endpoints, &held, &stuck);
     // The tick measures each link again; a vector between two ticks keeps the costs that went
@@ -1463,6 +1472,7 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// the beacon, and the `PeerInfo` that carries the beacon flag.
     async fn turn_start(&mut self) {
         self.end_claim_for_the_new_holder();
+        stop_outdated_probe(&self.state, self.rival_probe.as_mut());
         // A round ends at once at a link to a member, and when this node takes the beacon.
         if self.state.has_member_link() || self.rendezvous.is_some() {
             self.knocker.stop();
@@ -1887,7 +1897,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
                 &mut self.state,
                 &context,
                 &self.rendezvous_params,
-                &mut self.rival_probe,
             )
             .await;
             maybe_cohost_with_bind(
@@ -1964,8 +1973,8 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// holder goes to its contest.
     async fn probe_answer(&mut self, purpose: beacon::ProbePurpose, answer: beacon::WhoAnswer) {
         match purpose {
-            beacon::ProbePurpose::BeforeClaim => {
-                self.probe_verdict(answer).await;
+            beacon::ProbePurpose::BeforeClaim(epoch) => {
+                self.probe_verdict(epoch, answer).await;
             }
             beacon::ProbePurpose::OfLaterRung => {
                 let context = self.parts.handler_ctx(&self.sender);
@@ -2023,46 +2032,13 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
     /// tick: the probe already cost up to `HEAL_PROBE`, and making a free rendezvous wait out
     /// another 15s interval before anyone binds it would hand back the claim latency this change
     /// was meant to leave untouched.
-    async fn probe_verdict(&mut self, answer: beacon::WhoAnswer) {
+    async fn probe_verdict(&mut self, epoch: beacon::ClaimEpoch, answer: beacon::WhoAnswer) {
         self.state.idle.ext.probe_verdict += 1;
         let now = Instant::now();
-        let probe = self.probe_reading(answer, now);
-        // A refusal is no holder and no free reading, so it moves no wait of the back-off.
-        if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
-            let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
-            self.state
-                .probe_backoff
-                .note_verdict(probe == Probe::FoundRival, now, spread);
-        }
-        // One free verdict is not enough to claim: one probe can read
-        // "free" while a live holder is slow to answer (a lost datagram, a
-        // holder in the middle of a bind), and claiming on it stands up a
-        // second copy of the id. Two frees in a row (the next reclaim tick
-        // re-probes) cut those odds; a genuinely dead beacon costs one
-        // extra probe round. This reason is read, not measured.
-        let before = if self
-            .state
-            .rendezvous_flags
-            .contains(&RendezvousFlag::ProbeReadFree)
-        {
-            Reading::Free
-        } else {
-            Reading::NoneKept
+        let is_public = self.rendezvous_params.bind_ports.is_empty();
+        let Some(gate) = read_claim_answer(&mut self.state, epoch, answer, is_public, now) else {
+            return;
         };
-        let gate = ClaimGate::after(probe, before);
-        // A free reading alone does not end the refusals: the two in turn would never claim.
-        if matches!(gate, ClaimGate::StayPeer | ClaimGate::Claim) {
-            self.state.takeover.end_refusals();
-        }
-        if gate.reading_after() == Reading::Free {
-            self.state
-                .rendezvous_flags
-                .insert(RendezvousFlag::ProbeReadFree);
-        } else {
-            self.state
-                .rendezvous_flags
-                .remove(&RendezvousFlag::ProbeReadFree);
-        }
         match gate {
             ClaimGate::WaitForSecondReading => {}
             ClaimGate::ProbeAgain => self.state.takeover.probe_again_after(now),
@@ -2072,24 +2048,6 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
             }
             ClaimGate::Claim => self.claim_at_our_turn(now).await,
         }
-    }
-
-    /// What the answer of a probe before a claim says, with the holders that we know and the
-    /// refusals before it.
-    fn probe_reading(&mut self, answer: beacon::WhoAnswer, now: Instant) -> Probe {
-        if verdict_after_known_holders(beacon::holder_is_there(answer), &self.state) {
-            return Probe::FoundRival;
-        }
-        // The ports of a private ladder arbitrate at the bind, so only a public mesh waits.
-        if self.rendezvous_params.bind_ports.is_empty()
-            && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused)
-        {
-            return match self.state.takeover.note_refusal(now) {
-                Refusal::TooEarly => Probe::Refused,
-                Refusal::LongEnough => Probe::RefusedLongEnough,
-            };
-        }
-        Probe::ReadFree
     }
 
     /// The rendezvous read free. One event starts the probes of many members at once, so they take
@@ -2141,21 +2099,9 @@ impl<Driver: NodeDriver> Loop<'_, Driver> {
         }
     }
 
-    /// A member that we did not know as a holder says that it holds the rendezvous: a probe that
-    /// started before it came must not decide a claim after it leaves.
+    /// See [`ends_claim_under_way`].
     fn end_claim_for_the_new_holder(&mut self) {
-        let Some(ended) = self.state.takeover.take_holder_came() else {
-            return;
-        };
-        let probe = self
-            .rival_probe
-            .as_mut()
-            .filter(|probe| probe.purpose == beacon::ProbePurpose::BeforeClaim);
-        let voided = probe.is_some();
-        if let Some(probe) = probe {
-            probe.void();
-        }
-        if voided || ended == Ended::Turn {
+        if ends_claim_under_way(&mut self.state, self.rival_probe.as_ref()) {
             tracing::debug!(target: "habilis_network::beacon", node = %self.parts.endpoint.id().fmt_short(), "a member holds the rendezvous; staying peer");
             note_rival_holds(&mut self.state, &self.parts.handler_ctx(&self.sender));
         }
@@ -2542,6 +2488,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         owned,
         owned_files,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    watch_own_networks(&mut lp.state).await;
     lp.start().await;
     let mut underlay_changes = underlay_relay_changes(&lp.state);
     let outcome = run_loop(&mut lp, &mut address_changes, &mut underlay_changes, &wakes).await;
@@ -3045,6 +2993,94 @@ async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     }
 }
 
+/// Whether `probe` is one before a claim that started in an old epoch: its answer does not count.
+fn is_outdated(state: &EventLoopState, probe: &beacon::RivalProbe) -> bool {
+    match probe.purpose {
+        beacon::ProbePurpose::BeforeClaim(epoch) => !state.takeover.counts(epoch),
+        beacon::ProbePurpose::OfHolder | beacon::ProbePurpose::OfLaterRung => false,
+    }
+}
+
+/// Stop the dial of a probe before a claim that started in an old epoch: the next probe must not
+/// wait for its slot.
+pub(super) fn stop_outdated_probe(state: &EventLoopState, probe: Option<&mut beacon::RivalProbe>) {
+    if let Some(probe) = probe.filter(|probe| is_outdated(state, probe)) {
+        probe.stop_dial();
+    }
+}
+
+/// Read the answer of a probe before a claim that started in `epoch`: what this member does next. An
+/// answer of an old epoch changes nothing and gives `None`. The ports of a private ladder arbitrate
+/// at the bind, so only a member of a public mesh waits after a refusal.
+pub(super) fn read_claim_answer(
+    state: &mut EventLoopState,
+    epoch: beacon::ClaimEpoch,
+    answer: beacon::WhoAnswer,
+    is_public: bool,
+    now: Instant,
+) -> Option<ClaimGate> {
+    if !state.takeover.counts(epoch) {
+        return None;
+    }
+    let probe = if verdict_after_known_holders(beacon::holder_is_there(answer), state) {
+        Probe::FoundRival
+    } else if is_public && answer.cause() == Some(beacon::Cause::DialOrAlpnRefused) {
+        match state.takeover.note_refusal(now) {
+            Refusal::TooEarly => Probe::Refused,
+            Refusal::LongEnough => Probe::RefusedLongEnough,
+        }
+    } else {
+        Probe::ReadFree
+    };
+    // A refusal is no holder and no free reading, so it moves no wait of the back-off.
+    if matches!(probe, Probe::FoundRival | Probe::ReadFree) {
+        let spread = Spread::new(rand::Rng::random_range(&mut rand::rng(), -1.0..=1.0));
+        state
+            .probe_backoff
+            .note_verdict(probe == Probe::FoundRival, now, spread);
+    }
+    // One free verdict is not enough to claim: one probe can read
+    // "free" while a live holder is slow to answer (a lost datagram, a
+    // holder in the middle of a bind), and claiming on it stands up a
+    // second copy of the id. Two frees in a row (the next reclaim tick
+    // re-probes) cut those odds; a genuinely dead beacon costs one
+    // extra probe round. This reason is read, not measured.
+    let before = if state
+        .rendezvous_flags
+        .contains(&RendezvousFlag::ProbeReadFree)
+    {
+        Reading::Free
+    } else {
+        Reading::NoneKept
+    };
+    let gate = ClaimGate::after(probe, before);
+    // A free reading alone does not end the refusals: the two in turn would never claim.
+    if matches!(gate, ClaimGate::StayPeer | ClaimGate::Claim) {
+        state.takeover.end_refusals();
+    }
+    if gate.reading_after() == Reading::Free {
+        state.rendezvous_flags.insert(RendezvousFlag::ProbeReadFree);
+    } else {
+        state
+            .rendezvous_flags
+            .remove(&RendezvousFlag::ProbeReadFree);
+    }
+    Some(gate)
+}
+
+/// Whether a node that we did not know as a holder ended a claim that was under way: our turn
+/// waited, or a probe of before is out, whose answer does not count.
+pub(super) fn ends_claim_under_way(
+    state: &mut EventLoopState,
+    probe: Option<&beacon::RivalProbe>,
+) -> bool {
+    let Some(ended) = state.takeover.take_holder_came() else {
+        return false;
+    };
+    let is_probe_out = probe.is_some_and(|probe| is_outdated(state, probe));
+    ended == Ended::Turn || is_probe_out
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3115,13 +3151,15 @@ mod tests {
     use std::sync::Mutex;
 
     use super::TickAnchors;
+    use crate::daemon::claim_gate::ClaimGate;
+    use crate::daemon::door_links;
     use crate::daemon::state::{EventLoopState, PingRound};
     use crate::gossip::event::{NodeEvent, NodeSink, SilentSink};
-    use crate::lifecycle;
     use crate::protocol::{AuthorKey, MeshId, Message, Nickname, UnixSecs};
-    use crate::testing::{fresh_state, nick, test_key};
+    use crate::testing::{self, fresh_state, nick, test_key};
     use crate::util::clock::Instant;
     use crate::util::tuning;
+    use crate::{beacon, lifecycle};
 
     /// One `PingReport` that the engine emitted: the rows and the `known` count.
     #[derive(Debug, PartialEq, Eq)]
@@ -3301,6 +3339,41 @@ mod tests {
             }],
             "one row for the peer that answered; `known` counts the silent shown peer, not the unshown one"
         );
+    }
+
+    /// The answer of a probe of an old epoch changes nothing, whether a hold or a reopen ended the epoch. So one free
+    /// answer of the present epoch is the first of the two readings, and not the second.
+    #[test]
+    fn an_answer_of_an_old_epoch_is_no_reading() {
+        let _guard = ::habilis_network_test_tracing::init();
+        no_reading_of_an_epoch_that(EventLoopState::forget_rendezvous_verdict);
+        no_reading_of_an_epoch_that(|state| {
+            let (own, holder) = (testing::endpoint_id(9), testing::endpoint_id(2));
+            let held = door_links::note_door_answer(state, own, false, holder);
+            assert!(held, "the answer holds the claim");
+        });
+    }
+
+    fn no_reading_of_an_epoch_that(ends: impl FnOnce(&mut EventLoopState)) {
+        let (mut state, now) = (fresh_state(), Instant::now());
+        let old = state.takeover.epoch();
+        ends(&mut state);
+        let present = state.takeover.epoch();
+        let free = beacon::WhoAnswer::Unknown(beacon::Cause::NoConnection);
+        let refused = beacon::WhoAnswer::Unknown(beacon::Cause::DialOrAlpnRefused);
+        let held = beacon::WhoAnswer::Reached(beacon::Cause::NothingToDial);
+        for answer in [free, refused, held] {
+            let read = super::read_claim_answer(&mut state, old, answer, true, now);
+            assert_eq!(read, None, "an old answer was read: {answer:?}");
+        }
+        let first = super::read_claim_answer(&mut state, present, free, true, now);
+        assert_eq!(first, Some(ClaimGate::WaitForSecondReading), "the first");
+        for answer in [free, refused, held] {
+            let read = super::read_claim_answer(&mut state, old, answer, true, now);
+            assert_eq!(read, None, "an old answer was read: {answer:?}");
+        }
+        let second = super::read_claim_answer(&mut state, present, free, true, now);
+        assert_eq!(second, Some(ClaimGate::Claim), "the second");
     }
 
     /// Control. A punctual sweep tick evicts the peer that is silent past the alive timeout.
@@ -3563,7 +3636,8 @@ mod route_wake_tests {
     use habilis_network_iroh_multihop_transport::{HandleConfig, MultihopHandle, underlay_secret};
     use iroh::endpoint::presets;
     use iroh::{
-        Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
+        Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey,
+        TransportAddr,
     };
     use n0_future::StreamExt as _;
     use std::sync::Arc;
@@ -3573,9 +3647,12 @@ mod route_wake_tests {
     use super::{
         linkstate_arm, linkstate_due, linkstate_now, route_wake_arm, underlay_relay_changes,
     };
+    use crate::lookup;
     use crate::lookup::test_relay;
     use crate::testing::{LaneNode, nick};
     use crate::transport::probe::{PathKind, nudge_climbing_pairs};
+    use crate::transport::underlay_webrtc::{Allowed, UnderlayWebRtc};
+    use crate::transport::{SignalAdmission, UdpTransport};
     use crate::util::tuning;
 
     use crate::testing;
@@ -3653,6 +3730,108 @@ mod route_wake_tests {
                         "{config:?}"
                     );
                 }
+            },
+        );
+    }
+
+    /// The offers of the underlay that run right after this node sent a vector, to a member that a
+    /// session is wanted with. `refusals` notes what the member answered before the vector.
+    async fn offers_after_a_vector(refusals: impl FnOnce(&SignalAdmission, EndpointId)) -> usize {
+        let node = LaneNode::start().await;
+        let context = node.context();
+        let mut state = node.state();
+        let secret = SecretKey::generate();
+        let me = MultihopHandle::new(
+            &secret,
+            loopback_underlay(&secret).await,
+            HandleConfig::default(),
+        )
+        .expect("a handle");
+        // Only the lower underlay id offers.
+        let (member, member_underlay) = loop {
+            let other = SecretKey::generate();
+            let underlay = loopback_underlay(&other).await;
+            if underlay.id() > node.endpoint.id() {
+                let handle = MultihopHandle::new(&other, underlay.clone(), HandleConfig::default());
+                break (handle.expect("a handle"), underlay.id());
+            }
+            underlay.close().await;
+        };
+        assert!(
+            me.feed_topology(member.link_vector(vec![(me.app_id(), 1)])),
+            "the vector of the member is new to us"
+        );
+        let underlay = UnderlayWebRtc {
+            handle: lookup::build_webrtc_handle(node.endpoint.id()),
+            admission: SignalAdmission::new(4),
+            book: lookup::address_book(&node.endpoint),
+            allowed: Allowed::default(),
+            endpoint: node.endpoint.clone(),
+        };
+        refusals(&underlay.admission, member_underlay);
+        state.multihop = Some(me.clone());
+        state.underlay_webrtc = Some(underlay.clone());
+        state.local_udp_transport = UdpTransport::Absent;
+        state.overlay = Overlay::Meshed;
+        state
+            .peer_endpoints
+            .insert(nick("bob"), EndpointAddr::new(member.app_id().get()));
+        linkstate_arm(&mut state, &context).await;
+        assert!(state.last_advertised.is_some(), "the vector went out");
+        let offers = underlay.admission.in_flight();
+        underlay.admission.close();
+        state.webrtc_admission.close();
+        member.close().await;
+        me.close().await;
+        node.endpoint.close().await;
+        offers
+    }
+
+    /// The vector of this node makes no room at a member that is full: the wait after its refusal
+    /// stays, also when it turned us away as not a neighbor before.
+    #[test]
+    fn a_vector_offers_nothing_to_a_member_that_refused_at_its_cap() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_not_a_neighbor(member);
+                    admission.note_refused(member);
+                }))
+                .await;
+                assert_eq!(offers, 0, "the member is full, whatever vector we sent");
+            },
+        );
+    }
+
+    #[test]
+    fn control_a_cap_refusal_with_no_turn_away_keeps_its_wait_after_a_vector() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_refused(member);
+                }))
+                .await;
+                assert_eq!(offers, 0, "the wait of the refusal runs");
+            },
+        );
+    }
+
+    #[test]
+    fn control_a_vector_offers_again_to_a_member_that_turned_us_away_twice() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let offers = Box::pin(offers_after_a_vector(|admission, member| {
+                    admission.note_not_a_neighbor(member);
+                    admission.note_not_a_neighbor(member);
+                }))
+                .await;
+                assert_eq!(offers, 1, "the vector is what the member lacked");
             },
         );
     }

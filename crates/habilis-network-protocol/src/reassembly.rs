@@ -2,6 +2,7 @@
 //!
 //! Folded in from its own crate for the same reason as [`crate::directory`].
 
+mod admission;
 mod budget_plan;
 mod byte_ledger;
 mod chunks;

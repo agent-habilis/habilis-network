@@ -1793,7 +1793,7 @@ fn keys_state_path(
             return Ok(None);
         };
         // The key file goes in the folder of the mesh, which the control socket would make later.
-        util::ensure_mesh_runtime_dir(base, mesh.as_str())?;
+        util::ensure_mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))?;
         Ok(Some(default_state_path(base, mesh, author)))
     }
     #[cfg(not(feature = "host"))]
@@ -1803,19 +1803,23 @@ fn keys_state_path(
     }
 }
 
-/// The default state path of a mesh: `<runtime base>/<mesh folder>/<nickname>.state.json`, where the CLI keeps
+/// The default state path of a mesh: `<runtime base>/<mesh stem>/<nickname stem>.state.json`, where the CLI keeps
 /// the readiness file of a daemon that was given no `--state-file`.
 #[cfg(feature = "host")]
 pub(crate) fn default_state_path(base: &Path, mesh: &MeshId, author: &Nickname) -> PathBuf {
     use crate::util;
-    util::mesh_runtime_dir(base, mesh.as_str()).join(format!("{author}.state.json"))
+    let member = util::FileStem::of_nickname(author.as_str());
+    util::mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))
+        .join(format!("{member}.state.json"))
 }
 
-/// The chunk folder of a node: `<runtime base>/<mesh folder>/<nickname>.chunks`. A run clears it when it starts.
+/// The chunk folder of a node: `<runtime base>/<mesh stem>/<nickname stem>.chunks`. A run clears it when it starts.
 #[cfg(feature = "host")]
 pub(crate) fn default_chunks_path(base: &Path, mesh: &MeshId, author: &Nickname) -> PathBuf {
     use crate::util;
-    util::mesh_runtime_dir(base, mesh.as_str()).join(format!("{author}.chunks"))
+    let member = util::FileStem::of_nickname(author.as_str());
+    util::mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))
+        .join(format!("{member}.chunks"))
 }
 
 /// The keys of this run, under the state path that [`keys_state_path`] gives. `mesh` is the mesh id and the
@@ -5619,7 +5623,8 @@ mod tests {
             let mesh = Mesh::try_new(Seed::new([8u8; 32]), name, config).expect("a mesh");
             let id = MeshId::try_new(&mesh.to_string()).expect("the id of a real mesh");
             let author = Nickname::try_new("crashed").expect("a nickname");
-            util::ensure_mesh_runtime_dir(base.path(), id.as_str()).expect("the mesh folder");
+            util::ensure_mesh_runtime_dir(base.path(), &util::FileStem::of_mesh(id.as_str()))
+                .expect("the mesh folder");
             let socket = ipc::socket_path(base.path(), &id, &author);
             drop(UnixListener::bind(&socket).expect("a socket of a daemon that crashed"));
             assert!(
@@ -5998,7 +6003,7 @@ mod tests {
             let lock = base
                 .path()
                 .join("locks")
-                .join(format!("{}-twin.lock", util::mesh_prefix(&mesh)));
+                .join(format!("{}-twin.lock", util::FileStem::of_mesh(&mesh)));
 
             assert!(lock.exists(), "the lock file stays in the locks folder");
             assert!(
@@ -6126,8 +6131,11 @@ mod tests {
                 .state_file(state_file);
             let start = task::spawn(super::setup_mesh(kind, params));
             time::sleep(Duration::from_millis(500)).await;
-            util::ensure_mesh_runtime_dir(&runtime_base, mesh_id.as_str())
-                .expect("the folder of the mesh");
+            util::ensure_mesh_runtime_dir(
+                &runtime_base,
+                &util::FileStem::of_mesh(mesh_id.as_str()),
+            )
+            .expect("the folder of the mesh");
             let socket = UnixListener::bind(ipc::socket_path(&runtime_base, &mesh_id, &twin))
                 .expect("the run binds its control socket");
             locks_folder

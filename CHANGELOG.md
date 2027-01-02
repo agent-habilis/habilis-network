@@ -1,3 +1,49 @@
+## 0.16.0 (2027-01-02)
+
+### Breaking Changes
+
+#### Ids and tickets are URL-safe Base64, not Base58
+
+A mesh id, an invite, a blob ticket, a stream hash and the seal key of a `PeerInfo` are written in
+the URL-safe Base64 alphabet with no padding. The checksum stays. An id or a ticket starts with `A`,
+so a command line never reads it as a flag. A Base58 id is not read: make a new one. The text of a
+mesh id is signed in each message and invite, so the wire version is `19.0`: a member of another
+version says "unsupported protocol version".
+The `base58check` module is `base64check`, and `Base58Error` is `Base64Error`.
+
+#### File names hold no raw id or nickname
+
+The folder of a mesh is 16 characters of a hash of its whole id, and a file of a member is named by
+its nickname only when that name is safe on every file system, else by its readable part and a hash.
+On macOS, `Alice` and `alice` no longer share their files. `mesh_prefix` is gone: `FileStem` makes
+the names, and `mesh_runtime_dir` and `log_file_path` take it. The folders and file names under the
+runtime base change, so stop a running daemon before the upgrade. Old files stay until the base goes.
+
+#### Sealed bodies are Base64, not Base58
+
+Seal and open took time with the square of the length of the body, because the sealed bytes were
+Base58: about 2 minutes for a directed body of 200 KB, on the 1 thread of a daemon. The fields of a
+directed envelope and the `d` of a sealed `state` or `meta` body are now URL-safe Base64 with no
+padding, and the envelope version is `x25519-chacha20poly1305/2`. `seal_error::base58_bound` is gone:
+`base64url::encoded_len` gives the length of a text. A build of the old version and one of this version
+do not read the sealed bodies of each other: update all members of a mesh.
+
+## 0.15.0 (2027-01-01)
+
+### Breaking Changes
+
+#### The topology snapshot says where the far end of a path is
+
+Breaking: `PeerLink::paths` is now a `Vec<PeerLinkPath>`, and each entry of `paths` in the JSON
+is an object, not a label.
+
+Each entry of the `paths` of a peer is an object with `path`, `rtt_ms` and `place`: `local` (this computer),
+`network` (a link-local address, or one in the subnet of an own interface) or `internet`.
+The relay is always `internet`. A route through other members has no place, and a browser
+names no place for a direct path. The address itself is in no output. A VPN that gives an
+interface a single address (a /32) reads `internet`, and a VPN or a carrier that gives it a
+wide subnet reads `network` for every address in that subnet.
+
 ## 0.14.0 (2026-12-31)
 
 ### Breaking Changes
@@ -92,6 +138,10 @@ A blob fetch no longer waits for the close of an endpoint that it gave up. A pro
 On the wire, a gossip connection that the relay may not carry closes with code 12 in place of 4, which `iroh-gossip` 0.103 uses for another purpose. An older peer that gets 12 does not know it as a relay refusal and can dial the gossip link again over the relay, and this build reads a 4 of an older peer as an ordinary close.
 
 The mDNS service name is `habilisnetv1`, not the default `irohv1` of iroh, so that the LAN carries no record of other iroh programs to a member. A member of 0.11 and a member of this version do not find each other by mDNS. A mesh with mDNS as its only lookup needs one version on all members. A mesh with a relay or the DHT still links.
+
+After a WebRTC offer to a peer, a node waits 1 s before the mesh offers to that peer again. The wait doubles with each offer, up to 30 s. It starts again at 1 s after a session that lived for at least 20 s, and when the last wait ended at least 30 s ago. An offer that the peer makes does not wait, and neither does a call of `open_session`.
+
+iroh 1.7 logs a failed relay connection and a failed probe of a relay at `debug`, not at `warn`. To see these lines, set `RUST_LOG=iroh=debug`. The browser reads no `RUST_LOG`: give the option `log: 'iroh=debug'` to `create`, `join` or `bindStreams`. The first call on a page sets the filter, and a later one does not change it.
 
 ### Features
 

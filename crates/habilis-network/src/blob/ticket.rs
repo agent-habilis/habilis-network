@@ -1,4 +1,4 @@
-//! The blob ticket — a bare `Base58Check` token carrying everything a consumer
+//! The blob ticket — a bare `Base64Check` token carrying everything a consumer
 //! needs to fetch one content-addressed blob from its producer: the bearer
 //! secret, the content hash + size, the mesh's discovery config, and the
 //! producer's blob-endpoint address. Payload layout: `secret(32) ‖ flags(1) ‖
@@ -6,7 +6,7 @@
 //! self-delimiting, so the address occupies the remainder). Bit 0 of the flags
 //! byte marks a password-protected ticket.
 //!
-//! Wire: bare `Base58Check`(`version ‖ kind ‖ payload`) with a `SHA256d`
+//! Wire: bare `Base64Check`(`version ‖ kind ‖ payload`) with a `SHA256d`
 //! checksum. The `kind` byte marks this as a *blob* ticket so a wrong-kind
 //! token (invite / bridge) fails cleanly on decode.
 
@@ -17,6 +17,10 @@ pub use blob_ticket::BlobTicket;
 /// Framing version. Bumped only on a breaking framing change; an unknown
 /// version is rejected on decode.
 const VERSION: u8 = 1;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 /// Ticket-kind discriminant, framed after [`VERSION`]. Distinct from invite
 /// (`3`) and bridge tickets so a wrong-kind token is rejected on decode.
@@ -40,7 +44,7 @@ mod tests {
     use crate::transport::PayloadPath;
     use iroh::{EndpointAddr, SecretKey};
 
-    use crate::protocol::{base58check, meshes};
+    use crate::protocol::{base64check, meshes};
     use crate::{invite, protocol};
     use std::time;
     fn sample_addr(byte: u8) -> EndpointAddr {
@@ -104,15 +108,24 @@ mod tests {
         );
     }
 
+    /// A command line reads a text that starts with `-` as a flag. The version is the first byte, so the
+    /// text starts with `A`.
+    #[test]
+    fn a_ticket_starts_with_a() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let ticket = sample(false).encode();
+        assert!(ticket.starts_with('A'), "{ticket}");
+    }
+
     /// A flags byte with a bit that no flag owns is refused: the ticket would decode to a value that
     /// encodes to other bytes.
     #[test]
     fn a_ticket_with_an_unknown_flag_bit_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
-        let mut framed = base58check::decode(&sample(false).encode(), "blob ticket")
+        let mut framed = base64check::decode(&sample(false).encode(), "blob ticket")
             .expect("an encoded ticket decodes");
         framed[2 + SECRET_LEN] |= 0b0000_0100;
-        let forged = base58check::encode(&framed);
+        let forged = base64check::encode(&framed);
         assert!(
             BlobTicket::decode(&forged).is_err(),
             "a flag bit that no flag owns was accepted"
@@ -172,7 +185,7 @@ mod tests {
 
     #[test]
     fn rejects_a_mesh_token() -> anyhow::Result<()> {
-        // A mesh id shares the bare-base58 shape but has a different payload;
+        // A mesh id shares the bare-Base64 shape but has a different payload;
         // blob decode must refuse it (wrong kind / structure).
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = meshes::Mesh::try_new(
@@ -190,7 +203,7 @@ mod tests {
 
     #[test]
     fn an_invite_and_a_blob_ticket_never_cross_parse() -> anyhow::Result<()> {
-        // Both are bare Base58Check with the same framing, so only the `kind`
+        // Both are bare Base64Check with the same framing, so only the `kind`
         // byte keeps them apart. The assertion lives on this side because
         // `habilis-network-protocol` (where invites moved) cannot see `blob`, while this
         // crate depends on it and can see both.

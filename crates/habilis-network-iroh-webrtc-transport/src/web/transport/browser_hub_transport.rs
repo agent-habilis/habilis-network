@@ -2,7 +2,6 @@ use super::{
     BrowserHubEndpoint, BrowserSessionGuard, DataChannelCounters, InboundPacket, SelectedPairStats,
     SessionCounters, SessionHandle, SessionKeepalive, SessionMap,
 };
-use crate::SessionCounts;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -20,7 +19,7 @@ use web_sys::{MessageEvent, RtcDataChannel, RtcPeerConnection, RtcPeerConnection
 
 use crate::attach_error::AttachError;
 use crate::registry::Registry;
-use crate::{IN_QUEUE, OUT_QUEUE, custom_addr};
+use crate::{HeldSessions, IN_QUEUE, OUT_QUEUE, SessionCounts, custom_addr};
 
 use std::fmt;
 use web_sys::console;
@@ -474,6 +473,19 @@ impl BrowserHubTransport {
     /// Tear down the session for `remote`, if any.
     pub fn detach(&self, remote: &EndpointId) -> bool {
         self.sessions.remove(remote)
+    }
+
+    /// The live sessions of this moment, for a later [`detach_held`](Self::detach_held).
+    #[must_use]
+    pub fn held_sessions(&self) -> HeldSessions {
+        self.sessions.held()
+    }
+
+    /// Tears down the session for `remote` if it is the one that `held` names. A session that came up later stays.
+    /// Returns whether it was torn down.
+    #[must_use]
+    pub fn detach_held(&self, remote: &EndpointId, held: &HeldSessions) -> bool {
+        self.sessions.remove_held(remote, held)
     }
 
     /// Tear down every live session (producer shutdown). Returns how many

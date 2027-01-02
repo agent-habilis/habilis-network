@@ -11,8 +11,8 @@ use tokio::sync::oneshot;
 
 use super::rung_ladder::{forget_rungs, settle_on_rung};
 use super::{
-    RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, Seat, claim, releasable,
-    rendezvous, rung_is_busy, spawn_rival_probe,
+    ClaimEpoch, RendezvousLane, RendezvousParams, RivalProbe, RungRead, RungWatch, Seat, claim,
+    releasable, rendezvous, rung_is_busy, spawn_rival_probe,
 };
 
 use n0_future::task;
@@ -179,7 +179,7 @@ pub(crate) async fn walk_ladder(
     peer: &Endpoint,
     peer_book: &memory::MemoryLookup,
     mut seat: Seat<'_>,
-    probe_first: bool,
+    probe_first: Option<ClaimEpoch>,
     probe: &mut Option<RivalProbe>,
     rungs: &mut RungWatch,
 ) -> Held {
@@ -187,12 +187,14 @@ pub(crate) async fn walk_ladder(
         return Held::Idle;
     }
     // Public probe-before-claim. Skipped for the eager origin
-    // (`probe_first == false`): it has no peers to collide with and must be
+    // (no epoch to probe in): it has no peers to collide with and must be
     // the beacon from t=0. One probe at a time — a second would answer the
     // same question at the same cost.
-    if params.bind_ports.is_empty() && probe_first {
+    if params.bind_ports.is_empty()
+        && let Some(epoch) = probe_first
+    {
         if probe.is_none() {
-            *probe = spawn_rival_probe(params, peer.id()).await;
+            *probe = spawn_rival_probe(params, peer.id(), epoch).await;
         }
         return Held::Idle;
     }

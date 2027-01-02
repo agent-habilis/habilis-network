@@ -67,10 +67,21 @@ pub(crate) struct PairFacts {
     pub(crate) proven: bool,
     /// Which end of the pair this node is, by id.
     pub(crate) role: Role,
-    /// A frame is held for the peer.
-    pub(crate) frame_held: bool,
+    /// A frame is held for the peer, or a graft or a sweep wants the session.
+    pub(crate) wanted: bool,
+    /// Whether this node has a link to a member.
+    pub(crate) member_link: MemberLink,
     /// Whether a session of the pair is attached.
     pub(crate) session: Session,
+}
+
+/// What a pass does to the want of a member before it offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassWant {
+    /// The pass marks an unprompted want first, as the 2 probe passes do.
+    Marked,
+    /// The pass marks nothing, as the retry of the sessions does.
+    Unmarked,
 }
 
 /// The gate that stops a pair before any session is weighed. A pinned pair is first, then a cold one.
@@ -93,6 +104,16 @@ pub(crate) enum Role {
     Lower,
     /// The higher id: it waits to be dialled.
     Higher,
+}
+
+/// Whether this node has a gossip link to a member. A link to the rendezvous is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum MemberLink {
+    /// At least 1 link to a member is up.
+    Up,
+    /// No link to a member is up.
+    Absent,
 }
 
 /// Whether a session of a pair is attached.
@@ -151,7 +172,7 @@ pub(crate) fn session_plan(facts: PairFacts) -> SessionPlan {
             SessionPlan::Leave(Leave::ProvenDirect)
         };
     }
-    if waits_for_the_offer(facts.role, facts.frame_held, facts.kind, facts.proven) {
+    if waits_for_the_offer(facts) {
         return SessionPlan::Leave(Leave::WaitsForTheOffer);
     }
     let reads_as_relay = reads_below_a_session(facts.kind, facts.proven);
@@ -249,20 +270,21 @@ pub(crate) fn reads_below_a_session(kind: Option<probe::PathKind>, proven: bool)
 }
 
 /// Whether this node leaves the offer of a session to its peer. The higher id waits to be
-/// dialled, so that one offer crosses per pair, unless a frame is held for the peer or the
-/// proof of a direct path is stale.
+/// dialled, so that one offer crosses per pair, unless it wants the session, it has no
+/// link to a member, or its proof of a direct path is stale.
+///
+/// A node with no link must not wait: a peer at its ceiling holds back each offer that nobody
+/// asked for, and it can be the only peer that this node reaches.
 ///
 /// The proof is stale when the pair was `proven` direct and the selected path reads as the
 /// relay. Only the lower id has a path watcher (`ensure_watchers`), so a higher id that sends
 /// is the only one that can see the direct path go, and nobody else would offer. A crossing
 /// is settled in favour of the lower id (see `WebRtcSignalAcceptor::accept`).
-pub(crate) fn waits_for_the_offer(
-    role: Role,
-    frame_held: bool,
-    kind: Option<probe::PathKind>,
-    proven: bool,
-) -> bool {
-    role == Role::Higher && !frame_held && !proof_is_stale(kind, proven)
+pub(crate) fn waits_for_the_offer(facts: PairFacts) -> bool {
+    facts.role == Role::Higher
+        && !facts.wanted
+        && facts.member_link == MemberLink::Up
+        && !proof_is_stale(facts.kind, facts.proven)
 }
 
 /// Whether *this* node's rendezvous graft must wait for a data-channel
@@ -277,3 +299,124 @@ pub(crate) fn node_graft_needs_session(
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{Gate, Leave, MemberLink, PairFacts, Role, Session, SessionPlan, session_plan};
+    use crate::transport::probe::PathKind;
+    use crate::transport::webrtc::offer::Offer;
+
+    /// The plan of the lower id with an open gate, for each path, proof and session, by hand.
+    #[test]
+    fn the_lower_id_plans_each_pair_as_the_table_says() {
+        const fn offers(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: false,
+                nudge: false,
+            }
+        }
+        const fn demotes(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: true,
+                nudge: false,
+            }
+        }
+        const fn nudges(offer: Offer) -> SessionPlan {
+            SessionPlan::Offer {
+                offer,
+                demote: false,
+                nudge: true,
+            }
+        }
+        const RACE: SessionPlan = offers(Offer::UdpRace);
+        const LANE: SessionPlan = offers(Offer::Lane);
+        const UDP: SessionPlan = SessionPlan::LeaveUnderUdp;
+        const DONE: SessionPlan = SessionPlan::Leave(Leave::ProvenDirect);
+        let _guard = ::habilis_network_test_tracing::init();
+        // The path and the proof, then the plan with no session and with one: first for a pair with UDP on both ends,
+        // then for a pair that needs the lane.
+        let table = [
+            (None, false, [RACE, RACE], [LANE, LANE]),
+            (None, true, [DONE, DONE], [LANE, LANE]),
+            (Some(PathKind::Udp), false, [UDP, UDP], [LANE, LANE]),
+            (Some(PathKind::Udp), true, [UDP, UDP], [LANE, LANE]),
+            (Some(PathKind::WebRtc), false, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::WebRtc), true, [DONE, DONE], [LANE, LANE]),
+            (Some(PathKind::Multihop), false, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::Multihop), true, [RACE, RACE], [LANE, LANE]),
+            (Some(PathKind::Relay), false, [RACE, RACE], [LANE, LANE]),
+            (
+                Some(PathKind::Relay),
+                true,
+                [demotes(Offer::AfterLoss), nudges(Offer::UdpRace)],
+                [demotes(Offer::Lane), nudges(Offer::Lane)],
+            ),
+        ];
+        for (kind, proven, with_udp, with_lane) in table {
+            for (needs_lane, row) in [(false, with_udp), (true, with_lane)] {
+                let plans = [Session::Absent, Session::Attached].map(|session| {
+                    session_plan(PairFacts {
+                        gate: Gate::Open,
+                        needs_lane,
+                        kind,
+                        proven,
+                        role: Role::Lower,
+                        wanted: false,
+                        member_link: MemberLink::Up,
+                        session,
+                    })
+                });
+                assert_eq!(plans, row, "{kind:?}, proven {proven}, lane {needs_lane}");
+            }
+        }
+    }
+
+    /// A closed gate comes before every other fact, and the higher id waits only with no reason of its own.
+    #[test]
+    fn a_closed_gate_and_the_wait_of_the_higher_id_come_before_an_offer() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let higher = PairFacts {
+            gate: Gate::Open,
+            needs_lane: true,
+            kind: Some(PathKind::Relay),
+            proven: false,
+            role: Role::Higher,
+            wanted: false,
+            member_link: MemberLink::Up,
+            session: Session::Absent,
+        };
+        let wants_it = PairFacts {
+            wanted: true,
+            ..higher
+        };
+        for (facts, plan) in [
+            (higher, SessionPlan::Leave(Leave::WaitsForTheOffer)),
+            (
+                wants_it,
+                SessionPlan::Offer {
+                    offer: Offer::Lane,
+                    demote: false,
+                    nudge: false,
+                },
+            ),
+            (
+                PairFacts {
+                    gate: Gate::Pinned,
+                    ..wants_it
+                },
+                SessionPlan::Leave(Leave::Pinned),
+            ),
+            (
+                PairFacts {
+                    gate: Gate::HeldBack,
+                    ..wants_it
+                },
+                SessionPlan::Leave(Leave::HeldBack),
+            ),
+        ] {
+            assert_eq!(session_plan(facts), plan, "{facts:?}");
+        }
+    }
+}

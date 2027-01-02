@@ -1,7 +1,7 @@
 name: Nightly
 
-# Every cell of the browser mesh suite. A full run takes too long for each
-# change: `e2e.yml` runs the four quick cells on a pull request.
+# Every cell of the browser mesh suite, and the sweep of two browser peers. A full run takes too long for each
+# change: `e2e.yml` runs the four quick cells of the mesh suite and the loopback suite on a pull request.
 
 on:
   schedule:
@@ -63,6 +63,41 @@ jobs:
           path: |
             mesh-suite.log
             target/mesh-cell-*.log
+          if-no-files-found: ignore
+
+  # Two browser peers over every traffic shape, with no load on the page and under load.
+  browser-matrix:
+    name: e2e (browser matrix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The CLI's version is read out of Cargo.lock, as in `e2e.yml`.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
+          echo "wasm-bindgen resolved to $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      - name: Browser matrix
+        shell: bash
+        run: cargo task e2e --suite matrix --only cft 2>&1 | tee browser-matrix.log
+
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-matrix-log
+          path: browser-matrix.log
           if-no-files-found: ignore
 
   # A pull request runs each property from one fixed base seed. This job runs them from a new one.

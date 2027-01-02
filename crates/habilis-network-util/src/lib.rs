@@ -41,6 +41,9 @@ pub mod table;
 pub mod tuning;
 pub mod version;
 
+mod file_stem;
+pub use file_stem::{FILE_STEM_MAX, FileStem, OfMesh, OfNickname};
+
 #[cfg(all(unix, feature = "host"))]
 mod base_verdict;
 // What `check_runtime_base` found at the base, on Unix.
@@ -54,7 +57,6 @@ pub use runtime_base_check::RuntimeBaseCheck;
 pub use runtime_dir::SOCKET_PATH_CAPACITY;
 #[cfg(all(unix, feature = "host"))]
 pub use runtime_dir::check_runtime_base;
-pub use runtime_dir::mesh_prefix;
 #[cfg(feature = "host")]
 pub use runtime_dir::{
     ensure_mesh_runtime_dir, ensure_parent_private, ensure_runtime_base, is_under_runtime_base,
@@ -68,7 +70,7 @@ mod wire_vectors;
 
 #[cfg(test)]
 mod tests {
-    use super::{is_under_runtime_base, mesh_prefix, runtime_base_env_var};
+    use super::{is_under_runtime_base, runtime_base_env_var};
     use std::ffi::OsStr;
     use std::path::Path;
 
@@ -142,45 +144,6 @@ mod tests {
         assert!(
             !is_under_runtime_base(base, Path::new("/tmp/demo/sessions/x.json")),
             "a path under another directory is not under the runtime base"
-        );
-    }
-
-    #[test]
-    fn truncates_to_16_chars() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(
-            mesh_prefix("abcdefghijkmnpqrs").chars().count(),
-            16,
-            "a long mesh prefix is truncated to 16 characters"
-        );
-    }
-
-    #[test]
-    fn short_input_unchanged() {
-        let _guard = ::habilis_network_test_tracing::init();
-        assert_eq!(mesh_prefix("abcd"), "abcd", "a short input is unchanged");
-    }
-
-    #[test]
-    fn result_is_a_prefix_of_input() {
-        let _guard = ::habilis_network_test_tracing::init();
-        let input = "abcdefghijkmnpqrstuvwx";
-        assert!(
-            input.starts_with(&mesh_prefix(input)),
-            "the mesh prefix is a prefix of its input"
-        );
-    }
-
-    #[test]
-    fn stem_is_path_safe_ascii() {
-        let _guard = ::habilis_network_test_tracing::init();
-        // The stem goes straight into a path, so it must carry no separator
-        // and nothing needing escaping. Fed a *real* id (bare Base58), not the
-        // short labels the cases above use.
-        let stem = mesh_prefix("2UXAThUkdBAbiJNXvCt4YeMGQ9myFg7gJJZSr3pG3MAG");
-        assert!(
-            stem.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-            "{stem}"
         );
     }
 }

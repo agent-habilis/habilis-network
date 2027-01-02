@@ -208,7 +208,8 @@ impl DiskStore {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 // Skip the temp files `write_atomic` leaves if it is interrupted.
-                if let Ok(hash) = ChunkHash::try_from(name) {
+                let hash: Result<ChunkHash, ChunkError> = name.parse();
+                if let Ok(hash) = hash {
                     found.push(hash);
                 }
             }
@@ -436,7 +437,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::task::{Context, Poll, Waker};
-    use std::{env, fs, process, thread};
+    use std::{env, fs, pin, process, thread};
 
     use super::{DiskStore, load_binds};
     use crate::{ChunkSource, ChunkStore, FileId, Root, chunk_hash};
@@ -465,7 +466,7 @@ mod tests {
 
     /// Run one body whose futures are all ready: the disk store does its work when the call is made.
     fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
+        let mut future = pin::pin!(future);
         let mut context = Context::from_waker(Waker::noop());
         match future.as_mut().poll(&mut context) {
             Poll::Ready(value) => value,

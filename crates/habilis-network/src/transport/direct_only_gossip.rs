@@ -83,7 +83,7 @@ impl ProtocolHandler for DirectOnlyGossip {
             && let Some((webrtc, admission, local)) = &self.session_gate
             && refuse_before_session(
                 webrtc.has_session(&remote),
-                admission.negotiating(remote),
+                admission.holds_round(remote),
                 *local < remote,
             )
         {

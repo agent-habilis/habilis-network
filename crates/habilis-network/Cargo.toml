@@ -143,7 +143,6 @@ habilis-network-doc = { path = "../habilis-network-doc", default-features = fals
 # Chunks of a value too large for one slice, kept per run.
 habilis-network-chunks = { path = "../habilis-network-chunks" }
 habilis-network-logging = { path = "../habilis-network-logging", default-features = false }
-bs58.workspace = true
 sha2.workspace = true
 rand.workspace = true
 # mDNS + mainline-DHT address-lookup providers were extracted from iroh core
@@ -185,6 +184,9 @@ signal-hook = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio.workspace = true
+# The interface watch that names the place of a direct path (`topology::OwnNetworks`). The copy
+# that `iroh` already pulls in, whose own monitor it does not give out.
+netwatch = { version = "0.20.3", git = "https://github.com/agent-habilis/net-tools", rev = "859f74e3a313bf6f2a447884c6e21ce85aceafa8" }
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native"] }
 # iroh's own defaults, re-added by name because the workspace entry turns them
 # off for the browser's sake. `unstable-net-report` is what 1.0.0 gated

@@ -14,6 +14,7 @@ mod negotiating;
 mod note_dropped;
 mod pending_answer;
 mod pending_offer;
+mod remote_watch;
 mod session_handle;
 mod session_registry;
 pub mod stun;

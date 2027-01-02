@@ -115,3 +115,46 @@ jobs:
           name: mesh-cell-logs
           path: target/**/mesh-cell-*.log
           if-no-files-found: warn
+
+  # Two peers in one browser tab, connected over WebRTC, with no native side: the four tests of
+  # crates/habilis-network-iroh-webrtc-transport/tests/browser_loopback.rs. `ci.yml` only compiles them.
+  # `nightly.yml` runs the sweep of every traffic shape.
+  loopback:
+    name: e2e (loopback)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: wasm32-unknown-unknown
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The CLI's version is read out of Cargo.lock, as in the stream job.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version=$(cargo pkgid wasm-bindgen | sed 's/.*[@#]//')
+          echo "wasm-bindgen resolved to $version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+
+      # As in the IdbStore job of ci.yml: both come from one release, so their versions match.
+      - name: Chrome for Testing and its chromedriver
+        run: |
+          json=$(curl --fail --silent --show-error https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json)
+          chrome_url=$(jq -r '.channels.Stable.downloads.chrome[] | select(.platform == "linux64") | .url' <<<"$json")
+          driver_url=$(jq -r '.channels.Stable.downloads.chromedriver[] | select(.platform == "linux64") | .url' <<<"$json")
+          dir="$RUNNER_TEMP/cft"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location -o "$dir/chrome.zip" "$chrome_url"
+          curl --fail --silent --show-error --location -o "$dir/driver.zip" "$driver_url"
+          unzip -q "$dir/chrome.zip" -d "$dir"
+          unzip -q "$dir/driver.zip" -d "$dir"
+          echo "CHROMEDRIVER=$dir/chromedriver-linux64/chromedriver" >> "$GITHUB_ENV"
+          echo "CHROME_FOR_TESTING=$dir/chrome-linux64/chrome" >> "$GITHUB_ENV"
+
+      - name: Loopback suite
+        run: cargo task e2e --suite loopback

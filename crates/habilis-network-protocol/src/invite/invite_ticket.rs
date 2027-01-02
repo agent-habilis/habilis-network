@@ -1,6 +1,6 @@
-//! Wire: bare `Base58Check`(`version ‖ kind ‖ payload`) with a `SHA256d`
+//! Wire: bare `Base64Check`(`version ‖ kind ‖ payload`) with a `SHA256d`
 //! checksum. The `kind` byte tells invite tickets apart from blob / bridge
-//! tickets; mesh ids share the bare-base58 shape but have a different payload,
+//! tickets; mesh ids share the bare-Base64 shape but have a different payload,
 //! so they fail invite decode on the kind/structure check.
 //!
 //! Payload: `expiry(8, LE i64) ‖ flags(1) ‖ sig(64) ‖ hash_len(2, LE u16) ‖
@@ -15,7 +15,7 @@ use std::time::Duration;
 use iroh_base::{PublicKey, Signature};
 
 use super::InviteError;
-use crate::base58check::{self, take_array};
+use crate::base64check::{self, take_array};
 use crate::crypto::{self, Password, SymmetricKey};
 use crate::meshes::{LockedMesh, Mesh};
 use crate::{identity, seal_error};
@@ -25,6 +25,10 @@ use zeroize::Zeroizing;
 use std::str;
 /// Framing version. Bumped only on a breaking framing change.
 const VERSION: u8 = 2;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 /// Ticket-kind discriminant. Distinct from the application's bridge ticket (`2`) and the
 /// blob ticket (`1`) so a wrong-kind token is rejected on decode.
@@ -213,20 +217,19 @@ impl InviteTicket {
         framed.push(VERSION);
         framed.push(KIND);
         framed.extend_from_slice(&payload);
-        base58check::encode(&framed)
+        base64check::encode(&framed)
     }
 
-    /// Decode a bare base58 invite ticket — structural parse only.
+    /// Decode a bare Base64 invite ticket — structural parse only.
     ///
     /// # Errors
-    /// # Errors
-    /// [`InviteError::Base58`] for a bad Base58 text or checksum, [`InviteError::Truncated`]
+    /// [`InviteError::Base64`] for a bad Base64 text or checksum, [`InviteError::Truncated`]
     /// when the ticket ends early, [`InviteError::UnsupportedVersion`] for another
     /// version, [`InviteError::Refused`] for the wrong kind, and [`InviteError::Source`]
     /// for a field that does not decode.
     pub fn decode(token: &str) -> Result<Self, InviteError> {
         let framed =
-            base58check::decode(token.trim(), "invite ticket").map_err(InviteError::Base58)?;
+            base64check::decode(token.trim(), "invite ticket").map_err(InviteError::Base64)?;
         let version = *framed
             .first()
             .ok_or(InviteError::Truncated("ticket too short"))?;
@@ -288,7 +291,6 @@ impl InviteTicket {
     /// password iff protected), verify the creator's signature, and reject an
     /// expired invite. Returns a mesh ready to join.
     ///
-    /// # Errors
     /// # Errors
     /// [`InviteError::Source`] for a malformed embedded hash or a bad issuer key,
     /// [`InviteError::Refused`] for a missing or unexpected password, an invalid issuer
@@ -370,7 +372,7 @@ mod tests {
     use habilis_network_util::unix_secs::UnixSecs;
     use iroh_base::SecretKey;
 
-    use crate::base58check;
+    use crate::base64check;
     fn pw(text: &str) -> Password {
         Password::new(text.to_owned())
     }
@@ -380,10 +382,10 @@ mod tests {
     fn a_ticket_of_another_version_fails_with_the_upgrade_text() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
-        let mut framed = base58check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
+        let mut framed = base64check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
             .expect("a minted ticket decodes");
         framed[0] = 1;
-        let old = base58check::encode(&framed);
+        let old = base64check::encode(&framed);
         let error = InviteTicket::decode(&old).expect_err("a ticket of another version is refused");
         assert!(error.to_string().contains("upgrade"), "{error}");
     }
@@ -414,10 +416,10 @@ mod tests {
     fn a_ticket_with_an_unknown_flag_bit_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         let mesh = creator();
-        let mut framed = base58check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
+        let mut framed = base64check::decode(&minted(&mesh, None, None).encode(), "invite ticket")
             .expect("a minted ticket decodes");
         framed[2 + 8] |= 0b0000_0010;
-        let forged = base58check::encode(&framed);
+        let forged = base64check::encode(&framed);
         assert!(
             InviteTicket::decode(&forged).is_err(),
             "a flag bit that no flag owns was accepted"
@@ -451,7 +453,7 @@ mod tests {
     // ── happy path ────────────────────────────────────────────────────────
 
     #[test]
-    fn minted_invite_is_bare_base58() {
+    fn minted_invite_is_bare_base64() {
         let _guard = ::habilis_network_test_tracing::init();
         let token = mint(&creator(), Some(Duration::from_hours(1)), None)
             .expect("the fixture mesh holds its issuer key, so minting succeeds");
@@ -780,15 +782,22 @@ mod tests {
     }
 
     #[test]
-    fn mints_bare_ascii_base58() {
+    fn mints_bare_url_safe_base64() {
         let _guard = ::habilis_network_test_tracing::init();
         // No glyph, no variation selector, no `://`: an invite pastes into a
         // URL or a shell word untouched.
         let token = mint(&creator(), Some(Duration::from_hours(1)), None)
             .expect("the fixture mesh holds its issuer key, so minting succeeds");
         assert!(
-            token.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-            "invite must be ASCII Base58: {token}"
+            token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+            "invite must be URL-safe Base64: {token}"
+        );
+        // A command line reads a text that starts with `-` as a flag.
+        assert!(
+            token.starts_with('A'),
+            "the version is the first byte: {token}"
         );
     }
 }
@@ -798,7 +807,7 @@ mod parser_properties {
     use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
 
     use super::InviteTicket;
-    use crate::{JoinTarget, base58check};
+    use crate::{JoinTarget, base64check};
     use habilis_network_util::unix_secs::UnixSecs;
 
     /// A ticket that decodes has one spelling, and a join takes it as an invite.
@@ -833,16 +842,16 @@ mod parser_properties {
                 root_field: root.to_vec(),
             };
             let token = ticket.encode();
-            let framed = base58check::decode(&token, "invite ticket").expect("a written ticket");
+            let framed = base64check::decode(&token, "invite ticket").expect("a written ticket");
             assert!(
                 assert_one_spelling(&token),
                 "a written invite decodes: {token:?}"
             );
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &framed)?;
-            paths.record(assert_one_spelling(&base58check::encode(&edited)));
+            paths.record(assert_one_spelling(&base64check::encode(&edited)));
             let other = overwritten(input, &framed)?;
-            paths.record(assert_one_spelling(&base58check::encode(&other)));
+            paths.record(assert_one_spelling(&base64check::encode(&other)));
             let space = text(input, 1..=4, " \t\r\n")?;
             let padded = format!("{space}{token}{space}");
             assert!(
@@ -850,7 +859,7 @@ mod parser_properties {
                 "a padded invite decodes: {padded:?}"
             );
             let raw = bytes(input, 0..=200)?;
-            paths.record(assert_one_spelling(&base58check::encode(&raw)));
+            paths.record(assert_one_spelling(&base64check::encode(&raw)));
             paths.record(assert_one_spelling(&String::from_utf8_lossy(&raw)));
 
             Ok(())

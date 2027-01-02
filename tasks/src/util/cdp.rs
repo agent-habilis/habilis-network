@@ -212,7 +212,7 @@ fn page_socket_within(port: u16, within: Duration) -> Result<String, Skip> {
 /// and takes the next argument as its CSS, so both are dropped.
 #[cfg(feature = "mesh")]
 fn console_lines(events: &serde_json::Value) -> String {
-    let events = events.as_array().map(Vec::as_slice).unwrap_or_default();
+    let events = events.as_array().map_or_default(Vec::as_slice);
     let lines: Vec<String> = events
         .iter()
         .filter_map(|event| {
@@ -227,8 +227,7 @@ fn console_lines(events: &serde_json::Value) -> String {
             let mut texts = args.iter().map(|arg| {
                 arg.get("value")
                     .or_else(|| arg.get("description"))
-                    .map(json_to_string)
-                    .unwrap_or_default()
+                    .map_or_default(json_to_string)
             });
             let first = texts.next().unwrap_or_default();
             let styles = first.matches("%c").count();

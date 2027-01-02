@@ -25,7 +25,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.14.0"
+version = "0.16.0"
 
 # Deps shared by the crates here, pinned once so versions stay in lockstep.
 #
@@ -116,20 +116,20 @@ uuid = { version = "1", features = ["v4"] }
 # The fork is upstream v1.7.0 with a setting for the root page of the relay, the
 # noq fork, our CI runners and the fixes of the main branch of the fork, ported
 # (agent-habilis/iroh#11). Its own history names each difference.
-iroh = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "dff5b184212846a5e3f03704d22a3bf411d43499", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
+iroh = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "b181568f89777cf4f6fec01bd0d41c2a299a6425", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 # The dependency-light half of iroh: keys, endpoint addresses, relay URLs — no
 # QUIC, TLS or DNS. `habilis-network-protocol` depends on this rather than `iroh` so the
 # wire vocabulary carries no network stack. Same repo and rev as `iroh` above,
 # necessarily: the forked `iroh` uses its workspace-local copy, and mixing
 # that with the published one is the two-`iroh_base` failure.
 # `relay` is a default `habilis-network-protocol` adds back; the transports do not need it.
-iroh-base = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "dff5b184212846a5e3f03704d22a3bf411d43499", default-features = false, features = ["key"] }
+iroh-base = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "b181568f89777cf4f6fec01bd0d41c2a299a6425", default-features = false, features = ["key"] }
 # Only `iroh-mainline-address-lookup` names it, and only under `dht`. Pinned to
 # the same rev for the same reason as `iroh-base`.
-iroh-dns = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "dff5b184212846a5e3f03704d22a3bf411d43499" }
+iroh-dns = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "b181568f89777cf4f6fec01bd0d41c2a299a6425" }
 # The relay server and client that the tests of two members put on a local relay. Same repo and rev as `iroh`,
 # so the graph holds one copy. A member adds `server` and its own `optional` or target scope.
-iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "dff5b184212846a5e3f03704d22a3bf411d43499", default-features = false }
+iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh", rev = "b181568f89777cf4f6fec01bd0d41c2a299a6425", default-features = false }
 # The mDNS + mainline-DHT address-lookup providers, extracted from iroh core in
 # the 1.0 line. Forked for one reason: they sat between this crate and iroh
 # and named iroh/iroh-base/iroh-dns from crates.io, which is what forced every
@@ -139,14 +139,14 @@ iroh-relay = { version = "=1.7.0", git = "https://github.com/agent-habilis/iroh"
 # the announce, an answer after a silence, the rejoin and the late join, which
 # upstream does not have. n0 will not point their crates at ours, so delete the
 # fork when the iroh pins and our swarm-discovery become unnecessary.
-iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "84f81d68e986c8ad1b477f9b6d3bc976e48a5df9" }
-iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "84f81d68e986c8ad1b477f9b6d3bc976e48a5df9" }
+iroh-mdns-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "e3db2ee8c07e4d40b40976b5c917cbca608e2d09" }
+iroh-mainline-address-lookup = { version = "=0.6.1", git = "https://github.com/agent-habilis/iroh-address-lookups", rev = "e3db2ee8c07e4d40b40976b5c917cbca608e2d09" }
 # `default-features = false` for the same reason as `iroh`: the browser leg
 # cannot carry the host-only defaults.
 #
 # The fork is upstream v0.103.0 with our patches on top, listed in
 # agent-habilis/iroh-gossip#13. This crate also sits between us and iroh.
-iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "2a39bb814c5f321184a65de811f33de9a56c88ea", default-features = false, features = ["net"] }
+iroh-gossip = { version = "=0.103.0", git = "https://github.com/agent-habilis/iroh-gossip", rev = "14be44a7be569b6a7ea893cfb2570206beb1a024", default-features = false, features = ["net"] }
 # Named directly by both custom transports: `RecvMeta` appears in the
 # `CustomEndpoint::poll_recv` signature. This is the quinn fork iroh runs on,
 # and it resolves to the same crates.io release iroh itself depends on.
@@ -172,7 +172,6 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
-bs58 = "0.5"
 base64 = "0.22"
 sha2 = "0.11"
 rand = "0.9"
@@ -210,7 +209,7 @@ non_ascii_idents = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 # NOTE: `unused_crate_dependencies` was evaluated and rejected — it is
 # per-compilation-unit, so every `tests/*.rs` integration crate
-# false-flags deps it doesn't personally use (anyhow/clap/bs58/...).
+# false-flags deps it doesn't personally use (anyhow/clap/base64/...).
 # Not fixable without per-test `use X as _;` source shims. The genuine
 # dead deps it surfaced (`include_dir`, `schemars`) were removed below.
 

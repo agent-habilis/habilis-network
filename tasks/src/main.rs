@@ -114,6 +114,9 @@ enum Task {
     Kani {
         #[command(flatten)]
         scope: Scope,
+        /// Only the proof crates of this shard, out of the ones that the scope keeps. CI runs each shard in its own job.
+        #[arg(long)]
+        shard: Option<kani::Shard>,
         /// Extra arguments for `cargo kani`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -235,11 +238,11 @@ fn dispatch(sh: &Shell, task: Task) -> TaskOutcome {
             };
             property::run(sh, &scope, &args)
         }
-        Task::Kani { scope, args } => {
+        Task::Kani { scope, shard, args } => {
             let Some(scope) = scope.resolve(sh)? else {
                 return Ok(());
             };
-            kani::run(sh, &scope, &args)
+            kani::run(sh, &scope, shard, &args)
         }
         Task::Mutants {
             scope,

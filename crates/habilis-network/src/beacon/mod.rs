@@ -43,6 +43,7 @@
 
 mod beacon_who;
 pub(crate) mod claim;
+mod claim_epoch;
 mod contest;
 #[cfg(test)]
 pub(crate) mod door_tests;
@@ -65,6 +66,7 @@ mod seat;
 #[cfg(test)]
 mod wire_vectors;
 pub(crate) use beacon_who::{BEACON_WHO_ALPN, BeaconWho, Cause, WhoAnswer, ask_who};
+pub(crate) use claim_epoch::ClaimEpoch;
 pub(crate) use contest::{Contest, claim_after_probe, releasable};
 pub(crate) use doors::{DoorPlan, DoorSite, Doors, SharedKnockLimits};
 pub(crate) use held::{Held, Walk, read_busy_rungs, read_ladder, walk_ladder};
@@ -87,14 +89,14 @@ pub(crate) use rendezvous_bind::{
 pub(crate) use rendezvous_params::RendezvousParams;
 #[cfg(test)]
 pub(crate) use rival_probe::probe_outcome_closed;
+#[cfg(test)]
+pub(crate) use rival_probe::{
+    DialStop, build_prober, foreign_addresses, holder_can_ask, prober_role, record_verdict,
+    spawn_holder_probe,
+};
 pub(crate) use rival_probe::{
     HolderProber, ProbePurpose, RivalProbe, holder_is_there, probe_outcome,
     spawn_holder_probe_with, spawn_later_rung_probe, spawn_rival_probe,
-};
-#[cfg(test)]
-pub(crate) use rival_probe::{
-    build_prober, foreign_addresses, holder_can_ask, prober_role, record_verdict,
-    spawn_holder_probe,
 };
 pub(crate) use rung_ladder::{
     forget_rungs, forget_rungs_in_book, refresh_holder_rung, rendezvous_addr,

@@ -63,6 +63,8 @@ impl JitterFraction {
     ///
     /// When `fraction` is not in `0.0..=1.0`, or is not a number.
     #[must_use]
+    #[cfg_attr(kani, kani::panics_if(!(0.0..=1.0).contains(&fraction)))]
+    #[cfg_attr(kani, kani::ensures(|made: &Self| (0.0..=1.0).contains(&made.0)))]
     pub const fn new(fraction: f64) -> Self {
         assert!(
             fraction >= 0.0 && fraction <= 1.0,

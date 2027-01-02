@@ -42,12 +42,55 @@ const PROOF_FEATURES: &[(&str, &str)] = &[
     ("habilis-network-iroh-webrtc-transport", "native"),
 ];
 
-/// How to get `cargo kani`, printed when the subcommand is missing.
-const INSTALL: &str = "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup";
+/// The proof crate that takes about as long as all the others together.
+const ENGINE: &str = "habilis-network";
 
-/// Run the proofs of the crates in `scope`, with `extra` passed to `cargo kani` as it is.
-pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
-    let crates = selected(scope.packages());
+/// A part of [`PROOF_CRATES`] that runs in a CI job of its own. A shard holds whole crates, so it builds no crate of
+/// another shard for its proofs, and the count of its harnesses stays the one of its sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Shard {
+    /// The proofs of `habilis-network`.
+    Engine,
+    /// The proofs of every other crate.
+    Rest,
+}
+
+impl Shard {
+    fn holds(self, name: &str) -> bool {
+        match self {
+            Self::Engine => name == ENGINE,
+            Self::Rest => name != ENGINE,
+        }
+    }
+}
+
+/// The unstable features of Kani that a call uses: a crate with a contract does not build without the first,
+/// `stub_verified` needs the second, and `--cbmc-args` needs the third.
+const UNSTABLE: &[&str] = &[
+    "-Z",
+    "function-contracts",
+    "-Z",
+    "stubbing",
+    "-Z",
+    "unstable-options",
+];
+
+/// The number of address bits that name an object in CBMC, where Kani takes 16. The check of a contract allocates
+/// sets with an entry for each object that these bits can name, so fewer bits make it faster. A harness with more
+/// objects than fit fails, so it cannot pass by mistake. The largest harnesses need 11 bits, and 12 leave them room.
+const OBJECT_BITS: &[&str] = &["--cbmc-args", "--object-bits", "12"];
+
+/// How to get `cargo kani`, printed when the subcommand is missing.
+const INSTALL: &str = "cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup";
+
+/// Run the proofs of the crates in `scope` that `shard` holds, with `extra` passed to `cargo kani` as it is.
+pub(crate) fn run(
+    sh: &Shell,
+    scope: &Scope,
+    shard: Option<Shard>,
+    extra: &[String],
+) -> TaskOutcome {
+    let crates = selected(scope.packages(), shard);
     if crates.is_empty() {
         output::caution("Skipping", "no crate with Kani proofs in scope");
         return Ok(());
@@ -74,7 +117,7 @@ pub(crate) fn run(sh: &Shell, scope: &Scope, extra: &[String]) -> TaskOutcome {
             );
             continue;
         }
-        outputs.push((call.join(" "), run.stdout));
+        outputs.push((package_flags(&call), run.stdout));
         if !run.status.success() && failed.is_none() {
             failed = Some(run.status);
         }
@@ -139,7 +182,7 @@ fn names_a_harness(extra: &[String]) -> bool {
         .any(|flag| flag == "--harness" || flag.starts_with("--harness="))
 }
 
-/// The `#[kani::proof]` attributes in the sources of `crates`: the harnesses that a whole run must
+/// The proof attributes in the sources of `crates`: the harnesses that a whole run must
 /// verify. Every feature in [`PROOF_FEATURES`] is passed to its crate's call, so the proofs behind
 /// those features are in the count and every other proof is built whatever the flags.
 /// A proof under a `cfg` that no call can pass (`not(feature = ...)`, a target) must not be added: the
@@ -150,6 +193,14 @@ fn expected_harnesses(root: &Path, crates: &[&str]) -> usize {
         .iter()
         .map(|name| proofs_under(&root.join("crates").join(name).join("src")))
         .sum()
+}
+
+/// Whether `line` is the attribute of a harness: a plain proof, or the proof of the contract of a function.
+fn is_proof_attribute(line: &str) -> bool {
+    line == "#[kani::proof]"
+        || line
+            .strip_prefix("#[kani::proof_for_contract(")
+            .is_some_and(|rest| rest.ends_with(")]"))
 }
 
 /// The proof attributes of the `.rs` files under `dir`.
@@ -167,7 +218,7 @@ fn proofs_under(dir: &Path) -> usize {
         {
             count += text
                 .lines()
-                .filter(|line| line.trim() == "#[kani::proof]")
+                .filter(|line| is_proof_attribute(line.trim()))
                 .count();
         }
     }
@@ -202,10 +253,7 @@ fn stream_kani(
     extra: &[String],
 ) -> Result<KaniRun, Box<dyn error::Error>> {
     let mut child = Command::new("cargo")
-        .arg("kani")
-        .args(packages)
-        .args(parallel(extra))
-        .args(extra)
+        .args(kani_arguments(packages, extra))
         .current_dir(sh.current_dir())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -225,26 +273,64 @@ fn stream_kani(
     })
 }
 
-/// The flags that verify the harnesses on every core: `--jobs` with the terse output that Kani 0.68
-/// requires for it. None when `extra` sets either itself, so a caller can still ask for one thread or
-/// the full output of one harness.
+/// The `-p` flags of a call, without its `--features`: `cargo task kani` adds the feature of a crate itself.
+fn package_flags(call: &[String]) -> String {
+    let flags: Vec<&str> = call
+        .iter()
+        .map(String::as_str)
+        .take_while(|word| *word != "--features")
+        .collect();
+    flags.join(" ")
+}
+
+/// The arguments of `cargo` for one call. `--cbmc-args` takes every word after it, so it goes after `extra`, and
+/// a caller that sets it replaces the default.
+fn kani_arguments(packages: &[String], extra: &[String]) -> Vec<String> {
+    let object_bits = if extra.iter().any(|flag| sets_cbmc_arguments(flag)) {
+        &[]
+    } else {
+        OBJECT_BITS
+    };
+    let owned =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|&word| word.to_owned()).collect() };
+    [
+        owned(&["kani"]),
+        packages.to_vec(),
+        owned(UNSTABLE),
+        owned(parallel(extra)),
+        extra.to_vec(),
+        owned(object_bits),
+    ]
+    .concat()
+}
+
+/// Whether `flag` is `--cbmc-args`, alone or with a value after `=`.
+fn sets_cbmc_arguments(flag: &str) -> bool {
+    flag.strip_prefix("--cbmc-args")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+}
+
+/// The flags that verify the harnesses on every core, without the ones that `extra` sets itself. Kani
+/// refuses more than one job with any format but the terse one, so a caller that sets the format gets no jobs.
 fn parallel(extra: &[String]) -> &'static [&'static str] {
-    let sets_own = extra.iter().any(|flag| {
+    let sets_format = extra.iter().any(|flag| flag.starts_with("--output-format"));
+    let sets_jobs = extra.iter().any(|flag| {
         flag.starts_with("--jobs")
-            || flag.starts_with("--output-format")
             || flag
                 .strip_prefix("-j")
                 .is_some_and(|count| count.bytes().all(|byte| byte.is_ascii_digit()))
     });
-    if sets_own {
+    if sets_format {
         &[]
+    } else if sets_jobs {
+        &["--output-format=terse"]
     } else {
         &["--jobs", "--output-format=terse"]
     }
 }
 
 /// The covers that fail the guard in the output of each call, given as the scope of the call (its
-/// `-p` and `--features`) and its output. Each call is read on its own: it prints its own `Complete - N
+/// `-p` flags) and its output. Each call is read on its own: it prints its own `Complete - N
 /// total.` line, which counts only its own harnesses.
 fn vacuous_in_calls(calls: &[(String, String)]) -> Vec<VacuousCover> {
     calls
@@ -282,12 +368,13 @@ fn kani_calls(crates: &[&str]) -> Vec<Vec<String>> {
     calls
 }
 
-/// The proof crates that `packages` keeps: all of them when it names none.
-fn selected(packages: &[String]) -> Vec<&'static str> {
+/// The proof crates that `packages` and `shard` keep: no package and no shard each keep all of them.
+fn selected(packages: &[String], shard: Option<Shard>) -> Vec<&'static str> {
     PROOF_CRATES
         .iter()
         .copied()
         .filter(|name| packages.is_empty() || packages.iter().any(|package| package == name))
+        .filter(|name| shard.is_none_or(|shard| shard.holds(name)))
         .collect()
 }
 
@@ -297,10 +384,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::{env, fs, process};
 
+    use clap::ValueEnum;
+
     use super::{
-        NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, count_finding, expected_harnesses,
-        kani_calls, matched_nothing, names_a_harness, parallel, selected, vacuous_in_calls,
-        verified_total,
+        ENGINE, NO_HARNESS_MATCHED, PROOF_CRATES, PROOF_FEATURES, Shard, count_finding,
+        expected_harnesses, is_proof_attribute, kani_arguments, kani_calls, matched_nothing,
+        names_a_harness, package_flags, parallel, selected, vacuous_in_calls, verified_total,
     };
     use crate::util::repo_root;
 
@@ -397,7 +486,36 @@ mod tests {
 
     #[test]
     fn no_package_selects_every_proof_crate() {
-        assert_eq!(selected(&[]), PROOF_CRATES);
+        assert_eq!(selected(&[], None), PROOF_CRATES);
+    }
+
+    /// A crate in no shard would run on no CI job, and the `NOT ALL RUN` count of each shard would still be right.
+    #[test]
+    fn the_shards_hold_each_proof_crate_one_time() {
+        let mut held: Vec<&str> = Shard::value_variants()
+            .iter()
+            .flat_map(|shard| selected(&[], Some(*shard)))
+            .collect();
+        held.sort_unstable();
+        let mut all = PROOF_CRATES.to_vec();
+        all.sort_unstable();
+        assert_eq!(held, all);
+    }
+
+    #[test]
+    fn a_shard_narrows_the_packages_of_the_scope() {
+        let packages = [ENGINE.to_owned(), "habilis-network-util".to_owned()];
+        assert_eq!(selected(&packages, Some(Shard::Engine)), [ENGINE]);
+        assert_eq!(
+            selected(&packages, Some(Shard::Rest)),
+            ["habilis-network-util"]
+        );
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(
+            selected(&packages[..1], Some(Shard::Rest)),
+            none,
+            "a diff that reaches the engine alone leaves the other shard empty"
+        );
     }
 
     #[test]
@@ -437,7 +555,7 @@ mod tests {
 
     #[test]
     fn a_package_without_proofs_selects_nothing() {
-        let kept: Vec<&str> = selected(&["habilis-network-wasm".to_owned()]);
+        let kept: Vec<&str> = selected(&["habilis-network-wasm".to_owned()], None);
         let none: Vec<&str> = Vec::new();
         assert_eq!(kept, none);
     }
@@ -448,7 +566,7 @@ mod tests {
             "habilis-network-wasm".to_owned(),
             PROOF_CRATES[0].to_owned(),
         ];
-        assert_eq!(selected(&packages), [PROOF_CRATES[0]]);
+        assert_eq!(selected(&packages, None), [PROOF_CRATES[0]]);
     }
 
     /// Two calls, each clean with its own `Complete` line: read as one text, the last line would count
@@ -457,7 +575,7 @@ mod tests {
     fn each_call_is_guarded_on_its_own_count() {
         let call = |name: &str| {
             format!(
-                "Thread 0: Checking harness {name}...\nThread 0: \nVERIFICATION RESULT:\n ** 1 of 1 cover properties satisfied\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
+                "Thread 0: Checking harness {name}...\nThread 0: \nThread 0: VERIFICATION RESULT:\nThread 0:  ** 1 of 1 cover properties satisfied\nThread 0: VERIFICATION:- SUCCESSFUL\nComplete - 1 successfully verified harnesses, 0 failures, 1 total.\n"
             )
         };
         let outputs = [
@@ -469,6 +587,24 @@ mod tests {
             Vec::new(),
             "two clean calls are a clean run"
         );
+    }
+
+    /// A `proof_for_contract` harness is in the `Complete` line of a run, so the count of the sources has it too.
+    #[test]
+    fn a_contract_harness_is_a_proof_attribute() {
+        assert!(is_proof_attribute("#[kani::proof]"), "a plain harness");
+        assert!(
+            is_proof_attribute("#[kani::proof_for_contract(averaged_loss)]"),
+            "a contract harness"
+        );
+        for other in [
+            "#[kani::proof] // why",
+            "#[kani::proof_for_contract(averaged_loss)] // why",
+            "#[cfg_attr(kani, kani::proof)]",
+            "#[kani::stub_verified(averaged_loss)]",
+        ] {
+            assert!(!is_proof_attribute(other), "{other} is no exact attribute");
+        }
     }
 
     fn flags(words: &[&str]) -> Vec<String> {
@@ -484,11 +620,20 @@ mod tests {
             &["-j", "4"],
             &["--jobs"],
             &["--jobs=4"],
-            &["--output-format=regular"],
+        ] {
+            assert_eq!(
+                parallel(&flags(own)),
+                ["--output-format=terse"],
+                "Kani refuses more than 1 job with its regular format: {own:?}"
+            );
+        }
+        for own in [
+            &["--output-format=regular"][..],
+            &["--jobs=1", "--output-format=terse"],
         ] {
             assert!(
                 parallel(&flags(own)).is_empty(),
-                "{own:?} is the caller's own setting"
+                "Kani refuses a flag that is there 2 times: {own:?}"
             );
         }
         assert_eq!(
@@ -504,13 +649,69 @@ mod tests {
     }
 
     #[test]
+    fn a_call_with_no_flag_of_the_caller_has_the_defaults_in_their_order() {
+        assert_eq!(
+            kani_arguments(&flags(&["-p", "demo"]), &[]).join(" "),
+            "kani -p demo -Z function-contracts -Z stubbing -Z unstable-options --jobs --output-format=terse \
+             --cbmc-args --object-bits 12",
+            "`--cbmc-args` takes every word after it"
+        );
+    }
+
+    #[test]
+    fn the_scope_of_a_hint_is_what_the_task_takes() {
+        for call in kani_calls(PROOF_CRATES) {
+            let scope = package_flags(&call);
+            assert!(scope.starts_with("-p habilis-network"), "{scope}");
+            assert!(!scope.contains("--features"), "{scope}");
+        }
+    }
+
+    #[test]
+    fn the_flag_of_cbmc_comes_after_the_flags_of_the_caller() {
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &flags(&["--harness", "one"]));
+        let place = arguments.iter().position(|word| word == "--cbmc-args");
+        let harness = arguments.iter().position(|word| word == "--harness");
+        assert!(harness < place, "{arguments:?}");
+        assert!(
+            arguments.ends_with(&flags(&["--cbmc-args", "--object-bits", "12"])),
+            "{arguments:?}"
+        );
+    }
+
+    #[test]
+    fn a_caller_that_joins_the_flag_of_cbmc_to_its_value_replaces_the_default() {
+        let own = flags(&["--cbmc-args=--trace"]);
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &own);
+        assert!(
+            arguments.ends_with(&own),
+            "CBMC would get 12 bits that the caller did not ask for: {arguments:?}"
+        );
+    }
+
+    #[test]
+    fn a_caller_that_sets_the_flag_of_cbmc_replaces_the_default() {
+        let own = flags(&["--cbmc-args", "--object-bits", "14"]);
+        let arguments = kani_arguments(&flags(&["-p", "demo"]), &own);
+        assert!(arguments.ends_with(&own), "{arguments:?}");
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|word| *word == "--cbmc-args")
+                .count(),
+            1,
+            "{arguments:?}"
+        );
+    }
+
+    #[test]
     fn a_harness_flag_in_either_form_is_a_filter() {
         assert!(names_a_harness(&flags(&["--harness", "x"])));
         assert!(names_a_harness(&flags(&["--harness=x"])));
         assert!(!names_a_harness(&flags(&["--jobs"])));
     }
 
-    /// The text that a real `cargo kani --harness <no match>` prints on stdout, captured from Kani 0.68.
+    /// The text that a real `cargo kani --harness <no match>` prints on stdout, captured from Kani 0.69.
     #[test]
     fn the_text_of_a_filter_that_matches_nothing_is_the_one_kani_prints() {
         assert!(
@@ -602,8 +803,9 @@ mod tests {
         );
     }
 
-    /// The count of the sources reads the exact line `#[kani::proof]`: a proof that is spelled any other way (a
-    /// trailing comment, a `cfg_attr`, a path) is counted by no one and no run would notice it missing.
+    /// The count of the sources reads the exact line `#[kani::proof]` or `#[kani::proof_for_contract(<fn>)]`: a proof
+    /// that is spelled any other way (a trailing comment, a `cfg_attr`, a path) is counted by no one and no run would
+    /// notice it missing.
     #[test]
     fn every_proof_attribute_of_the_proof_crates_is_the_exact_line() {
         fn offenders(dir: &Path, found: &mut Vec<String>) {
@@ -620,7 +822,7 @@ mod tests {
                     for line in text.lines() {
                         let line = line.trim();
                         if line.contains("kani::proof")
-                            && line != "#[kani::proof]"
+                            && !is_proof_attribute(line)
                             && !line.starts_with("//")
                         {
                             found.push(format!("{}: {line}", path.display()));

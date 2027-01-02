@@ -26,7 +26,7 @@ fn hash() -> StreamHash {
     }
 }
 
-/// The text that a producer hands to a reader: base58check, written by `encode`.
+/// The text that a producer hands to a reader: base64check, written by `encode`.
 const HASHES: &[Row<StreamHash>] = &[Row {
     file: "stream-hash.txt",
     text: include_str!("../../wire-vectors/stream-hash.txt"),

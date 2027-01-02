@@ -21,6 +21,7 @@ impl Answer {
         let session = Box::pin(self.pending.complete(JSEP_DEADLINE))
             .await
             .context("complete WebRTC answer")?;
-        handle.attach(remote, session).context("attach session")
+        handle.attach(remote, session).context("attach session")?;
+        Ok(())
     }
 }

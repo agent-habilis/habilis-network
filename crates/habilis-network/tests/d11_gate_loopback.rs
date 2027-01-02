@@ -1,7 +1,7 @@
 //! End-to-end checks of decision D11 (the ceiling C of direct connections) on a local relay, with
 //! real members. Each test is `#[ignore]`: it stands up several real members, so it runs alone, in
 //! the host slot of the gate (`cargo test --test d11_gate_loopback -- --include-ignored
-//! --test-threads=1`).
+//! --test-threads=1`). `cargo task matrix` runs them too, each night, in the workflow `matrix.yml`.
 //!
 //! - `a_node_at_the_minimum_ceiling_delivers_every_frame_while_it_evicts`: alice holds at most
 //!   8 direct connections and sends in rotation to nine peers. Every frame must arrive, and the
@@ -13,6 +13,9 @@
 //!   is `webrtc` (the relay is lookup only), so every pair needs the lane. A frame in each direction,
 //!   sent when the roster holds, must arrive: the node that holds the frame is the higher id in one of
 //!   the two directions.
+//! - `a_message_that_a_full_node_takes_is_never_lost`: more members than twice the ceiling of alice
+//!   send to it at the same time, with no IP path. Alice can refuse a send. A send that ends well
+//!   must arrive.
 //!
 //! Limit of the lane test: if the two members are already linked by other means when the frame goes,
 //! the frame is plain delivery and says nothing about the held-frame path. The census line of the
@@ -36,8 +39,9 @@ use habilis_network::util::js_number::JsUint;
 use habilis_network::util::tuning::{MAX_CONNECTIONS, MIN_MAX_CONNECTIONS};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use habilis_network::net::test_relay;
+use habilis_network::net::{direct, test_relay};
 use habilis_network::topology::TopologySnapshot;
+use tokio::task::JoinSet;
 use tokio::time;
 /// The ceiling of alice in the rotation test: the minimum, so nine peers are more than it holds.
 const CEILING: usize = MIN_MAX_CONNECTIONS;
@@ -53,6 +57,8 @@ const EXTRA_DEADLINE: Duration = Duration::from_secs(90);
 /// offered when the frame is held, not at the next tick of the retry pass (30 s), so the wait is an
 /// ICE round, a few seconds.
 const LANE_DEADLINE: Duration = Duration::from_secs(15);
+/// How many messages each member of the crowd sends to the full node, one each second.
+const CROWD_ROUNDS: usize = 20;
 
 struct Member {
     membership: Membership,
@@ -148,10 +154,15 @@ impl Member {
             .expect("the loop answers")
     }
 
-    fn saw(&mut self, text: &str) -> bool {
+    /// The inbox keeps `INBOUND_CAP` messages and drops each later one until someone reads it.
+    fn read_inbox(&mut self) {
         while let Ok(message) = self.membership.inbound.try_recv() {
             self.seen.push(message);
         }
+    }
+
+    fn saw(&mut self, text: &str) -> bool {
+        self.read_inbox();
         self.seen
             .iter()
             .any(|message| message.directed && message.text == text)
@@ -304,5 +315,80 @@ fn a_lane_pair_delivers_a_frame_sent_as_soon_as_the_roster_forms() {
 
         alice.leave().await;
         bob.leave().await;
+    });
+}
+
+#[test]
+#[ignore = "run by cargo task matrix, each night"]
+fn a_message_that_a_full_node_takes_is_never_lost() {
+    let guard = habilis_network_test_tracing::init();
+    habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        direct::block_udp_paths(true);
+        let (relay, _server) = test_relay::spawn_plain().await.expect("local relay");
+        let transports = vec![Transport::Udp, Transport::WebRtc];
+        let mut alice = Member::create("alice", &relay, transports, CEILING).await;
+        let crowd = 2 * CEILING + 4;
+        let mut members = Vec::new();
+        for number in 0..crowd {
+            members.push(Member::join(&format!("m{number}"), &alice).await);
+        }
+        let mut everyone: Vec<&Member> = vec![&alice];
+        everyone.extend(&members);
+        assert!(
+            rosters_hold(&everyone, crowd, ROSTER_DEADLINE).await,
+            "the members never formed a mesh"
+        );
+
+        let mut senders = JoinSet::new();
+        let numbered = members.into_iter().enumerate();
+        for (number, member) in numbered {
+            senders.spawn(async move {
+                let mut taken: Vec<String> = Vec::new();
+                for round in 0..CROWD_ROUNDS {
+                    let text = format!("crowd {number} {round}");
+                    if member.send("alice", &text).await.is_ok() {
+                        taken.push(text);
+                    }
+                    time::sleep(Duration::from_secs(1)).await;
+                }
+                (member, taken)
+            });
+        }
+        let mut senders_done = Vec::new();
+        let mut taken: Vec<String> = Vec::new();
+        let mut most_units = 0;
+        while !senders.is_empty() {
+            most_units = most_units.max(alice.direct_units().await.0);
+            alice.read_inbox();
+            let ended = time::timeout(Duration::from_millis(250), senders.join_next()).await;
+            if let Ok(Some(ended)) = ended {
+                let (member, texts) = ended.expect("a sender");
+                senders_done.push(member);
+                taken.extend(texts);
+            }
+        }
+        assert!(
+            most_units >= CEILING,
+            "alice held {most_units} direct connections at most, so it was never full"
+        );
+        assert!(!taken.is_empty(), "alice took none of the messages");
+
+        let started = Instant::now();
+        loop {
+            taken.retain(|text| !alice.saw(text));
+            if taken.is_empty() {
+                break;
+            }
+            assert!(
+                started.elapsed() < LANE_DEADLINE,
+                "alice took these messages and never showed them: {taken:?}"
+            );
+            time::sleep(Duration::from_millis(250)).await;
+        }
+
+        alice.leave().await;
+        for member in senders_done {
+            member.leave().await;
+        }
     });
 }

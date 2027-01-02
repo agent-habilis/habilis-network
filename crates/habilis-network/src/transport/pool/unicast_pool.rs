@@ -1,13 +1,13 @@
 //! The dial side of the unicast plane: the per-peer connection pool.
 
+use super::asker::Asker;
 use super::in_flight_dial::InFlightDial;
 use super::outgoing_frame::OutgoingFrame;
-use super::plan_release::PlanRelease;
 use super::registration::Registration;
 use super::send_fault::{AfterCause, BeforeCommit, SendCause, SendFault};
 use super::timeouts::{
-    AT_CEILING, COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, PATH_SELECT_TIMEOUT,
-    PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
+    AT_CEILING, COOLDOWN_REFUSED, DIAL_FAILURE_COOLDOWN, DIAL_TIMEOUT, NO_COURTESY_PLACE,
+    PATH_SELECT_TIMEOUT, PINNED_IDLE, PINNED_REDIAL, SEND_ANSWER_TIMEOUT, SEND_TIMEOUT,
 };
 use super::warm_send::WarmSend;
 #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
@@ -29,7 +29,7 @@ use iroh::endpoint::{Connection, ReadError, ReadExactError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use n0_future::time::Instant as PoolInstant;
 
-use super::hold::{Hold, Stamps};
+use super::hold::{Hold, HoldStep, Stamps};
 use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
@@ -283,12 +283,14 @@ impl UnicastPool {
     /// takes no direct unit, and its path selector refuses any other path. Below the ceiling, or
     /// with no route, the dial is direct and evicts when its connection registers, as it always did.
     /// The decision and the reservation of a free unit are one step under the lock of the table, so
-    /// that parallel dials at one unit below the ceiling do not all dial direct.
-    fn plan_dial(&self, eid: EndpointId, route: Option<iroh::TransportAddr>) {
+    /// that parallel dials at one unit below the ceiling do not all dial direct. Only the owner of `dial`
+    /// can plan it, and its end gives the plan back.
+    fn plan_dial(&self, dial: &InFlightDial, route: Option<iroh::TransportAddr>, asker: Asker) {
+        let eid = dial.eid;
         let Some(admission) = self.inner.admission.get() else {
             return;
         };
-        let plan = admission.plan_dial(eid, route.is_some());
+        let plan = admission.plan_dial(eid, route.is_some(), asker.reason());
         let mut routes = self.inner.routes.lock();
         match (plan, route) {
             (DialPlan::Multihop, Some(route)) => {
@@ -312,7 +314,7 @@ impl UnicastPool {
         }
     }
 
-    /// [`Self::dial_and_send`] after a failed write, planned again. A pinned peer is not dialed
+    /// A send after a failed write, planned again. A pinned peer is not dialed
     /// again here: only the loop holds a fresh route to it, so the next send plans the dial, and the
     /// frame of this one is dropped as the frame of any write that fails after QUIC buffered it. A
     /// waiter has the dial of another caller to wait for, and the dial turn serializes the two.
@@ -321,15 +323,23 @@ impl UnicastPool {
     /// had committed the frame, the peer can have taken it, so whatever the second send says, the
     /// result is [`SendVerdict::Unconfirmed`] unless the second send delivered. Only a first fault
     /// before the commit lets the result of the second send stand as it is.
-    async fn redial_and_send(
+    pub(in crate::transport::pool) async fn redial_and_send(
         &self,
         eid: EndpointId,
         bytes: Bytes,
+        asker: Asker,
         first: &anyhow::Error,
     ) -> Result<()> {
-        let outcome = match self.redial_registration(eid) {
-            None => Err(anyhow::anyhow!("{PINNED_REDIAL}")),
-            Some(registration) => match self.connection_for_send(registration, eid).await {
+        let outcome: Result<()> = match self.place_again(eid, asker) {
+            // The place is for a new dial, and an open connection needs none. The pool is read after the refusal: a
+            // dial pools its connection before it leaves the registry, so one that ended by now is found here.
+            Err(refusal) => match self.open_pooled(eid, asker).await {
+                Some(connection) if self.allows_payload(&connection).await => {
+                    self.send_on(eid, &connection, &bytes).await
+                }
+                _ => Err(refusal),
+            },
+            Ok(place) => match self.connection_for_send(place, eid, asker).await {
                 Ok(connection) => self.send_on(eid, &connection, &bytes).await,
                 Err(error) => Err(error),
             },
@@ -340,6 +350,61 @@ impl UnicastPool {
             }
             other => other,
         }
+    }
+
+    /// A new place for a caller whose connection, or whose dialer, is gone.
+    ///
+    /// # Errors
+    /// A pinned peer ([`PINNED_REDIAL`]), or a caller that evicts nobody at a node with no free unit.
+    fn place_again(&self, eid: EndpointId, asker: Asker) -> Result<Registration> {
+        let (place, refusal) = match asker {
+            Asker::Send => (self.redial_registration(eid), PINNED_REDIAL),
+            Asker::Courtesy => (self.courtesy_place(eid, || None), NO_COURTESY_PLACE),
+            Asker::Probe => return self.probe_place(eid),
+        };
+        place.ok_or_else(|| anyhow::anyhow!("{refusal}"))
+    }
+
+    /// The place of a direct-path probe of `eid`. A probe evicts nobody, so it has none while no unit of
+    /// the ceiling is free, or soon after the peer evicted our connection. A probe that finds a dial in flight
+    /// waits for it, also at a full node: the wait ends with that dial, after [`DIAL_TIMEOUT`] at most.
+    fn probe_place(&self, eid: EndpointId) -> Result<Registration> {
+        let evicted_us = self
+            .inner
+            .admission
+            .get()
+            .is_some_and(|table| table.evicted_recently(eid));
+        if evicted_us {
+            bail!("unicast probe waits: the peer evicted our connection lately");
+        }
+        let registration = self.register_dial(eid);
+        if let Registration::Dialer(dial) = &registration
+            && !self.reserve_unprompted_dial(dial)
+        {
+            bail!("{AT_CEILING}");
+        }
+        Ok(registration)
+    }
+
+    /// The place of a courtesy send, or `None` when the node may not dial for it. A waiter has a dial to
+    /// wait for. A dialer takes the `route` to the peer at the ceiling and pins it, or takes a free unit.
+    /// A courtesy dial that finds neither evicts nobody: a backfill is not the answer to a request, and
+    /// the peer is reached through multihop when a send needs it. A backfill can wait for a place, because a later pass
+    /// sends it. A goodbye cannot, so [`Self::say_goodbye`] dials at once.
+    fn courtesy_place(
+        &self,
+        eid: EndpointId,
+        route: impl FnOnce() -> Option<iroh::TransportAddr>,
+    ) -> Option<Registration> {
+        let registration = self.register_dial(eid);
+        if let Registration::Dialer(dial) = &registration {
+            match route() {
+                Some(route) => self.plan_dial(dial, Some(route), Asker::Courtesy),
+                None if self.reserve_unprompted_dial(dial) => {}
+                None => return None,
+            }
+        }
+        Some(registration)
     }
 
     /// The place of a dial that comes again, planned with no route, or `None` for a pinned peer:
@@ -394,11 +459,7 @@ impl UnicastPool {
     /// The frames written to pooled connections so far, as they went on the wire.
     #[cfg(test)]
     pub(crate) fn sent_frames(&self) -> Vec<Vec<u8>> {
-        self.inner
-            .tap
-            .lock()
-            .map(|tap| tap.clone())
-            .unwrap_or_default()
+        self.inner.tap.lock().map_or_default(|tap| tap.clone())
     }
 
     /// A detached pool with no endpoint — every operation is a no-op. The
@@ -445,14 +506,23 @@ impl UnicastPool {
     }
 
     /// Send `bytes` over a warm connection to `eid` if one exists. `Cold` means no warm
-    /// connection: the caller then dials via [`Self::dial_and_send`]. The send runs on a task so
+    /// connection: the caller then dials via [`Self::send_registered`]. The send runs on a task so
     /// the event loop never blocks on QUIC I/O, and the handle of `Sent` gives its verdict: the
     /// peer took the frame (see [`send_one`]), or it did not. A send that ends with no
     /// acknowledgement because the connection ended evicts the connection and redials-and-resends
     /// once. A peer that said no ([`SendFault::NotTaken`]) and a send that timed out ([`SEND_TIMEOUT`],
     /// [`SEND_ANSWER_TIMEOUT`]) are not sent again: the peer is there.
     pub(crate) async fn send_if_warm(&self, eid: EndpointId, bytes: Bytes) -> WarmSend {
-        let Some(connection) = self.warm(eid).await else {
+        self.warm_send_for(Asker::Send, eid, bytes).await
+    }
+
+    /// [`Self::send_if_warm`] for a courtesy send: the redial after a lost connection evicts nobody.
+    pub(crate) async fn courtesy_if_warm(&self, eid: EndpointId, bytes: Bytes) -> WarmSend {
+        self.warm_send_for(Asker::Courtesy, eid, bytes).await
+    }
+
+    async fn warm_send_for(&self, asker: Asker, eid: EndpointId, bytes: Bytes) -> WarmSend {
+        let Some(connection) = self.open_pooled(eid, asker).await else {
             return WarmSend::Cold;
         };
         // A frame written with no path would only run out its deadline. The cold send replaces
@@ -466,7 +536,7 @@ impl UnicastPool {
         let pool = self.clone();
         let (verdict, outcome) = oneshot::channel();
         task::spawn(async move {
-            let sent = pool.send_acknowledged(eid, &connection, bytes).await;
+            let sent = pool.send_acknowledged(eid, &connection, bytes, asker).await;
             if let Err(error) = &sent {
                 tracing::debug!(target: LOG_TARGET, %error, "unicast frame not delivered");
             }
@@ -482,6 +552,7 @@ impl UnicastPool {
         eid: EndpointId,
         connection: &Connection,
         bytes: Bytes,
+        asker: Asker,
     ) -> Result<()> {
         let Err(error) = self.send_marked(eid, connection, &bytes).await else {
             return Ok(());
@@ -491,7 +562,7 @@ impl UnicastPool {
         }
         tracing::debug!(target: LOG_TARGET, %error, "unicast send not acknowledged; dropping connection and redialing");
         self.evict_if_same(eid, connection).await;
-        self.redial_and_send(eid, bytes, &error).await
+        self.redial_and_send(eid, bytes, asker, &error).await
     }
 
     /// Whether UDP to `eid` is selected within [`PATH_SELECT_TIMEOUT`], on the
@@ -572,7 +643,7 @@ impl UnicastPool {
     pub(crate) fn pooled_path(&self, eid: EndpointId) -> Option<PathLabel> {
         let conns = self.inner.conns.try_lock().ok()?;
         let pooled = conns.get(&eid)?;
-        let open = probe::open_paths(&pooled.connection);
+        let open = probe::open_paths(&pooled.connection, &probe::Places::default());
         open.into_iter()
             .find(|path| path.selected)
             .map(|path| path.label)
@@ -590,12 +661,22 @@ impl UnicastPool {
         })
     }
 
-    /// The open pooled connection to `eid` that a send opened or used. A
-    /// connection that only a direct-path probe opened is not one: the pair was
-    /// never sent to. A contended lock reads as none.
+    /// The open pooled connection to `eid` that a send of this node opened or used. A connection that
+    /// only answered the peer is not one: the peer caused it. Neither is one that only a direct-path
+    /// probe opened. A contended lock reads as none.
     pub(crate) fn used_connection(&self, eid: EndpointId) -> Option<Connection> {
+        self.open_connection_of(eid, Hold::is_sent)
+    }
+
+    /// The open pooled connection to `eid` that carried a frame of this node, a send or an answer. A
+    /// contended lock reads as none.
+    pub(crate) fn carrying_connection(&self, eid: EndpointId) -> Option<Connection> {
+        self.open_connection_of(eid, Hold::has_carried)
+    }
+
+    fn open_connection_of(&self, eid: EndpointId, of: fn(Hold) -> bool) -> Option<Connection> {
         self.inner.conns.try_lock().ok().and_then(|conns| {
-            let used = conns.get(&eid).filter(|pooled| pooled.hold == Hold::Used);
+            let used = conns.get(&eid).filter(|pooled| of(pooled.hold));
             let pooled_connection = used.map(|pooled| &pooled.connection);
             let open = pooled_connection.filter(|connection| connection.close_reason().is_none());
             open.cloned()
@@ -628,15 +709,10 @@ impl UnicastPool {
         })
     }
 
-    /// The pooled connection to `eid`, if one is open. Taking it counts as
-    /// using it: every caller is about to send or probe on it.
+    /// Tests and test hooks only: the pooled connection to `eid` for a send, if one is open.
+    #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     pub(in crate::transport::pool) async fn warm(&self, eid: EndpointId) -> Option<Connection> {
-        let mut conns = self.inner.conns.lock().await;
-        let slot = conns.get_mut(&eid);
-        let pooled = slot.filter(|pooled| pooled.connection.close_reason().is_none())?;
-        pooled.last_used = PoolInstant::now();
-        pooled.hold = Hold::Used;
-        Some(pooled.connection.clone())
+        self.open_pooled(eid, Asker::Send).await
     }
 
     /// Drop the pooled connection of `eid`, but only if it is still `connection`. A write that
@@ -732,23 +808,14 @@ impl UnicastPool {
         if self.is_cooling(eid).await {
             return false;
         }
-        let registration = self.register_dial(eid);
-        // A waiter has a dial to wait for. A dialer takes the route to the peer at the ceiling and
-        // pins it, or takes a free unit. A courtesy dial that finds neither evicts nobody: a backfill
-        // is not the answer to a request, and the peer is reached through multihop when a send needs it.
-        if matches!(registration, Registration::Dialer(_)) {
-            match route() {
-                Some(route) => self.plan_dial(eid, Some(route)),
-                None if self.reserve_unprompted_dial(eid) => {}
-                None => {
-                    tracing::debug!(target: LOG_TARGET, %eid, "no courtesy dial: the node is at its ceiling and has no route");
-                    return false;
-                }
-            }
-        }
+        let Some(registration) = self.courtesy_place(eid, route) else {
+            tracing::debug!(target: LOG_TARGET, %eid, "{NO_COURTESY_PLACE}");
+            return false;
+        };
         let pool = self.clone();
         task::spawn(async move {
-            if let Err(error) = pool.send_registered(registration, eid, bytes).await {
+            let sent = pool.send_for(Asker::Courtesy, registration, eid, bytes);
+            if let Err(error) = sent.await {
                 tracing::debug!(target: LOG_TARGET, %eid, %error, "background send not delivered");
             }
         });
@@ -858,8 +925,29 @@ impl UnicastPool {
     /// # Errors
     /// A detached pool, an endpoint on failed-dial cooldown, a dial that
     /// fails/times out, or a stream write error.
+    #[cfg(test)]
     pub(crate) async fn dial_and_send(&self, eid: EndpointId, bytes: Bytes) -> Result<()> {
-        self.send_registered(self.register_dial(eid), eid, bytes)
+        self.send_registered(self.register_planned_dial(eid, || None), eid, bytes)
+            .await
+    }
+
+    /// Send the last frame of this node to `eid`, also at a full node. It takes no unit from a member: the open
+    /// connections carry the goodbyes to their own peers, and one that closes for this dial loses its own. The dial takes
+    /// a free unit, or the `route` to the peer, or an extra. An extra above `2C` closes the least recently used idle extra.
+    ///
+    /// # Errors
+    /// An endpoint on failed-dial cooldown, a dial that fails or times out, or a stream write error.
+    pub(crate) async fn say_goodbye(
+        &self,
+        eid: EndpointId,
+        bytes: Bytes,
+        route: Option<iroh::TransportAddr>,
+    ) -> Result<()> {
+        let registration = self.register_dial(eid);
+        if let Registration::Dialer(dial) = &registration {
+            self.plan_dial(dial, route, Asker::Courtesy);
+        }
+        self.send_for(Asker::Courtesy, registration, eid, bytes)
             .await
     }
 
@@ -871,14 +959,13 @@ impl UnicastPool {
         &self,
         registration: Registration,
         eid: EndpointId,
+        asker: Asker,
     ) -> Result<Connection> {
         if matches!(registration, Registration::Dialer(_)) {
             self.inner.dial_attempts.fetch_add(1, Ordering::Relaxed);
         }
-        let pooled_before = self.open_pooled(eid, Hold::Used).await;
-        let connection = self
-            .connection_through(registration, eid, Hold::Used)
-            .await?;
+        let pooled_before = self.open_pooled(eid, asker).await;
+        let connection = self.connection_through(registration, eid, asker).await?;
         // Only a connection that was pooled before this call is replaced: one that it dialed, or
         // waited for, is new, and a second dial would read no better.
         let reused =
@@ -887,7 +974,7 @@ impl UnicastPool {
         // With no path at all there is nothing to wait for. Asked again after the grace, as after
         // the wait below.
         if replaceable && self.stays_pathless(&connection).await && self.may_replace(eid).await {
-            return self.replace(eid, &connection).await;
+            return self.replace(eid, &connection, asker).await;
         }
         // A connection this call just dialed is milliseconds old: its
         // non-relay path (the punch, or a WebRTC path opened right after
@@ -901,7 +988,7 @@ impl UnicastPool {
         }
         // Asked again after the wait: another send may have replaced it in vain meanwhile.
         if replaceable && self.may_replace(eid).await {
-            return self.replace(eid, &connection).await;
+            return self.replace(eid, &connection, asker).await;
         }
         bail!("{RELAY_REFUSED}");
     }
@@ -931,16 +1018,17 @@ impl UnicastPool {
     /// path that idled out is not opened again on its connection, so the connection stays refused
     /// for as long as it lives. The close ends the sends that are in flight on it as a lost
     /// connection does, and they send again.
-    async fn replace(&self, eid: EndpointId, stale: &Connection) -> Result<Connection> {
+    async fn replace(
+        &self,
+        eid: EndpointId,
+        stale: &Connection,
+        asker: Asker,
+    ) -> Result<Connection> {
         tracing::debug!(target: LOG_TARGET, %eid, "no allowed path on the pooled connection; redialing");
         self.evict_if_same(eid, stale).await;
         stale.close(IDLE.into(), b"no allowed path");
-        let Some(registration) = self.redial_registration(eid) else {
-            bail!("{PINNED_REDIAL}");
-        };
-        let connection = self
-            .connection_through(registration, eid, Hold::Used)
-            .await?;
+        let registration = self.place_again(eid, asker)?;
+        let connection = self.connection_through(registration, eid, asker).await?;
         if self.allows_payload(&connection).await {
             self.inner.vain_replacements.lock().await.forget(&eid);
             return Ok(connection);
@@ -1006,19 +1094,17 @@ impl UnicastPool {
         })
     }
 
-    /// The pooled connection to `eid` for a caller that reads it with `hold`, through its place in
-    /// the registry of dials. The dialer dials, publishes how the dial ended, and returns the
-    /// connection. A waiter waits for that, and reads the connection with its own `hold`: a send
+    /// The pooled connection to `eid` for the caller `asker`, through its place in the registry of
+    /// dials. The dialer dials, publishes how the dial ended, and returns the connection. A waiter
+    /// waits for that, and reads the connection with its own [`Hold`]: a send
     /// turns a connection that a probe dialed into a used one, and a probe leaves a connection that
     /// a send dialed as it is. If the connection is gone by then, the waiter takes a new place, and
     /// the next caller waits for it.
     ///
-    /// A waiter that reads [`DialEnd::DialerLeft`] takes the place of the dialer, and that is safe for
-    /// the callers that exist: the only dialers that are dropped while the node runs are the probes of
-    /// the offer round (`udp_won`), a probe registers only when a unit is free, and only a dialer plans
-    /// a dial, which is what pins a peer. So a pinned peer never has a dropped dialer; if one had, the
-    /// waiter would get [`PINNED_REDIAL`], a refusal that the next send mends. A new caller that can be
-    /// dropped must keep that true.
+    /// A waiter that reads [`DialEnd::DialerLeft`] takes the place of the dialer. The dialer gave its
+    /// plan back by then, with the pin that it set, so the peer is pinned only if a connection pins it:
+    /// the waiter then gets [`PINNED_REDIAL`], a refusal that the next send mends. The new place is one
+    /// of its own kind ([`Self::place_again`]), so a courtesy send and a probe evict nobody there either.
     ///
     /// A caller that waits can wait again behind a new dial each time its connection is lost, and no
     /// code bounds the turns (see `LONGEST_SEND_CALL`). A caller that holds a place from the event
@@ -1029,12 +1115,12 @@ impl UnicastPool {
         &self,
         mut registration: Registration,
         eid: EndpointId,
-        hold: Hold,
+        asker: Asker,
     ) -> Result<Connection> {
         loop {
             match registration {
                 Registration::Dialer(in_flight) => {
-                    let dialed = self.dial_now(eid, hold).await;
+                    let dialed = self.dial_now(eid, asker).await;
                     #[cfg(all(feature = "iroh-test-utils", not(target_arch = "wasm32")))]
                     self.wait_outcome_hold(eid).await;
                     in_flight.publish(match &dialed {
@@ -1052,13 +1138,10 @@ impl UnicastPool {
                     if let DialEnd::Failed(error) = ended {
                         bail!(error);
                     }
-                    if let Some(connection) = self.open_pooled(eid, hold).await {
+                    if let Some(connection) = self.open_pooled(eid, asker).await {
                         return Ok(connection);
                     }
-                    let Some(next) = self.redial_registration(eid) else {
-                        bail!("{PINNED_REDIAL}");
-                    };
-                    registration = next;
+                    registration = self.place_again(eid, asker)?;
                 }
             }
         }
@@ -1091,7 +1174,7 @@ impl UnicastPool {
             WarmSend::Refused => bail!("{RELAY_REFUSED}"),
             WarmSend::Cold => {}
         }
-        self.send_registered(self.register_dial(eid), eid, bytes)
+        self.send_registered(self.register_planned_dial(eid, || None), eid, bytes)
             .await
     }
 
@@ -1109,9 +1192,22 @@ impl UnicastPool {
         eid: EndpointId,
         bytes: Bytes,
     ) -> Result<()> {
-        let connection = self.connection_for_send(registration, eid).await?;
+        self.send_for(Asker::Send, registration, eid, bytes).await
+    }
+
+    /// [`Self::send_registered`] for the caller `asker`.
+    async fn send_for(
+        &self,
+        asker: Asker,
+        registration: Registration,
+        eid: EndpointId,
+        bytes: Bytes,
+    ) -> Result<()> {
+        let connection = self.connection_for_send(registration, eid, asker).await?;
         match self.send_on(eid, &connection, &bytes).await {
-            Err(error) if connection_lost(&error) => self.redial_and_send(eid, bytes, &error).await,
+            Err(error) if connection_lost(&error) => {
+                self.redial_and_send(eid, bytes, asker, &error).await
+            }
             other => other,
         }
     }
@@ -1173,8 +1269,8 @@ impl UnicastPool {
         route: impl FnOnce() -> Option<iroh::TransportAddr>,
     ) -> Registration {
         let registration = self.register_dial(eid);
-        if matches!(registration, Registration::Dialer(_)) {
-            self.plan_dial(eid, route());
+        if let Registration::Dialer(dial) = &registration {
+            self.plan_dial(dial, route(), Asker::Send);
         }
         registration
     }
@@ -1184,7 +1280,7 @@ impl UnicastPool {
     /// ask for their connection with their own hold.
     ///
     /// # Errors
-    /// See [`Self::dial_and_send`].
+    /// See [`Self::send_registered`].
     #[cfg(any(test, all(feature = "iroh-test-utils", not(target_arch = "wasm32"))))]
     pub(crate) async fn warm_or_dial(&self, eid: EndpointId) -> Result<Connection> {
         if self.inner.endpoint.is_none() {
@@ -1193,8 +1289,9 @@ impl UnicastPool {
         if let Some(connection) = self.warm(eid).await {
             return Ok(connection);
         }
-        let registration = self.register_dial(eid);
-        self.connection_through(registration, eid, Hold::Used).await
+        let registration = self.register_planned_dial(eid, || None);
+        self.connection_through(registration, eid, Asker::Send)
+            .await
     }
 
     /// The pooled connection that a direct-path probe uses: the one a send
@@ -1202,7 +1299,7 @@ impl UnicastPool {
     /// does not count as a send. See [`Self::probe_done`].
     ///
     /// # Errors
-    /// See [`Self::dial_and_send`].
+    /// See [`Self::send_registered`].
     pub(crate) async fn probe_connection(&self, eid: EndpointId) -> Result<Connection> {
         if self.inner.endpoint.is_none() {
             bail!("unicast pool has no endpoint");
@@ -1217,74 +1314,49 @@ impl UnicastPool {
         if let Some(connection) = existing {
             return Ok(connection);
         }
-        if self
-            .inner
-            .admission
-            .get()
-            .is_some_and(|table| table.evicted_recently(eid))
-        {
-            bail!("unicast probe waits: the peer evicted our connection lately");
-        }
-        if !self.reserve_unprompted_dial(eid) {
-            bail!("{AT_CEILING}");
-        }
-        // A probe that dials owns the unit that it reserved, and gives it back when it fails. A probe
-        // that waits for the dial of another caller owns nothing: the dialer holds the reservation of
-        // the peer, and a send that waits behind a probe uses the unit that the probe reserved.
-        let registration = self.register_dial(eid);
-        let release =
-            matches!(registration, Registration::Dialer(_)).then(|| PlanRelease::new(self, eid));
-        let result = self
-            .connection_through(registration, eid, Hold::Probing)
-            .await;
-        if result.is_ok()
-            && let Some(release) = release
-        {
-            release.disarm();
-        }
-        result
+        let registration = self.probe_place(eid)?;
+        self.connection_through(registration, eid, Asker::Probe)
+            .await
     }
 
     /// The probe on `eid` has ended, whatever its verdict. A connection that only
     /// the probe opened now closes after the probe hold, unless a send takes it
     /// first. A connection that a send opened is left alone.
     pub(crate) async fn probe_done(&self, eid: EndpointId) {
-        if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid)
-            && pooled.hold == Hold::Probing
-        {
-            pooled.hold = pooled.hold.probe_ended(PoolInstant::now());
+        if let Some(pooled) = self.inner.conns.lock().await.get_mut(&eid) {
+            pooled.hold = pooled.hold.after(HoldStep::ProbeEnded(PoolInstant::now()));
         }
     }
 
-    /// The open pooled connection of `eid`, if there is one. A caller that sends with it (`hold` is `Used`) takes it as
-    /// [`warm`](Self::warm) does: the hold of the connection becomes `Used`. A probe leaves the hold the connection has, so a probe
+    /// The open pooled connection of `eid`, if there is one. A caller that sends a frame counts as a
+    /// use of it now, and [`Hold::after`] gives its hold. A probe leaves the hold the connection has, so a probe
     /// dial that finds a connection of a send does not turn it into a probe hold.
     ///
     /// The `Probing` hold matters here: the sweeper closes a connection that is `Probed` for longer than the probe
     /// hold, and a connection is `Probed` only if its hold was `Probing` when the probe ended. A send that takes a
     /// `Probing` connection without marking it `Used` would let the sweeper close a connection in use.
-    async fn open_pooled(&self, eid: EndpointId, hold: Hold) -> Option<Connection> {
+    async fn open_pooled(&self, eid: EndpointId, asker: Asker) -> Option<Connection> {
         let mut conns = self.inner.conns.lock().await;
         let pooled: &mut Pooled = conns
             .get_mut(&eid)
             .filter(|pooled| pooled.connection.close_reason().is_none())?;
-        if matches!(hold, Hold::Used) {
-            pooled.last_used = PoolInstant::now();
-            pooled.hold = Hold::Used;
+        pooled.hold = pooled.hold.after(HoldStep::Taken(asker));
+        match asker {
+            Asker::Send | Asker::Courtesy => pooled.last_used = PoolInstant::now(),
+            Asker::Probe => {}
         }
         Some(pooled.connection.clone())
     }
 
-    /// Dial `eid` and pool the connection under `hold`. Only the dialer of the peer calls this, from
+    /// Dial `eid` and pool the connection under the hold of `asker`. Only the dialer of the peer calls this, from
     /// [`Self::connection_through`], so one dial runs for each peer at a time and a dial starts only when no
     /// connection of the peer is open: an insert never replaces a live connection. A replaced
     /// connection must be closed with `close()`, not dropped: an unacknowledged frame on a dropped
     /// connection is lost.
-    async fn dial_now(&self, eid: EndpointId, hold: Hold) -> Result<Connection> {
+    async fn dial_now(&self, eid: EndpointId, asker: Asker) -> Result<Connection> {
         let planned = self.inner.routes.lock().remove(&eid);
-        if let Some(connection) = self.open_pooled(eid, hold).await {
+        if let Some(connection) = self.open_pooled(eid, asker).await {
             if !self.route_replaces(eid, planned.as_ref()) {
-                self.release_plan(eid);
                 return Ok(connection);
             }
             self.evict_if_same(eid, &connection).await;
@@ -1335,7 +1407,7 @@ impl UnicastPool {
                     Pooled {
                         connection: connection.clone(),
                         last_used: PoolInstant::now(),
-                        hold,
+                        hold: asker.hold(),
                     },
                 );
                 drop(conns);
@@ -1343,18 +1415,11 @@ impl UnicastPool {
                 Ok(connection)
             }
             Err(error) => {
-                self.release_plan(eid);
                 let took = SystemTime::now()
                     .duration_since(started)
                     .unwrap_or_default();
                 #[cfg(test)]
-                let took = took
-                    + self
-                        .inner
-                        .clock_jump
-                        .lock()
-                        .map(|jump| *jump)
-                        .unwrap_or_default();
+                let took = took + self.inner.clock_jump.lock().map_or_default(|jump| *jump);
                 // A dial that stood still in a freeze says nothing of the peer.
                 if took <= DIAL_TIMEOUT.saturating_mul(2) {
                     self.inner
@@ -1387,17 +1452,15 @@ impl UnicastPool {
     }
 
     /// Take a unit for a dial that no send asked for, or refuse it when the node is at its
-    /// ceiling: such a dial evicts nobody. The dial gives the unit back when it ends with no
-    /// connection (see [`Self::release_plan`]).
-    fn reserve_unprompted_dial(&self, eid: EndpointId) -> bool {
+    /// ceiling: such a dial evicts nobody. Only the owner of `dial` can reserve for it, and its end gives
+    /// the unit back.
+    fn reserve_unprompted_dial(&self, dial: &InFlightDial) -> bool {
         self.inner
             .admission
             .get()
-            .is_none_or(|admission| admission.reserve_proactive(eid))
+            .is_none_or(|admission| admission.reserve_proactive(dial.eid))
     }
 
-    /// The dial that [`Self::plan_dial`] planned ends without a new connection: the unit that it
-    /// reserved and the pin that it set go back.
     /// The address of the next dial of `eid`. A pinned dial takes its route and no other address. Any
     /// other dial takes the address that the peer gave, and the route to the peer, if the plan had
     /// one, as one more address.
@@ -1448,6 +1511,8 @@ impl UnicastPool {
             .is_some_and(|admission| admission.is_demoted_quic(eid))
     }
 
+    /// The dial of `eid` ended: the unit that it reserved and the pin that it set go back, if no
+    /// connection took them. Only the end of an [`InFlightDial`] calls this, under the lock of `dialing`.
     pub(in crate::transport::pool) fn release_plan(&self, eid: EndpointId) {
         if let Some(admission) = self.inner.admission.get() {
             admission.release_dial(eid);
@@ -1459,7 +1524,8 @@ impl UnicastPool {
     /// re-dials cold). The connection is closed explicitly — `Connection` is a
     /// cheap clone handle, and in-flight spawned writers hold clones, so just
     /// dropping the map entry would leave the QUIC connection open until every
-    /// clone drops.
+    /// clone drops. A dial in flight keeps its entry until it ends, at most `DIAL_TIMEOUT`, and so do
+    /// the unit and the pin that it planned.
     pub(crate) async fn forget(&self, eid: EndpointId) {
         if let Some(pooled) = self.inner.conns.lock().await.remove(&eid) {
             pooled.connection.close(0u32.into(), b"peer left");
@@ -1467,7 +1533,6 @@ impl UnicastPool {
         self.inner.dial_failures.lock().await.forget(&eid);
         self.inner.vain_replacements.lock().await.forget(&eid);
         self.inner.routes.lock().remove(&eid);
-        self.release_plan(eid);
         // A rejoin may come back at another address; its `PeerInfo` notes it.
         if let Ok(mut addrs) = self.inner.addrs.lock() {
             addrs.remove(&eid);

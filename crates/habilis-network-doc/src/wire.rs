@@ -1,12 +1,13 @@
 //! The sealed channel body: the encrypted form of a `state` or `meta` slice body.
 //!
-//! A sealed body is the tagged envelope `{"k":"enc","d":"<base58>"}`. Its `d` is the Base58 of
-//! `seal_symmetric(channel_key, plaintext)`, so a relay or a captured frame sees only opaque bytes.
+//! A sealed body is the tagged envelope `{"k":"enc","d":"<base64url>"}`. Its `d` is the
+//! [`base64url`] text of `seal_symmetric(channel_key, plaintext)`, so a relay or a captured frame
+//! sees only opaque bytes.
 //! A passwordless mesh passes a plain body through; a passworded mesh refuses one.
 
 use serde::{Deserialize, Serialize};
 
-use habilis_network_protocol::SymmetricKey;
+use habilis_network_protocol::{SymmetricKey, base64url};
 
 use crate::DocError;
 use habilis_network_protocol::messages::MessageBody;
@@ -17,7 +18,7 @@ use habilis_network_protocol::seal_error;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 enum SealedBody {
-    /// An encrypted channel body (password-protected mesh only): `d` is Base58
+    /// An encrypted channel body (password-protected mesh only): `d` is Base64
     /// of `seal_symmetric(channel_key, plaintext)`.
     Enc {
         #[serde(rename = "d")]
@@ -25,7 +26,7 @@ enum SealedBody {
     },
 }
 
-/// Seal a plain body under `key`, and wrap the Base58 of the sealed bytes in the `enc` envelope.
+/// Seal a plain body under `key`, and wrap the Base64 of the sealed bytes in the `enc` envelope.
 ///
 /// # Errors
 /// The envelope does not encode, or the sealed body exceeds the size limit.
@@ -47,7 +48,7 @@ enum SealedBody {
 pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBody, DocError> {
     let blob = seal_error::seal_symmetric(key, plain.as_str().as_bytes());
     let json = serde_json::to_string(&SealedBody::Enc {
-        data: bs58::encode(blob).into_string(),
+        data: base64url::encode(blob),
     })
     .map_err(DocError::encode)?;
     Ok(MessageBody::try_new(&json)?)
@@ -58,11 +59,8 @@ pub fn encrypt_body(plain: &MessageBody, key: &SymmetricKey) -> Result<MessageBo
 const SEALED_ENVELOPE_LEN: usize = 28;
 
 /// The escaped length of the sealed body that [`encrypt_body`] makes for a plain body of `plain_len`
-/// bytes, at the longest Base58 text that the blob can take.
-///
-/// A seal draws a fresh nonce, and the Base58 text of one blob can be a byte or two shorter or longer
-/// than the text of the next blob of the same length. A caller that checks a size needs one number,
-/// so it takes this bound.
+/// bytes. It is the length of each seal of that size, and a caller that checks a size takes it as
+/// the bound.
 ///
 /// # Examples
 ///
@@ -79,15 +77,13 @@ const SEALED_ENVELOPE_LEN: usize = 28;
 /// ```
 #[must_use]
 pub fn sealed_body_len_bound(plain_len: usize) -> usize {
-    // The blob is the 12-byte nonce, the ciphertext, and the 16-byte tag. Base58 takes at most
-    // 1.3657 characters per byte, and `base58_bound` is the bound used here. A Base58 text has no
-    // character to escape, so the escaped length is the one of the body with an empty text plus the
-    // length of the text. The sums saturate: a count of bytes that passes the width of a 32-bit
-    // target gives the largest bound, not a wrapped one.
+    // The blob is the 12-byte nonce, the ciphertext, and the 16-byte tag. A Base64 text of this
+    // alphabet has no character to escape, so the escaped length is the one of the body with an
+    // empty text plus the length of the text. The sums saturate: a count of bytes that passes the
+    // width of a 32-bit target gives the largest length, not a wrapped one.
     const NONCE_AND_TAG: usize = 12 + 16;
     let blob_len = plain_len.saturating_add(NONCE_AND_TAG);
-    let text_len = seal_error::base58_bound(blob_len);
-    SEALED_ENVELOPE_LEN.saturating_add(text_len)
+    SEALED_ENVELOPE_LEN.saturating_add(base64url::encoded_len(blob_len))
 }
 
 /// Recover the plaintext body string. With a `key` (passworded mesh) the body
@@ -117,7 +113,7 @@ pub fn decrypt_body(body: &str, key: Option<&SymmetricKey>) -> Option<String> {
     match op {
         Ok(SealedBody::Enc { data }) => {
             let key = key?;
-            let blob = bs58::decode(&data).into_vec().ok()?;
+            let blob = base64url::decode(&data).ok()?;
             let plain = seal_error::open_symmetric(key, &blob).ok()?;
             String::from_utf8(plain).ok()
         }
@@ -136,7 +132,7 @@ mod tests {
         SEALED_ENVELOPE_LEN, SealedBody, decrypt_body, encrypt_body, sealed_body_len_bound,
     };
     use habilis_network_property::{Paths, Property, bytes, mutated, text};
-    use habilis_network_protocol::{MessageBody, SymmetricKey};
+    use habilis_network_protocol::{MessageBody, SymmetricKey, base64url};
 
     fn key(byte: u8) -> SymmetricKey {
         SymmetricKey::from([byte; 32])
@@ -147,8 +143,8 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         Property::new(512).check(|input| {
             let raw = String::from_utf8_lossy(&bytes(input, 0..=120)?).into_owned();
-            // Base58 text, so that the decode passes and the seal is what refuses.
-            let data = bs58::encode(bytes(input, 0..=60)?).into_string();
+            // Base64 text, so that the decode passes and the seal is what refuses.
+            let data = base64url::encode(bytes(input, 0..=60)?);
             let sealed = serde_json::to_string(&SealedBody::Enc { data }).expect("serializes");
             assert_eq!(decrypt_body(&sealed, None), None, "no key, no plain text");
             assert_eq!(
@@ -210,11 +206,10 @@ mod tests {
     }
 
     /// A bound is a bound: the sealed text of a body is never shorter than its plain length, so a plain
-    /// length past what the 138 percent product can hold (about 31 MB on a 32-bit target) must give a
-    /// bound that is not below it.
+    /// length near the width of the target must give a bound that is not below it.
     #[test]
     fn the_mesh_key_length_bound_never_falls_below_the_plain_length() {
-        for plain_len in [usize::MAX / 138 + 1, usize::MAX / 2, usize::MAX - 28] {
+        for plain_len in [usize::MAX / 4 + 1, usize::MAX / 2, usize::MAX - 28] {
             assert!(
                 sealed_body_len_bound(plain_len) >= plain_len,
                 "the bound of {plain_len} plain bytes is below the plain length"
@@ -228,7 +223,7 @@ mod tests {
     fn the_mesh_key_length_bound_does_not_overflow_and_equals_the_built_text() {
         let built = |plain_len: usize| {
             let blob_len = plain_len + 12 + 16;
-            let data = "1".repeat(blob_len * 138 / 100 + 1);
+            let data = "A".repeat((blob_len * 4).div_ceil(3));
             let body = serde_json::to_string(&SealedBody::Enc { data }).expect("a body");
             serde_json::to_string(&body).expect("a string").len()
         };

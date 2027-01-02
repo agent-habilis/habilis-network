@@ -22,6 +22,7 @@ mod path_action;
 mod path_change;
 pub(crate) use path_change::NO_PATH_GRACE;
 mod path_kind;
+mod places;
 mod regraft;
 mod relay_refused;
 mod step;
@@ -37,11 +38,12 @@ pub(crate) use grafts::{
 pub(crate) use kinds::{any_not_udp, best_kind, open_paths, pair_kind, selected_kind};
 #[cfg(test)]
 pub(crate) use lanes::is_lane_offer;
-pub(crate) use lanes::{lane_pick, plan_lane_offers, top_up_lane_offers};
+pub(crate) use lanes::{plan_lane_offers, top_up_lane_offers};
 pub(crate) use nudge_addrs::NudgeAddrs;
 pub(crate) use path_action::path_action;
 pub(crate) use path_change::PathChange;
 pub(crate) use path_kind::PathKind;
+pub(crate) use places::Places;
 pub(crate) use regraft::{refill_isolated, regraft_due};
 pub(crate) use relay_refused::{RefusalEffect, RelayRefused, is_relay_refusal};
 pub(crate) use step::step;

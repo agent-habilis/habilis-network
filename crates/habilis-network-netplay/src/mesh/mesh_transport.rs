@@ -120,17 +120,13 @@ impl<T: Config> MeshTransport<T> {
 
     /// Every peer we can address, as `(public key, nickname)`.
     pub fn known_peers(&self) -> impl Iterator<Item = (AuthorKey, Nickname)> {
-        let peers: Vec<(AuthorKey, Nickname)> = self
-            .mailboxes
-            .directory
-            .lock()
-            .map(|directory| {
+        let peers: Vec<(AuthorKey, Nickname)> =
+            self.mailboxes.directory.lock().map_or_default(|directory| {
                 directory
                     .iter()
                     .map(|(pubkey, nickname)| (*pubkey, nickname.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         peers.into_iter()
     }
 }

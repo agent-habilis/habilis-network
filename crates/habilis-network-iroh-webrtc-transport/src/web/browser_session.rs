@@ -1,5 +1,7 @@
 use iroh_base::EndpointId;
 
+use crate::HeldSessions;
+
 use std::fmt;
 /// A negotiated browser session attached into a [`BrowserHubTransport`](super::BrowserHubTransport).
 ///
@@ -19,6 +21,8 @@ use std::fmt;
 pub struct BrowserSession {
     /// The endpoint id of the peer.
     pub remote: EndpointId,
+    /// Names this session and no other, for [`detach_held`](crate::WebRtcHandle::detach_held).
+    pub attached: HeldSessions,
 }
 
 impl fmt::Debug for BrowserSession {
@@ -26,6 +30,7 @@ impl fmt::Debug for BrowserSession {
         formatter
             .debug_struct("BrowserSession")
             .field("remote", &self.remote)
+            .field("attached", &self.attached)
             .finish()
     }
 }

@@ -7,9 +7,9 @@ use super::peer_info_flood::PeerInfoFlood;
 use super::visit::VisitFacts;
 use super::{
     BeaconNote, DirectCounts, DirectState, Exposure, FrameOverheads, HeardBook, IdleCounters,
-    JoinAsk, KeyOfError, Latch, LinkLossPlan, MeshChunks, MeshSecrets, ObserverBook, Overlay,
-    PingRound, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot, Standing,
-    StateInit, Syncing, key_of_error, watchdog,
+    JoinAsk, KeyOfError, LaneAsker, Latch, LinkLossPlan, MeshChunks, MeshSecrets, ObserverBook,
+    Overlay, PingRound, QuietBook, Reach, RendezvousFlag, RivalFlag, RosterEntry, RosterSnapshot,
+    Standing, StateInit, Syncing, key_of_error, watchdog,
 };
 #[cfg(feature = "multihop")]
 use super::{EarlyVector, ParkedLinkStates};
@@ -20,6 +20,8 @@ use crate::daemon::reassembly::{ReassemblyStore, ShardCache, ShardIngest};
 use crate::daemon::setup::LiveCount;
 use crate::daemon::takeover::Takeover;
 use crate::member_role::MemberRole;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::topology::OwnNetworks;
 
 #[cfg(feature = "host")]
 use crate::daemon::keep_fresh::KeepFresh;
@@ -458,6 +460,13 @@ impl ChannelDocs {
     }
 }
 
+/// Why a lane session is wanted for a peer, and since when.
+#[derive(Debug, Clone, Copy)]
+struct LaneWant {
+    since: Instant,
+    asker: LaneAsker,
+}
+
 /// What the receive path remembers about frames it handled or refused. Each set is bounded.
 #[derive(Debug)]
 pub(crate) struct ReceiveMemory {
@@ -682,9 +691,9 @@ pub struct EventLoopState {
     pub(crate) join_ask: JoinAsk<Instant, EndpointId>,
     /// The peers that refused a `Neighbor` request, and the wait before they are asked again.
     pub(crate) graft_backoff: graft_backoff::GraftBackoff,
-    /// The lane peers that a frame is held for, and since when. Such a peer is offered a
-    /// session although nothing was sent over a connection yet.
-    lane_wanted: HashMap<EndpointId, Instant>,
+    /// The lane peers that a frame or unprompted pass wants a session for, and since when. Such a
+    /// peer is offered a session although nothing was sent over a connection yet.
+    lane_wanted: HashMap<EndpointId, LaneWant>,
     /// The direct-path probes that run, by peer. Each probe holds the other end and hands it on
     /// with its verdict, so an entry is dead once the loop has read the verdict.
     pub(crate) direct_probes: HashMap<EndpointId, Weak<()>>,
@@ -860,6 +869,10 @@ pub struct EventLoopState {
     /// Independent of `linked_endpoints` by design (unicast can reach a
     /// non-neighbor). See [`crate::transport`].
     pub(crate) unicast_pool: transport::UnicastPool,
+    /// The watch over the interfaces of this computer, which names the place of a direct path.
+    /// `None` until the loop starts it, and where the operating system gives none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) own_networks: Option<OwnNetworks>,
     /// The multi-hop transport handle, when the mesh policy registered it
     /// on the peer endpoint. Owns the routing table (fed from received
     /// `LinkState` frames) and the underlay endpoint. `None` when multihop is off
@@ -1240,6 +1253,8 @@ impl EventLoopState {
             probe_backoff: ProbeBackoff::default(),
             local_udp_transport: UdpTransport::Present,
             unicast_pool: transport::UnicastPool::disconnected(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_networks: None,
             #[cfg(feature = "multihop")]
             multihop: None,
             #[cfg(feature = "multihop")]
@@ -1485,7 +1500,7 @@ impl EventLoopState {
             .webrtc
             .as_ref()
             .is_some_and(|handle| handle.has_session(&eid));
-        if webrtc_active || self.webrtc_admission.negotiating(eid) {
+        if webrtc_active || self.webrtc_admission.holds_round(eid) {
             return false;
         }
         let untried_webrtc = self.webrtc.is_some()
@@ -1561,19 +1576,38 @@ impl EventLoopState {
         }
     }
 
-    /// A frame is held for the lane peer `peer` at `now`: its session is wanted.
+    /// A frame is held for the lane peer `peer` at `now`: its session is wanted on demand.
     pub(crate) fn want_lane_session(&mut self, peer: EndpointId, now: Instant) {
-        let window = LANE_WANTED;
-        self.lane_wanted
-            .retain(|_, since| now.saturating_duration_since(*since) < window);
-        self.lane_wanted.insert(peer, now);
+        self.want_lane_session_for(peer, LaneAsker::Send, now);
     }
 
-    /// Whether a frame was held for `peer` within the last `LANE_WANTED`.
-    pub(crate) fn lane_session_wanted(&self, peer: EndpointId, now: Instant) -> bool {
+    /// A lane session is wanted for `peer` at `now`, by `asker`. An asker never replaces or renews the unexpired
+    /// want of a stronger one.
+    pub(crate) fn want_lane_session_for(
+        &mut self,
+        peer: EndpointId,
+        asker: LaneAsker,
+        now: Instant,
+    ) {
+        let window = LANE_WANTED;
         self.lane_wanted
-            .get(&peer)
-            .is_some_and(|since| now.saturating_duration_since(*since) < LANE_WANTED)
+            .retain(|_, want| now.saturating_duration_since(want.since) < window);
+        if self.lane_asker(peer, now) > Some(asker) {
+            return;
+        }
+        self.lane_wanted
+            .insert(peer, LaneWant { since: now, asker });
+    }
+
+    /// Whether a lane session is wanted for `peer` within the last `LANE_WANTED`.
+    pub(crate) fn lane_session_wanted(&self, peer: EndpointId, now: Instant) -> bool {
+        self.lane_asker(peer, now).is_some()
+    }
+
+    /// Who asked for `peer`'s lane session within the last `LANE_WANTED`.
+    pub(crate) fn lane_asker(&self, peer: EndpointId, now: Instant) -> Option<LaneAsker> {
+        let want = self.lane_wanted.get(&peer)?;
+        (now.saturating_duration_since(want.since) < LANE_WANTED).then_some(want.asker)
     }
 
     /// A proven pair lost its gossip link: what follows is one plan, from the verdict of the pair, the path that it
@@ -1607,7 +1641,7 @@ impl EventLoopState {
             }
             LinkLossPlan::RelayRace => {
                 let address = self.member_address_of(peer)?;
-                self.want_lane_session(peer, now);
+                self.want_lane_session_for(peer, LaneAsker::LostLink, now);
                 Some(address)
             }
             LinkLossPlan::Leave => None,
@@ -1848,6 +1882,11 @@ impl EventLoopState {
         hinted.chain(retained).any(|address| address.id == endpoint)
     }
 
+    /// Whether a member goes by `endpoint`: a dial hint of a nickname names it, or the address of a member does.
+    pub(crate) fn is_named(&self, endpoint: EndpointId) -> bool {
+        self.endpoint_is_bound(endpoint) || self.member_address_of(endpoint).is_some()
+    }
+
     /// Drop the state of an endpoint that no nickname binds any more. A linked endpoint keeps its
     /// proof, direct path and backoff for the regraft after the link loss. The path watch goes:
     /// nothing names this endpoint, and a stale entry nudges it on each tick. A later sweep drops
@@ -1938,11 +1977,16 @@ impl EventLoopState {
     /// Clear reconnect state for an endpoint whose peer sent a confirmed goodbye (`Signed` or
     /// `Replaced`). Runs immediately on `Left` even while the gossip link is still draining
     /// (`LEFT_PROPAGATION`), so `NeighborDown` 500ms later cannot regraft or relay-race back to
-    /// the dead endpoint, and `heal::rebridge_known` will not re-dial it.
+    /// the dead endpoint, and `heal::rebridge_known` and `lan::ask_unlinked_again` will not re-dial it.
     pub(crate) fn clear_departed_reconnect_state(&mut self, endpoint: EndpointId) {
         self.known_endpoints.remove(&endpoint);
         self.direct.remove(&endpoint);
+        // A verdict that waits for the loop, or that comes later, is of a peer that left: it grafts nobody.
+        self.direct_probes.remove(&endpoint);
+        self.webrtc_admission.give_up_rounds_of(endpoint);
         self.regraft_at.remove(&endpoint);
+        self.clear_lane_wanted(endpoint);
+        self.lan_grafts.forget(&endpoint);
         self.address_book.remove_endpoint_info(endpoint);
         self.unicast_pool.forget_addr(endpoint);
     }
@@ -1953,12 +1997,14 @@ impl EventLoopState {
         self.drop_endpoint_state(endpoint);
     }
 
-    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, direct path, path
-    /// watch and kind, and its address in the pool. It queues no teardown of the pool.
+    /// The state of `endpoint` that sync code can drop: its address, backoff, proof, rival flag, failed round, want, direct path,
+    /// path watch and kind, and its address in the pool. It queues no teardown of the pool.
     fn drop_endpoint_state(&mut self, endpoint: EndpointId) {
         self.address_book.remove_endpoint_info(endpoint);
         self.webrtc_admission.forget_pace(endpoint);
+        self.webrtc_admission.forget_failed_round(&endpoint);
         self.nudges.forget(&endpoint);
+        self.clear_lane_wanted(endpoint);
         self.graft_backoff.reset(endpoint);
         self.proven_endpoints.forget_endpoint(endpoint);
         self.forget_rival_holder(endpoint);
@@ -2312,8 +2358,7 @@ impl EventLoopState {
     /// and ids are free. The sweep drops them, unless a nickname binds it by then.
     pub(crate) fn unlink(&mut self, peer: EndpointId) {
         self.linked_endpoints.remove(&peer);
-        let named = self.endpoint_is_bound(peer) || self.member_address_of(peer).is_some();
-        if !named && self.rendezvous_id != Some(peer) {
+        if !self.is_named(peer) && self.rendezvous_id != Some(peer) {
             self.insert_orphan(peer);
         }
         if self.linked_endpoints.is_empty() {
@@ -2372,6 +2417,14 @@ impl EventLoopState {
         self.refresh_link_count();
     }
 
+    /// Another node holds the rendezvous now, in the mesh or outside of it: what we read before
+    /// counts for nothing. The free reading goes, our turn to claim goes, and the answer of a probe
+    /// that is out does not count. A claim then needs two new free readings.
+    pub(crate) fn end_claim_for_a_holder(&mut self) {
+        self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
+        self.takeover.holder_came();
+    }
+
     /// A member's `PeerInfo` read: `flag.held` says it holds the rendezvous. A flag from a
     /// proven sender is remembered whether we hold the rendezvous or not. When we hold it too and
     /// the sender has a lower id, our next ask of who serves the rendezvous comes now
@@ -2395,8 +2448,7 @@ impl EventLoopState {
         if self.rival_holders.insert(signer, sender) != Some(sender) {
             // What was read before this holder came says nothing once it leaves. A flag repeats
             // with each `PeerInfo`, so only the first one counts.
-            self.rendezvous_flags.remove(&RendezvousFlag::ProbeReadFree);
-            self.takeover.holder_came();
+            self.end_claim_for_a_holder();
         }
         // It is in the mesh: no `Join` waits for it any more.
         self.later_rungs.join_wanted.remove(&sender);
@@ -2656,7 +2708,8 @@ impl EventLoopState {
     /// The rendezvous arbitration was reopened or settled, so the previous
     /// probe's free reading describes a world that is gone. Pairing it with
     /// one fresh reading claims on what is effectively a single probe, which
-    /// is the rival copy the two-verdict rule exists to stop.
+    /// is the rival copy the two-verdict rule exists to stop. The answer of a probe that is out
+    /// describes that world too, so it does not count.
     ///
     /// The same goes for a refusal of our offers: after a failover the
     /// rendezvous keeps its id, and the old holder's "at my cap" is not the new
@@ -2691,6 +2744,13 @@ impl EventLoopState {
         self.direct_probes
             .get(&peer)
             .is_some_and(|probe| probe.strong_count() > 0)
+    }
+
+    /// Whether something runs that can prove or refute the direct path to `peer`: a probe, or a round for a session. A
+    /// `Pending` mark counts only while this holds. A round that fails leaves no verdict, so its mark stays and
+    /// waits for nothing.
+    pub(crate) fn proof_is_awaited(&self, peer: EndpointId) -> bool {
+        self.probe_in_flight(peer) || self.webrtc_admission.holds_round(peer)
     }
 
     /// Whether a remote endpoint that is not our own beacon proved itself lately, or we hold

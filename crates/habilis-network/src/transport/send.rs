@@ -340,6 +340,69 @@ mod tests {
         });
     }
 
+    /// **A courtesy reply whose connection goes takes no place for itself.** The peer closes the warm connection under
+    /// the reply, and another peer has the one unit of the ceiling by then.
+    #[test]
+    fn a_courtesy_reply_whose_connection_was_lost_dials_nobody_at_the_ceiling() {
+        use crate::transport::admission::SignalAdmission;
+        use tokio::sync::oneshot;
+
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let bind = |alpns| {
+                iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .alpns(alpns)
+                    .bind()
+            };
+            let server = bind(vec![transport::UNICAST_ALPN.to_vec()])
+                .await
+                .expect("a server");
+            let client = bind(Vec::new()).await.expect("a client");
+            lookup::add_peer_addr(&lookup::address_book(&client), server.addr());
+            let peer = server.id();
+            let pool = transport::UnicastPool::new(client.clone(), false);
+            let admission = SignalAdmission::new(1);
+            pool.set_admission(admission.clone());
+            let mut state = fresh_state();
+            state.unicast_pool = pool.clone();
+            let (reached_tx, reached) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel();
+            let serving = task::spawn(async move {
+                let incoming = server.accept().await.expect("a dial");
+                let connection = incoming.await.expect("a connection");
+                let _streams = connection.accept_bi().await.expect("the reply");
+                let _ = reached_tx.send(());
+                let _ = release_rx.await;
+                connection.close(0u32.into(), b"lost");
+                server
+            });
+            pool.warm_or_dial(peer).await.expect("a warm connection");
+            let frame = directed_msg().serialize().expect("serialize");
+            assert!(
+                super::send_best_effort(peer, frame, &state).await,
+                "the reply goes on the warm connection"
+            );
+            reached.await.expect("the peer reads the reply");
+
+            admission.note_success(endpoint_id(7));
+            let _ = release.send(());
+
+            let dials = async {
+                while !pool.is_dialing(peer) {
+                    tokio_time::sleep(std_Duration::from_millis(1)).await;
+                }
+            };
+            let dialed = tokio_time::timeout(std_Duration::from_millis(500), dials).await;
+            assert!(
+                dialed.is_err(),
+                "the reply dials for a place of another peer"
+            );
+            let answerer = serving.await.expect("the server ends");
+            answerer.close().await;
+            client.close().await;
+        });
+    }
+
     /// A loopback endpoint with no relay, and a gossip sender on a peerless
     /// topic: the real pieces a directed send needs, and nothing reachable.
     async fn loopback_node() -> (iroh::Endpoint, transport::MeshSender) {
@@ -700,6 +763,208 @@ mod tests {
                         .is_ok_and(|frame| frame.is_some()),
                     "the server read the frame"
                 );
+
+                router.shutdown().await.expect("shutdown");
+                client.close().await;
+            },
+        );
+    }
+
+    /// **An answer is no use of a connection by this node.** This node answers a peer by a dial back, and then an idle
+    /// member has the only unit. 2 passes of the offers leave the peer alone, so nothing goes for it. After a send of
+    /// this node on the same connection, the next pass offers a session, as one that a send asked for. Such a session
+    /// evicts an idle peer: `a_session_evicts_a_cached_peer_when_one_can_go`.
+    #[test]
+    fn a_connection_that_only_answered_asks_for_no_session_at_the_ceiling() {
+        use crate::testing::LaneNode;
+        use crate::transport::admission::SignalAdmission;
+        use crate::transport::ceiling::DialReason;
+        use crate::transport::webrtc::{negotiate_session, retry};
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (frames, mut received) = mpsc::unbounded_channel();
+                let (server, _server_sender) = loopback_node().await;
+                let router = Router::builder(server.clone())
+                    .accept(transport::UNICAST_ALPN, Collect(frames))
+                    .spawn();
+                let node = LaneNode::start().await;
+                let peer = server.id();
+                let mut state = node.state();
+                state.overlay = Overlay::Meshed;
+                state.direct.insert(peer, DirectState::Direct);
+                lookup::add_peer_addr(&lookup::address_book(&node.endpoint), server.addr());
+                // The peer reads as a browser, so the pair needs a session. The book has its UDP address for the frames.
+                let relay: iroh::RelayUrl = "https://relay.invalid".parse().expect("relay url");
+                let browser = iroh::EndpointAddr::new(peer).with_relay_url(relay);
+                state.bind_peer_endpoint(test_key("bob"), nick("bob"), browser);
+                let admission = SignalAdmission::new(1);
+                state.webrtc_admission = admission.clone();
+                state.unicast_pool.set_admission(admission.clone());
+                let mut arrived = async || {
+                    let frame =
+                        tokio_time::timeout(std_Duration::from_secs(10), received.recv()).await;
+                    assert!(frame.is_ok_and(|bytes| bytes.is_some()), "a frame arrives");
+                };
+
+                let answer = directed_msg().serialize().expect("serialize");
+                assert!(
+                    transport::send_dialing_back(peer, answer, &state).await,
+                    "the answer goes out by a dial back"
+                );
+                arrived().await;
+                admission.note_success(endpoint_id(7));
+
+                for _pass in 0..2 {
+                    retry::retry_sessions(&mut state, &node.context());
+                    assert_eq!(
+                        negotiate_session::offer_reason(&state, peer),
+                        DialReason::Unprompted,
+                        "an answer counted as a send, so the session of the peer could evict"
+                    );
+                    assert_eq!(
+                        admission.in_flight(),
+                        0,
+                        "an answer asked for a session at the ceiling"
+                    );
+                }
+
+                let message = directed_msg();
+                let bytes = message.serialize().expect("serialize");
+                let sent = deliver(&message, bytes, &state, &node.sender).await;
+                assert!(sent.is_ok(), "the send of this node goes out: {sent:?}");
+                arrived().await;
+                assert_eq!(
+                    state.unicast_pool.dials_to(peer),
+                    1,
+                    "the send took the connection of the answer"
+                );
+
+                retry::retry_sessions(&mut state, &node.context());
+                assert_eq!(
+                    negotiate_session::offer_reason(&state, peer),
+                    DialReason::Demand,
+                    "a send of this node asks for the session"
+                );
+                assert_eq!(
+                    admission.in_flight(),
+                    1,
+                    "a send of this node waits at the ceiling"
+                );
+                admission.close();
+                router.shutdown().await.expect("shutdown");
+                node.endpoint.close().await;
+            },
+        );
+    }
+
+    /// **No answer of the engine takes a place of a member.** Each answer goes through 1 of these 2 functions. At a full
+    /// node, an answer of the engine goes over an open connection, and none is dialed for it.
+    #[test]
+    fn no_answer_takes_the_place_of_an_idle_member() {
+        use crate::transport::admission::SignalAdmission;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                for (dials_back, is_open) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let row = format!("dials_back {dials_back}, is_open {is_open}");
+                    let (frames, mut received) = mpsc::unbounded_channel();
+                    let (server, _server_sender) = loopback_node().await;
+                    let router = Router::builder(server.clone())
+                        .accept(transport::UNICAST_ALPN, Collect(frames))
+                        .spawn();
+                    let admission = SignalAdmission::new(1);
+                    let hooked = iroh::Endpoint::builder(presets::Minimal)
+                        .relay_mode(iroh::RelayMode::Disabled)
+                        .hooks(admission.connection_hook());
+                    let client: iroh::Endpoint = hooked.bind().await.expect("bind the full node");
+                    let peer = server.id();
+                    let state = state_with_pool(&client, server.addr());
+                    state.unicast_pool.set_admission(admission.clone());
+                    let member = endpoint_id(7);
+                    admission.note_success(member);
+                    if is_open {
+                        let busy = admission.busy(member);
+                        let dialed = state.unicast_pool.warm_or_dial(peer).await;
+                        dialed.expect("dial");
+                        assert!(admission.is_extra(peer), "the member was busy: {row}");
+                        drop(busy);
+                    }
+
+                    let answer = directed_msg().serialize().expect("serialize");
+                    let went_out = if dials_back {
+                        transport::send_dialing_back(peer, answer, &state).await
+                    } else {
+                        transport::send_best_effort(peer, answer, &state).await
+                    };
+
+                    assert_eq!(went_out, is_open, "a dial at a full node: {row}");
+                    if is_open {
+                        let wait = std_Duration::from_secs(10);
+                        let frame = tokio_time::timeout(wait, received.recv()).await;
+                        assert!(frame.is_ok_and(|bytes| bytes.is_some()), "lost: {row}");
+                        assert!(admission.is_extra(peer), "an answer took a unit: {row}");
+                    }
+                    assert!(
+                        admission.last_use(member).is_some(),
+                        "an answer closed an idle member: {row}"
+                    );
+                    assert_eq!(admission.direct_units(), 1, "the units: {row}");
+
+                    router.shutdown().await.expect("shutdown");
+                    client.close().await;
+                }
+            },
+        );
+    }
+
+    /// **A goodbye at a full node takes no unit from a member and still goes out.** The open connections carry the
+    /// goodbyes to their own peers, so none of them may close for the dial of another goodbye.
+    #[test]
+    fn a_goodbye_at_a_full_node_takes_no_unit_and_still_goes_out() {
+        use crate::gossip;
+        use crate::transport::admission::SignalAdmission;
+
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            2,
+            async {
+                let (frames, mut received) = mpsc::unbounded_channel();
+                let (server, _server_sender) = loopback_node().await;
+                let router = Router::builder(server.clone())
+                    .accept(transport::UNICAST_ALPN, Collect(frames))
+                    .spawn();
+                let admission = SignalAdmission::new(1);
+                let hooked = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .hooks(admission.connection_hook());
+                let client: iroh::Endpoint = hooked.bind().await.expect("bind the leaver");
+                let peer = server.id();
+                let mut state = state_with_pool(&client, server.addr());
+                state.peers.insert(test_key("bob"));
+                state.unicast_pool.set_admission(admission.clone());
+                let member = endpoint_id(7);
+                admission.note_success(member);
+
+                let goodbye = open_broadcast().serialize().expect("serialize");
+                gossip::unicast_farewell(&state, &goodbye);
+
+                let frame = tokio_time::timeout(std_Duration::from_secs(10), received.recv()).await;
+                assert!(
+                    frame.is_ok_and(|bytes| bytes.is_some()),
+                    "the goodbye did not go out"
+                );
+                assert!(
+                    admission.is_extra(peer),
+                    "the goodbye took the unit of a member"
+                );
+                assert_eq!(admission.direct_units(), 1, "the member keeps its unit");
 
                 router.shutdown().await.expect("shutdown");
                 client.close().await;

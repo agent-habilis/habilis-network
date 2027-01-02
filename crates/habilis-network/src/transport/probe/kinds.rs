@@ -1,6 +1,7 @@
 //! The kinds of path, and how they rank.
 
 use super::path_kind::PathKind;
+use super::places::Places;
 use crate::topology::{OpenPath, PathLabel};
 
 use iroh::endpoint::{Connection, Path};
@@ -28,7 +29,7 @@ pub(crate) fn selected_kind(connection: &Connection) -> Option<PathKind> {
 }
 
 /// The kind of one path.
-fn kind_of(path: &Path<'_>) -> PathKind {
+pub(super) fn kind_of(path: &Path<'_>) -> PathKind {
     if path.is_ip() {
         PathKind::Udp
     } else if path.is_relay() {
@@ -43,7 +44,7 @@ fn kind_of(path: &Path<'_>) -> PathKind {
 
 /// The open paths of `connection`, each with its round trip. A path with nothing received has none:
 /// its round trip is then the first guess of QUIC and no measure.
-pub(crate) fn open_paths(connection: &Connection) -> Vec<OpenPath> {
+pub(crate) fn open_paths(connection: &Connection, places: &Places<'_>) -> Vec<OpenPath> {
     let paths = connection.paths();
     paths
         .iter()
@@ -53,6 +54,7 @@ pub(crate) fn open_paths(connection: &Connection) -> Vec<OpenPath> {
                 label: PathLabel::from(kind_of(&path)),
                 selected: path.is_selected(),
                 rtt: (stats.udp_rx.datagrams > 0).then_some(stats.rtt),
+                place: places.of(&path),
             }
         })
         .collect()
