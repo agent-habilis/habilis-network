@@ -154,42 +154,44 @@ fn close_ends_the_sessions_of_both_nodes() {
 /// The node that closes is in the middle of a round: the producer answers, or another clone of the consumer opens.
 #[test]
 fn a_node_that_closes_in_the_middle_of_a_round_gets_no_session() {
-    ::habilis_network_test_tracing::run_multi_thread(
-        ::habilis_network_test_tracing::init(),
-        4,
-        async {
-            let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
-            for producer_closes in [true, false] {
-                for cut_ms in [1, 5, 10, 20, 40, 80] {
-                    let (producer_node, consumer_node) = lane_pair(url.as_str()).await;
-                    let hash = producer_node.create().await.hash().clone();
-                    let (closer, other) = if producer_closes {
-                        (producer_node, consumer_node.clone())
-                    } else {
-                        (consumer_node.clone(), producer_node)
-                    };
-                    let sessions = closer.webrtc.clone();
-                    let open = task::spawn(async move { consumer_node.open(&hash).await.is_ok() });
-                    time::sleep(Duration::from_millis(cut_ms)).await;
-
-                    time::timeout(ROUTER_SHUTDOWN, closer.close())
-                        .await
-                        .expect("the close waits for its bound");
-
-                    for _ in 0..50 {
-                        assert_eq!(
-                            sessions.session_count(),
-                            0,
-                            "a session came after a close at {cut_ms} ms, producer {producer_closes}"
-                        );
-                        time::sleep(Duration::from_millis(20)).await;
-                    }
-                    open.abort();
-                    other.close().await;
-                }
-            }
-        },
+    let guard = ::habilis_network_test_tracing::init();
+    // An early close can end a connection to the relay before the relay sets its options.
+    guard.allow_warn(
+        "iroh_relay::server::streams",
+        "Failed to set TCP socket to NO_DELAY",
     );
+    ::habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let (url, _relay) = test_relay::spawn_plain().await.expect("relay");
+        for producer_closes in [true, false] {
+            for cut_ms in [1, 5, 10, 20, 40, 80] {
+                let (producer_node, consumer_node) = lane_pair(url.as_str()).await;
+                let hash = producer_node.create().await.hash().clone();
+                let (closer, other) = if producer_closes {
+                    (producer_node, consumer_node.clone())
+                } else {
+                    (consumer_node.clone(), producer_node)
+                };
+                let sessions = closer.webrtc.clone();
+                let open = task::spawn(async move { consumer_node.open(&hash).await.is_ok() });
+                time::sleep(Duration::from_millis(cut_ms)).await;
+
+                time::timeout(ROUTER_SHUTDOWN, closer.close())
+                    .await
+                    .expect("the close waits for its bound");
+
+                for _ in 0..50 {
+                    assert_eq!(
+                        sessions.session_count(),
+                        0,
+                        "a session came after a close at {cut_ms} ms, producer {producer_closes}"
+                    );
+                    time::sleep(Duration::from_millis(20)).await;
+                }
+                open.abort();
+                other.close().await;
+            }
+        }
+    });
 }
 
 /// A handler of the router whose shutdown never ends.

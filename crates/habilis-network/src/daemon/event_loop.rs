@@ -4280,11 +4280,10 @@ mod leave_in_a_round_tests {
 
     /// A member with no UDP, so that it offers a session to the rendezvous as it starts.
     async fn lane_member(relay: &RelayUrl, mesh: Option<String>) -> EventLoopConfig {
-        let options = membership::JoinOptions::default()
-            .mesh(mesh)
+        let on_the_relay = membership::JoinOptions::default()
             .lookup(vec![Lookup::Relay])
-            .transport(vec![Transport::WebRtc])
             .relay_urls(vec![relay.to_string()]);
+        let options = on_the_relay.mesh(mesh).transport(vec![Transport::WebRtc]);
         let (kind, author) = membership::resolve_kind(&options, None).expect("a kind");
         let params = SetupParams::new(author, embed::SilentSink).max_connections(8);
         setup_mesh(kind, params).await.expect("a mesh sets up")
