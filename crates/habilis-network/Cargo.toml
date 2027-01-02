@@ -186,7 +186,7 @@ signal-hook = { workspace = true, optional = true }
 tokio.workspace = true
 # The interface watch that names the place of a direct path (`topology::OwnNetworks`). The copy
 # that `iroh` already pulls in, whose own monitor it does not give out.
-netwatch = "0.20.3"
+netwatch = { version = "0.20.3", git = "https://github.com/agent-habilis/net-tools", rev = "859f74e3a313bf6f2a447884c6e21ce85aceafa8" }
 habilis-network-iroh-webrtc-transport = { path = "../habilis-network-iroh-webrtc-transport", features = ["native"] }
 # iroh's own defaults, re-added by name because the workspace entry turns them
 # off for the browser's sake. `unstable-net-report` is what 1.0.0 gated

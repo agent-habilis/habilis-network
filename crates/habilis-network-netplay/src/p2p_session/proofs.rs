@@ -63,6 +63,37 @@ fn the_peers_confirm_the_lowest_frame_all_of_them_have() {
     kani::cover!(confirmed == Confirmation::Everyone, "no live peer");
 }
 
+/// No frame number makes the list panic, up to the last frame that an `i32` holds, at the interval that the session
+/// uses. The ring has four frames, so that the list has at most two.
+#[kani::proof]
+#[kani::unwind(4)]
+fn the_frames_due_for_a_checksum_never_overflow() {
+    let confirmed: i32 = kani::any();
+    let published: i32 = kani::any();
+
+    let due = p2p_session::checksums_due(
+        Frame::new(confirmed),
+        Frame::new(published),
+        p2p_session::CHECKSUM_EVERY,
+        4,
+    );
+
+    for frame in &due {
+        assert!(
+            frame.get() > published && frame.get() <= confirmed,
+            "a due frame is past what was handled, and it is confirmed"
+        );
+    }
+    kani::cover!(
+        confirmed == i32::MAX && due.len() == 1,
+        "the last multiple before the end of the range is due"
+    );
+    kani::cover!(
+        published > i32::MAX - 4 && due.is_empty(),
+        "no multiple is left"
+    );
+}
+
 /// The frames due for a checksum are the multiples of the interval past what was handled and at or below the confirmed frame, oldest first, each
 /// once, and the last of them is the highest multiple that is confirmed: no call that confirms several frames skips one.
 #[kani::proof]

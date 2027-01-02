@@ -89,7 +89,7 @@ impl ChunkPointer {
             return None;
         }
         let wire: PointerWire = serde_json::from_value(object.get(CHUNKS_KEY)?.clone()).ok()?;
-        let root = Root::try_from(wire.root.as_str()).ok()?;
+        let root: Root = wire.root.parse().ok()?;
         Some(Self {
             root,
             size: wire.size,

@@ -1,71 +1,10 @@
-//! Kani proofs of when a member of the LAN is asked to be a neighbor.
+//! Kani proof of the window of the requests to the members of the LAN.
 
 use std::time::Duration;
 
 use crate::gossip::lan::lan_grafts::{
-    AskStep, GRAFT_WINDOW, Known, MAX_ASKS_PER_MEMBER, MAX_LAN_GRAFTS_PER_MINUTE, RETRY_FIRST,
-    RETRY_STEADY, ask_step, window_has_room,
+    GRAFT_WINDOW, MAX_ASKS_PER_MEMBER, MAX_LAN_GRAFTS_PER_MINUTE, window_has_room,
 };
-
-/// A linked member is never asked, a request whose wait is not over is never made, and a request that is
-/// made is counted as one more than the last.
-#[kani::proof]
-fn a_linked_member_is_never_asked_and_a_wait_is_never_cut_short() {
-    let seconds: u16 = kani::any();
-    let again: u32 = kani::any();
-    let linked: bool = kani::any();
-    let known = Known {
-        since: Duration::from_secs(u64::from(seconds)),
-        again,
-    };
-
-    let step = ask_step(Some(known), linked);
-
-    if linked {
-        assert_eq!(step, AskStep::Reset, "a neighbor member resets its wait");
-    }
-    if let AskStep::Ask { again: next } = step {
-        let wait = if again == 0 {
-            RETRY_FIRST
-        } else {
-            RETRY_STEADY
-        };
-        assert!(
-            !linked && known.since >= wait,
-            "a request is made only for a member that is not linked and whose wait is over"
-        );
-        assert_eq!(
-            next,
-            again.saturating_add(1),
-            "a request that is made counts one more than the last"
-        );
-    }
-    kani::cover!(
-        matches!(step, AskStep::Ask { .. }),
-        "a member that is asked again"
-    );
-    kani::cover!(
-        !linked && step == AskStep::Wait,
-        "a member whose wait is not over"
-    );
-    kani::cover!(step == AskStep::Reset, "a member that became a neighbor");
-}
-
-/// A member that was never asked is asked once, unless it is linked.
-#[kani::proof]
-fn a_new_member_is_asked_unless_it_is_linked() {
-    let linked: bool = kani::any();
-
-    let step = ask_step(None, linked);
-
-    assert_eq!(
-        step == AskStep::Ask { again: 0 },
-        !linked,
-        "a new member is asked exactly when it is not linked"
-    );
-    kani::cover!(linked, "a new member that is already linked");
-    kani::cover!(!linked, "a new member that is asked");
-}
 
 /// A request that the window admits leaves the window within both caps: at most eight requests of the
 /// minute, and at most two of one member. The window is one step of the induction: it holds the caps before

@@ -10,9 +10,10 @@ use super::{graft_request, lanes, regraft};
 use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::{DirectState, EventLoopState};
+use crate::daemon::state::{DirectState, EventLoopState, LaneAsker};
 use crate::transport::payload_path::{PROBE_DEADLINE, wait_direct_in};
 use crate::transport::webrtc::offer::Origin;
+use crate::transport::webrtc::session_policy::PassWant;
 use crate::transport::{RoundEpoch, webrtc};
 use crate::util::clock::Instant;
 
@@ -145,7 +146,10 @@ pub(crate) fn ensure_direct_from(
         Some(handle) if handle.has_session(&peer) => LaneSession::Attached,
         Some(_) => LaneSession::Absent,
     };
-    let known = state.direct.get(&peer).copied();
+    // A `Pending` that waits for nothing is no record: the peer is as one that nobody asked yet.
+    let recorded = state.direct.get(&peer).copied();
+    let known =
+        recorded.filter(|known| *known != DirectState::Pending || state.proof_is_awaited(peer));
     // At its ceiling the node probes nobody: a probe evicts nobody, and a verdict that it did not
     // run is none. The alive tick asks again when a unit is free.
     let room = || state.unicast_pool.has_room_for_unprompted_dial(peer);
@@ -168,7 +172,7 @@ pub(crate) fn ensure_direct_from(
             // for ever, and no member would link to another.
             state.direct.entry(peer).or_insert(DirectState::Pending);
             if want_session {
-                state.want_lane_session(peer, Instant::now());
+                state.want_lane_session_for(peer, LaneAsker::Pass, Instant::now());
                 let admitted = webrtc::negotiate_session::negotiate_session_from(
                     state,
                     context,
@@ -386,8 +390,7 @@ pub(crate) async fn retry_direct(
     for address in rest {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
-    let pick = lanes::lane_pick();
-    for address in lanes::plan_lane_offers(lane, state.webrtc_admission.in_flight(), pick) {
+    for address in lanes::plan_lane_offers(state, context, lane, PassWant::Marked) {
         lanes::retry_one(state, context, address, distrust_links).await;
     }
 }

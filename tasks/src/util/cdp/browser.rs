@@ -59,8 +59,7 @@ impl Browser {
             process::id(),
             time::SystemTime::now()
                 .duration_since(time::UNIX_EPOCH)
-                .map(|since| since.as_millis())
-                .unwrap_or_default()
+                .map_or_default(|since| since.as_millis())
         ));
         fs::create_dir_all(&profile)
             .map_err(|error| Skip(format!("could not create the Chrome profile: {error}")))?;

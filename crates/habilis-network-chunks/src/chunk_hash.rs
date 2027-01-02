@@ -1,4 +1,5 @@
 use std::fmt;
+use std::str::FromStr;
 
 use crate::ChunkError;
 
@@ -93,10 +94,10 @@ impl From<[u8; 32]> for ChunkHash {
 ///
 /// # Errors
 /// [`ChunkError::Malformed`] when the text is not exactly 64 hex digits, or is not hex.
-impl TryFrom<&str> for ChunkHash {
-    type Error = ChunkError;
+impl FromStr for ChunkHash {
+    type Err = ChunkError;
 
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         digest_from_hex(text, "chunk hash").map(Self)
     }
 }
@@ -138,10 +139,10 @@ impl From<[u8; 32]> for Root {
 ///
 /// # Errors
 /// [`ChunkError::Malformed`] when the text is not exactly 64 hex digits, or is not hex.
-impl TryFrom<&str> for Root {
-    type Error = ChunkError;
+impl FromStr for Root {
+    type Err = ChunkError;
 
-    fn try_from(text: &str) -> Result<Self, Self::Error> {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         digest_from_hex(text, "root").map(Self)
     }
 }

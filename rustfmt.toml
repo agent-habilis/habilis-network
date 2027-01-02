@@ -1,6 +1,4 @@
-# `imports_granularity` is unstable, so it needs a nightly rustfmt. rust-toolchain.toml pins a
-# nightly for the whole project, so a plain `cargo fmt --check` (CI) enforces it.
-imports_granularity = "Module"
-# Google Rust Style Guide: hex literals in lower case, and macro matchers formatted like code.
+# Only stable options: rust-toolchain.toml pins a beta, whose rustfmt ignores an unstable one. The rule
+# `import_granularity` of scripts/style-check checks one `use` for each module.
+# Google Rust Style Guide: hex literals in lower case.
 hex_literal_case = "Lower"
-format_macro_matchers = true

@@ -106,6 +106,7 @@ mod tests {
     };
     use std::error::Error as _;
     use std::io;
+    use std::str::FromStr as _;
 
     /// Bytes that differ per position and per seed, so a chunk taken from one
     /// place cannot accidentally equal a chunk taken from another.
@@ -498,25 +499,46 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let hash = chunk_hash(b"payload");
         assert_eq!(
-            ChunkHash::try_from(hash.to_hex().as_str()).expect("hex"),
+            ChunkHash::from_str(hash.to_hex().as_str()).expect("hex"),
             hash,
             "a chunk hash round trips through hex"
         );
         let root = ChunkMap::build(b"payload").root();
         assert_eq!(
-            Root::try_from(root.to_hex().as_str()).expect("hex"),
+            Root::from_str(root.to_hex().as_str()).expect("hex"),
             root,
             "a root round trips through hex"
         );
         assert_eq!(hash.to_hex().len(), 64, "a hex digest is 64 characters");
         assert!(
-            ChunkHash::try_from("nope").is_err(),
+            ChunkHash::from_str("nope").is_err(),
             "a short hex string is refused"
         );
         assert!(
-            ChunkHash::try_from("z".repeat(64).as_str()).is_err(),
+            ChunkHash::from_str("z".repeat(64).as_str()).is_err(),
             "a non-hex string is refused"
         );
+    }
+
+    #[test]
+    fn a_text_of_a_wrong_length_or_with_a_non_hex_digit_is_malformed() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let short = "0".repeat(63);
+        for text in [
+            String::new(),
+            short.clone(),
+            "0".repeat(65),
+            format!("{short}g"),
+        ] {
+            assert!(
+                matches!(ChunkHash::from_str(&text), Err(ChunkError::Malformed(_))),
+                "a chunk hash is not {text:?}"
+            );
+            assert!(
+                matches!(Root::from_str(&text), Err(ChunkError::Malformed(_))),
+                "a root is not {text:?}"
+            );
+        }
     }
 
     /// The length guard counts bytes but the old decoder sliced the `&str`,
@@ -533,11 +555,11 @@ mod tests {
             "non-ascii hex of the right byte length has 64 bytes"
         );
         assert!(
-            ChunkHash::try_from(text.as_str()).is_err(),
+            ChunkHash::from_str(text.as_str()).is_err(),
             "non-ascii hex is refused for a chunk hash"
         );
         assert!(
-            Root::try_from(text.as_str()).is_err(),
+            Root::from_str(text.as_str()).is_err(),
             "non-ascii hex is refused for a root"
         );
     }
@@ -572,15 +594,15 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let upper = "0123456789ABCDEF".repeat(4);
         let expected = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef].repeat(4);
-        let hash = ChunkHash::try_from(upper.as_str()).expect("upper-case hex is valid");
+        let hash = ChunkHash::from_str(upper.as_str()).expect("upper-case hex is valid");
         assert_eq!(
             hash.as_bytes().as_slice(),
             expected.as_slice(),
             "upper-case hex decodes to the right bytes"
         );
-        let lower = ChunkHash::try_from(upper.to_lowercase().as_str()).expect("lower-case hex");
+        let lower = ChunkHash::from_str(upper.to_lowercase().as_str()).expect("lower-case hex");
         assert_eq!(hash, lower, "both cases decode to the same chunk hash");
-        let root = Root::try_from(upper.as_str()).expect("upper-case hex is valid");
+        let root = Root::from_str(upper.as_str()).expect("upper-case hex is valid");
         assert_eq!(
             root.as_bytes().as_slice(),
             expected.as_slice(),

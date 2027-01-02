@@ -8,7 +8,7 @@ use habilis_network::iroh::protocol::Router;
 use habilis_network::net::direct::{
     IceProfile, MAX_CONNECTIONS, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor,
     PROBE_DEADLINE, PayloadPath, SignalAdmission, UdpTransport, WebRtcHandle, WebRtcSignalAcceptor,
-    build_peer_webrtc, dial_signal, pair_needs_lane, wait_direct,
+    build_peer_webrtc, open_session, pair_needs_lane, wait_direct,
 };
 use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
@@ -52,6 +52,8 @@ pub struct StreamNode {
     pub(super) endpoint: Endpoint,
     router: Router,
     webrtc: WebRtcHandle,
+    /// The rounds of this node, offered and answered: the signal acceptor holds the same table.
+    admission: SignalAdmission,
     // the node shares the registry with its producers and its acceptor
     registry: Arc<Registry>,
     lookups: LookupOpts,
@@ -123,14 +125,15 @@ impl StreamNode {
                 relay_transport: PayloadPath::from(transport.allows(Transport::Relay)),
             },
         );
+        let admission = SignalAdmission::new(MAX_CONNECTIONS);
         if transports.webrtc {
             let endpoint_id = endpoint.id();
-            let acceptor = WebRtcSignalAcceptor::new(
+            let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
                 webrtc.clone(),
                 endpoint.clone(),
                 producers.clone(),
                 endpoint_id,
-                SignalAdmission::new(MAX_CONNECTIONS),
+                admission.clone(),
                 ice,
             );
             router = router.accept(MESH_WEBRTC_SIGNAL_ALPN, acceptor);
@@ -142,6 +145,7 @@ impl StreamNode {
             endpoint,
             router,
             webrtc,
+            admission,
             registry,
             lookups,
             transport,
@@ -221,11 +225,12 @@ impl StreamNode {
         // path in the address book and can start on the data channel, rather
         // than on the relay a later attach would have to move it off.
         if lane != LanePlan::Skip
-            && let Err(error) = dial_signal(
+            && let Err(error) = open_session(
                 &self.endpoint,
                 &self.producers,
                 hash.address.clone(),
                 &self.webrtc,
+                &self.admission,
                 self.ice,
             )
             .await

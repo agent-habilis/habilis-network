@@ -1,6 +1,7 @@
 //! The dedicated buffer of partial multipart bodies, and its synthesis.
 
-use super::budget_plan::{self, BudgetPlan, Budgets, Held};
+use super::admission::{self, PartialGroups};
+use super::budget_plan::{BudgetPlan, Budgets};
 use super::byte_ledger::ByteLedger;
 use super::group_rules::{self, GroupFacts, GroupFate, ShardFacts, ShardStep};
 use super::slot_map::{self, SlotFill, SlotMap};
@@ -72,6 +73,41 @@ const BUDGETS: Budgets = Budgets {
     author: REASSEMBLY_AUTHOR_BUDGET_BYTES,
     total: REASSEMBLY_TOTAL_BUDGET_BYTES,
 };
+
+impl PartialGroups for HashMap<GroupKey, PartialGroup> {
+    type Key = GroupKey;
+    type Author = AuthorKey;
+    type Group = PartialGroup;
+
+    fn author_of(key: &GroupKey) -> AuthorKey {
+        key.0
+    }
+
+    fn bytes_of(group: &PartialGroup) -> usize {
+        group.bytes
+    }
+
+    /// Lazy: each step scans for the stalest group not yielded yet, so a breach that evicts `k` groups allocates for
+    /// `k` keys.
+    fn stalest_first(
+        &self,
+        may_go: impl Fn(&GroupKey) -> bool,
+    ) -> impl Iterator<Item = (GroupKey, usize)> {
+        let mut yielded: Vec<GroupKey> = Vec::new();
+        iter::from_fn(move || {
+            let candidates = self
+                .iter()
+                .filter(|(other, _)| may_go(other) && !yielded.contains(other));
+            let (stalest, group) = candidates.min_by_key(|(_, group)| group.last_seen)?;
+            yielded.push(stalest.clone());
+            Some((stalest.clone(), group.bytes))
+        })
+    }
+
+    fn remove(&mut self, key: &GroupKey) -> Option<PartialGroup> {
+        HashMap::remove(self, key)
+    }
+}
 
 /// The dedicated buffer partial multipart bodies reassemble in — decoupled
 /// from the seen set so its eviction can never break reassembly, and
@@ -195,24 +231,19 @@ impl ReassemblyStore {
             })
             .collect();
         for (key, group) in &stale {
-            self.release(key.0, group);
+            self.ledger.release(key.0, group.bytes);
         }
         stale.len()
     }
 
-    /// Make room for `charge` under the author and global budgets, by the plan of [`budget_plan::plan`]. The
+    /// Make room for `charge` under the author and global budgets, by [`admission::admit`]. The
     /// author budget evicts *that author's* stalest incomplete groups (a hostile peer exhausts only itself); a
     /// breach that no eviction of the author's fixes refuses the newcomer, and evicts nothing.
     fn admit(&mut self, key: &GroupKey, charge: usize) -> bool {
-        let held = Held {
-            author: self.ledger.held_by(&key.0),
-            total: self.ledger.total,
-        };
-        let plan = budget_plan::plan(BUDGETS, held, charge, || self.stalest_first(&key.0, key));
+        let plan = admission::admit(&mut self.groups, &mut self.ledger, BUDGETS, key, charge);
         match plan {
             BudgetPlan::Admit { evict } => {
                 for victim in &evict {
-                    self.evict(victim);
                     tracing::warn!(
                         target: LOG_TARGET,
                         group = %victim.1,
@@ -238,26 +269,6 @@ impl ReassemblyStore {
                 false
             }
         }
-    }
-
-    /// The groups of `author` other than `except` with the bytes each is charged, the least recently touched first,
-    /// one at a time: each step scans for the stalest group not yielded yet, so a breach that evicts `k` groups
-    /// allocates for `k` keys and a shard that breaches nothing never runs it.
-    fn stalest_first<'store>(
-        &'store self,
-        author: &'store AuthorKey,
-        except: &'store GroupKey,
-    ) -> impl Iterator<Item = (GroupKey, usize)> + 'store {
-        let mut yielded: Vec<GroupKey> = Vec::new();
-        iter::from_fn(move || {
-            let candidates = self
-                .groups
-                .iter()
-                .filter(|(key, _)| key.0 == *author && *key != except && !yielded.contains(key));
-            let (key, group) = candidates.min_by_key(|(_, group)| group.last_seen)?;
-            yielded.push(key.clone());
-            Some((key.clone(), group.bytes))
-        })
     }
 
     /// The partial groups that the store holds, and the bytes that they are charged.
@@ -304,13 +315,7 @@ impl ReassemblyStore {
 
     /// Remove a group and release its budget.
     fn evict(&mut self, key: &GroupKey) -> Option<PartialGroup> {
-        let group = self.groups.remove(key)?;
-        self.release(key.0, &group);
-        Some(group)
-    }
-
-    fn release(&mut self, author: AuthorKey, group: &PartialGroup) {
-        self.ledger.release(author, group.bytes);
+        admission::evict(&mut self.groups, &mut self.ledger, key)
     }
 }
 

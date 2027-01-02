@@ -71,6 +71,7 @@ fn holds_of(
         .as_ref()
         .is_some_and(|handle| handle.has_session(&address.id));
     let pending = direct == Some(&DirectState::Pending)
+        && state.proof_is_awaited(address.id)
         && !rides_its_session(address, state.local_udp_transport, has_session);
     Holds::holding([
         (Hold::Rendezvous, address.id == rendezvous_id),

@@ -34,11 +34,7 @@ impl Ticket {
     /// URL fragment and a copy out of a terminal: no `+`, `/` or `=`.
     #[must_use]
     pub fn encode(&self) -> String {
-        let relay = self
-            .relay
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let relay = self.relay.as_ref().map_or_default(ToString::to_string);
         let relay_len = u16::try_from(relay.len()).unwrap_or(u16::MAX);
         let mut payload = Vec::with_capacity(35 + relay.len());
         payload.push(TICKET_VERSION);

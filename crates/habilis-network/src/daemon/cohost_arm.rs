@@ -109,6 +109,15 @@ pub(super) fn probes_before_claim(cohost: CoHostPolicy) -> bool {
         CoHostPolicy::EagerProbed | CoHostPolicy::Deferred | CoHostPolicy::Never => true,
     }
 }
+
+/// The epoch in which a member probes before it claims. `None` for one that claims with no probe.
+pub(super) fn epoch_to_probe_in(
+    cohost: CoHostPolicy,
+    state: &EventLoopState,
+) -> Option<beacon::ClaimEpoch> {
+    probes_before_claim(cohost).then(|| state.takeover.epoch())
+}
+
 /// Whether this member claims the rendezvous **at startup** (t=0) rather
 /// than deferring to the heal gate ([`may_cohost`]) or never co-hosting.
 /// The eager policies claim immediately so a beacon exists before any
@@ -285,6 +294,7 @@ async fn maybe_cohost_inner(
                 }
                 beacon::Held::Idle
             } else {
+                let epoch = epoch_to_probe_in(arm.policy, state);
                 beacon::walk_ladder(
                     arm.params,
                     context.endpoint,
@@ -293,7 +303,7 @@ async fn maybe_cohost_inner(
                         current,
                         closing: &mut state.beacon_closing,
                     },
-                    probes_before_claim(arm.policy),
+                    epoch,
                     probe,
                     &mut state.rungs,
                 )
@@ -414,6 +424,7 @@ pub(super) async fn maybe_reclaim(
                 }
                 beacon::Held::Idle
             } else {
+                let epoch = epoch_to_probe_in(arm.policy, state);
                 beacon::walk_ladder(
                     arm.params,
                     context.endpoint,
@@ -422,7 +433,7 @@ pub(super) async fn maybe_reclaim(
                         current,
                         closing: &mut state.beacon_closing,
                     },
-                    probes_before_claim(arm.policy),
+                    epoch,
                     probe,
                     &mut state.rungs,
                 )
@@ -704,7 +715,7 @@ pub(super) async fn start_later_rung_probe_if_due(
     let mut wanted = mem::take(&mut state.later_rungs.join_wanted);
     wanted.retain(|holder| {
         state.probe_in_flight(*holder)
-            || state.webrtc_admission.negotiating(*holder)
+            || state.webrtc_admission.holds_round(*holder)
             || !state.webrtc_admission.has_failed_round(holder)
     });
     state.later_rungs.join_wanted = wanted;
@@ -735,21 +746,11 @@ fn address_on_every_relay(holder: EndpointId, ladder: &[RelayUrl]) -> EndpointAd
 /// over UDP. When that found no direct path, the peer can be a browser, so the next ask hands over
 /// the relays, and the plan offers a session. With no `WebRTC` handle there is no session to offer,
 /// so the next ask probes again.
-///
-/// A session round that fails, or ends while an answer is applied, leaves no verdict, so the peer
-/// still reads `Pending`, and the plan would wait for it for ever. A `Pending` with no probe and no
-/// round in flight waits for nothing, and is taken back.
 pub(super) fn address_to_try(
     state: &mut EventLoopState,
     peer: EndpointId,
     relayed: EndpointAddr,
 ) -> EndpointAddr {
-    if state.direct.get(&peer) == Some(&DirectState::Pending)
-        && !state.probe_in_flight(peer)
-        && !state.webrtc_admission.negotiating(peer)
-    {
-        state.direct.remove(&peer);
-    }
     let probed_in_vain = state.direct.get(&peer) == Some(&DirectState::RelayOnly);
     if probed_in_vain {
         state.direct.remove(&peer);
@@ -1495,8 +1496,7 @@ mod tests {
         fn sockets(&self) -> Vec<net::SocketAddr> {
             self.rendezvous
                 .as_ref()
-                .map(|held| held.endpoint.bound_sockets())
-                .unwrap_or_default()
+                .map_or_default(|held| held.endpoint.bound_sockets())
         }
     }
 
@@ -1554,8 +1554,7 @@ mod tests {
     /// stay, no link drops, and the log says that the record was published again.
     #[test]
     fn a_holder_with_no_relay_rung_publishes_again_and_keeps_its_beacon() {
-        let (capture, _guard) = testing::LogCapture::start(tracing::Level::INFO);
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        testing::LogCapture::run(tracing::Level::INFO, |capture| async move {
             let params = public_params();
             let mut holder = Member::new(&params).await;
             holder.claim(&params).await;

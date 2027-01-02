@@ -102,6 +102,9 @@ mod gather;
     )
 )]
 mod verdict;
+// DOM-free, so that its tests run on the host. Only the browser backend runs it.
+#[cfg(any(feature = "web", test))]
+mod disconnect_watch;
 // The browser hub's counter snapshot, with no DOM type in it so that its tests and proofs run on the
 // host.
 mod selected_remote;
@@ -168,6 +171,9 @@ pub mod bench;
 mod bench_error;
 #[cfg(all(feature = "bench", any(feature = "native", feature = "web")))]
 pub use bench_error::BenchError;
+
+mod held_sessions;
+pub use held_sessions::HeldSessions;
 
 #[cfg(any(feature = "native", feature = "web"))]
 mod attach_error;

@@ -246,6 +246,7 @@ impl ChunkStore for InMemoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::pin;
     use std::task::{Context, Poll, Waker};
 
     use super::InMemoryStore;
@@ -258,7 +259,7 @@ mod tests {
         assert_eq!(store.stored_chunks(), 0, "an empty store holds no chunk");
 
         for bytes in [b"one".as_slice(), b"two".as_slice(), b"one".as_slice()] {
-            let mut put = Box::pin(store.put(chunk_hash(bytes), bytes));
+            let mut put = pin::pin!(store.put(chunk_hash(bytes), bytes));
             let mut context = Context::from_waker(Waker::noop());
             assert!(
                 matches!(put.as_mut().poll(&mut context), Poll::Ready(Ok(()))),

@@ -409,7 +409,7 @@ pub(crate) async fn build_peer_multihop_with(
         );
         protocols = protocols.protocol(
             transport::MESH_WEBRTC_SIGNAL_ALPN.to_vec(),
-            underlay_webrtc::UnderlaySignalGate::new(acceptor, allowed.clone()),
+            acceptor.answers(webrtc::Answers::Neighbors(allowed.clone())),
         );
         // A session that attached is used only after a connect that completes, and
         // the nudge is that connect: see `webrtc::nudge_acceptor::nudge_session`.
