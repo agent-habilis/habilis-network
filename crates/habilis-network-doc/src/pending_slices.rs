@@ -139,7 +139,7 @@ where
 #[cfg(test)]
 impl NodePending {
     /// Returns the version held for `key`, or `None` when no frame of it waits.
-    fn held_version(&self, key: &AuthorKey) -> Option<u64> {
+    pub(crate) fn held_version(&self, key: &AuthorKey) -> Option<u64> {
         self.held.get(key).map(|waiting| waiting.version)
     }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
@@ -31,7 +32,10 @@ static LATE: Mutex<Late> = Mutex::new(Late {
     ended: None,
     events: Vec::new(),
 });
-static CAPTURED: Mutex<String> = Mutex::new(String::new());
+static CAPTURED: Mutex<Captured> = Mutex::new(Captured {
+    text: String::new(),
+    start: 0,
+});
 
 #[cfg(not(target_arch = "wasm32"))]
 type Cleanup = Pin<Box<dyn Future<Output = ()>>>;
@@ -128,7 +132,7 @@ where
 /// after the other entry points.
 #[must_use]
 pub fn captured_logs() -> String {
-    CAPTURED.lock().clone()
+    CAPTURED.lock().text.clone()
 }
 
 /// Empties the text that [`captured_logs`] returns, for a test that reads the
@@ -387,11 +391,44 @@ impl<'writer> MakeWriter<'writer> for Capture {
     }
 }
 
+/// The capture buffer. A place in it counts every byte and every clear since the start of the process, so a place
+/// from before a clear never points into later text.
+struct Captured {
+    text: String,
+    /// The place of the first byte of `text`.
+    start: usize,
+}
+
+impl Captured {
+    /// The place after the last byte.
+    fn end(&self) -> usize {
+        self.start + self.text.len()
+    }
+
+    fn clear(&mut self) {
+        // The clear takes a place too: an event just before it has the end of the old text as its place.
+        self.start = self.end() + 1;
+        self.text.clear();
+    }
+
+    /// The text before `place`, or nothing if `place` is from before a clear.
+    fn before(&self, place: usize) -> Option<&str> {
+        self.text.get(..place.checked_sub(self.start)?)
+    }
+}
+
+thread_local! {
+    /// The place after the line of the event that this thread logs now, or nothing if the filter drops that line.
+    static LINE_END: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 struct CaptureWriter;
 
 impl io::Write for CaptureWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        CAPTURED.lock().push_str(&String::from_utf8_lossy(bytes));
+        let mut captured = CAPTURED.lock();
+        captured.text.push_str(&String::from_utf8_lossy(bytes));
+        LINE_END.set(Some(captured.end()));
         Ok(bytes.len())
     }
 
@@ -451,6 +488,7 @@ impl Drop for Guard {
             LATE.lock().ended = Some(self.slot.thread.clone());
         }
         if thread::panicking() {
+            eprint!("{}", captured_context(None));
             return;
         }
         let problems = self.slot.problems();
@@ -458,7 +496,7 @@ impl Drop for Guard {
             problems.is_empty(),
             "the test logged:\n{}{}",
             problems.join("\n"),
-            captured_context()
+            captured_context(self.slot.first_unexpected())
         );
     }
 }
@@ -466,19 +504,29 @@ impl Drop for Guard {
 /// The number of captured lines that a failure prints.
 const CONTEXT_LINES: usize = 200;
 
-/// The last lines of the capture buffer, for a failure of a test that [`init_capturing`] set up.
-/// That buffer reaches no output, so without this text a failure shows only the offending line.
-fn captured_context() -> String {
+/// The number of these lines that come after the first unexpected event.
+const LINES_AFTER: usize = 20;
+
+/// The captured lines around the first unexpected event, for a failure of a test that [`init_capturing`]
+/// set up. That buffer reaches no output, so without this text a failure shows only the offending line.
+/// `event_at` is the end of the buffer when that event came. With no such event, or if its lines were cleared,
+/// these are the last lines. The buffer is shared by the tests of a binary, so the lines can come from a test that
+/// runs beside this one.
+fn captured_context(event_at: Option<usize>) -> String {
     if INSTALLED.get().map(|(mode, _)| *mode) != Some(Mode::Capture) {
         return String::new();
     }
     let captured = CAPTURED.lock();
-    let lines: Vec<&str> = captured.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(CONTEXT_LINES)..];
+    let lines: Vec<&str> = captured.text.lines().collect();
+    let before = event_at.and_then(|at| captured.before(at));
+    let wanted: usize = before.map_or(lines.len(), |text| text.lines().count() + LINES_AFTER);
+    let end = wanted.min(lines.len());
+    let shown = &lines[end.saturating_sub(CONTEXT_LINES)..end];
     format!(
-        "\nthe last {} captured lines:\n{}",
-        tail.len(),
-        tail.join("\n")
+        "\n{} of {} captured lines, up to line {end}:\n{}\n",
+        shown.len(),
+        lines.len(),
+        shown.join("\n")
     )
 }
 
@@ -490,6 +538,16 @@ struct Slot {
 }
 
 impl Slot {
+    /// Where the capture buffer ended when the first event came that no expectation matches.
+    fn first_unexpected(&self) -> Option<usize> {
+        let expected = self.expected.lock();
+        let events = self.events.lock();
+        let first: Option<&Logged> = events.iter().find(|logged| {
+            logged.after.is_some() || !expected.iter().any(|want| want.matches(logged))
+        });
+        first.map(|logged| logged.captured_at)
+    }
+
     fn problems(&self) -> Vec<String> {
         let mut expected = self.expected.lock();
         let mut problems = Vec::new();
@@ -571,6 +629,8 @@ struct Logged {
     /// The live tests that the event is filed under, when there is more than one.
     shared_with: Vec<String>,
     after: Option<String>,
+    /// The length of the capture buffer when the event came.
+    captured_at: usize,
 }
 
 fn worker_note(logged: &Logged) -> String {
@@ -610,6 +670,12 @@ struct Late {
 struct Catch;
 
 impl<S: Subscriber> Layer<S> for Catch {
+    /// Runs before any layer writes the event, so the place of an earlier line does not stay for an event with no line.
+    fn event_enabled(&self, _event: &Event<'_>, _ctx: Context<'_, S>) -> bool {
+        LINE_END.set(None);
+        true
+    }
+
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
@@ -628,6 +694,9 @@ impl<S: Subscriber> Layer<S> for Catch {
         if level == Level::WARN && of_the_host {
             return;
         }
+        // This thread wrote the line of the event just before, and other threads can have written since. An event with
+        // no line has the end of the text as its place.
+        let captured_at: usize = LINE_END.get().unwrap_or_else(|| CAPTURED.lock().end());
         let logged = || Logged {
             level,
             target: target.clone(),
@@ -636,6 +705,7 @@ impl<S: Subscriber> Layer<S> for Catch {
             shared,
             shared_with: Vec::new(),
             after: None,
+            captured_at,
         };
         let ended_worker = shared && test != thread;
         if live.is_empty() || ended_worker {

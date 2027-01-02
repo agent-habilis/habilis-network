@@ -31,6 +31,7 @@ pub(crate) async fn ensure_holder(
     probe_first: bool,
     probe: &mut Option<RivalProbe>,
 ) -> Held {
+    use super::ClaimEpoch;
     use crate::util::clock::Instant;
     use crate::util::tuning::RECLAIM_WINDOW;
     let (reports, mut arrivals) = mpsc::unbounded_channel();
@@ -44,7 +45,7 @@ pub(crate) async fn ensure_holder(
                 current: &mut *current,
                 closing: &mut None,
             },
-            probe_first,
+            probe_first.then(ClaimEpoch::default),
             probe,
             &mut rungs,
         )

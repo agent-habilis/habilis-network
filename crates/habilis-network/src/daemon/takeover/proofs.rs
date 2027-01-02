@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::beacon::ClaimEpoch;
 use crate::daemon::takeover::{self, Ended, Refusal, Refusals, Takeover, Turn};
 use crate::util::clock::SystemTime;
 use crate::util::moment::Moment;
@@ -27,7 +28,8 @@ fn any_second() -> Option<Second> {
 fn any_takeover() -> Takeover<Second> {
     let since = any_second();
     let last = Second(kani::any());
-    let came: bool = kani::any();
+    let ended = [None, Some(Ended::Turn), Some(Ended::NoTurn)];
+    let came: usize = kani::any_where(|index: &usize| *index < 3);
     Takeover {
         refusals: since.map(|since| Refusals { since, last }),
         next_probe: any_second(),
@@ -36,7 +38,8 @@ fn any_takeover() -> Takeover<Second> {
             began: SystemTime::UNIX_EPOCH,
             wait: CLAIM_TURN_STEP,
         }),
-        holder_came: came.then_some(Ended::NoTurn),
+        holder_came: ended[came],
+        epoch: kani::any(),
     }
 }
 
@@ -115,6 +118,39 @@ fn a_new_holder_leaves_nothing_of_a_claim() {
         "the loop learns that a turn ended"
     );
     kani::cover!(had_turn, "a turn ended");
+}
+
+/// Each reset and each new holder ends the epoch: the answer of a probe that started before does
+/// not count, and the answer of one that starts after does. No other step ends it. The steps that
+/// need an `Instant` are in the test `only_a_probe_that_started_after_the_last_reset_counts`.
+#[kani::proof]
+fn only_a_probe_of_the_current_epoch_counts() {
+    let mut takeover = any_takeover();
+    let before = takeover.epoch();
+    let started: ClaimEpoch = kani::any();
+    assert_eq!(
+        takeover.counts(started),
+        started == before,
+        "a probe of another epoch counts"
+    );
+
+    let resets: bool = kani::any();
+    if resets {
+        takeover.reset();
+    } else {
+        takeover.holder_came();
+    }
+
+    assert!(!takeover.counts(before), "the probe started before");
+    assert!(takeover.counts(takeover.epoch()), "the probe starts after");
+
+    let after = takeover.epoch();
+    let _ = takeover.note_refusal(Second(kani::any()));
+    takeover.end_refusals();
+    let _ = takeover.take_holder_came();
+    assert!(takeover.counts(after), "a step that resets nothing");
+    kani::cover!(resets, "a reopened arbitration");
+    kani::cover!(!resets, "a new holder");
 }
 
 /// Refusals are enough only when the first one is older than the close of a beacon.

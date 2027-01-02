@@ -3585,7 +3585,9 @@ mod tests {
     fn the_member_and_the_blob_endpoint_share_one_home_rung() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let (behind, slow_server) = test_relay::spawn_plain().await.expect("a local relay");
-            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(400)).await;
+            // A probe makes 2 connections in sequence. A longer delay does not fit into `RELAY_SPEED_GRACE` on a loaded
+            // machine, and with a shorter one the fast relay is not clearly faster there.
+            let slow = spawn_slow_relay(&behind, std_Duration::from_millis(200)).await;
             let (fast, _fast_server) = test_relay::spawn_plain().await.expect("a local relay");
             let lookups = lookups_on(vec![slow, fast.clone()]);
             let blob = build_peer_endpoint(&lookups)

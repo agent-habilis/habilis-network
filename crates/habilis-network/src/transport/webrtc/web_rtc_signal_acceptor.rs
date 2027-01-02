@@ -1,26 +1,32 @@
 //! The signal acceptor of the `WebRTC` plane: answers an inbound offer.
 
 use std::future::{self, Future};
+#[cfg(test)]
+use std::time::Duration;
 
+use super::answers::Answers;
 use super::ice_profile::IceProfile;
 use super::nudge_acceptor;
 use super::signal_deadlines::SignalDeadlines;
 
 use anyhow::{Context, Result};
-use habilis_network_iroh_webrtc_transport::{MAX_ENVELOPE_BYTES, SignalEnvelope, WebRtcHandle};
+use habilis_network_iroh_webrtc_transport::{
+    HeldSessions, MAX_ENVELOPE_BYTES, SignalEnvelope, WebRtcHandle,
+};
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Accepting, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 
 use crate::transport::LOG_TARGET;
 use crate::transport::admission::{Refusal, SignalAdmission};
+use crate::transport::ceiling::DialReason;
 
 use crate::lookup::EndpointError;
 
-#[cfg(any(feature = "multihop", test))]
-use super::close_code;
-use super::close_code::{CAP_REFUSED, EVICTED, SIGNAL_ABORTED, SIGNAL_FAILED};
+use super::close_code::{
+    CAP_REFUSED, EVICTED, NOT_A_NEIGHBOR, SIGNAL_ABORTED, SIGNAL_CROSSED, SIGNAL_FAILED,
+};
 
 use crate::lookup;
 use iroh::endpoint::ConnectionError;
@@ -99,7 +105,16 @@ pub(crate) fn refused_not_a_neighbor(connection: &Connection) -> bool {
     matches!(
         connection.close_reason(),
         Some(ConnectionError::ApplicationClosed(ref close))
-            if close.error_code.into_inner() == u64::from(close_code::NOT_A_NEIGHBOR)
+            if close.error_code.into_inner() == u64::from(NOT_A_NEIGHBOR)
+    )
+}
+
+/// Whether the peer closed `conn` because its own offer to us runs and wins.
+fn refused_as_crossed(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(ref close))
+            if close.error_code.into_inner() == u64::from(SIGNAL_CROSSED)
     )
 }
 
@@ -112,6 +127,12 @@ pub(crate) fn with_refusal(
 ) -> EndpointError {
     if refused_at_cap(connection) {
         return EndpointError::CapRefused {
+            remote,
+            source: error.into(),
+        };
+    }
+    if refused_as_crossed(connection) {
+        return EndpointError::Crossed {
             remote,
             source: error.into(),
         };
@@ -160,6 +181,10 @@ pub struct WebRtcSignalAcceptor {
     deadlines: SignalDeadlines,
     /// How far ICE may reach — host-only on a loopback mesh.
     ice: IceProfile,
+    answers: Answers,
+    /// Tests only: how long an offer that arrived waits before it is handled, as on a loaded host.
+    #[cfg(test)]
+    handling_delay: Duration,
 }
 
 impl WebRtcSignalAcceptor {
@@ -181,7 +206,17 @@ impl WebRtcSignalAcceptor {
             admission,
             deadlines: SignalDeadlines::DEFAULT,
             ice,
+            answers: Answers::Everyone,
+            #[cfg(test)]
+            handling_delay: Duration::ZERO,
         }
+    }
+
+    /// Answer only the peers of `answers`. A new acceptor answers everyone.
+    #[cfg(feature = "multihop")]
+    pub(crate) fn answers(mut self, answers: Answers) -> Self {
+        self.answers = answers;
+        self
     }
 
     /// Shorten the deadlines, for tests that must not wait 45 real seconds.
@@ -190,9 +225,56 @@ impl WebRtcSignalAcceptor {
         self.deadlines = deadlines;
         self
     }
+
+    /// Handle each offer `delay` after it arrived.
+    #[cfg(test)]
+    pub(crate) fn handling_delay(mut self, delay: Duration) -> Self {
+        self.handling_delay = delay;
+        self
+    }
+
+    /// End the session with the peer of `connection` if its offer proves that the session is dead on its side. `held`
+    /// has the sessions of the moment when the offer arrived, so only a session that was live before the handshake of
+    /// that offer can end.
+    ///
+    /// A peer with a working session never offers again (admission's `HaveSession` refuses its dialer). Without this,
+    /// the recovery from a half-attached session cost the offerer two stale ticks plus our session's idle-out per
+    /// round: observed as about 2 minutes of refused offers to a browser-held rendezvous. The identity is TLS-proven,
+    /// so only the peer itself can end the session.
+    ///
+    /// The offer proves nothing about a session that is newer than the offer. Two offers that cross make one: the
+    /// peer gave its own up for ours, and we can handle it after our round is over. In doubt the session stays: a dead
+    /// one ends at its idle limit, and a live one that ends takes its frames with it.
+    ///
+    /// Not when our own offer to the peer is in flight: the two offers cross, both halves are alive, and the glare rule
+    /// of [`Self::accept`] decides which offer is answered.
+    fn end_dead_session(&self, connection: &Connection, held: &HeldSessions) {
+        let remote = connection.remote_id();
+        let is_given_up = connection.close_reason().is_some();
+        if is_given_up || self.admission.is_offering_to(remote) {
+            return;
+        }
+        if self.handle.detach_held(&remote, held) {
+            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session that is older than a fresh offer");
+        }
+    }
 }
 
 impl ProtocolHandler for WebRtcSignalAcceptor {
+    async fn on_accepting(&self, accepting: Accepting) -> Result<Connection, AcceptError> {
+        // Before the handshake: the peer is not known yet, so this is every session that is older than the offer.
+        // One copy of an id and a count for each session, so the ceiling on the sessions bounds it.
+        let held = self.handle.held_sessions();
+        let connection = accepting.await?;
+        #[cfg(test)]
+        time::sleep(self.handling_delay).await;
+        // `accept` reads the set of neighbors again. A tick between the 2 reads costs at most 1 refused offer.
+        if self.answers.includes(&connection.remote_id()) {
+            self.end_dead_session(&connection, &held);
+        }
+        Ok(connection)
+    }
+
     fn accept(
         &self,
         connection: Connection,
@@ -205,19 +287,15 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // a wasted negotiation.
         let remote = connection.remote_id();
 
-        // An offer from a peer we already hold a session with is itself the
-        // proof that *their* half is gone: a peer with a working session
-        // never re-offers (admission's `HaveSession` refuses its dialer).
-        // Without this, the recovery from a half-attached session cost the
-        // offerer two stale ticks plus our session's idle-out per round —
-        // observed as ~2 minutes of "InFlight"/refused re-offers to a
-        // browser-held rendezvous. The identity is TLS-proven, so only the
-        // peer itself can trigger the detach.
-        // Not when our own offer to the peer is in flight: the two offers cross, both halves are
-        // alive, and the glare rule below decides which offer is answered.
-        let crossing = self.admission.is_offering_to(remote);
-        if !crossing && self.handle.has_session(&remote) && self.handle.detach(&remote) {
-            tracing::debug!(target: LOG_TARGET, %remote, "detached a half-dead session on a fresh offer");
+        if !self.answers.includes(&remote) {
+            tracing::debug!(target: LOG_TARGET, peer = %remote, "signal refused: not a neighbor");
+            connection.close(NOT_A_NEIGHBOR.into(), b"not a neighbor");
+            return future::ready(Ok(()));
+        }
+
+        // The peer gave this offer up before we handled it: nobody waits for an answer.
+        if connection.close_reason().is_some() {
+            return future::ready(Ok(()));
         }
 
         // Admit *before* spawning, in the synchronous prefix of `accept`. Two
@@ -235,15 +313,12 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         // offer of the lower id is answered. The lower id always wins; it refuses a crossed offer
         // of the higher id, as the lower id has always done.
         // Not when we hold a session with it: our round has attached and only has to register, and
-        // the admission below refuses the offer.
-        if remote < self.local
-            && !self.handle.has_session(&remote)
-            && self.admission.preempt_offer(remote)
-        {
-            tracing::debug!(target: LOG_TARGET, %remote, "gave up our offer for the offer of the lower id");
-        }
-        self.admission.note_offer_of(remote);
-        let guard = match self.admission.try_admit(remote, &self.handle) {
+        // the admission refuses the offer.
+        let peer_wins = remote < self.local;
+        let admitted = self
+            .admission
+            .try_admit_answer(remote, &self.handle, peer_wins);
+        let guard = match admitted {
             Ok(guard) => guard,
             Err(reason) => {
                 let (code, why): (u32, &[u8]) = match reason {
@@ -252,6 +327,9 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
                     Refusal::Denied => (SIGNAL_ABORTED, b"denied"),
                     Refusal::AtCapacity => (CAP_REFUSED, b"at capacity"),
                     Refusal::Pinned => (CAP_REFUSED, b"pinned to multihop"),
+                    Refusal::InFlight if self.admission.is_offering_to(remote) => {
+                        (SIGNAL_CROSSED, b"our offer runs")
+                    }
                     Refusal::InFlight | Refusal::HaveSession | Refusal::Cooling => {
                         (SIGNAL_FAILED, b"already negotiating")
                     }
@@ -299,7 +377,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
             .await
             {
                 Ok(Ok(())) => {
-                    if !admission.note_success_of_round(remote, epoch) {
+                    if !admission.note_success_of_round(remote, epoch, DialReason::Unprompted) {
                         connection.close(SIGNAL_ABORTED.into(), b"round given up");
                         return;
                     }

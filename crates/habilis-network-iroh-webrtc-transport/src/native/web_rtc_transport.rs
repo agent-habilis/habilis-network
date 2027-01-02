@@ -18,7 +18,7 @@ use super::session_handle::SessionHandle;
 use super::session_registry::SessionRegistry;
 use super::web_rtc_endpoint::WebRtcEndpoint;
 use crate::attach_error::AttachError;
-use crate::{IN_QUEUE, OUT_QUEUE, custom_addr};
+use crate::{HeldSessions, IN_QUEUE, OUT_QUEUE, custom_addr};
 
 use std::fmt;
 /// Factory for the `WebRTC` datagram lane of one iroh endpoint.
@@ -74,7 +74,8 @@ impl WebRtcTransport {
 
     /// Adopts a negotiated session for `remote` and starts its driver.
     ///
-    /// # Errors
+    /// Gives the value that names this session and no other, for [`detach_held`](Self::detach_held).
+    ///
     /// # Errors
     /// [`AttachError::AlreadyAttached`] when a live session for `remote` already
     /// exists, or [`AttachError::Retired`] when the session ends before it is recorded.
@@ -82,7 +83,7 @@ impl WebRtcTransport {
         &self,
         remote: EndpointId,
         session: NegotiatedSession,
-    ) -> Result<(), AttachError> {
+    ) -> Result<HeldSessions, AttachError> {
         let (out_tx, out_rx) = mpsc::channel(OUT_QUEUE);
         // the drop counter is shared with the session handles
         let dropped_tx = Arc::new(AtomicU64::new(0));
@@ -111,15 +112,29 @@ impl WebRtcTransport {
         let guard = reservation
             .fulfil(SessionHandle::new(out_tx, dropped_tx, watch, task))
             .ok_or(AttachError::Retired(remote))?;
+        let attached = guard.session();
         guard.commit();
         tracing::debug!(%remote, "webrtc session attached");
-        Ok(())
+        Ok(attached)
     }
 
     /// Tears down the session for `remote`, if any. Returns whether one
     /// existed. A later [`Self::attach`] may replace it.
     pub fn detach(&self, remote: &EndpointId) -> bool {
         self.registry.remove(remote)
+    }
+
+    /// The live sessions of this moment, for a later [`detach_held`](Self::detach_held).
+    #[must_use]
+    pub fn held_sessions(&self) -> HeldSessions {
+        self.registry.held()
+    }
+
+    /// Tears down the session for `remote` if it is the one that `held` names. A session that came up later stays.
+    /// Returns whether it was torn down.
+    #[must_use]
+    pub fn detach_held(&self, remote: &EndpointId, held: &HeldSessions) -> bool {
+        self.registry.remove_held(remote, held)
     }
 
     /// Tests only: drop every session at once, which aborts their driver tasks

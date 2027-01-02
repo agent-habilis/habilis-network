@@ -81,7 +81,11 @@ impl PendingOffer {
         let guard: super::transport::BrowserSessionGuard =
             attached.map_err(|error| JsValue::from_str(&error.to_string()))?;
         wait_channel_open(&data_channel, &pc).await?;
+        let session = guard.session();
         guard.commit();
-        Ok(BrowserSession { remote })
+        Ok(BrowserSession {
+            remote,
+            attached: session,
+        })
     }
 }

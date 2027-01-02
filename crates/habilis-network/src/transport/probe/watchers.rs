@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use iroh::EndpointId;
 
 use crate::daemon::handler_ctx::HandlerCtx;
-use crate::daemon::state::{DirectState, EventLoopState};
+use crate::daemon::state::{DirectState, EventLoopState, LaneAsker};
 use crate::transport::webrtc;
 use crate::util::clock::Instant;
 
@@ -63,7 +63,7 @@ pub(crate) fn ensure_watchers(
         .map(|address| address.id)
         .collect();
     for peer in peers {
-        let Some(connection) = state.unicast_pool.used_connection(peer) else {
+        let Some(connection) = state.unicast_pool.carrying_connection(peer) else {
             // Nothing to watch: the pair was never sent to, or the pool closed
             // its connection, and the watcher went with it. The last path kind it
             // reported must go too, or every alive tick connects to the peer
@@ -416,7 +416,16 @@ pub(crate) fn open_lane_after_proof(
     context: &HandlerCtx<'_>,
     peer: EndpointId,
 ) {
-    state.want_lane_session(peer, Instant::now());
+    open_lane(state, context, peer, LaneAsker::Send);
+}
+
+fn open_lane(
+    state: &mut EventLoopState,
+    context: &HandlerCtx<'_>,
+    peer: EndpointId,
+    asker: LaneAsker,
+) {
+    state.want_lane_session_for(peer, asker, Instant::now());
     let has_session = state
         .webrtc
         .as_ref()
@@ -470,6 +479,6 @@ pub(crate) fn prove_routed_pairs(state: &mut EventLoopState, context: &HandlerCt
             );
             continue;
         }
-        open_lane_after_proof(state, context, peer);
+        open_lane(state, context, peer, LaneAsker::Pass);
     }
 }

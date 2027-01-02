@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use crate::cell::MAX_CELL_HOPS;
-use crate::link_metric::LinkMetric;
 use crate::{HandleConfig, link_estimate};
 
 /// Any round trip: whole seconds up to `u64::MAX` and the nanoseconds of a valid `Duration`.
@@ -15,8 +14,10 @@ fn any_duration() -> Duration {
     Duration::new(seconds, nanoseconds)
 }
 
-/// The measured part of any round trip under any loss stays between one quantum and the native cap.
+/// The measured part of any round trip under any loss stays between one quantum and the native cap. It uses the
+/// contract of `raised_part`.
 #[kani::proof]
+#[kani::stub_verified(link_estimate::raised_part)]
 fn the_measured_part_is_bounded_for_every_reading() {
     let rtt = any_duration();
     let loss: u64 = kani::any();
@@ -60,79 +61,73 @@ fn cap_ms() -> u64 {
     u64::from(link_estimate::NATIVE_LINK_MAX - link_estimate::NATIVE_LINK_FLOOR)
 }
 
-/// A rounded round trip of the cap or more raises to the cap, at any loss. Under the cap the division is
-/// too wide for a harness (two symbolic divisions took minutes), so the unit tests sweep the order.
-#[kani::proof]
-fn a_long_round_trip_is_at_the_cap() {
+/// The contract of `raised_part`: the loss never lowers the rounded round trip, and the part never passes the cap.
+/// `the_measured_part_is_bounded_for_every_reading` uses it. The order under the cap is too wide for a harness (two
+/// symbolic divisions took minutes), so the unit tests sweep it.
+#[kani::proof_for_contract(link_estimate::raised_part)]
+fn the_raised_part_is_the_round_trip_or_more_up_to_the_cap() {
     let rounded: u64 = kani::any();
     let loss: u64 = kani::any();
-    kani::assume(rounded >= cap_ms());
 
-    assert_eq!(
-        u64::from(link_estimate::raised_part(rounded, loss)),
-        cap_ms(),
-        "a rounded round trip of the cap or more costs the cap whatever the loss"
+    let part = link_estimate::raised_part(rounded, loss);
+
+    kani::cover!(
+        u64::from(part) == cap_ms() && loss > 750,
+        "a loss past the loss cap"
     );
-    kani::cover!(loss > 750, "a loss past the loss cap");
+    kani::cover!(
+        u64::from(part) == rounded && rounded < cap_ms() && loss == 0,
+        "a link with no loss costs its round trip"
+    );
 }
 
-/// The loss average stays within its cap, and moves toward the sample without passing it.
-#[kani::proof]
-fn the_loss_average_moves_toward_the_sample_and_stays_capped() {
+/// The contract of `averaged_loss`: the average moves toward the sample and does not pass it, so two values under the
+/// loss cap give an average under it. `a_loss_sample_never_passes_the_cap` uses it.
+#[kani::proof_for_contract(link_estimate::averaged_loss)]
+fn the_loss_average_moves_toward_the_sample_and_does_not_pass_it() {
     let previous: u64 = kani::any();
     let sample: u64 = kani::any();
-    kani::assume(previous <= link_estimate::LOSS_MAX_PERMILLE);
-    // `sampled_loss` takes the sample with `min` of the cap, so the sample is under it by construction.
-    kani::assume(sample <= link_estimate::LOSS_MAX_PERMILLE);
 
     let average = link_estimate::averaged_loss(previous, sample);
 
-    assert!(
-        average <= link_estimate::LOSS_MAX_PERMILLE,
-        "the average of two values under the cap is under the cap"
-    );
-    if sample > previous {
-        assert!(
-            previous < average && average <= sample,
-            "a higher sample raises the average, and the average does not pass it"
-        );
-    } else if sample < previous {
-        assert!(
-            sample <= average && average < previous,
-            "a lower sample lowers the average, and the average does not pass it"
-        );
-    } else {
-        assert!(
-            average == previous,
-            "a sample equal to the average keeps it"
-        );
-    }
-    assert!(
-        link_estimate::decayed_loss(previous) <= previous,
-        "a quiet link never gains loss"
-    );
-    kani::cover!(sample > previous, "a sample above the average");
-    kani::cover!(sample < previous, "a sample below the average");
+    kani::cover!(average > previous, "a sample above the average");
+    kani::cover!(average < previous, "a sample below the average");
 }
 
-/// The cost of a link is never the unusable cost, so the graph keeps the link.
+/// A quiet link never gains loss.
 #[kani::proof]
-fn a_link_cost_is_never_the_infinite_cost() {
+fn a_decayed_loss_is_never_higher() {
+    let loss: u64 = kani::any();
+    kani::assume(loss <= link_estimate::LOSS_MAX_PERMILLE);
+
+    assert!(
+        link_estimate::decayed_loss(loss) <= loss,
+        "a decay takes a part of the loss away"
+    );
+    kani::cover!(
+        link_estimate::decayed_loss(loss) < loss,
+        "a loss that decays"
+    );
+}
+
+/// The contract of `link_cost`: the cost is never the unusable cost, so the graph keeps the link, and it is never under
+/// the floor of the node. `a_route_through_a_browser_costs_more_than_any_native_route` uses it.
+#[kani::proof_for_contract(link_estimate::link_cost)]
+fn a_link_cost_is_usable_and_never_under_the_floor() {
     let floor: u32 = kani::any();
     let has_measure: bool = kani::any();
     let measured: u32 = kani::any();
 
     let cost = link_estimate::link_cost(floor, has_measure.then_some(measured));
 
-    assert!(
-        LinkMetric::new(cost).is_usable(),
-        "a finite floor and a measured part make a finite cost"
-    );
     kani::cover!(floor == u32::MAX, "a floor at the top of the range");
+    kani::cover!(cost > floor, "a measured part above the floor");
 }
 
-/// Decision D5: two links of a route through a browser cost more than the longest native route.
+/// Decision D5: two links of a route through a browser cost more than the longest native route. The floors
+/// alone give it, so the contract of `link_cost` is enough.
 #[kani::proof]
+#[kani::stub_verified(link_estimate::link_cost)]
 fn a_route_through_a_browser_costs_more_than_any_native_route() {
     let first_has: bool = kani::any();
     let first: u32 = kani::any();
@@ -242,8 +237,9 @@ fn a_browser_link_holds_and_moves_as_the_same_native_link() {
 }
 
 /// A loss sample of at least the floor of datagrams never divides by zero, and the average it gives is
-/// under the cap even when more is reported lost than was sent.
+/// under the cap even when more is reported lost than was sent. It uses the contract of `averaged_loss`.
 #[kani::proof]
+#[kani::stub_verified(link_estimate::averaged_loss)]
 fn a_loss_sample_never_passes_the_cap() {
     let previous: u64 = kani::any();
     let sent: u64 = kani::any();

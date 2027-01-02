@@ -426,13 +426,12 @@ mod tests {
     #[cfg(feature = "multihop")]
     #[test]
     fn a_silent_partition_still_emits_the_census_reading() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        testing::LogCapture::run(tracing::Level::INFO, |captured| async move {
             use crate::util::clock::Instant;
             use crate::util::tuning;
             use iroh::endpoint::presets;
             use iroh_gossip::Gossip;
             // The logs of this thread only: the partition warns, which the guard of the binary would fail.
-            let (captured, _scoped) = testing::LogCapture::start(tracing::Level::INFO);
             let endpoint = iroh::Endpoint::builder(presets::Minimal)
                 .bind()
                 .await
@@ -468,7 +467,7 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn the_state_refresh_tick_moves_the_access_time_of_a_kept_file() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        testing::LogCapture::run(tracing::Level::ERROR, |_logs| async move {
             use crate::daemon::keep_fresh::KeepFresh;
             use iroh::endpoint::presets;
             use iroh_gossip::Gossip;
@@ -484,7 +483,6 @@ mod tests {
                     drop(fs::remove_dir_all(&self.0));
                 }
             }
-            let (_captured, _scoped) = testing::LogCapture::start(tracing::Level::ERROR);
             let dir = env::temp_dir().join(format!("tick-keep-fresh-{}", process::id()));
             drop(fs::remove_dir_all(&dir));
             fs::create_dir_all(&dir).expect("a temp dir");
@@ -576,12 +574,11 @@ mod tests {
     /// punched a direct path since is read as direct by the census tick, whether or not the DEBUG census is on.
     #[test]
     fn the_census_tick_refreshes_the_direct_reading_with_debug_logs_off() {
-        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+        testing::LogCapture::run(tracing::Level::ERROR, |_logs| async move {
             use crate::daemon::state::DirectState;
             use iroh_gossip::Gossip;
             const ALPN: &[u8] = b"habilis-test/census";
             // Only errors are captured: DEBUG is off for the target of the census.
-            let (_captured, _scoped) = testing::LogCapture::start(tracing::Level::ERROR);
             let ours = loopback_endpoint(ALPN).await;
             let theirs = loopback_endpoint(ALPN).await;
             let accepting = theirs.clone();

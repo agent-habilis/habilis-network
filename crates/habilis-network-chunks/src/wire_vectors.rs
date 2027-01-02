@@ -87,11 +87,8 @@ fn a_root_is_the_fixture() {
             fixture,
             "{file}: the text it is written as, to paste into the fixture"
         );
-        assert_eq!(
-            Root::try_from(fixture).expect("the fixture is a root"),
-            value,
-            "{file}: it reads back"
-        );
+        let read: Root = fixture.parse().expect("the fixture is a root");
+        assert_eq!(read, value, "{file}: it reads back");
     }
 }
 

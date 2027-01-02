@@ -8,6 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { countImportGranularity } from "./imports.ts";
+import { replaceLexemes } from "./lexeme.ts";
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // A rule is a per-line `pattern`, or a whole-file `scan` for a form that rustfmt can split across lines.
@@ -38,14 +41,9 @@ const ANYHOW_USE_BARE = /^\s*use (?:::)?anyhow::\{?[^;]*\bResult\b(?!\s+as\b)[^;
 const ANYHOW_MODULE_ALIAS = /\buse (?:::)?anyhow as (\w+)\s*;/g;
 const ANYHOW_TYPE_ALIAS = /\btype (\w+)(?:<[^=]*>)?\s*=\s*(?:::)?anyhow::Result\b/g;
 
-// The lexemes in which a `//`, a `/*` or a `"` is not what it looks like: a raw string, a string, a
-// char literal (`'"'`), then the two comment forms. Matched in this order, left to right, so a `//`
-// inside a string stays text and a quote inside a raw string does not end it.
-const LEXEME = /b?r(#*)"[\s\S]*?"\1|b?"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\\n]|\\.[^'\n]*)'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g;
-
 /** Text with line comments and block comments blanked, so a commented-out signature counts nothing. */
 function stripComments(text: string): string {
-  return text.replace(LEXEME, (lexeme) => {
+  return replaceLexemes(text, (lexeme) => {
     if (lexeme.startsWith("/*")) return " ";
     if (lexeme.startsWith("//")) return "";
     return lexeme;
@@ -54,7 +52,7 @@ function stripComments(text: string): string {
 
 /** Text with the body of each string literal blanked, so a string that holds a signature counts nothing. */
 function blankStrings(text: string): string {
-  return text.replace(LEXEME, (lexeme) => {
+  return replaceLexemes(text, (lexeme) => {
     if (lexeme.startsWith("/*") || lexeme.startsWith("//")) return lexeme;
     return /^b?r?#*"/.test(lexeme) ? "\"\"" : lexeme;
   });
@@ -136,7 +134,7 @@ function argCount(args: string): number {
 // catch_unwind (Z20): a panic must not cross into C, so the call is required inside an `extern "C"` fn, and in
 // a helper that a `// C boundary:` line marks above its fn. The nearest fn above the call decides it.
 function countCatchUnwindOutsideBoundary(raw: string): number {
-  const code = raw.replace(LEXEME, (lexeme) =>
+  const code = replaceLexemes(raw, (lexeme) =>
     /^(\/\/|\/\*|b?r?#*")/.test(lexeme) ? lexeme.replace(/[^\n]/g, " ") : lexeme,
   );
   const lines = raw.split("\n");
@@ -158,7 +156,7 @@ function countCatchUnwindOutsideBoundary(raw: string): number {
 // line above, so the reader sees why it is shared. Arc::clone of a handle is not counted.
 function countArcWithoutReason(raw: string): number {
   // Comments and strings become spaces, newlines kept, so a match maps to its line in `raw`.
-  const code = raw.replace(LEXEME, (lexeme) =>
+  const code = replaceLexemes(raw, (lexeme) =>
     /^(\/\/|\/\*|b?r?#*")/.test(lexeme) ? lexeme.replace(/[^\n]/g, " ") : lexeme,
   );
   const lines = raw.split("\n");
@@ -639,7 +637,7 @@ function bodyOf(text: string, from: number): number {
 // A test that calls Property::new starts with prop_: the nightly job selects the properties by that name.
 function countUnprefixedProperties(raw: string): number {
   // A brace in a string, a char or a comment must not open or close a body.
-  const text = blankStrings(stripComments(raw)).replace(LEXEME, (lexeme) => (lexeme.startsWith("'") ? "' '" : lexeme));
+  const text = replaceLexemes(blankStrings(stripComments(raw)), (lexeme) => (lexeme.startsWith("'") ? "' '" : lexeme));
   const bodies = [...text.matchAll(/\bfn\s+(\w+)/g)].flatMap((found) => {
     const open = bodyOf(text, found.index! + found[0].length);
     return open < 0 ? [] : [{ name: found[1]!, open, close: closeBrace(text, open) }];
@@ -671,7 +669,7 @@ const RULES: Rule[] = [
     name: "feature",
     pattern: /^\s*#!?\[(cfg_attr\([^\]]*, *)?feature\(/,
     glob: "*.rs",
-    why: "No unstable features. The project toolchain is a nightly, so only this rule stops a new #![feature].",
+    why: "No unstable features. RUSTC_BOOTSTRAP makes a beta take a #![feature], so this rule stops a new one.",
   },
   {
     name: "catch_unwind",
@@ -702,6 +700,12 @@ const RULES: Rule[] = [
     pattern: /^\s*(pub(\([^)]*\))?\s+)?use\s[^;]*(::\*|\{\s*\*|,\s*\*)/,
     glob: "*.rs",
     why: "Import each name. No glob import: not `use super::*` in a test module, not a `pub use` facade, not a third-party prelude. Clippy exempts the first two, so only this rule stops them.",
+  },
+  {
+    name: "import_granularity",
+    scan: countImportGranularity,
+    glob: "*.rs",
+    why: "One module has one `use` for each visibility in a block of imports, and no path inside the braces: `use a::{b, c};` and `use a::d::e;`. The unstable rustfmt option `imports_granularity` did this on a nightly.",
   },
   {
     name: "operator",

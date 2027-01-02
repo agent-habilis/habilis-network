@@ -2,7 +2,7 @@ use super::SessionHandle;
 
 use iroh::EndpointId;
 
-use crate::registry;
+use crate::{HeldSessions, registry};
 /// A session that is attached but not yet proven to carry traffic.
 ///
 /// Attaching happens *before* the data channel opens — deliberately, because
@@ -32,6 +32,12 @@ impl BrowserSessionGuard {
     #[must_use]
     pub fn remote(&self) -> EndpointId {
         self.0.remote()
+    }
+
+    /// This session and no other, for a later [`detach_held`](crate::WebRtcHandle::detach_held).
+    #[must_use]
+    pub fn session(&self) -> HeldSessions {
+        self.0.session()
     }
 
     /// The channel is open and carrying traffic: keep the session.

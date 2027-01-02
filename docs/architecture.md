@@ -293,7 +293,8 @@ A periodic measurement is served by another full one only, kept or running: a sh
 The other two take either kept result, and they do not wait for a running full one.
 Then it orders its own list: the direct rungs that answered, the tunnel rungs that answered, and the rest, with the fastest first in each group.
 A tunnel rung comes later because it answers no QAD.
-The member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+Inside the group of its home, the member moves only to a rung that is clearly faster: the connection takes a third less time, and at least 50 ms less.
+A member on a tunnel rung moves to a direct rung that answered, whatever their times are.
 A full relay refuses the connection, so it counts as a rung that did not answer.
 The home choice of iroh is not used: it reads the latency probe only, and it stays on a full relay with no connection.
 A custom list works the same way.
@@ -408,6 +409,7 @@ That is no guarantee of a link: until iroh 1.6, a relay of the list that refuses
 The link is a `Neighbor` request below the connection ceiling, and at the ceiling at most 1 `Join` in 15 s.
 A joiner takes 1 knock that leads to a dial in 15 s, and a node at most 8 at once and 1 more each second.
 An answer that names a holder outside the mesh of the joiner holds its claim of the rendezvous back for 30 s, once for each holder, so that no second group forms.
+The start of a hold ends the claim under way, as a new holder in the mesh does: the kept free reading, the turn to claim and the probe that is out count for nothing after it.
 The hold ends at a link to a member. When the holder dies after its answer and before the link, the hold ends after its 30 s, and the claim window opens at once.
 What a knock made, its address and its dial, is taken back when no link comes in 30 s.
 A knock keeps to the limits of the `WebRTC` lanes of the members and evicts nobody, neither at its start nor when its round ends: with no room left by then, the new session is given up.
@@ -493,7 +495,7 @@ A claim writes `rendezvous read free twice: claiming` at its start. It ends with
 A test pins each word and each line as written, because the soak counters and the analysers parse them.
 On a LAN, a member that sees a member of its mesh asks it to be a neighbor, at most 8 times a minute (`MAX_LAN_GRAFTS_PER_MINUTE` in `gossip/lan.rs`).
 The mDNS record does not change again, so no event comes for a request that was refused or lost.
-A member that was asked and is still not a neighbor is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s).
+A member that the LAN showed and that has no link is asked again from the heal tick: after `RETRY_FIRST` (60 s), then every `RETRY_STEADY` (300 s). A member that found no place in the minute of its sighting was never asked, and the tick asks those members first. Its record goes when it says goodbye or when the LAN reports it gone.
 A neighbor is not asked again, and a repeated request counts against the cap of 8.
 The rendezvous endpoint never authors application messages, and it is never a directed target.
 It accepts no unicast, so a member cannot probe it for a direct path; its accept gate is what keeps its link off the relay.
@@ -1196,6 +1198,8 @@ Measured with the `habilis-network-stream` binary on one machine (2026-09-27), 1
 Capacity ceilings:
 
 - `max_connections` (default 16) is the one cap on the direct connections of a node: gossip neighbors, WebRTC sessions and unicast connections together.
+  At the cap a dial or an offer that this node makes unprompted, and a session that another node offers, evict nobody: they become extras.
+  A node also holds inbound connections and sessions above the cap, up to twice the cap in all. They close after 1 minute with no use.
   It is also the size of the HyParView active view, raised from the iroh-gossip default of 5.
   A mesh of 17 members or fewer forms a full mesh with zero membership churn.
 - Each live link costs about 0.5 MB of resident memory, and broadcast amplification grows with the square of the mesh size.

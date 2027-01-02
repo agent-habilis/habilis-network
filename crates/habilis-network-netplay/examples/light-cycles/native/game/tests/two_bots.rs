@@ -199,7 +199,7 @@ fn two_bots_play_a_match_and_agree_on_its_outcome() {
             // tie-break alone would have refused it and the two would have sat on
             // a finished game forever.
             let head = first_match[0].as_ref();
-            let first_arena = head.map(|seen| seen.positions.clone()).unwrap_or_default();
+            let first_arena = head.map_or_default(|seen| seen.positions.clone());
 
             let rematched = drive(&mut bots, Duration::from_secs(30), |bots| {
                 bots.iter().all(|bot| bot.game.snapshot().match_number == 2)
