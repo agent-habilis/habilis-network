@@ -20,8 +20,7 @@
 //! suite that only proved bytes can move at all would have gone on passing
 //! throughout.
 //!
-//! Not in CI: it needs a browser and a way to drive one, like
-//! `habilis-network-chunks/tests/idb_browser.rs`.
+//! The `loopback` job of `.github/workflows/e2e.yml` runs it in Chrome for Testing.
 
 #![cfg(target_arch = "wasm32")]
 

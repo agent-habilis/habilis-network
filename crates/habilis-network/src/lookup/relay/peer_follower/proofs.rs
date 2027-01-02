@@ -44,9 +44,6 @@ const TIMES: HomingTimes = HomingTimes {
     jitter: Jitter::OFF,
 };
 
-/// The events of a run.
-const EVENTS: u8 = 4;
-
 /// A rung that answered or not.
 fn speed(rung: u8, millis: u64) -> RungSpeed<u8> {
     let answered: bool = kani::any();
@@ -57,62 +54,163 @@ fn speed(rung: u8, millis: u64) -> RungSpeed<u8> {
     }
 }
 
-/// Under either policy, after any reads and ends of measurements, a home with 2 or more failed reads in a row has a
-/// measurement for its failure that is due or running, and the wait stays under its cap.
+fn any_cause() -> Cause<Second> {
+    let since = Second(kani::any());
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    if kind == 0 {
+        Cause::Start
+    } else if kind == 1 {
+        Cause::Period { scheduled: since }
+    } else {
+        Cause::Failure { since }
+    }
+}
+
+fn any_health() -> Health<Second> {
+    let time = Second(kani::any());
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    if kind == 0 {
+        Health::Alive
+    } else if kind == 1 {
+        Health::Settling { until: time }
+    } else {
+        Health::Failing {
+            since: time,
+            reads: kani::any(),
+        }
+    }
+}
+
+fn any_measuring() -> Measuring<Second> {
+    let kind: u8 = kani::any_where(|kind: &u8| *kind < 3);
+    if kind == 0 {
+        Measuring::Idle
+    } else if kind == 1 {
+        Measuring::Due {
+            at: Second(kani::any()),
+            cause: any_cause(),
+        }
+    } else {
+        Measuring::Running { cause: any_cause() }
+    }
+}
+
+/// Any wait in place of a varied period: the property reads no time, and the real one multiplies floats, which takes
+/// CBMC minutes.
+#[expect(
+    dead_code,
+    reason = "only a `kani::stub` attribute names it, and rustc counts no attribute as a use"
+)]
+fn any_wait(_: Jitter, _: Duration, _: Spread) -> Duration {
+    let seconds: u32 = kani::any();
+    Duration::from_secs(u64::from(seconds))
+}
+
+/// A move or none in place of the best rung: the property does not read which rung it is, and the real one sorts.
+#[expect(
+    dead_code,
+    reason = "only a `kani::stub` attribute names it, and rustc counts no attribute as a use"
+)]
+fn any_next<Rung: Clone + PartialEq>(_: &[RungSpeed<Rung>], home: &Rung, _: bool) -> Option<Rung> {
+    let moves: bool = kani::any();
+    moves.then(|| home.clone())
+}
+
+/// Whether enough reads in a row failed that the home counts as failed.
+fn home_failed(follower: &PeerFollower<u8, Second>) -> bool {
+    matches!(
+        follower.health,
+        Health::Failing { reads, .. } if relay::should_evict_rung(reads)
+    )
+}
+
+/// What holds between 2 events: a failed home has a measurement for its failure that is due or running, and the wait
+/// is not over its cap.
+fn outage_is_measured(follower: &PeerFollower<u8, Second>) -> bool {
+    let measures_for_it = matches!(
+        follower.measuring,
+        Measuring::Due {
+            cause: Cause::Failure { .. },
+            ..
+        } | Measuring::Running {
+            cause: Cause::Failure { .. }
+        }
+    );
+    (!home_failed(follower) || measures_for_it) && follower.wait <= RELAY_FAILURE_BACKOFF_MAX
+}
+
+/// The first step of the induction: under either policy, a new follower measures for a home that did not connect.
 #[kani::proof]
 #[kani::unwind(6)]
-fn a_failed_home_has_a_failure_measurement_and_the_wait_stays_under_its_cap() {
-    let connected: bool = kani::any();
-    let policy: HomePolicy = kani::any();
-    let mut follower: PeerFollower<u8, Second> =
-        PeerFollower::new(0, TIMES, policy, connected, Second(0), Spread::ZERO);
-    let mut now = Second(0);
+fn a_new_follower_measures_for_a_failed_home() {
+    let follower: PeerFollower<u8, Second> = PeerFollower::new(
+        0,
+        TIMES,
+        kani::any(),
+        kani::any(),
+        Second(kani::any()),
+        Spread::ZERO,
+    );
+    assert!(
+        outage_is_measured(&follower),
+        "a member whose home never connected would not look for another one"
+    );
+    kani::cover!(home_failed(&follower), "a start with a failed home");
+    kani::cover!(!home_failed(&follower), "a start with a live home");
+}
 
-    for _ in 0..EVENTS {
-        let later: u32 = kani::any_where(|seconds: &u32| *seconds <= 200);
-        now = Second(now.0 + later);
-        let event: u8 = kani::any_where(|event: &u8| *event < 3);
-        if event == 0 {
-            follower.read(kani::any(), true, now, Spread::ZERO);
-        } else if event == 1 {
-            follower.measure(now);
-        } else {
-            let speeds = [speed(0, 300), speed(1, 100)];
-            let verdict = follower.measured(Some(&speeds), now, Spread::ZERO);
-            kani::cover!(verdict.next.is_some(), "a move");
-        }
+/// The next step: from any state where it holds, reachable or not, a read, a start and an end of a measurement each
+/// keep it. So it holds after any number of events.
+#[kani::proof]
+#[kani::stub(Jitter::vary, any_wait)]
+#[kani::stub(crate::lookup::relay::rung_speed::next_home, any_next)]
+#[kani::unwind(6)]
+fn each_event_keeps_a_measurement_for_a_failed_home_and_the_wait_under_its_cap() {
+    let wait: u64 =
+        kani::any_where(|seconds: &u64| *seconds <= RELAY_FAILURE_BACKOFF_MAX.as_secs());
+    let mut follower: PeerFollower<u8, Second> = PeerFollower {
+        rung: 0,
+        times: TIMES,
+        policy: kani::any(),
+        health: any_health(),
+        measuring: any_measuring(),
+        next_read: Second(kani::any()),
+        wait: Duration::from_secs(wait),
+    };
+    kani::assume(outage_is_measured(&follower));
+    let failed_before = home_failed(&follower);
+    let now = Second(kani::any());
 
-        let failed = matches!(
-            follower.health,
-            Health::Failing { reads, .. } if relay::should_evict_rung(reads)
-        );
-        let measures_for_it = matches!(
-            follower.measuring,
-            Measuring::Due {
-                cause: Cause::Failure { .. },
-                ..
-            } | Measuring::Running {
-                cause: Cause::Failure { .. }
-            }
-        );
-        assert!(
-            !failed || measures_for_it,
-            "a failed home would wait for the end of a period"
-        );
-        assert!(
-            follower.wait <= RELAY_FAILURE_BACKOFF_MAX,
-            "a member with no relay would wait too long"
-        );
-        kani::cover!(failed, "a failed home");
-        kani::cover!(
-            failed && policy == HomePolicy::KeepUntilFailed,
-            "a kept home that failed"
-        );
-        kani::cover!(
-            follower.wait == RELAY_FAILURE_BACKOFF_MAX,
-            "the longest wait"
-        );
+    let event: u8 = kani::any_where(|event: &u8| *event < 3);
+    if event == 0 {
+        follower.read(kani::any(), kani::any(), now, Spread::ZERO);
+    } else if event == 1 {
+        follower.measure(now);
+    } else {
+        let speeds = [speed(0, 300)];
+        let given: bool = kani::any();
+        let verdict = follower.measured(given.then_some(&speeds), now, Spread::ZERO);
+        kani::cover!(verdict.next.is_some(), "a move");
     }
+
+    let failed = home_failed(&follower);
+    assert!(
+        outage_is_measured(&follower),
+        "a failed home would wait for the end of a period, or a member with no relay for too long"
+    );
+    kani::cover!(!failed_before && failed, "a home that fails");
+    kani::cover!(
+        failed_before && !failed,
+        "a failed home that is left or comes back"
+    );
+    kani::cover!(
+        failed && follower.policy == HomePolicy::KeepUntilFailed,
+        "a kept home that failed"
+    );
+    kani::cover!(
+        Duration::from_secs(wait) < follower.wait && follower.wait == RELAY_FAILURE_BACKOFF_MAX,
+        "the wait grows to its cap"
+    );
 }
 
 /// A follower that keeps its home moves at the end of a measurement only when the home failed,

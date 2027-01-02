@@ -278,6 +278,8 @@ Correctness is imperative. Choose the correct design, whatever the size of the r
 Do not keep a workaround, a heuristic, or a smaller change when it hides a wrong model.
 If the correct fix is large, split it into small steps. Each step compiles and passes the tests.
 
+`matrix.yml` and `nightly.yml` run on a schedule, on `main` only, so no pull request shows their result. Before you merge, look at the last scheduled run of each: `gh run list --branch main --event schedule`. It is green, or each fault in it has an owner who works on it. To check a branch, start the workflow on it: `gh workflow run nightly.yml --ref <branch>`.
+
 ## Simplicity
 
 Make the code as simple as possible. Remove cyclomatic complexity: each branch, flag, and special case must earn its place.
@@ -432,7 +434,7 @@ Install once: `cargo install --locked kani-verifier --version 0.69.0 && cargo ka
 - `cargo task kani -p <crate>` narrows it, and `--changed` keeps the listed crates that the diff reaches and prints a skip line when none.
 - `cargo task kani -- --harness <name>` passes the rest to `cargo kani`, and runs every call. `<name>` is the path of the harness inside the crate (`bounded_fifo_set::proofs::a_harness`): Kani matches no shorter name. A call that matches no harness is skipped (Kani prints `error: Failed to match the following harness(es)` and exits 1), a call that matched is guarded as usual, and the run fails when no call matched.
 - The guard reads the output of each call, because Kani 0.69 exits 0 for a harness that proves nothing. The run fails on: a harness with no `kani::cover!`; a contract that checks nothing (`VACUOUS`); a harness whose verdict is not `SUCCESSFUL`, or a failure count above 0 (`FAILED`); a cover that is not satisfied (`UNSATISFIED`, `UNSATISFIABLE`, `UNREACHABLE`); a line of a terse result that the guard does not read (`UNKNOWN LINE`; the full output holds the free text of CBMC, so there an unknown line is no finding); a harness that never printed its result (`NOT FINISHED`) or a thread that started a second harness before the first one ended (`RESTARTED`); a `Complete - N total.` line that is missing or does not match the harnesses read (`NO COMPLETE LINE`, `MISCOUNTED`); and a whole run that verified fewer harnesses than the `#[kani::proof]` and `#[kani::proof_for_contract(<fn>)]` attributes of the selected crates (`NOT ALL RUN`: a `mod proofs;` that went missing or a feature that is not passed). A run with `--harness` skips the count of `NOT ALL RUN`.
-- `cargo task ci` does not run Kani, so the gate works without CBMC. The `kani` job of `ci.yml` runs `cargo task kani --changed` on a pull request and `cargo task kani` on a push to `main`.
+- `cargo task ci` does not run Kani, so the gate works without CBMC. The `kani-shard` jobs of `ci.yml` run `cargo task kani --changed` on a pull request and `cargo task kani` on a push to `main`, each with `--shard engine` (the proofs of `habilis-network`) or `--shard rest` (every other proof crate). The `Kani` check is green only when both shards are. The slowest harness sets the shortest time of its shard: if 1 harness takes minutes, split its domain into harnesses that cover it together.
 
 ### Rules of a proof file
 
