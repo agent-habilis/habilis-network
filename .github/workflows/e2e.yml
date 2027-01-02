@@ -116,7 +116,7 @@ jobs:
           path: target/**/mesh-cell-*.log
           if-no-files-found: warn
 
-  # Two tabs of one browser, peer to peer over WebRTC, with no native side: the four tests of
+  # Two peers in one browser tab, connected over WebRTC, with no native side: the four tests of
   # crates/habilis-network-iroh-webrtc-transport/tests/browser_loopback.rs. `ci.yml` only compiles them.
   # `nightly.yml` runs the sweep of every traffic shape.
   loopback:

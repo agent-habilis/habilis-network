@@ -555,13 +555,21 @@ fn normalise_failed(raw: &str) -> Option<u32> {
 mod tests {
     use super::{Verdict, sweep_outcome};
 
+    fn refusal(text: &str) -> Result<(), String> {
+        Err(text.to_owned())
+    }
+
     #[test]
     fn a_sweep_where_chrome_never_started_is_no_pass() {
         let skipped = [Verdict::Skipped, Verdict::Skipped];
-        assert!(sweep_outcome(&skipped, false).is_err());
-        assert!(sweep_outcome(&skipped, true).is_err());
-        assert!(
-            sweep_outcome(&[], true).is_err(),
+        assert_eq!(sweep_outcome(&skipped, false), refusal("no cell ran"));
+        assert_eq!(
+            sweep_outcome(&skipped, true),
+            refusal("2 cell(s) of the named browser did not run")
+        );
+        assert_eq!(
+            sweep_outcome(&[], true),
+            refusal("no cell ran"),
             "a filter that matches no browser"
         );
     }
@@ -569,7 +577,10 @@ mod tests {
     #[test]
     fn a_named_browser_runs_each_of_its_cells() {
         let some = [Verdict::Ok, Verdict::Skipped];
-        assert!(sweep_outcome(&some, true).is_err());
+        assert_eq!(
+            sweep_outcome(&some, true),
+            refusal("1 cell(s) of the named browser did not run")
+        );
         assert_eq!(
             sweep_outcome(&some, false),
             Ok(()),
@@ -579,9 +590,15 @@ mod tests {
 
     #[test]
     fn a_failed_or_endless_cell_fails_the_sweep() {
-        for bad in [Verdict::Failed, Verdict::Timeout] {
-            assert!(sweep_outcome(&[Verdict::Ok, bad], false).is_err());
+        for named in [false, true] {
+            for bad in [Verdict::Failed, Verdict::Timeout] {
+                assert_eq!(
+                    sweep_outcome(&[Verdict::Ok, bad], named),
+                    refusal("1 cell(s) did not pass"),
+                    "{bad:?} with named = {named}"
+                );
+            }
+            assert_eq!(sweep_outcome(&[Verdict::Ok], named), Ok(()));
         }
-        assert_eq!(sweep_outcome(&[Verdict::Ok], true), Ok(()));
     }
 }
