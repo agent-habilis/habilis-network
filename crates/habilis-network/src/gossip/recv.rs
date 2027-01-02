@@ -2241,7 +2241,7 @@ mod first_contact_tests {
     use crate::daemon::state::{Overlay, RendezvousFlag};
     use crate::gossip::digest_round::RootVerdict;
     use crate::gossip::merge_ctx;
-    use crate::protocol::{Shard, ShardGroup, UnixSecs};
+    use crate::protocol::{Shard, ShardGroup, UnixSecs, base64url};
     use crate::transport::UdpTransport;
     use crate::{lifecycle, testing};
     use habilis_network_util::js_number::JsUint;
@@ -3750,7 +3750,7 @@ mod first_contact_tests {
             let text = frame.serialize().expect("serialize").into_bytes();
             let old = String::from_utf8(text.to_vec())
                 .expect("a frame is text")
-                .replacen(r#""v":"18.0""#, r#""v":"12.0""#, 1);
+                .replacen(r#""v":"19.0""#, r#""v":"12.0""#, 1);
             assert!(old.contains("12.0"), "the test frame names version 12.0");
 
             ingest(Bytes::from(old.clone()), &mut state, &mut app, &context).await;
@@ -3767,6 +3767,53 @@ mod first_contact_tests {
                 1,
                 "the version of the frame is named once: {seen:?}"
             );
+            node.endpoint.close().await;
+        });
+    }
+
+    /// The version is checked before the body: a `PeerInfo` of another version with a seal key that does
+    /// not read is refused by its version, and no seal key is kept or waits.
+    #[test]
+    fn a_peer_info_of_another_version_is_refused_before_its_seal_key_is_read() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            ::habilis_network_test_tracing::expect_warn(
+                "habilis_network::gossip",
+                "dropping a frame of an unsupported protocol version",
+            );
+            let node = Node::spawn().await;
+            let lines = ErrorLines::default();
+            let context = HandlerCtx {
+                sink: &lines,
+                ..node.context()
+            };
+            let mut state = fresh_state();
+            let mut app = Inert;
+            let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(63)));
+            json["seal"] = serde_json::Value::String(base64url::encode([7u8; 5]));
+            let body = MessageBody::try_new(&json.to_string()).expect("an address body");
+            let frame =
+                Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&Identity::generate());
+            let bytes = frame.serialize().expect("serialize").into_bytes();
+            let old = String::from_utf8(bytes.to_vec())
+                .expect("a frame is text")
+                .replacen(r#""v":"19.0""#, r#""v":"18.0""#, 1);
+            assert!(
+                old.contains(r#""v":"18.0""#),
+                "the test frame names version 18.0"
+            );
+
+            ingest(Bytes::from(old), &mut state, &mut app, &context).await;
+
+            let seen = lines
+                .0
+                .lock()
+                .expect("the lines lock is not poisoned")
+                .clone();
+            assert!(
+                seen.iter().any(|line| line.contains("18.0")),
+                "the refusal names the version: {seen:?}"
+            );
+            assert_eq!(state.pending_seal_key_count(), 0, "a seal key waits");
             node.endpoint.close().await;
         });
     }
@@ -3979,7 +4026,7 @@ mod first_contact_tests {
             let wire: Bytes = frame.serialize().expect("serialize").into_bytes();
             let text = String::from_utf8(wire.to_vec()).expect("a frame is text");
             let version = format!(r"\u0007\u001b[31m{}", "x".repeat(500));
-            let hostile = text.replacen(r#""v":"18.0""#, &format!(r#""v":"{version}""#), 1);
+            let hostile = text.replacen(r#""v":"19.0""#, &format!(r#""v":"{version}""#), 1);
 
             ingest(Bytes::from(hostile), &mut state, &mut app, &context).await;
 
@@ -4036,7 +4083,7 @@ mod first_contact_tests {
 
             // Two passes over `cap + 1` versions: an evicting set names every frame of both.
             for version in (0..=cap).chain(0..=cap) {
-                let other = text.replacen(r#""v":"18.0""#, &format!(r#""v":"v{version}""#), 1);
+                let other = text.replacen(r#""v":"19.0""#, &format!(r#""v":"v{version}""#), 1);
                 ingest(Bytes::from(other), &mut state, &mut app, &context).await;
             }
 
@@ -5887,7 +5934,7 @@ mod first_contact_tests {
                 match seal {
                     Some(seal) => {
                         json["seal"] =
-                            serde_json::Value::String(bs58::encode(seal.as_bytes()).into_string());
+                            serde_json::Value::String(base64url::encode(seal.as_bytes()));
                     }
                     None => {
                         json.as_object_mut()
@@ -5962,7 +6009,7 @@ mod first_contact_tests {
                 .expect("a 32-byte key");
             let mut json = address_json_with_seal(&iroh::EndpointAddr::new(endpoint_id(62)));
             json["seal"] =
-                serde_json::Value::String(bs58::encode(bob.seal_public().as_bytes()).into_string());
+                serde_json::Value::String(base64url::encode(bob.seal_public().as_bytes()));
             let body = MessageBody::try_new(&json.to_string()).expect("an address body");
             let info = Message::new_peer_info(&node.mesh, &nick("bob"), body).sign(&bob);
 
@@ -5995,7 +6042,7 @@ mod first_contact_tests {
         });
     }
 
-    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 18.0 is not released,
+    /// **The old body of a `PeerInfo`, with no seal key, binds nothing.** Wire 19.0 is not released,
     /// so the seal key is part of the body. The literal below is the body before the seal key: an
     /// address and a proof. The frame is signed and its address is good, and the receiver still
     /// refuses it: no endpoint, no proof, no key.

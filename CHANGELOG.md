@@ -1,3 +1,33 @@
+## 0.16.0 (2027-01-02)
+
+### Breaking Changes
+
+#### Ids and tickets are URL-safe Base64, not Base58
+
+A mesh id, an invite, a blob ticket, a stream hash and the seal key of a `PeerInfo` are written in
+the URL-safe Base64 alphabet with no padding. The checksum stays. An id or a ticket starts with `A`,
+so a command line never reads it as a flag. A Base58 id is not read: make a new one. The text of a
+mesh id is signed in each message and invite, so the wire version is `19.0`: a member of another
+version says "unsupported protocol version".
+The `base58check` module is `base64check`, and `Base58Error` is `Base64Error`.
+
+#### File names hold no raw id or nickname
+
+The folder of a mesh is 16 characters of a hash of its whole id, and a file of a member is named by
+its nickname only when that name is safe on every file system, else by its readable part and a hash.
+On macOS, `Alice` and `alice` no longer share their files. `mesh_prefix` is gone: `FileStem` makes
+the names, and `mesh_runtime_dir` and `log_file_path` take it. The folders and file names under the
+runtime base change, so stop a running daemon before the upgrade. Old files stay until the base goes.
+
+#### Sealed bodies are Base64, not Base58
+
+Seal and open took time with the square of the length of the body, because the sealed bytes were
+Base58: about 2 minutes for a directed body of 200 KB, on the 1 thread of a daemon. The fields of a
+directed envelope and the `d` of a sealed `state` or `meta` body are now URL-safe Base64 with no
+padding, and the envelope version is `x25519-chacha20poly1305/2`. `seal_error::base58_bound` is gone:
+`base64url::encoded_len` gives the length of a text. A build of the old version and one of this version
+do not read the sealed bodies of each other: update all members of a mesh.
+
 ## 0.15.0 (2027-01-01)
 
 ### Breaking Changes

@@ -354,15 +354,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bs58"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
-dependencies = [
- "tinyvec",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1297,11 +1288,10 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "bs58",
  "bytes",
  "futures-util",
  "habilis-network-browser-tokio",
@@ -1338,14 +1328,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "blake3",
  "js-sys",
@@ -1357,9 +1347,8 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
- "bs58",
  "habilis-network-chunks",
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1370,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1392,14 +1381,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1427,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1437,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1450,18 +1439,18 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-property"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "argon2",
- "bs58",
+ "base64",
  "bytes",
  "chacha20poly1305",
  "getrandom 0.2.17",
@@ -1482,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1493,11 +1482,12 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
  "serde",
+ "sha2",
  "tokio",
  "tracing",
  "vergen-gitcl",

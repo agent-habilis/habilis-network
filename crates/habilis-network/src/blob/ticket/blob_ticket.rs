@@ -2,7 +2,7 @@ use super::{KIND, PASSWORD_BIT, RELAY_TRANSPORT_BIT, VERSION};
 use anyhow::{Context, Result, bail};
 use iroh::EndpointAddr;
 
-use crate::protocol::base58check::{self, take_array};
+use crate::protocol::base64check::{self, take_array};
 use crate::protocol::crypto::TicketSecret;
 use crate::protocol::meshes::LookupOpts;
 use crate::protocol::peer_addr_error::{endpoint_addr_from_json, endpoint_addr_to_json};
@@ -82,7 +82,7 @@ impl BlobTicket {
         self
     }
 
-    /// Encode as a bare base58 blob ticket.
+    /// Encode as a bare Base64 blob ticket.
     #[must_use]
     /// # Panics
     /// Panics if an internal invariant is violated.
@@ -107,7 +107,7 @@ impl BlobTicket {
         framed.push(VERSION);
         framed.push(KIND);
         framed.extend_from_slice(&payload);
-        base58check::encode(&framed)
+        base64check::encode(&framed)
     }
 
     /// The blob's content hash as lowercase hex — the content-addressed name to
@@ -118,17 +118,17 @@ impl BlobTicket {
         self.sha256.to_string()
     }
 
-    /// Decode a bare base58 blob ticket.
+    /// Decode a bare Base64 blob ticket.
     ///
     /// # Errors
-    /// Bad Base58/checksum, the wrong ticket kind, a bad version, or a
+    /// Bad Base64/checksum, the wrong ticket kind, a bad version, or a
     /// malformed payload.
     pub fn decode(ticket: &str) -> Result<Self, blob::BlobError> {
         Self::decode_checked(ticket).map_err(blob::BlobError::internal)
     }
 
     fn decode_checked(ticket: &str) -> Result<Self> {
-        let framed = base58check::decode(ticket.trim(), "blob ticket")?;
+        let framed = base64check::decode(ticket.trim(), "blob ticket")?;
         let version = *framed.first().context("ticket too short")?;
         if version != VERSION {
             bail!("unsupported blob ticket version: {version}");
@@ -186,7 +186,7 @@ mod one_text {
     use std::{fs, str};
 
     use super::BlobTicket;
-    use crate::protocol::base58check;
+    use crate::protocol::base64check;
 
     /// The address of a ticket is read as free JSON. The same ticket with its address spaced out must not decode as a second text of the one
     /// ticket: it is refused, or it writes back the text that it was read from.
@@ -196,7 +196,7 @@ mod one_text {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
         let text = fs::read_to_string(path).expect("the fixture is there");
         let framed =
-            base58check::decode(text.trim_end(), "fixture").expect("a fixture is a ticket");
+            base64check::decode(text.trim_end(), "fixture").expect("a fixture is a ticket");
         let json_at = framed
             .iter()
             .position(|&byte| byte == b'{')
@@ -207,7 +207,7 @@ mod one_text {
         let mut variant = framed[..json_at].to_vec();
         variant.extend_from_slice(spaced.as_bytes());
 
-        let other = base58check::encode(&variant);
+        let other = base64check::encode(&variant);
 
         if let Ok(ticket) = BlobTicket::decode(&other) {
             assert_eq!(
@@ -256,7 +256,7 @@ mod parser_properties {
     use habilis_network_property::{Paths, Property, bytes, mutated, overwritten, text};
 
     use super::BlobTicket;
-    use crate::protocol::base58check;
+    use crate::protocol::base64check;
     use crate::protocol::meshes::RelayChoice;
     use iroh::RelayUrl;
 
@@ -290,7 +290,7 @@ mod parser_properties {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
         let token = fs::read_to_string(path).expect("the fixture is there");
         let framed =
-            base58check::decode(token.trim_end(), "fixture").expect("a fixture is a ticket");
+            base64check::decode(token.trim_end(), "fixture").expect("a fixture is a ticket");
         let json_at = framed
             .iter()
             .position(|&byte| byte == b'{')
@@ -302,7 +302,7 @@ mod parser_properties {
             spelled.extend_from_slice(&[0b1100, 1, length, 0]);
             spelled.extend_from_slice(url.as_bytes());
             spelled.extend_from_slice(&framed[json_at..]);
-            base58check::encode(&spelled)
+            base64check::encode(&spelled)
         };
 
         let canonical = with_relay("https://relay.example/");
@@ -320,15 +320,15 @@ mod parser_properties {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("wire-vectors/blob-ticket.txt");
         let token = fs::read_to_string(path).expect("the fixture is there");
         let framed =
-            base58check::decode(token.trim_end(), "fixture").expect("a fixture is a ticket");
+            base64check::decode(token.trim_end(), "fixture").expect("a fixture is a ticket");
         assert!(assert_one_text(token.trim_end()), "the fixture decodes");
         let mut paths = Paths::default();
         Property::new(1024).check(|input| {
             // The checksum is made again, so the edit reaches the fields.
             let edited = mutated(input, &framed)?;
-            paths.record(assert_one_text(&base58check::encode(&edited)));
+            paths.record(assert_one_text(&base64check::encode(&edited)));
             let other = overwritten(input, &framed)?;
-            paths.record(assert_one_text(&base58check::encode(&other)));
+            paths.record(assert_one_text(&base64check::encode(&other)));
             let space = text(input, 1..=4, " \t\r\n")?;
             let padded = format!("{space}{}{space}", token.trim_end());
             assert!(assert_one_text(&padded), "a padded text decodes");
@@ -337,14 +337,14 @@ mod parser_properties {
             if let Some(kind) = retagged.get_mut(1) {
                 *kind = input.arbitrary()?;
             }
-            paths.record(assert_one_text(&base58check::encode(&retagged)));
+            paths.record(assert_one_text(&base64check::encode(&retagged)));
             let mut reversioned = framed.clone();
             if let Some(version) = reversioned.first_mut() {
                 *version = input.arbitrary()?;
             }
-            paths.record(assert_one_text(&base58check::encode(&reversioned)));
+            paths.record(assert_one_text(&base64check::encode(&reversioned)));
             let raw = bytes(input, 0..=200)?;
-            paths.record(assert_one_text(&base58check::encode(&raw)));
+            paths.record(assert_one_text(&base64check::encode(&raw)));
             paths.record(assert_one_text(&String::from_utf8_lossy(&raw)));
 
             Ok(())

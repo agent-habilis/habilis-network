@@ -48,7 +48,8 @@ impl Addressed for Ping {
 
 /// The mesh folder under `base`, named as the client names it: by the id that the label stands for.
 fn mesh_folder(base: &Path) -> PathBuf {
-    util::mesh_runtime_dir(base, MeshId::from(MESH).as_str())
+    let mesh = MeshId::from(MESH);
+    util::mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))
 }
 
 /// A folder under `/tmp` (a short path: a socket path has a small limit) that goes away with the

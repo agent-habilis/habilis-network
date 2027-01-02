@@ -17,7 +17,7 @@ fn events() -> [MembershipEvent; 9] {
     let key = "ab".repeat(32);
     [
         MembershipEvent::Ready {
-            mesh: "H5G8iUJfx5UprXFmpSGLTLpjKU5AGhjQd4pAacY3NSZ6wy72P9wvAdssKcR7B9".to_owned(),
+            mesh: "AomebMS9JYMUdfGpGdp6ZM0YXJQGYkGK5154X911iBd_BHRlc3QCAAAHGvHK1A".to_owned(),
             name: "chat".to_owned(),
             nick: "alice".to_owned(),
         },

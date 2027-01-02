@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::rotation::{self, PendingStep};
-use habilis_network_util::log_config;
+use habilis_network_util::{FileStem, log_config};
 use tracing_subscriber::fmt::MakeWriter;
 
 use habilis_network_protocol::{MeshId, Nickname};
@@ -160,12 +160,15 @@ pub fn install() -> LogSink {
     sink
 }
 
-/// Identity resolved: open `<mesh-prefix>/<nick>.tracing.log` (truncate),
+/// Identity resolved: open `<mesh stem>/<nickname stem>.tracing.log` (truncate),
 /// flush the buffer, pass through after. First-attach-wins — already
 /// `Attached`/`Stderr` is a no-op.
 pub fn attach(mesh: &MeshId, nickname: &Nickname) {
     let Some(sink) = SINK.get() else { return };
-    sink.open(log_config::log_file_path(mesh.as_str(), nickname.as_str()));
+    sink.open(log_config::log_file_path(
+        &FileStem::of_mesh(mesh.as_str()),
+        &FileStem::of_nickname(nickname.as_str()),
+    ));
 }
 
 impl LogSink {
