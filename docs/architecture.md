@@ -172,7 +172,7 @@ A joiner derives all of these locally, before any network contact.
 
 ### 4.3 The mesh id
 
-The mesh id is a bare Base58Check string, called the **join id** in user-facing text.
+The mesh id is a bare Base64Check string, called the **join id** in user-facing text.
 The decoded wire format is: one version byte, the 32-byte seed, the name length and name, the configuration length and configuration.
 No peer address is ever stored, so the mesh is creator-independent.
 The id carries the seed, so the id **is** the bearer credential.
@@ -200,11 +200,14 @@ A directed frame is sealed in the NaCl style.
 A fresh ephemeral X25519 key agrees with the static key of the recipient, and ChaCha20-Poly1305 encrypts the body.
 The ephemeral key gives forward secrecy.
 Sender authenticity comes from the Ed25519 signature of the frame, which covers the ciphertext.
+The body of the frame is a JSON envelope: the version `x25519-chacha20poly1305/2`, and the ephemeral key, the nonce and the ciphertext as URL-safe Base64 with no padding.
+A sealed `state` or `meta` body writes its bytes in the same form.
+Base64 takes time in line with the length of a body.
 A relay forwards the frame and can verify the signature, but it cannot open the body.
 The app decides by tag which directed bodies are sealed, through `NodeApp::seals`.
 The engine seals such a body in `app_frame`, before it signs, and the receiver opens it by the same rule.
 On a passworded mesh the engine seals every broadcast body with the mesh key.
-A node tells its static key in its signed `PeerInfo`, as the Base58 text `seal`.
+A node tells its static key in its signed `PeerInfo`, as the Base64 text `seal`.
 The key is required: a node refuses a `PeerInfo` that names none.
 The engine keeps the key of each known author key, and `EventLoopState::seal_key_of` reads it.
 The key of a signer that is not known yet waits for its join: 64 keys at most, for 90 s at most.
@@ -666,7 +669,7 @@ The parser rejects a key with no signature and a signature with no key.
 The signature covers the canonical form of the message with the key and signature fields empty.
 Unknown keys must be ignored, which leaves room for extension.
 
-The parser gates on an **exact** version match, `18.0`.
+The parser gates on an **exact** version match, `19.0`.
 A frame of another version is refused by its version, also when the frame fails to parse on a field that the version changed.
 A `13.0` peer and a `14.0` peer drop every frame of each other.
 Version `13.0` made the recipient of a directed frame an author key: `to` holds 64 lowercase hex digits, and a nickname there is a parse error.
@@ -675,6 +678,8 @@ Version `17.0` made the shared state one signed slice for each author.
 A `16.0` peer sends an automerge change in a `state` or `meta` frame, so a `17.0` build refuses its frames by version.
 Version `18.0` added the digest kinds `SliceRoot`, `SlicePull`, `SlicePageRequest` and `SlicePage`, and removed the resend trailer.
 A `17.0` peer carries no digest kind, so an `18.0` build refuses its frames by version.
+Version `19.0` changed the text of a mesh id, which each frame signs, to URL-safe Base64.
+Without the version, a member of another version would drop each frame as one of another mesh.
 The crypto byte-domains are mixed into every signature and derivation transcript.
 A silent domain change makes verification fail invisibly, and the exact gate turns that into a loud rejection.
 
@@ -823,7 +828,8 @@ A calm mesh carries no proof bytes beyond the `joined` frames. A host with no fi
 A stable member is the same node that starts again on the same state path: a leave and a join on that path keep the seed and the run counter, so the member key of a mesh is the same, one run later.
 A run that has an owner binds the key file to the start time of the owner process (`set_owner_pid`): another process that names the same state file, such as a later process with a reused pid, starts as a new member. A state file that the caller named, with no owner, is reused as it is: the engine cannot tell a path that a person chose from a path that a tool built, so a tool that names its state file by a pid must give the engine the process that the file belongs to.
 A member is stable for as long as its files live: the default runtime base is under `/tmp`, so a reboot, or a sweep of `/tmp`, ends it. The seed stays readable by every process of the same user for as long as the file lives, and a copy of it lets a process sign a higher run and end the session of the real node. The key links the runs of a node: the key of a mesh is derived per mesh, so two meshes are not linked by it, and a caller that wants two runs not to be linked uses two state paths.
-One runtime base holds one live daemon for each mesh and nickname. The chunk folder, the control socket and the tracing log are named by the mesh and the nickname alone, so a start takes the lock `<runtime base>/locks/<mesh folder>-<nickname>.lock` before it creates any file, and a second start of the same pair is refused at once with the pid of the holder, whatever state file it names. A start that comes right after a leave meets no holder, because the leave waits for the daemon to end (`wait_daemon_lock`). The key lock of a state file refuses at once too.
+One runtime base holds one live daemon for each mesh and nickname.
+A file or folder name holds no id and no nickname as it is, because a file system can ignore case. It holds a `FileStem` (`habilis-network-util`), made of `a` to `z`, `0` to `9` and `-`. The stem of a mesh is 16 characters of base32 of a hash of the whole id. A nickname of those characters, with single `-` inside, of 32 bytes at most and with no device name of Windows, is its own stem. Every other one is its readable part, `--` and 8 characters of a hash. A stem is one way: the lock file of a daemon holds the mesh id and the nickname. The chunk folder, the control socket and the tracing log are named by the mesh and the nickname alone, so a start takes the lock `<runtime base>/locks/<mesh stem>-<nickname stem>.lock` before it creates any file, and a second start of the same pair is refused at once with the pid of the holder, whatever state file it names. A start that comes right after a leave meets no holder, because the leave waits for the daemon to end (`wait_daemon_lock`). The key lock of a state file refuses at once too.
 The locks folder is a registry of the daemons. It has mode 700 and nothing removes its files: it stays until the runtime base goes (a reboot, or a sweep of `/tmp`), one small file for each mesh and nickname that was used. The daemon writes one line of JSON into its lock file after it took the lock: `{"pid":N,"start":N,"mesh":"<mesh id>","nickname":"<nickname>","state_file":"<absolute path>"}`. `start` is the start of the process (`ProcessStart`), and `state_file` is the real state file, or the default path of the pair when the run has none. `habilis_network::runtime` gives `registry` (the lock files), `read_record` and `DaemonRecord::state` (Live, Gone or Unknown, from the pid and the start, with no lock), and `wait_daemon_lock` (blocks until the daemon of a lock file ends). The record is a hint, and a reader takes no lock. A clean stop removes the socket and the chunk folder of the daemon. After a crash the next start of the same pair cleans its member: it unlinks the stale socket, clears the chunk folder, and writes its state file again; a restart with another state file leaves the old state file where it was.
 A roster row shows the member key as `member`, and the snapshot shows our own as `own_member`. A row shows a member key only when a proof that the node verified for exactly that session, and for the nickname of the row, is held as active. A pending proof, a proof for another nickname, and no proof show `null`. `null` means that no proof was verified, and it never shows a key that a peer wrote in a card or in the meta document.
 What the binding covers: a nickname is protected only while a session of its holder is in the roster. After the holder leaves, the name is free again for any member, so a reader that must keep the name for one member pins the member key for each nickname: the pinned key then refuses another member under that name, also after a leave.

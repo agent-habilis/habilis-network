@@ -234,8 +234,9 @@ async fn round_trip<Cmd: Serialize>(stream: Stream, command: &Cmd) -> Result<Str
     }
 }
 
-/// Every live daemon's IPC socket on this machine — one `<nick>.ipc.sock`
-/// inside each mesh's folder (`<base>/<mesh-prefix>/`). Best-effort: a missing
+/// Every live daemon's IPC socket on this machine — one `<nickname stem>.ipc.sock`
+/// inside each mesh's folder (`<base>/<mesh stem>/`). A stem is one way: the record in the
+/// lock file of a daemon gives its mesh id and nickname. Best-effort: a missing
 /// base yields an empty list. Drives the consumer's active-mesh discovery, so it
 /// walks the per-mesh subfolders. A base that is not private to this user (see
 /// [`UnsafeRuntimeBase`]) lists nothing, and it warns.

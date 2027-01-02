@@ -172,7 +172,6 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
-bs58 = "0.5"
 base64 = "0.22"
 sha2 = "0.11"
 rand = "0.9"
@@ -210,7 +209,7 @@ non_ascii_idents = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 # NOTE: `unused_crate_dependencies` was evaluated and rejected — it is
 # per-compilation-unit, so every `tests/*.rs` integration crate
-# false-flags deps it doesn't personally use (anyhow/clap/bs58/...).
+# false-flags deps it doesn't personally use (anyhow/clap/base64/...).
 # Not fixable without per-test `use X as _;` source shims. The genuine
 # dead deps it surfaced (`include_dir`, `schemars`) were removed below.
 

@@ -30,7 +30,7 @@ fn golden_global_directory_is_pinned() {
     let loopback = directory_mesh(&name, LookupOpts::loopback());
     assert_eq!(
         public.to_string(),
-        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ7VF6gAK5",
+        "ApPAR80ic0QXxcM3a31H6w3Xz5tv5gz9ikX6XwFB8vqmBmdsb2JhbAIABwdBI8qE",
         "the golden global directory id is pinned"
     );
     assert_eq!(
@@ -40,7 +40,7 @@ fn golden_global_directory_is_pinned() {
     );
     assert_eq!(
         loopback.to_string(),
-        "6V2BWDBYyzZ2JSgSeNnSuaDLLyeWXYsCMx51Rrx6uAahPifGmAhw4oGrZ418moUKf",
+        "ApPAR80ic0QXxcM3a31H6w3Xz5tv5gz9ikX6XwFB8vqmBmdsb2JhbAIAAAfZW0XW",
         "the golden loopback directory id is pinned"
     );
     assert_eq!(

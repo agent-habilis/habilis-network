@@ -115,7 +115,10 @@ mod tests {
 
     impl MeshFolder {
         fn of(mesh: &MeshId) -> Self {
-            Self(util::mesh_runtime_dir(&test_base(), mesh.as_str()))
+            Self(util::mesh_runtime_dir(
+                &test_base(),
+                &util::FileStem::of_mesh(mesh.as_str()),
+            ))
         }
     }
 
@@ -140,7 +143,7 @@ mod tests {
             "the socket path ends with the nickname socket name"
         );
         assert!(
-            path.contains(&util::mesh_prefix(mesh.as_str())),
+            path.contains(util::FileStem::of_mesh(mesh.as_str()).as_str()),
             "the socket path carries the mesh prefix"
         );
     }
@@ -151,22 +154,15 @@ mod tests {
         use arbitrary::{Result, Unstructured};
         use habilis_network_property::{Property, collection, text};
 
-        use crate::protocol::MeshId;
         use crate::transport::ipc::json_reply;
-        use crate::util;
 
         /// The characters that JSON escapes.
         const ESCAPED: &str = "\"\\/\n\r\t";
-        const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
         fn printable(input: &mut Unstructured<'_>) -> Result<String> {
             let bytes: Vec<u8> =
                 collection(input, 0..=199, |input| input.int_in_range(0x20_u8..=0x7d))?;
             Ok(bytes.into_iter().map(char::from).collect())
-        }
-
-        fn mesh(input: &mut Unstructured<'_>) -> Result<MeshId> {
-            Ok(MeshId::from(text(input, 4..=24, BASE58)?.as_str()))
         }
 
         fn parsed(json: &str) -> serde_json::Value {
@@ -224,29 +220,6 @@ mod tests {
                 Ok(())
             });
         }
-
-        // ── Socket prefix ─────────────────────────────────────
-
-        #[test]
-        fn prop_mesh_prefix_max_16_chars() {
-            let _guard = ::habilis_network_test_tracing::init();
-            Property::new(64).check(|input| {
-                let prefix = util::mesh_prefix(mesh(input)?.as_str());
-                assert!(prefix.chars().count() <= 16, "{prefix}");
-                Ok(())
-            });
-        }
-
-        #[test]
-        fn prop_mesh_prefix_is_prefix_of_input() {
-            let _guard = ::habilis_network_test_tracing::init();
-            Property::new(64).check(|input| {
-                let mesh = mesh(input)?;
-                let prefix = util::mesh_prefix(mesh.as_str());
-                assert!(mesh.as_str().starts_with(&prefix), "{prefix}");
-                Ok(())
-            });
-        }
     }
 
     // ── IPC round-trip via local socket ────────────────────────────
@@ -273,8 +246,8 @@ mod tests {
     #[test]
     fn a_dropped_listener_leaves_the_socket_that_a_twin_bound_at_its_path() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipctwin{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipctwin{pid}").as_str());
             let nickname = Nickname::from("twin-nick");
             let _folder = MeshFolder::of(&mesh);
             let first = listener::bind(&test_base(), &mesh, &nickname).expect("the first socket");
@@ -293,9 +266,8 @@ mod tests {
     #[test]
     fn ipc_listen_and_send_msg() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
-            // Base58-encode the pid so the mesh id passes strict charset validation.
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipctest{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipctest{pid}").as_str());
             let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("test-nick");
 
@@ -378,8 +350,8 @@ mod tests {
             use interprocess::local_socket::traits::tokio::Stream as _;
             use tokio::io::AsyncReadExt;
 
-            let pid_b58 = bs58::encode(process::id().to_le_bytes()).into_string();
-            let mesh = MeshId::from(format!("ipcquiet{pid_b58}").as_str());
+            let pid = process::id();
+            let mesh = MeshId::from(format!("ipcquiet{pid}").as_str());
             let _folder = MeshFolder::of(&mesh);
             let nickname = Nickname::from("idle-nick");
             let (tx, rx): (

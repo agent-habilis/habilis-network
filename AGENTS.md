@@ -80,7 +80,7 @@ Code: `EventLoopState::key_of`, `EventLoopState::addressee_key`, `EventLoopState
 
 Layer: identity. Keyed by seed.
 
-A mesh is a `Mesh` value: a seed, a name, and a config. The mesh id is its Base58Check text. The config is mixed into the gossip topic, so every member shares it.
+A mesh is a `Mesh` value: a seed, a name, and a config. The mesh id is its Base64Check text. The config is mixed into the gossip topic, so every member shares it.
 
 Code: `protocol::meshes` (`Mesh`, `MeshId`, `MeshConfig`).
 
@@ -318,6 +318,7 @@ Issue #29 records each decision.
 - `scripts/style-check/style-check.ts` checks the rules that no compiler lint covers: the `name:` entries of the file, from `poison` to `abbrev_name` (`anyhow_pub` has its own bullet below). Each rule's `why` text says what it refuses. A violation fails the check.
 - `pub_const_fn` in `scripts/style-check/style-check.ts`: a public `const fn` needs a reason that says why it stays const (a const context, a newtype accessor, or a trivial accessor).
 - `scripts/style-check/style-check.ts` rule `anyhow_pub`: a public function of a library file returns a typed error, not `anyhow`. It counts each public fn whose return type names `anyhow::Result` or `anyhow::Error` (also through a `use anyhow::Result as X` or a `pub type` alias, and a `pub trait` method), and it skips binaries, CLIs and `bin/` targets.
+- `scripts/base64-only/base64-only.ts` refuses a second text encoding of bytes, and its crate, in a tracked file or file name, outside the history of a change. The script holds the pattern. Text forms of bytes use `protocol::base64url`.
 - `scripts/script-language/script-language.ts` refuses a `.sh`, `.bash` or `.py` file, and a file with a shell or Python shebang. See the Scripts section.
 - JS-safe integers: `scripts/js-int-check/js-int-check.ts` refuses a field of type `u64`, `i64`, `u128`, `i128`, `usize` or `isize` (also inside an `Option`, a `Vec`, a tuple or an array) in a struct or enum that derives `Serialize` or `Deserialize`, because `JSON.parse` loses the low bits of an integer above 2^53 - 1. Use `JsUint` or `JsInt` (`habilis_network_util::js_number`), whose constructors say what happens at the bound. A field that never becomes JSON carries `// js-int: <reason>` on the line above it; an empty reason, or the comment on a field with no raw integer, is refused too. A field with `#[serde(skip)]` needs nothing. Types with a hand-written `impl Serialize` are not scanned. CI runs it with `--strict`, so a field that breaks the rule fails the check.
 - `typecheck:scripts` in `package.json` runs `tsc --noEmit -p tsconfig.scripts.json`. The `typecheck` script runs it too.
@@ -577,7 +578,7 @@ A newtype is a struct with one field that gives a primitive a domain meaning. Th
 - Make a newtype serialize as the value it wraps, with `#[serde(transparent)]` or by hand, so the bytes do not change.
 - Treat a wire change as a named decision. Name it in the commit message.
 - Pin each wire form with a golden test. Before 1.0, update a golden in place when the wire form changes on purpose. Do not keep the old literal, and do not add code or tests for an older version.
-- A golden is a plain fixture file, one per encoding, in the crate's `wire-vectors/` folder: text forms as they go on the wire, binary forms as one line of lowercase hex. The name carries the version marker where the form has one (`message-v18-presence-left.json`).
+- A golden is a plain fixture file, one per encoding, in the crate's `wire-vectors/` folder: text forms as they go on the wire, binary forms as one line of lowercase hex. The name carries the version marker where the form has one (`message-v19-presence-left.json`).
 - A `wire_vectors.rs` test module of the crate, beside the family of encodings it pins, holds one row per fixture: the value built from fixed inputs, `encode(value) == fixture` and `decode(fixture) == value`. A form with fresh randomness inside, such as a seal, gets a decode-only row: the fixture must still open to a fixed value with a fixed secret.
 - A struct row destructures every field, so a new field fails to compile until its vector has it.
 - A registry enum that crosses the wire has a test fn with a full match from each variant to its fixture, so a new variant fails to compile until it has one.

@@ -196,6 +196,19 @@ mod tests {
         assert_eq!(reaped, DaemonState::Gone, "the pid of a reaped child");
     }
 
+    /// A record of a daemon that wrote its mesh id in another form is no record, so a reader goes on with
+    /// the next file.
+    #[test]
+    fn a_record_with_a_mesh_id_that_does_not_read_is_no_record() {
+        let line = record(7, 1).to_line().expect("a record is written");
+        let mesh = record(7, 1).mesh;
+
+        let other = line.replace(mesh.as_str(), "not-a-mesh-id");
+
+        assert_ne!(other, line, "the line holds the mesh id");
+        assert_eq!(DaemonRecord::parse(&other), None, "the record reads");
+    }
+
     /// The start of a process is an identity, not a counter: a start above the largest integer that `JavaScript` holds exactly can
     /// not be held (`JsUint`), is read as no record, and is never saturated into the start of another process.
     #[test]

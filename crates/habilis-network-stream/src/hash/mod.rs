@@ -1,10 +1,10 @@
 //! The stream hash: everything a consumer needs to reach one stream, as a bare
-//! `Base58Check` token.
+//! `Base64Check` token.
 //!
 //! It is a bearer ticket, not a digest. Whoever holds it can take the stream's
 //! one consumer slot, so hand it only to the reader you mean.
 //!
-//! Wire: `Base58Check`(`VERSION ‖ KIND ‖ flags ‖ id(16) ‖ secret(32) ‖ lookups ‖
+//! Wire: `Base64Check`(`VERSION ‖ KIND ‖ flags ‖ id(16) ‖ secret(32) ‖ lookups ‖
 //! address-json`). `lookups` is self-delimiting, so the address takes the
 //! remainder. The `KIND` byte keeps a blob ticket, an invite or a mesh id from
 //! decoding as a stream hash.
@@ -19,6 +19,10 @@ pub use stream_secret::StreamSecret;
 
 /// Framing version. An unknown version is rejected on decode.
 const VERSION: u8 = 1;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 /// Ticket kind: 1 is a blob ticket, 2 a bridge ticket, 3 an invite.
 const KIND: u8 = 4;
@@ -47,7 +51,7 @@ mod wire_vectors;
 mod tests {
     use habilis_network::iroh::{EndpointAddr, SecretKey, TransportAddr};
 
-    use habilis_network::protocol::{LookupOpts, TransportPolicy, base58check};
+    use habilis_network::protocol::{LookupOpts, TransportPolicy, base64check};
     use zeroize::Zeroizing;
 
     use super::{ID_LEN, KIND, SECRET_LEN, StreamHash, StreamId, StreamSecret, VERSION};
@@ -114,14 +118,23 @@ mod tests {
         );
     }
 
+    /// A command line reads a text that starts with `-` as a flag. The version is the first byte, so the
+    /// text starts with `A`.
+    #[test]
+    fn a_stream_hash_starts_with_a() {
+        let _guard = ::habilis_network_test_tracing::init();
+        let hash = sample(TransportPolicy::default()).encode();
+        assert!(hash.starts_with('A'), "{hash}");
+    }
+
     #[test]
     fn an_unknown_flag_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut framed =
-            base58check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
+            base64check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
                 .expect("decodes");
         framed[2] |= 0b1000_0000;
-        let error = StreamHash::decode(&base58check::encode(&framed)).expect_err("unknown flag");
+        let error = StreamHash::decode(&base64check::encode(&framed)).expect_err("unknown flag");
         assert!(error.to_string().contains("flag"), "{error}");
     }
 
@@ -131,10 +144,10 @@ mod tests {
     fn a_hash_with_no_direct_path_is_refused() {
         let _guard = ::habilis_network_test_tracing::init();
         let mut framed =
-            base58check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
+            base64check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
                 .expect("decodes");
         framed[2] |= 0b0000_0110;
-        let decoded = StreamHash::decode(&base58check::encode(&framed));
+        let decoded = StreamHash::decode(&base64check::encode(&framed));
         assert!(
             decoded.is_err(),
             "a hash with neither udp nor webrtc was accepted: {decoded:?}"
@@ -159,11 +172,11 @@ mod tests {
         let _guard = ::habilis_network_test_tracing::init();
         let reframe = |version: u8, kind: u8| {
             let mut framed =
-                base58check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
+                base64check::decode(&sample(TransportPolicy::default()).encode(), "stream hash")
                     .expect("decodes");
             framed[0] = version;
             framed[1] = kind;
-            base58check::encode(&framed)
+            base64check::encode(&framed)
         };
         let blob = StreamHash::decode(&reframe(VERSION, 1)).expect_err("a blob ticket");
         assert!(blob.to_string().contains("wrong ticket kind"), "{blob}");

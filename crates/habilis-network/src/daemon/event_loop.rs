@@ -708,7 +708,7 @@ fn open_chunks(
     #[cfg(feature = "host")]
     if let Some(base) = runtime_base {
         use crate::util;
-        util::ensure_mesh_runtime_dir(base, mesh.as_str())?;
+        util::ensure_mesh_runtime_dir(base, &util::FileStem::of_mesh(mesh.as_str()))?;
         let folder = setup::default_chunks_path(base, mesh, author);
         return Ok(MeshChunks::open(Some(&folder))?);
     }

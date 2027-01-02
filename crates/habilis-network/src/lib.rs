@@ -73,10 +73,10 @@ pub mod protocol {
         MessageBody, MessageId, MessageKind, NameError, Nickname, NicknameError, OptFlag, Password,
         PresenceSubtype, Proof, RelayChoice, RelayList, RelayListError, RelaySelection, Seed,
         Shard, ShardGroup, Signer, SymmetricKey, TicketAuth, TicketSecret, TopicId, Transport,
-        TransportPolicy, UnixSecs, UnlockError, Verified, base58check, crypto, ct_eq, directory,
-        encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages, nickname_error,
-        peer_addr_error, reassembly, resolve_lookups, resolver, seal_error, seal_to_body,
-        sole_addressee, validate_advertise,
+        TransportPolicy, UnixSecs, UnlockError, Verified, base64check, base64url, crypto, ct_eq,
+        directory, encode_pubkey, identity, invite, iroh_base, js_number, meshes, messages,
+        nickname_error, peer_addr_error, reassembly, resolve_lookups, resolver, seal_error,
+        seal_to_body, sole_addressee, validate_advertise,
     };
     #[cfg(any(test, feature = "test-fixtures"))]
     pub use habilis_network_protocol::{BuildMsgParams, build_msg_bytes};
@@ -106,9 +106,9 @@ pub(crate) mod testing;
 pub mod util {
     // Listed rather than a glob, for the reason given on [`protocol`].
     pub use habilis_network_util::{
-        bounded_fifo_set, bounded_queue, clock, consts, cooldown, jitter, js_number,
-        log_config as logs, mesh_prefix, moment, process_usage, resident_memory, table, tuning,
-        unix_secs, version,
+        FILE_STEM_MAX, FileStem, OfMesh, OfNickname, bounded_fifo_set, bounded_queue, clock,
+        consts, cooldown, jitter, js_number, log_config as logs, moment, process_usage,
+        resident_memory, table, tuning, unix_secs, version,
     };
     // The runtime-directory helpers are `host`-gated in the leaf crate: they
     // are filesystem and uid work a browser has no equivalent of. The glob
