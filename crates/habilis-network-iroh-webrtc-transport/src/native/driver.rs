@@ -1,3 +1,4 @@
+use crate::native::remote_watch::RemoteWatch;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,6 +291,7 @@ pub(crate) async fn drive_session(
         socket,
         channel_id,
         advertised,
+        remote: watch,
     } = session;
     let mut buffer = vec![0u8; 2000];
     let mut next_wake = Instant::now();
@@ -369,6 +371,7 @@ pub(crate) async fn drive_session(
             remote,
             &in_tx,
             &mut disconnected_at,
+            &watch,
         )
         .await
         {
@@ -451,6 +454,7 @@ async fn pump_outputs(
     remote: EndpointId,
     in_tx: &mpsc::Sender<InboundPacket>,
     disconnected_at: &mut Option<Instant>,
+    watch: &RemoteWatch,
 ) -> Result<Instant, SessionEnd> {
     loop {
         let output = match rtc.poll_output() {
@@ -465,6 +469,7 @@ async fn pump_outputs(
         match output {
             Output::Timeout(wake) => return Ok(wake),
             Output::Transmit(transmit) => {
+                watch.sent(transmit.destination, &transmit.contents);
                 let _ = socket
                     .send_to(&transmit.contents, transmit.destination)
                     .await;
@@ -499,6 +504,7 @@ async fn pump_outputs(
             }
             Output::Event(
                 Event::Connected
+                | Event::PeerStats(_)
                 | Event::MediaAdded(_)
                 | Event::MediaData(_)
                 | Event::MediaChanged(_)
@@ -506,7 +512,6 @@ async fn pump_outputs(
                 | Event::ChannelData(_)
                 | Event::ChannelClose(_)
                 | Event::ChannelBufferedAmountLow(_)
-                | Event::PeerStats(_)
                 | Event::MediaIngressStats(_)
                 | Event::MediaEgressStats(_)
                 | Event::EgressBitrateEstimate(_)
@@ -530,6 +535,7 @@ mod tests {
     };
     use crate::native::ice_config::IceConfig;
     use crate::native::negotiated_session::NegotiatedSession;
+    use crate::native::remote_watch::RemoteWatch;
     use crate::native::{pending_answer, pending_offer};
     use iroh::SecretKey;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -595,9 +601,17 @@ mod tests {
     async fn pump(rtc: &mut Rtc, socket: &UdpSocket, channel_id: ChannelId) -> Option<SessionEnd> {
         let (in_tx, _in_rx) = mpsc::channel(8);
         let remote = SecretKey::generate().public();
-        pump_outputs(rtc, socket, channel_id, remote, &in_tx, &mut None)
-            .await
-            .err()
+        pump_outputs(
+            rtc,
+            socket,
+            channel_id,
+            remote,
+            &in_tx,
+            &mut None,
+            &RemoteWatch::default(),
+        )
+        .await
+        .err()
     }
 
     /// Hand `rtc` each datagram that is on `socket` now, with no poll between 2 of them.

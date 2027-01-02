@@ -15,6 +15,8 @@ use crate::daemon::state::TestHold;
 use crate::daemon::state::{BeaconNote, Overlay, RendezvousFlag, Standing};
 #[cfg(feature = "multihop")]
 use crate::protocol;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::topology::OwnNetworks;
 use crate::{chunk_fetch, lookup, transport};
 use iroh_gossip as net;
 use n0_future::boxed::BoxStream;
@@ -806,6 +808,13 @@ fn initial_state(
         },
         started,
     )
+}
+
+/// Keeps a watch on the own interfaces, which the place of a direct path is read from. A browser
+/// names no interface.
+#[cfg(not(target_arch = "wasm32"))]
+async fn watch_own_networks(state: &mut EventLoopState) {
+    state.own_networks = OwnNetworks::watch().await;
 }
 
 /// The peers that close a gossip dial of ours as relay-only report to the receiver that this
@@ -2493,6 +2502,8 @@ async fn event_loop<Driver: NodeDriver>(loop_state: EventLoop<Driver>) -> Result
         owned,
         owned_files,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    watch_own_networks(&mut lp.state).await;
     lp.start().await;
     let mut underlay_changes = underlay_relay_changes(&lp.state);
     let outcome = run_loop(&mut lp, &mut address_changes, &mut underlay_changes, &wakes).await;

@@ -14,6 +14,7 @@ pub(crate) type SessionRegistry = Registry<SessionHandle>;
 #[cfg(test)]
 mod tests {
     use super::SessionRegistry;
+    use crate::native::remote_watch::RemoteWatch;
     use crate::native::session_handle::SessionHandle;
     use iroh::{EndpointId, SecretKey};
     use std::sync::Arc;
@@ -53,6 +54,7 @@ mod tests {
                         out_tx,
                         // the drop counter is shared by the session and the driver
                         Arc::new(AtomicU64::new(0)),
+                        RemoteWatch::default(),
                         task
                     ))
                     .is_none(),
@@ -88,6 +90,7 @@ mod tests {
                     out_tx,
                     // the drop counter is shared by the session and the driver
                     Arc::new(AtomicU64::new(0)),
+                    RemoteWatch::default(),
                     task,
                 ))
                 .expect("a fresh remote attaches")

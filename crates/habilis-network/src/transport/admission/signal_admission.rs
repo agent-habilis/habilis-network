@@ -1,5 +1,5 @@
 //! The admission gate of the signalling plane.
-use crate::topology::OpenPath;
+use crate::topology::{OpenPath, OwnNet};
 use crate::transport::{ceiling, probe, webrtc};
 
 use std::collections::{HashMap, HashSet};
@@ -185,18 +185,25 @@ impl SignalAdmission {
         probe::best_kind(kinds)
     }
 
-    /// Every open path of every live connection of `peer`.
-    pub(crate) fn open_paths(&self, peer: EndpointId) -> Vec<OpenPath> {
-        let handles: Vec<WeakConnectionHandle> = {
+    /// Every open path of every live connection of `peer`, with its place as `own`, the
+    /// addresses of this computer, tells it.
+    pub(crate) fn open_paths(&self, peer: EndpointId, own: Option<&[OwnNet]>) -> Vec<OpenPath> {
+        let (handles, hub) = {
             let inner = self.lock();
-            inner
+            let handles: Vec<WeakConnectionHandle> = inner
                 .slots
                 .get(&peer)
-                .map_or_default(|slot| slot.conns.clone())
+                .map_or_default(|slot| slot.conns.clone());
+            // the hub is asked once the table is unlocked
+            (handles, inner.hub.clone())
+        };
+        let places = probe::Places {
+            own,
+            session: hub.and_then(|hub| hub.selected_remote(&peer)),
         };
         let connections = handles.iter().filter_map(WeakConnectionHandle::upgrade);
         let live = connections.filter(|connection| connection.close_reason().is_none());
-        live.flat_map(|connection| probe::open_paths(&connection))
+        live.flat_map(|connection| probe::open_paths(&connection, &places))
             .collect()
     }
 

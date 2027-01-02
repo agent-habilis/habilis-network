@@ -101,7 +101,7 @@ mod tests {
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
-    use crate::transport::admission::SignalAdmission;
+    use crate::transport::admission::{AdmissionGuard, SignalAdmission};
     use crate::transport::probe::PathKind;
     use crate::util::tuning::MAX_CONNECTIONS;
     use habilis_network_iroh_webrtc_transport::{
@@ -944,7 +944,11 @@ mod tests {
     /// `add_peer_addr` has somewhere to register and a bare-id dial has
     /// something to resolve through.
     async fn endpoint_with_lookup() -> (Endpoint, WebRtcHandle) {
-        let key = SecretKey::generate();
+        endpoint_with_lookup_of(SecretKey::generate()).await
+    }
+
+    /// [`endpoint_with_lookup`] with the key given.
+    async fn endpoint_with_lookup_of(key: SecretKey) -> (Endpoint, WebRtcHandle) {
         let handle = WebRtcHandle::new(WebRtcTransport::new(key.public()));
         let transport = handle.transport();
         let builder = Endpoint::builder(presets::Minimal)
@@ -1618,6 +1622,18 @@ mod tests {
         }
     }
 
+    /// An offer round of the server to `peer`. The task that answered an offer of the peer holds
+    /// the slot for a moment after the session is there, so this waits for it.
+    async fn offer_round(admission: &SignalAdmission, peer: EndpointId) -> AdmissionGuard {
+        let mut round = None;
+        until(|| {
+            round = admission.try_admit_offer(peer, &NoSessions).ok();
+            round.is_some()
+        })
+        .await;
+        round.expect("an offer round of the server to the client")
+    }
+
     /// What the server shows after the second offer of the client.
     struct SecondOffer {
         /// The first session survived the second offer: no end rang, and the hub of the server holds it.
@@ -1628,7 +1644,8 @@ mod tests {
         new_session_carries: bool,
     }
 
-    /// The server holds a session of the client, and a second offer of the client arrives.
+    /// The server holds a session of the client, and a second offer arrives from the same peer,
+    /// restarted.
     /// `own_round` opens an offer round of the server to the client first. `offer_after_round`
     /// ends that round after the second offer and makes a third one. The wake of the hub that
     /// rings when a live session ends tells whether the first session ended.
@@ -1636,21 +1653,38 @@ mod tests {
         let (server, server_hub) = endpoint_with_lookup().await;
         let admission = SignalAdmission::new(MAX_CONNECTIONS);
         let router = serve(&server, &server_hub, &admission);
-        let (client, client_hub) = endpoint_with_lookup().await;
-        let book = lookup::address_book(&client);
+        let key = SecretKey::generate();
+        let (client, client_hub) = endpoint_with_lookup_of(key.clone()).await;
+        // The same peer after a restart. It holds no session, so its signal connection cannot
+        // ride the one that the server still holds and is about to detach.
+        let (restarted, restarted_hub) = endpoint_with_lookup_of(key).await;
+        let client_book = lookup::address_book(&client);
+        let book = lookup::address_book(&restarted);
+        let first = dial_signal::dial_signal_with(
+            &client,
+            &client_book,
+            server.addr(),
+            &client_hub,
+            quick(),
+            IceProfile { host_only: true },
+        )
+        .await;
+        assert!(first.is_ok(), "the first round must attach a session");
+        // The old half dies as a process does: the server keeps its session and hears no close.
+        assert_eq!(client_hub.abort_sessions(), 1, "the old half dies");
+        client.close().await;
         let dial = || async {
             dial_signal::dial_signal_with(
-                &client,
+                &restarted,
                 &book,
                 server.addr(),
-                &client_hub,
+                &restarted_hub,
                 quick(),
                 IceProfile { host_only: true },
             )
             .await
             .is_ok()
         };
-        assert!(dial().await, "the first round must attach a session");
         assert!(
             until(|| server_hub.has_session(&client.id())).await,
             "the first round must leave a session on the server"
@@ -1660,7 +1694,7 @@ mod tests {
             let server_address = EndpointAddr::new(server.id());
             time::timeout(
                 Duration::from_secs(10),
-                client.connect(server_address, NUDGE_ALPN),
+                restarted.connect(server_address, NUDGE_ALPN),
             )
             .await
             .expect("a bare-id dial must not hang")
@@ -1670,11 +1704,11 @@ mod tests {
         let mut ended = std::pin::pin!(session_ended.notified());
         ended.as_mut().enable();
         let client_id = client.id();
-        let round = own_round.then(|| {
-            admission
-                .try_admit_offer(client_id, &NoSessions)
-                .expect("an offer round of the server to the client")
-        });
+        let round = if own_round {
+            Some(offer_round(&admission, client_id).await)
+        } else {
+            None
+        };
         let mut dial_ok = dial().await;
         // A detached session rings the wake: give that a few seconds to show.
         let rang = time::timeout(Duration::from_secs(5), ended.as_mut())
@@ -1700,7 +1734,7 @@ mod tests {
         }
         router.shutdown().await.expect("shutdown");
         server.close().await;
-        client.close().await;
+        restarted.close().await;
         SecondOffer {
             kept_while_crossing,
             old_session_ended,
@@ -1773,10 +1807,7 @@ mod tests {
                 until(|| server_hub.has_session(&client.id())).await,
                 "the first round must leave a session on the server"
             );
-            wait_answered(&admission, &server_hub, client.id()).await;
-            let round = admission
-                .try_admit_offer(client.id(), &NoSessions)
-                .expect("an offer round of the server to the client");
+            let round = offer_round(&admission, client.id()).await;
 
             let answered = dial().await;
             let still_offering = admission.is_offering_to(client.id());

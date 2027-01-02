@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1321,6 +1321,7 @@ dependencies = [
  "memchr",
  "n0-future",
  "netdev",
+ "netwatch",
  "parking_lot",
  "rand 0.9.5",
  "rustix 1.1.6",
@@ -1337,14 +1338,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-browser-tokio"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "habilis-network-chunks"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "js-sys",
@@ -1356,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-doc"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "bs58",
  "habilis-network-chunks",
@@ -1369,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-multihop-transport"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1391,14 +1392,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-iroh-transport-util"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "iroh",
 ]
 
 [[package]]
 name = "habilis-network-iroh-webrtc-transport"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1426,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-logging"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "habilis-network-protocol",
  "habilis-network-util",
@@ -1436,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-netplay"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "habilis-network",
@@ -1449,14 +1450,14 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-property"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "habilis-network-protocol"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1481,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-test-tracing"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -1492,7 +1493,7 @@ dependencies = [
 
 [[package]]
 name = "habilis-network-util"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",

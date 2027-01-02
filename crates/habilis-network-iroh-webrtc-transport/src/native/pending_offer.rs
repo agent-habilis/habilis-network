@@ -11,6 +11,7 @@ use super::ice_config::IceConfig;
 use super::jsep_error::JsepError;
 use super::negotiated_session::NegotiatedSession;
 use super::negotiating::{Negotiating, start};
+use super::remote_watch::RemoteWatch;
 use crate::{DATA_CHANNEL_LABEL, SignalEnvelope};
 
 /// Offerer-side JSEP state between sending the offer and applying the
@@ -156,6 +157,7 @@ impl PendingOffer {
             socket: inner.socket,
             channel_id: opened,
             advertised: inner.advertised,
+            remote: RemoteWatch::of_sdp(sdp),
         })
     }
 }

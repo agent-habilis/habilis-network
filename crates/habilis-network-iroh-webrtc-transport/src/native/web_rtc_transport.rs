@@ -1,3 +1,4 @@
+use crate::SelectedRemote;
 use std::io;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,7 @@ impl WebRtcTransport {
             .reserve(remote)
             .ok_or(AttachError::AlreadyAttached(remote))?;
         let generation = reservation.generation();
+        let watch = session.remote.clone();
         let task = tokio::spawn(driver::drive_session(
             session,
             remote,
@@ -108,7 +110,7 @@ impl WebRtcTransport {
         // generation while this spawn was returning. The handle drops, which
         // aborts the task rather than recording a session nothing pumps.
         let guard = reservation
-            .fulfil(SessionHandle::new(out_tx, dropped_tx, task))
+            .fulfil(SessionHandle::new(out_tx, dropped_tx, watch, task))
             .ok_or(AttachError::Retired(remote))?;
         let attached = guard.session();
         guard.commit();
@@ -141,7 +143,18 @@ impl WebRtcTransport {
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn abort_sessions(&self) -> usize {
-        self.registry.clear()
+        self.registry.clear_after(SessionHandle::cut)
+    }
+
+    /// Where the session with `remote` sends now, or `None` until the first datagram after the
+    /// attach. For the engine.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn selected_remote(&self, remote: &EndpointId) -> Option<SelectedRemote> {
+        let selected = self
+            .registry
+            .with_live(remote, |handle| handle.remote.selected());
+        selected.flatten()
     }
 
     /// Whether a session with `remote` is open.
@@ -225,5 +238,144 @@ impl Preset for ExclusivePreset {
             .clear_relay_transports();
         base.clear_address_lookup()
             .add_custom_transport(self.factory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    #[cfg(feature = "test-hooks")]
+    use iroh::EndpointId;
+    use iroh::SecretKey;
+    use tokio::time;
+
+    use super::WebRtcTransport;
+    use crate::native::ice_config::IceConfig;
+    use crate::native::{pending_answer, pending_offer};
+
+    /// An attached session says where it sends: here the loopback candidate of the far side.
+    #[test]
+    fn an_attached_session_names_the_remote_of_its_selected_pair() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let ice = IceConfig::loopback_only();
+            let near_id = SecretKey::generate().public();
+            let far_id = SecretKey::generate().public();
+            let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+                .await
+                .expect("offer");
+            let (answer, answer_envelope) =
+                pending_answer::answer_with(far_id, &offer_envelope, &ice)
+                    .await
+                    .expect("answer");
+            let deadline = Duration::from_secs(30);
+            let (near, far) = tokio::join!(
+                offer.complete(&answer_envelope, deadline),
+                answer.complete(deadline),
+            );
+            let near_transport = WebRtcTransport::new(near_id);
+            let far_transport = WebRtcTransport::new(far_id);
+            assert_eq!(
+                near_transport.selected_remote(&far_id),
+                None,
+                "no session, no remote"
+            );
+            near_transport
+                .attach(far_id, near.expect("the offerer connects"))
+                .expect("attach the offerer");
+            far_transport
+                .attach(near_id, far.expect("the answerer connects"))
+                .expect("attach the answerer");
+
+            // A session says where it sends with its first datagram, so one goes each way. The
+            // driver notes the address before it sends, so it is there once the datagram is.
+            let ends = [(&near_transport, far_id), (&far_transport, near_id)];
+            for (transport, remote) in ends {
+                let sent = transport.registry.with_live(&remote, |session| {
+                    session.out_tx.try_send(Bytes::from_static(b"datagram"))
+                });
+                sent.expect("an attached session").expect("a free queue");
+            }
+            for (transport, _) in ends {
+                let receiver = transport.inbound_rx.lock().expect("receiver").take();
+                let mut receiver = receiver.expect("the transport is not bound");
+                let arrived = time::timeout(Duration::from_secs(20), receiver.recv()).await;
+                let packet = arrived.expect("in time").expect("a datagram");
+                assert_eq!(&packet.payload[..], b"datagram", "what the far side sent");
+            }
+            let selected = near_transport
+                .selected_remote(&far_id)
+                .expect("named by the first datagram");
+
+            assert!(
+                selected.address().ip().is_loopback(),
+                "the far side is here"
+            );
+            assert!(!selected.is_relayed(), "no TURN server is in play");
+        });
+    }
+
+    /// Whether the far side of an attached pair still holds its session a while after `end` ran
+    /// on the near side. A close takes far less than the wait, and ICE consent far more.
+    #[cfg(feature = "test-hooks")]
+    async fn far_session_stays(end: impl FnOnce(&WebRtcTransport, &EndpointId)) -> bool {
+        let ice = IceConfig::loopback_only();
+        let near_id = SecretKey::generate().public();
+        let far_id = SecretKey::generate().public();
+        let (offer, offer_envelope) = pending_offer::offer_with(near_id, &ice)
+            .await
+            .expect("offer");
+        let (answer, answer_envelope) = pending_answer::answer_with(far_id, &offer_envelope, &ice)
+            .await
+            .expect("answer");
+        let deadline = Duration::from_secs(30);
+        let (near, far) = tokio::join!(
+            offer.complete(&answer_envelope, deadline),
+            answer.complete(deadline),
+        );
+        let near_transport = WebRtcTransport::new(near_id);
+        let far_transport = WebRtcTransport::new(far_id);
+        near_transport
+            .attach(far_id, near.expect("the offerer connects"))
+            .expect("attach the offerer");
+        far_transport
+            .attach(near_id, far.expect("the answerer connects"))
+            .expect("attach the answerer");
+
+        end(&near_transport, &far_id);
+
+        time::sleep(Duration::from_secs(3)).await;
+        far_transport.has_session(&near_id)
+    }
+
+    /// A process that died sends no close: the far side keeps its session until ICE consent
+    /// times out.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn an_aborted_session_sends_no_close() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let stays = Box::pin(far_session_stays(|near, _| {
+                assert_eq!(near.abort_sessions(), 1, "one session to abort");
+            }))
+            .await;
+
+            assert!(stays, "a close reached the far side");
+        });
+    }
+
+    /// The control of the test above: a detach closes, so the far session is gone in the same
+    /// wait.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_detached_session_sends_a_close() {
+        ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
+            let stays = Box::pin(far_session_stays(|near, far_id| {
+                assert!(near.detach(far_id), "one session to detach");
+            }))
+            .await;
+
+            assert!(!stays, "no close reached the far side");
+        });
     }
 }
