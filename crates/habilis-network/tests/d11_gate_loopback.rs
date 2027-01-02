@@ -154,10 +154,15 @@ impl Member {
             .expect("the loop answers")
     }
 
-    fn saw(&mut self, text: &str) -> bool {
+    /// The inbox keeps `INBOUND_CAP` messages and drops each later one until someone reads it.
+    fn read_inbox(&mut self) {
         while let Ok(message) = self.membership.inbound.try_recv() {
             self.seen.push(message);
         }
+    }
+
+    fn saw(&mut self, text: &str) -> bool {
+        self.read_inbox();
         self.seen
             .iter()
             .any(|message| message.directed && message.text == text)
@@ -354,6 +359,7 @@ fn a_message_that_a_full_node_takes_is_never_lost() {
         let mut most_units = 0;
         while !senders.is_empty() {
             most_units = most_units.max(alice.direct_units().await.0);
+            alice.read_inbox();
             let ended = time::timeout(Duration::from_millis(250), senders.join_next()).await;
             if let Ok(Some(ended)) = ended {
                 let (member, texts) = ended.expect("a sender");
