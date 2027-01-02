@@ -161,11 +161,6 @@ impl Inner {
         }
     }
 
-    /// Whether a round that answers an offer holds a slot.
-    pub(crate) fn answers_run(&self) -> bool {
-        self.slots.values().any(|slot| slot.state.is_answering())
-    }
-
     pub(crate) fn rounds_in_flight(&self) -> usize {
         self.slots
             .values()

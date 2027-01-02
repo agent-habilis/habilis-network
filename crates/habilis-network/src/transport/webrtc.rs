@@ -92,8 +92,8 @@ mod tests {
     use super::signal_deadlines::SignalDeadlines;
     use super::{
         IceProfile, MESH_WEBRTC_SIGNAL_ALPN, NUDGE_ALPN, NudgeAcceptor, UdpTransport,
-        WebRtcSignalAcceptor, lane_needs, negotiate_session, rendezvous, retry, session_policy,
-        web_rtc_signal_acceptor,
+        WebRtcSignalAcceptor, build_offer, lane_needs, negotiate_session, rendezvous, retry,
+        session_policy, web_rtc_signal_acceptor,
     };
     use crate::daemon::handler_ctx;
     use crate::lookup::EndpointError;
@@ -803,6 +803,73 @@ mod tests {
             .add_custom_transport(transport);
         let endpoint: Endpoint = builder.bind().await.expect("bind loopback endpoint");
         (endpoint, handle)
+    }
+
+    /// A router with the acceptor, and the table and the hub that it answers into.
+    async fn answering_router() -> (Router, SignalAdmission, Endpoint, WebRtcHandle) {
+        let (server, server_hub) = endpoint_with_lookup().await;
+        let admission = SignalAdmission::new(MAX_CONNECTIONS);
+        let acceptor: WebRtcSignalAcceptor = WebRtcSignalAcceptor::new(
+            server_hub.clone(),
+            server.clone(),
+            lookup::address_book(&server),
+            server.id(),
+            admission.clone(),
+            IceProfile { host_only: true },
+        );
+        let router: Router = Router::builder(server.clone())
+            .accept(MESH_WEBRTC_SIGNAL_ALPN, acceptor)
+            .spawn();
+        (router, admission, server, server_hub)
+    }
+
+    /// The answerer waits for the ICE of a client that took the answer and does nothing with it.
+    #[test]
+    fn a_shutdown_in_the_middle_of_an_answer_ends_it_and_no_session_comes() {
+        ::habilis_network_test_tracing::run_multi_thread(
+            ::habilis_network_test_tracing::init(),
+            4,
+            async {
+                let (router, admission, server, server_hub) = answering_router().await;
+                let (client, client_hub) = endpoint_with_lookup().await;
+                let ice = IceProfile { host_only: true };
+                let offer = build_offer(client.id(), &client_hub, ice)
+                    .await
+                    .expect("an offer");
+                let connection: Connection = client
+                    .connect(server.addr(), MESH_WEBRTC_SIGNAL_ALPN)
+                    .await
+                    .expect("dial the acceptor");
+                let envelope = serde_json::to_vec(offer.envelope()).expect("encode the offer");
+                let raw = web_rtc_signal_acceptor::exchange_envelopes(
+                    &connection,
+                    &envelope,
+                    server.id(),
+                    SignalDeadlines::DEFAULT,
+                )
+                .await
+                .expect("the acceptor answers");
+                assert_eq!(admission.in_flight(), 1, "the answer is in the middle");
+
+                let started = clock::Instant::now();
+                router.shutdown().await.expect("shutdown");
+
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the shutdown waits for the answer to run out: {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(admission.in_flight(), 0, "the answer still runs");
+                let answer = serde_json::from_slice(&raw).expect("decode the answer");
+                let late = offer.answer(answer).complete(server.id(), &client_hub);
+                let _ = time::timeout(Duration::from_secs(2), Box::pin(late)).await;
+                assert!(
+                    !server_hub.has_session(&client.id()),
+                    "a session attached after the shutdown"
+                );
+                client.close().await;
+            },
+        );
     }
 
     /// **The load-bearing assumption of the whole `WebRTC` lane**: after a

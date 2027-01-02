@@ -503,29 +503,36 @@ mod tests {
 
     /// `abort` only asks a task to stop, so the end of a round is the release of its slot.
     #[test]
-    fn the_answers_end_when_the_last_answering_round_lets_go() {
+    fn the_rounds_end_when_the_last_round_lets_go() {
         ::habilis_network_test_tracing::run(::habilis_network_test_tracing::init(), async {
             let admission = SignalAdmission::new(4);
             let hub = hub();
             let answering = admission.try_admit(peer(1), &hub).expect("an answer");
-            let _offering = admission
+            let offering = admission
                 .try_admit_offer(peer(2), &hub)
                 .expect("an offer of this node");
             admission.close();
             assert!(
-                time::timeout(Duration::from_millis(100), admission.answers_ended())
+                time::timeout(Duration::from_millis(100), admission.rounds_ended())
                     .await
                     .is_err(),
-                "an answer still holds its slot"
+                "2 rounds still hold their slots"
             );
 
             drop(answering);
+            assert!(
+                time::timeout(Duration::from_millis(100), admission.rounds_ended())
+                    .await
+                    .is_err(),
+                "an offer of this node can attach too"
+            );
+            drop(offering);
 
             assert!(
-                time::timeout(Duration::from_secs(1), admission.answers_ended())
+                time::timeout(Duration::from_secs(1), admission.rounds_ended())
                     .await
                     .is_ok(),
-                "the offer of this node is not waited for"
+                "no round is left"
             );
         });
     }
@@ -548,7 +555,7 @@ mod tests {
 
             assert!(
                 time::timeout(Duration::from_secs(1), task).await.is_ok(),
-                "the round runs on"
+                "the task is aborted"
             );
         });
     }

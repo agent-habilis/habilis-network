@@ -342,8 +342,9 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
         future::ready(Ok(()))
     }
 
-    /// Cancel every round in flight, and wait until the answers are gone, so that none attaches
-    /// a session after the shutdown.
+    /// Cancel every round in flight, and wait until their tasks are gone, so that none attaches
+    /// a session after the shutdown. It has no bound of its own: the caller bounds the shutdown of
+    /// the router.
     ///
     /// The trait's own hook, which `Router::shutdown` awaits *before* it closes
     /// the endpoint — so this is how the spawned answer tasks, which are not in
@@ -355,7 +356,7 @@ impl ProtocolHandler for WebRtcSignalAcceptor {
     /// trait requires and no `MutexGuard` crosses an await.
     async fn shutdown(&self) {
         self.admission.close();
-        self.admission.answers_ended().await;
+        self.admission.rounds_ended().await;
     }
 }
 

@@ -58,7 +58,7 @@ pub struct SignalAdmission {
     /// Woken when a round ends, offered or answered, so that the event loop can offer the
     /// sessions that the budget kept back (see [`Self::slot_freed`]).
     pub(crate) freed: Arc<tokio_Notify>,
-    /// Wakes every waiter of [`Self::answers_ended`] when a guard is dropped.
+    /// Wakes every waiter of [`Self::rounds_ended`] when a guard is dropped.
     // the guards and the waiters share it through the clones of the table
     released: Arc<tokio_Notify>,
     /// Woken when the wait after a failed round ends (see [`Self::wake_when_due`]).
@@ -651,15 +651,15 @@ impl SignalAdmission {
         }
     }
 
-    /// Wait until no round that answers an offer holds a slot. The slot of a round is released
+    /// Wait until no round holds a slot, offered or answered. The slot of a round is released
     /// when its task is gone, which [`Self::close`] only asks for.
-    pub(crate) async fn answers_ended(&self) {
+    pub(crate) async fn rounds_ended(&self) {
         let released = Arc::clone(&self.released);
         loop {
             let mut wake = pin::pin!(released.notified());
             // Registered before the look, so that a release between the two wakes it.
             wake.as_mut().enable();
-            if !self.lock().answers_run() {
+            if self.lock().rounds_in_flight() == 0 {
                 return;
             }
             wake.await;
@@ -699,8 +699,8 @@ impl SignalAdmission {
         if ended {
             self.freed.notify_one();
         }
-        // Also for a round that no longer held the slot: `answers_ended` counts it as gone only
-        // from the next look on.
+        // Also for a round that no longer held the slot: a waiter of `rounds_ended` then looks
+        // again.
         self.released.notify_waiters();
     }
 
