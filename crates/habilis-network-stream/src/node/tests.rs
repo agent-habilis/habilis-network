@@ -238,8 +238,11 @@ fn one_poll_of_an_open_starts_an_attempt_that_runs_on() {
 struct Hung;
 
 impl ProtocolHandler for Hung {
-    async fn accept(&self, _connection: Connection) -> Result<(), AcceptError> {
-        Ok(())
+    fn accept(
+        &self,
+        _connection: Connection,
+    ) -> impl Future<Output = Result<(), AcceptError>> + Send {
+        future::ready(Ok(()))
     }
 
     async fn shutdown(&self) {
