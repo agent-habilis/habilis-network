@@ -1,6 +1,7 @@
 //! The stream node's tests: a loopback producer and consumer.
 
 use std::time::Duration;
+use std::{mem, thread};
 
 use habilis_network::iroh::endpoint::Connection;
 use habilis_network::iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -12,6 +13,8 @@ use habilis_network::util::tuning::ROUTER_SHUTDOWN;
 use habilis_network::net::TransportOpts;
 use habilis_network::protocol::{Lookup, MeshConfig, Transport};
 use n0_future::{future, task, time};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::oneshot;
 
 use super::{StreamNode, StreamOpts};
 // A stream is one direct lane: a list that names `multihop` is refused
@@ -208,7 +211,7 @@ impl ProtocolHandler for Hung {
 }
 
 #[test]
-fn a_handler_that_does_not_end_holds_a_close_only_for_its_bound() {
+fn a_handler_that_does_not_end_holds_a_close_only_for_its_limit() {
     let guard = ::habilis_network_test_tracing::init();
     guard.expect_warn(
         "habilis_network::lifecycle",
@@ -223,10 +226,70 @@ fn a_handler_that_does_not_end_holds_a_close_only_for_its_bound() {
             .spawn();
         let endpoint = node.endpoint.clone();
 
-        let ended = time::timeout(ROUTER_SHUTDOWN * 2, node.close()).await;
+        let closing = node.close_within(Duration::from_millis(300));
+        let ended = time::timeout(Duration::from_secs(20), closing).await;
 
         ended.expect("the close hangs");
         assert!(endpoint.is_closed(), "the endpoint stays open");
+    });
+}
+
+/// Holds each connection until the far end closes it.
+#[derive(Debug, Clone, Copy)]
+struct Holds;
+
+impl ProtocolHandler for Holds {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        connection.closed().await;
+        Ok(())
+    }
+}
+
+/// The limit ends while the router closes the endpoint. The far end is frozen and answers no close, so iroh waits some
+/// probe timeouts for it, longer than the limit. On a slow host the limit can miss that wait: the warning is allowed and
+/// not asked for, and the test is then weaker, never red.
+#[test]
+fn a_limit_in_the_middle_of_the_close_of_the_endpoint_leaves_it_closed() {
+    let guard = ::habilis_network_test_tracing::init();
+    guard.allow_warn(
+        "habilis_network::lifecycle",
+        "router shutdown did not end in time",
+    );
+    ::habilis_network_test_tracing::run_multi_thread(guard, 4, async {
+        let mut node = StreamNode::bind(&StreamOpts::default())
+            .await
+            .expect("bind");
+        node.router = Router::builder(node.endpoint.clone())
+            .accept(b"holds", Holds)
+            .spawn();
+        let endpoint = node.endpoint.clone();
+        let address = endpoint.addr();
+        let far_runtime: Runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime for the far end");
+        let (frozen_tx, frozen_rx) = oneshot::channel();
+        far_runtime.spawn(async move {
+            let far = StreamNode::bind(&StreamOpts::default())
+                .await
+                .expect("bind the far end");
+            let connection: Connection = far
+                .endpoint
+                .connect(address, b"holds")
+                .await
+                .expect("connect");
+            // The far end stays open for the rest of the process: its drop would log an ERROR.
+            mem::forget((far, connection));
+            frozen_tx.send(()).expect("the test waits");
+            thread::sleep(Duration::from_secs(40));
+        });
+        frozen_rx.await.expect("the far end connects");
+        mem::forget(far_runtime);
+
+        node.close_within(Duration::from_millis(20)).await;
+
+        assert!(endpoint.is_closed(), "the endpoint is left half closed");
     });
 }
 
