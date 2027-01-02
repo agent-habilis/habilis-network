@@ -14,7 +14,7 @@ use habilis_network::net::{TransportOpts, add_peer_addr, address_book};
 use habilis_network::protocol::{
     LookupOpts, MeshConfig, RelayChoice, RelayList, RelayListError, Transport, TransportPolicy,
 };
-use habilis_network::util::tuning::MINT_ONLINE_WAIT;
+use habilis_network::util::tuning::{MINT_ONLINE_WAIT, ROUTER_SHUTDOWN};
 use zeroize::Zeroizing;
 
 use super::StreamOpts;
@@ -50,8 +50,9 @@ use n0_future::time;
 #[derive(Debug, Clone)]
 pub struct StreamNode {
     pub(super) endpoint: Endpoint,
-    router: Router,
-    webrtc: WebRtcHandle,
+    pub(super) router: Router,
+    /// The sessions of this node, offered and answered.
+    pub(super) webrtc: WebRtcHandle,
     /// The rounds of this node, offered and answered: the signal acceptor holds the same table.
     admission: SignalAdmission,
     // the node shares the registry with its producers and its acceptor
@@ -265,11 +266,30 @@ impl StreamNode {
         Ok(Reader::new(connection, recv))
     }
 
-    /// Shut the node down. Every stream still open is abandoned.
+    /// Shut the node down, for every clone of it. Every stream still open is abandoned, and an [`open`](Self::open)
+    /// that runs in another clone fails.
+    ///
+    /// Once it returns, the node holds no `WebRTC` session and gets none. The task that drove a session can run for up
+    /// to 1 s more, to tell the far end that the session closed. The shutdown of the router has the limit
+    /// `ROUTER_SHUTDOWN`: past it the endpoint is closed anyway, with a warning. An `open` that is held and not polled
+    /// makes the close wait for that limit.
     pub async fn close(self) {
         self.registry.clear();
-        let _ = self.router.shutdown().await;
+        // Ends the rounds of the node, offered and answered, before it closes the endpoint.
+        if time::timeout(ROUTER_SHUTDOWN, self.router.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                target: "habilis_network::lifecycle",
+                "router shutdown did not end in time; closing its endpoint"
+            );
+        }
         self.endpoint.close().await;
+        // Last, so that the connections above close over the sessions that carry them.
+        for peer in self.webrtc.live_peer_ids() {
+            let _ = self.webrtc.detach(&peer);
+        }
     }
 }
 
