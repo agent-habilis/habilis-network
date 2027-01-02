@@ -25,6 +25,10 @@ use zeroize::Zeroizing;
 use std::str;
 /// Framing version. Bumped only on a breaking framing change.
 const VERSION: u8 = 2;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 /// Ticket-kind discriminant. Distinct from the application's bridge ticket (`2`) and the
 /// blob ticket (`1`) so a wrong-kind token is rejected on decode.
@@ -219,7 +223,6 @@ impl InviteTicket {
     /// Decode a bare Base64 invite ticket — structural parse only.
     ///
     /// # Errors
-    /// # Errors
     /// [`InviteError::Base64`] for a bad Base64 text or checksum, [`InviteError::Truncated`]
     /// when the ticket ends early, [`InviteError::UnsupportedVersion`] for another
     /// version, [`InviteError::Refused`] for the wrong kind, and [`InviteError::Source`]
@@ -288,7 +291,6 @@ impl InviteTicket {
     /// password iff protected), verify the creator's signature, and reject an
     /// expired invite. Returns a mesh ready to join.
     ///
-    /// # Errors
     /// # Errors
     /// [`InviteError::Source`] for a malformed embedded hash or a bad issuer key,
     /// [`InviteError::Refused`] for a missing or unexpected password, an invalid issuer

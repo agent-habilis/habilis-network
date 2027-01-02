@@ -119,7 +119,7 @@ impl fmt::Display for MeshIdError {
                 write!(formatter, "mesh id has invalid Base64 char(s): {value:?}")
             }
             MeshIdError::InvalidHash => formatter.write_str(
-                "invalid mesh id or invite: it is damaged, or another version made it. Make a new one",
+                "invalid mesh id or invite: it is incomplete or damaged, or another version made it. Copy the whole text, or make a new one",
             ),
         }
     }
@@ -268,7 +268,7 @@ mod mesh_id_tests {
         let parsed: Result<MeshId, _> = serde_json::from_str(&invalid);
         let error = parsed.expect_err("the invalid JSON in this test is refused by MeshId");
         assert!(
-            error.to_string().contains("Make a new one"),
+            error.to_string().contains("make a new one"),
             "a json mesh id with an invalid hash names the hash"
         );
     }

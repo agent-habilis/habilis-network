@@ -17,7 +17,7 @@ type BoxedError = Box<dyn Error + Send + Sync>;
 /// ```
 /// use habilis_network_protocol::invite::{InviteError, InviteTicket};
 ///
-/// let error = InviteTicket::decode("0OIl").unwrap_err();
+/// let error = InviteTicket::decode("a+b").unwrap_err();
 /// assert!(matches!(error, InviteError::Base64(_)));
 /// ```
 #[derive(Debug)]

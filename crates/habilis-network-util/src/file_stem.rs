@@ -95,6 +95,9 @@ impl FileStem<OfNickname> {
     /// inside, of [`FILE_STEM_MAX`] bytes at most and with no name that Windows keeps for a
     /// device, is its own stem. Every other one is its readable part, `--` and 8 characters of a
     /// hash, or the hash and `--` when nothing can be read.
+    ///
+    /// Only for the own nickname of the process. A file for a remote member takes its key, because
+    /// a stranger picks a nickname and can search 2^40 of them for the stem of another.
     #[must_use]
     pub fn of_nickname(nickname: &str) -> Self {
         if is_plain(nickname) {

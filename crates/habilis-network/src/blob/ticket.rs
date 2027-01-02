@@ -17,6 +17,10 @@ pub use blob_ticket::BlobTicket;
 /// Framing version. Bumped only on a breaking framing change; an unknown
 /// version is rejected on decode.
 const VERSION: u8 = 1;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 /// Ticket-kind discriminant, framed after [`VERSION`]. Distinct from invite
 /// (`3`) and bridge tickets so a wrong-kind token is rejected on decode.

@@ -873,6 +873,24 @@ fn a_message_of_another_version_is_refused_and_the_error_names_both_versions() {
     );
 }
 
+/// The body of a sealed channel message is read only after the version: a body that is no envelope does not
+/// change the refusal.
+#[test]
+fn a_frame_of_another_version_is_refused_before_its_sealed_body_is_read() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let other = SIGNED_WIRE
+        .replacen(r#""v":"19.0""#, r#""v":"18.0""#, 1)
+        .replacen("hello, golden", "no envelope", 1);
+    assert_ne!(other, SIGNED_WIRE, "the frame changed");
+
+    let refused = Message::parse(other.as_bytes()).expect_err("a frame of 18.0 parses");
+
+    assert!(
+        matches!(&refused, MessageError::UnsupportedVersion(version) if version == "18.0"),
+        "the frame was not refused by its version: {refused:?}"
+    );
+}
+
 /// Golden: the bytes of a signed message are fixed. The JSON text, the signed bytes, the content
 /// hash, and the dedup key each equal a literal captured at the base commit.
 #[test]

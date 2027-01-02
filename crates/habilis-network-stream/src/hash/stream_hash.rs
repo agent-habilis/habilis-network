@@ -143,7 +143,6 @@ impl StreamHash {
     /// Decode a bare `Base64Check` token.
     ///
     /// # Errors
-    /// # Errors
     /// [`HashError::Field`] when the `Base64Check` text or a field does not decode,
     /// [`HashError::UnknownVersion`] or [`HashError::UnknownFlags`] for a version or
     /// flags this build does not know, [`HashError::WrongKind`] for another kind of

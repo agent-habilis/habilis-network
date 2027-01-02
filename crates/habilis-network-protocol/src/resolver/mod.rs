@@ -65,7 +65,7 @@ mod tests {
         let error = parsed
             .expect_err("the input in this test is not a valid parsed id, so parsing refuses it");
         assert!(
-            error.to_string().contains("Make a new one"),
+            error.to_string().contains("make a new one"),
             "a mistyped mesh id says to make a new one: {error}"
         );
     }

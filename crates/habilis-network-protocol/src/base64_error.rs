@@ -2,8 +2,8 @@
 //! workspace shares — a mesh id, an invite ticket, a blob ticket.
 //!
 //! Payload, then a 4-byte SHA-256d checksum over it, then Base64 in the
-//! URL-safe alphabet with no padding, so a text drops into a link, a file name
-//! and a command line as it is. Decoding reverses that. It takes 1 spelling of
+//! URL-safe alphabet with no padding, so a text drops into a link and a command
+//! line as it is. Decoding reverses that. It takes 1 spelling of
 //! a value: no padding, no other alphabet, no space and no unused bit that is
 //! set. It rejects a payload whose checksum does not match, which is what turns
 //! a mistyped id into an error instead of a wrong lookup.
@@ -53,12 +53,12 @@ impl fmt::Display for Base64Error {
         match self {
             Self::Alphabet(what) => write!(
                 formatter,
-                "invalid Base64 in {what}: it is damaged, or another version made it. Make a new one"
+                "invalid Base64 in {what}: it is incomplete or damaged, or another version made it. Copy the whole text, or make a new one"
             ),
             Self::Short(what) => write!(formatter, "{what} too short"),
             Self::Checksum(what) => write!(
                 formatter,
-                "invalid {what} checksum: it is damaged, or another version made it. Make a new one"
+                "invalid {what} checksum: it is incomplete or damaged, or another version made it. Copy the whole text, or make a new one"
             ),
         }
     }
@@ -268,7 +268,7 @@ mod tests {
             let error = decode(text, "mesh identifier")
                 .expect_err("neither text is read")
                 .to_string();
-            assert!(error.contains("Make a new one"), "{text}: {error}");
+            assert!(error.contains("make a new one"), "{text}: {error}");
         }
     }
 

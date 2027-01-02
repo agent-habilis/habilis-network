@@ -37,6 +37,10 @@ pub use transport::{Transport, TransportPolicy};
 /// Id format version. A single byte reserved so the encoding can evolve;
 /// an unknown version is rejected.
 const VERSION: u8 = 2;
+const _: () = assert!(
+    VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 const SEED_LEN: usize = 32;
 /// Wire bound for the encoded name in bytes. `MeshName::try_new` caps the
 /// name at `identifier::MAX_CHARS` scalar values; each is at most 4 UTF-8

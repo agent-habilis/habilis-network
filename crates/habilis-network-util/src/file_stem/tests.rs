@@ -37,6 +37,8 @@ const TRICKY: &[&str] = &[
     "\u{df}",
     "ss",
     "\u{410}lice",
+    "com0",
+    "lpt0",
 ];
 
 fn tricky() -> Vec<String> {
@@ -111,6 +113,29 @@ fn no_2_nicknames_share_a_stem_when_case_is_ignored() {
     let folded = |input: &String| FileStem::of_nickname(input).as_str().to_ascii_lowercase();
     let stems: HashSet<String> = inputs.iter().map(folded).collect();
     assert_eq!(stems.len(), inputs.len(), "2 nicknames share a stem");
+}
+
+#[test]
+fn nicknames_that_differ_only_in_case_have_2_stems() {
+    let _guard = ::habilis_network_test_tracing::init();
+    let swapped = |scalar: char| {
+        if scalar.is_ascii_lowercase() {
+            scalar.to_ascii_uppercase()
+        } else {
+            scalar.to_ascii_lowercase()
+        }
+    };
+    for input in generated() {
+        let other: String = input.chars().map(swapped).collect();
+        if other == input {
+            continue;
+        }
+        assert_ne!(
+            FileStem::of_nickname(&input).as_str(),
+            FileStem::of_nickname(&other).as_str(),
+            "{input:?} and {other:?} share a stem"
+        );
+    }
 }
 
 #[test]

@@ -26,6 +26,10 @@ pub struct Ticket {
 /// Bumped only on a breaking change to the payload below, so an old peer given
 /// a new ticket says so instead of misreading it.
 const TICKET_VERSION: u8 = 1;
+const _: () = assert!(
+    TICKET_VERSION < 4,
+    "a version below 4 starts its text with `A`: a text that starts with `-` reads as a flag"
+);
 
 impl Ticket {
     /// `version(1) ‖ id(32) ‖ relay_len(u16 LE) ‖ relay(utf8)`, `Base64Check`.
@@ -49,7 +53,7 @@ impl Ticket {
     /// holds an id or relay URL that does not parse.
     pub fn decode(encoded: &str) -> Result<Self, ProtoError> {
         let payload = base64check::decode(encoded.trim(), "ticket")
-            .map_err(|_| ProtoError::Ticket("does not read: it is damaged, or another version made it. Make a new one"))?;
+            .map_err(|_| ProtoError::Ticket("does not read: it is incomplete or damaged, or another version made it. Copy the whole text, or make a new one"))?;
 
         let (&version, rest) = payload
             .split_first()
